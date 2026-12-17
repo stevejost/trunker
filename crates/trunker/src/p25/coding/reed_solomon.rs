@@ -306,6 +306,76 @@ fn extract_data<P: PolynomialCoefs>(poly: Polynomial<P>, data: &mut [Hexbit]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::rngs::SmallRng;
+    use rand::{Rng, SeedableRng};
+
+    /// Random codewords tried per error count in the radius tests.
+    const RANDOM_TRIALS_PER_COUNT: usize = 300;
+
+    /// Number of distinct hexbit values (2^6).
+    const HEXBIT_VALUES: u8 = 64;
+
+    /// A random word with `data_len` random data hexbits and zero parity.
+    fn random_data<const N: usize>(rng: &mut SmallRng, data_len: usize) -> [Hexbit; N] {
+        let mut word = [Hexbit::default(); N];
+        for hexbit in &mut word[..data_len] {
+            *hexbit = Hexbit::new(rng.random_range(0..HEXBIT_VALUES));
+        }
+        word
+    }
+
+    /// Corrupt `count` distinct symbols of `word` with random nonzero errors.
+    fn corrupt<const N: usize>(rng: &mut SmallRng, word: &mut [Hexbit; N], count: usize) {
+        for position in rand::seq::index::sample(rng, N, count) {
+            let error = rng.random_range(1..HEXBIT_VALUES);
+            word[position] = Hexbit::new(word[position].bits() ^ error);
+        }
+    }
+
+    /// A code's encoder: fills the parity hexbits of an N-hexbit word.
+    type Encoder<const N: usize> = fn(&mut [Hexbit; N]);
+
+    /// A code's decoder: returns the data hexbits and the error count.
+    type Decoder<const N: usize> = fn(&mut [Hexbit; N]) -> Option<(&[Hexbit], usize)>;
+
+    /// Check that `decode` corrects every sampled pattern of up to
+    /// `max_errors` symbol errors on random codewords.
+    fn check_radius<const N: usize>(
+        data_len: usize,
+        max_errors: usize,
+        encode: Encoder<N>,
+        decode: Decoder<N>,
+    ) {
+        let mut rng = SmallRng::seed_from_u64(146);
+        for count in 0..=max_errors {
+            for _ in 0..RANDOM_TRIALS_PER_COUNT {
+                let mut sent = random_data::<N>(&mut rng, data_len);
+                encode(&mut sent);
+                let mut received = sent;
+                corrupt(&mut rng, &mut received, count);
+                assert_eq!(
+                    decode(&mut received),
+                    Some((&sent[..data_len], count)),
+                    "sent {sent:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_corrects_random_patterns_up_to_6_errors() {
+        check_radius::<24>(12, 6, short::encode, short::decode);
+    }
+
+    #[test]
+    fn medium_corrects_random_patterns_up_to_4_errors() {
+        check_radius::<24>(16, 4, medium::encode, medium::decode);
+    }
+
+    #[test]
+    fn long_corrects_random_patterns_up_to_8_errors() {
+        check_radius::<36>(20, 8, long::encode, long::decode);
+    }
 
     #[test]
     fn validate_coefs() {

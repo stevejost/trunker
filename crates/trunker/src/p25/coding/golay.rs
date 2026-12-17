@@ -1,8 +1,9 @@
 //! Golay error-correcting codes for P25 voice and header decoding.
 //!
 //! Implements three variants:
-//! - **Standard (23,12,7)**: Corrects up to 3 bit errors. Used for IMBE voice
-//!   frame chunks u_0 through u_3.
+//! - **Standard (23,12,7)**: Corrects every pattern of up to 3 bit errors
+//!   with a complete 2048-entry syndrome table. Used for IMBE voice frame
+//!   chunks u_0 through u_3.
 //! - **Extended (24,12,8)**: Corrects up to 3 bit errors. Used for TDULC
 //!   header words.
 //! - **Shortened (18,6,8)**: Corrects up to 3 bit errors. Used for HDU header
@@ -19,19 +20,40 @@
 ///
 /// This performs the vector-matrix multiplication **v** * **M**^T over GF(2),
 /// where `word` is the input vector and `matrix` contains the rows of **M**.
-fn gf2_matrix_multiply(word: u32, matrix: &[u32]) -> u16 {
-    matrix.iter().fold(0u16, |accumulator, &row| {
-        let bit = ((word & row).count_ones() & 1) as u16;
-        (accumulator << 1) | bit
-    })
+/// It is a `const fn` so the syndrome table can be built at compile time.
+const fn gf2_matrix_multiply(word: u32, matrix: &[u32]) -> u16 {
+    let mut accumulator = 0u16;
+    let mut row = 0;
+    while row < matrix.len() {
+        let bit = ((word & matrix[row]).count_ones() & 1) as u16;
+        accumulator = (accumulator << 1) | bit;
+        row += 1;
+    }
+    accumulator
 }
 
 /// Encoding and decoding of the (23, 12, 7) standard Golay code.
 ///
-/// Corrects up to 3 bit errors and detects 4 bit errors.
+/// Corrects every pattern of up to 3 bit errors. The code is *perfect*:
+/// every 23-bit word lies within distance 3 of exactly one codeword, so
+/// decoding never fails. Four or more errors decode to the wrong codeword
+/// with an error count of 3 or less; the IMBE repeat and mute rules
+/// (TIA-102.BABA) are what catch those frames.
 /// Used for IMBE voice frame chunks u_0 through u_3.
 pub mod standard {
     use super::*;
+
+    /// Number of bits in a codeword.
+    const CODEWORD_BITS: u32 = 23;
+
+    /// Number of parity bits, which is also the syndrome width.
+    const PARITY_BITS: u32 = 11;
+
+    /// Number of distinct syndromes: 2^11 = 2048.
+    ///
+    /// Equal to the number of error patterns of weight 0 to 3
+    /// (1 + 23 + 253 + 1771), which is what makes the code perfect.
+    const SYNDROME_COUNT: usize = 1 << PARITY_BITS;
 
     /// Encode the given 12 data bits into a 23-bit codeword.
     ///
@@ -40,68 +62,62 @@ pub mod standard {
     pub fn encode(data: u16) -> u32 {
         debug_assert!(data >> 12 == 0, "data must be 12 bits, got {data:#X}");
         let parity = gf2_matrix_multiply(data as u32, &PARITY_GENERATOR_32);
-        ((data as u32) << 11) | parity as u32
+        ((data as u32) << PARITY_BITS) | parity as u32
     }
 
-    /// Try to decode the given 23-bit word to the nearest codeword,
-    /// correcting up to 3 bit errors.
+    /// Decode the given 23-bit word to the nearest codeword.
     ///
-    /// Returns `Some((data, error_count))` on success, where `data` is
-    /// the 12 recovered data bits and `error_count` is the number of
-    /// corrected bits. Returns `None` for unrecoverable errors (4+ bits).
-    pub fn decode(word: u32) -> Option<(u16, usize)> {
-        debug_assert!(word >> 23 == 0, "word must be 23 bits, got {word:#X}");
-
-        let data = (word >> 11) as u16;
-
-        // Compute syndrome: s = word * H^T
-        let syndrome = gf2_matrix_multiply(word, &PARITY_CHECK);
-        let weight = syndrome.count_ones() as usize;
-
-        // Case 1: 0-3 errors in parity bits only
-        if weight <= 3 {
-            return Some((data, weight));
-        }
-
-        // Case 2: 1 error in data bits, 0-2 errors in parity bits
-        for (i, &single_syndrome) in DATA_BIT_SYNDROMES.iter().enumerate() {
-            let residual = syndrome ^ single_syndrome;
-            let weight = residual.count_ones() as usize;
-            if weight <= 2 {
-                return Some((data ^ (1 << i), weight + 1));
-            }
-        }
-
-        // Case 3: 2-3 errors in data bits (rotate and recheck)
-        let rotated = rotate_23(word);
-        let syndrome = gf2_matrix_multiply(rotated, &PARITY_CHECK);
-        let weight = syndrome.count_ones() as usize;
-
-        if weight <= 3 {
-            return Some((data ^ syndrome, weight));
-        }
-
-        // Case 4: 2-3 errors in data bits with 0-1 in parity bits
-        for (i, &single_syndrome) in DATA_BIT_SYNDROMES.iter().enumerate() {
-            let residual = syndrome ^ single_syndrome;
-            let weight = residual.count_ones() as usize;
-            if weight <= 2 {
-                // Syndrome index 0 = data MSB (now rotated into upper bits)
-                return if i == 0 {
-                    Some((data ^ residual ^ (1 << 11), weight + 1))
-                } else {
-                    Some((data ^ residual, 3))
-                };
-            }
-        }
-
-        None
+    /// Returns `(data, error_count)`, where `data` is the 12 recovered data
+    /// bits and `error_count` (0 to 3) is the number of bits corrected.
+    /// Every pattern of 3 or fewer errors is corrected exactly; 4 or more
+    /// errors give a wrong codeword (see the module notes).
+    pub fn decode(word: u32) -> (u16, usize) {
+        debug_assert!(
+            word >> CODEWORD_BITS == 0,
+            "word must be 23 bits, got {word:#X}"
+        );
+        // The syndrome has 11 bits, so the index is always in bounds.
+        let error = COSET_LEADERS[syndrome(word) as usize];
+        let corrected = word ^ error;
+        (
+            (corrected >> PARITY_BITS) as u16,
+            error.count_ones() as usize,
+        )
     }
 
-    /// Circularly shift a 23-bit word right by 11 positions.
-    fn rotate_23(word: u32) -> u32 {
-        let lower = word & 0x7FF; // bits 0..11
-        (word >> 11) | (lower << 12)
+    /// Compute the 11-bit syndrome s = word * **H**^T.
+    const fn syndrome(word: u32) -> u16 {
+        gf2_matrix_multiply(word, &PARITY_CHECK)
+    }
+
+    /// The error pattern of weight 0 to 3 for each syndrome.
+    ///
+    /// Indexed by syndrome. Since the code is perfect, every one of the
+    /// 2048 syndromes has exactly one such pattern (its coset leader).
+    static COSET_LEADERS: [u32; SYNDROME_COUNT] = build_coset_leaders();
+
+    /// Build the coset leader table by visiting every error pattern of
+    /// weight 1 to 3. The weight-0 pattern is the table's zero default.
+    ///
+    /// The loops run `first <= second <= third`, so equal indices give the
+    /// weight-1 and weight-2 patterns; repeats store the same entry again.
+    const fn build_coset_leaders() -> [u32; SYNDROME_COUNT] {
+        let mut table = [0u32; SYNDROME_COUNT];
+        let mut first = 0;
+        while first < CODEWORD_BITS {
+            let mut second = first;
+            while second < CODEWORD_BITS {
+                let mut third = second;
+                while third < CODEWORD_BITS {
+                    let pattern = (1 << first) | (1 << second) | (1 << third);
+                    table[syndrome(pattern) as usize] = pattern;
+                    third += 1;
+                }
+                second += 1;
+            }
+            first += 1;
+        }
+        table
     }
 
     /// Transpose of the generator parity submatrix **A**^T (as u32).
@@ -134,25 +150,6 @@ pub mod standard {
         0b01101110001100000000100,
         0b10010011111000000000010,
         0b01001001111100000000001,
-    ];
-
-    /// Syndromes for single-bit errors in the 12 data bit positions.
-    ///
-    /// Index 0 corresponds to bit 12 (data LSB in the codeword),
-    /// index 11 corresponds to bit 23 (data MSB).
-    const DATA_BIT_SYNDROMES: [u16; 12] = [
-        0b10001110101,
-        0b10010011111,
-        0b10101001011,
-        0b11011100011,
-        0b00110110011,
-        0b01101100110,
-        0b11011001100,
-        0b00111101101,
-        0b01111011010,
-        0b11110110100,
-        0b01100011101,
-        0b11000111010,
     ];
 }
 
@@ -332,6 +329,20 @@ pub mod shortened {
 mod tests {
     use super::*;
 
+    /// Data words used to check correction on several codewords.
+    ///
+    /// The decoders depend only on the syndrome, so one codeword would do;
+    /// eight guard against any data-dependent shortcut.
+    const TEST_DATA_12: [u16; 8] = [0x000, 0xFFF, 0xAAA, 0x555, 0x123, 0x9C4, 0x7E1, 0x800];
+
+    /// Every error pattern on `bits` positions with weight from
+    /// `min_weight` to `max_weight`, inclusive.
+    fn error_patterns(bits: u32, min_weight: u32, max_weight: u32) -> Vec<u32> {
+        (0..1u32 << bits)
+            .filter(|pattern| (min_weight..=max_weight).contains(&pattern.count_ones()))
+            .collect()
+    }
+
     // ---- Standard (23,12,7) tests ----
 
     #[test]
@@ -352,7 +363,7 @@ mod tests {
     fn standard_decode_error_free() {
         let data = 0b101010101010u16;
         let encoded = standard::encode(data);
-        assert_eq!(standard::decode(encoded), Some((data, 0)));
+        assert_eq!(standard::decode(encoded), (data, 0));
     }
 
     #[test]
@@ -361,110 +372,48 @@ mod tests {
             let data = data as u16;
             assert_eq!(
                 standard::decode(standard::encode(data)),
-                Some((data, 0)),
+                (data, 0),
                 "round-trip failed for data {data:#06b}"
             );
         }
     }
 
     #[test]
-    fn standard_single_bit_correction() {
-        let data = 0b101010101010u16;
-        let encoded = standard::encode(data);
-        for bit in 0..23 {
-            let corrupted = encoded ^ (1 << bit);
-            assert_eq!(
-                standard::decode(corrupted),
-                Some((data, 1)),
-                "single-bit correction failed at position {bit}"
-            );
-        }
+    fn standard_pattern_count_equals_syndrome_count() {
+        // 1 + 23 + 253 + 1771 = 2048 = 2^11: the code is perfect, so the
+        // correctable patterns fill the syndrome table exactly.
+        assert_eq!(error_patterns(23, 0, 3).len(), 1 << 11);
     }
 
     #[test]
-    fn standard_two_bit_correction() {
-        let data = 0b101010101010u16;
-        let encoded = standard::encode(data);
-        // Test specific two-bit error patterns from cai_golay tests
-        let patterns: &[u32] = &[
-            0b01000000000000000000010,
-            0b00100000000000000000100,
-            0b00010000000000000001000,
-            0b00001000000000000010000,
-            0b00000100000000000100000,
-            0b00000010000000001000000,
-            0b00000001000000010000000,
-            0b00000000100000100000000,
-            0b00000000010001000000000,
-            0b00000000001010000000000,
-        ];
-        for &pattern in patterns {
-            let corrupted = encoded ^ pattern;
-            let result = standard::decode(corrupted);
-            assert_eq!(
-                result,
-                Some((data, 2)),
-                "two-bit correction failed for pattern {pattern:#025b}"
-            );
-        }
-    }
-
-    #[test]
-    fn standard_three_bit_contiguous_correction() {
-        let data = 0b101010101010u16;
-        let encoded = standard::encode(data);
-        for start in 0..21 {
-            let pattern = 0b111u32 << start;
-            let corrupted = encoded ^ pattern;
-            assert_eq!(
-                standard::decode(corrupted),
-                Some((data, 3)),
-                "3-bit contiguous correction failed at start position {start}"
-            );
-        }
-    }
-
-    #[test]
-    fn standard_all_0_to_3_bit_errors_same_half() {
-        // The syndrome-table decoder corrects all 0-to-3-bit errors where
-        // errors are confined to one half (data or parity) of the codeword,
-        // plus all cases with 1 error in data and up to 2 in parity.
-        // Some 3-bit patterns spanning both halves may return None.
-        // This matches the behavior of cai_golay.
-        let data = 0b110111101110u16;
-        let encoded = standard::encode(data);
-
-        // All 0-bit and 1-bit errors: always correctable
-        assert_eq!(standard::decode(encoded), Some((data, 0)));
-        for i in 0..23u32 {
-            assert_eq!(
-                standard::decode(encoded ^ (1 << i)),
-                Some((data, 1)),
-                "single-bit correction failed at position {i}"
-            );
-        }
-
-        // All 2-bit errors with one bit in each half: correctable
-        for i in 0..11u32 {
-            for j in 11..23 {
-                let error = (1 << i) | (1 << j);
-                let result = standard::decode(encoded ^ error);
+    fn standard_corrects_every_pattern_up_to_three_errors() {
+        // All 2048 patterns of weight 0-3, i.e. every syndrome, on eight
+        // codewords. The old decoder failed 121 of the 1771 weight-3
+        // patterns (#146).
+        let patterns = error_patterns(23, 0, 3);
+        for data in TEST_DATA_12 {
+            let encoded = standard::encode(data);
+            for &pattern in &patterns {
                 assert_eq!(
-                    result,
-                    Some((data, 2)),
-                    "two-bit cross-half correction failed at bits {i},{j}"
+                    standard::decode(encoded ^ pattern),
+                    (data, pattern.count_ones() as usize),
+                    "data {data:#05X}, error pattern {pattern:#025b}"
                 );
             }
         }
+    }
 
-        // Contiguous 3-bit patterns: all correctable
-        for start in 0..21u32 {
-            let pattern = 0b111 << start;
-            assert_eq!(
-                standard::decode(encoded ^ pattern),
-                Some((data, 3)),
-                "3-bit contiguous at {start}"
-            );
+    #[test]
+    fn standard_four_errors_decode_to_another_codeword() {
+        // A weight-4 error is exactly distance 3 from some other codeword
+        // (the minimum distance is 7), so a complete decoder must return
+        // different data with an error count of 3, and never panic.
+        let data = 0x5A3u16;
+        let encoded = standard::encode(data);
+        for pattern in error_patterns(23, 4, 4) {
+            let (decoded, errors) = standard::decode(encoded ^ pattern);
+            assert_ne!(decoded, data, "error pattern {pattern:#025b}");
+            assert_eq!(errors, 3, "error pattern {pattern:#025b}");
         }
     }
 
@@ -562,6 +511,21 @@ mod tests {
     }
 
     #[test]
+    fn extended_corrects_every_pattern_up_to_three_errors() {
+        let patterns = error_patterns(24, 0, 3);
+        for data in TEST_DATA_12 {
+            let encoded = extended::encode(data);
+            for &pattern in &patterns {
+                assert_eq!(
+                    extended::decode(encoded ^ pattern),
+                    Some((data, pattern.count_ones() as usize)),
+                    "data {data:#05X}, error pattern {pattern:#026b}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn extended_four_bit_errors_detected() {
         let data = 0b110110100110u16;
         let encoded = extended::encode(data);
@@ -600,6 +564,36 @@ mod tests {
                 shortened::decode(shortened::encode(data)),
                 Some((data, 0)),
                 "round-trip failed for data {data:#04b}"
+            );
+        }
+    }
+
+    #[test]
+    fn shortened_corrects_every_pattern_up_to_three_errors() {
+        let patterns = error_patterns(18, 0, 3);
+        for data in [
+            0u8, 0b111111, 0b101010, 0b010101, 0b000001, 0b100000, 0b110011, 0b001110,
+        ] {
+            let encoded = shortened::encode(data);
+            for &pattern in &patterns {
+                assert_eq!(
+                    shortened::decode(encoded ^ pattern),
+                    Some((data, pattern.count_ones() as usize)),
+                    "data {data:#04X}, error pattern {pattern:#020b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shortened_four_bit_errors_detected() {
+        let data = 0b011010u8;
+        let encoded = shortened::encode(data);
+        for pattern in error_patterns(18, 4, 4) {
+            assert_eq!(
+                shortened::decode(encoded ^ pattern),
+                None,
+                "error pattern {pattern:#020b}"
             );
         }
     }

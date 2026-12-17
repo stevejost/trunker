@@ -14,7 +14,6 @@
 use super::descramble::{self, VOICE_FRAME_DIBITS};
 use super::pn::PseudoRandom;
 use crate::p25::coding::{golay, hamming};
-use crate::p25::error::P25Error;
 use crate::p25::types::Dibit;
 
 /// Decoded IMBE voice frame containing 88 bits of voice data.
@@ -36,15 +35,17 @@ pub struct VoiceFrame {
 impl VoiceFrame {
     /// Decode a voice frame from 72 coded, PN-scrambled, interleaved dibits.
     ///
-    /// Returns the decoded frame with IMBE data chunks and error counts,
-    /// or an error if any FEC decode fails unrecoverably.
-    pub fn decode(dibits: &[Dibit; VOICE_FRAME_DIBITS]) -> Result<Self, P25Error> {
+    /// Returns the decoded frame with IMBE data chunks and error counts.
+    /// Decoding cannot fail: Golay (23,12) and Hamming (15,11) are perfect
+    /// codes, so every received word decodes to some codeword. Frames with
+    /// more errors than the codes correct carry high error counts, which
+    /// the vocoder's repeat and mute rules act on (TIA-102.BABA).
+    pub fn decode(dibits: &[Dibit; VOICE_FRAME_DIBITS]) -> Self {
         let mut chunks = [0u32; 8];
         let mut errors = [0usize; 7];
 
         // Step 1: Decode u_0 (no PN scrambling) to get the 12-bit PN seed.
-        let (seed, err) = golay::standard::decode(descramble::descramble(dibits, 0))
-            .ok_or(P25Error::VoiceGolayDecode { chunk: 0 })?;
+        let (seed, err) = golay::standard::decode(descramble::descramble(dibits, 0));
 
         chunks[0] = seed as u32;
         errors[0] = err;
@@ -57,8 +58,7 @@ impl VoiceFrame {
             let scrambled = descramble::descramble(dibits, index);
             let coded = scrambled ^ pn.next_23();
 
-            let (data, err) = golay::standard::decode(coded)
-                .ok_or(P25Error::VoiceGolayDecode { chunk: index })?;
+            let (data, err) = golay::standard::decode(coded);
 
             chunks[index] = data as u32;
             errors[index] = err;
@@ -69,8 +69,7 @@ impl VoiceFrame {
             let scrambled = descramble::descramble(dibits, index);
             let coded = scrambled ^ pn.next_15();
 
-            let (data, err) = hamming::standard::decode(coded as u16)
-                .ok_or(P25Error::VoiceHammingDecode { chunk: index })?;
+            let (data, err) = hamming::standard::decode(coded as u16);
 
             chunks[index] = data as u32;
             errors[index] = err;
@@ -79,7 +78,7 @@ impl VoiceFrame {
         // Step 5: u_7 is unprotected (7 bits, no FEC, no PN).
         chunks[7] = descramble::descramble(dibits, 7);
 
-        Ok(Self { chunks, errors })
+        Self { chunks, errors }
     }
 
     /// Total number of FEC errors corrected across all protected chunks.
@@ -99,6 +98,11 @@ mod tests {
     /// This reverses the decode pipeline: encode chunks with FEC, apply PN
     /// scrambling, and interleave into 72 dibits.
     fn build_test_frame(data_chunks: &[u32; 8]) -> [Dibit; VOICE_FRAME_DIBITS] {
+        scramble_into_dibits(&build_coded_chunks(data_chunks))
+    }
+
+    /// Encode chunks with FEC and PN scrambling, before interleaving.
+    fn build_coded_chunks(data_chunks: &[u32; 8]) -> [u32; 8] {
         let seed = data_chunks[0] as u16;
         let mut pn = PseudoRandom::new(seed);
 
@@ -122,9 +126,7 @@ mod tests {
 
         // u_7: no FEC, no PN
         coded[7] = data_chunks[7];
-
-        // Reverse the zigzag deinterleave to produce dibits.
-        scramble_into_dibits(&coded)
+        coded
     }
 
     /// Reverse the zigzag interleave: place coded bits into dibit positions.
@@ -185,7 +187,7 @@ mod tests {
     fn decode_clean_frame_all_zeros() {
         let data = [0u32; 8];
         let dibits = build_test_frame(&data);
-        let frame = VoiceFrame::decode(&dibits).unwrap();
+        let frame = VoiceFrame::decode(&dibits);
 
         for i in 0..8 {
             assert_eq!(frame.chunks[i], 0, "chunk u_{i} should be 0");
@@ -206,7 +208,7 @@ mod tests {
             0x7F,  // u_7: 7-bit unprotected
         ];
         let dibits = build_test_frame(&data);
-        let frame = VoiceFrame::decode(&dibits).unwrap();
+        let frame = VoiceFrame::decode(&dibits);
 
         for (i, (&got, &want)) in frame.chunks.iter().zip(&data).enumerate() {
             assert_eq!(
@@ -227,7 +229,7 @@ mod tests {
         dibits[0] = Dibit::new(dibits[0].bits() ^ 1);
         dibits[10] = Dibit::new(dibits[10].bits() ^ 2);
 
-        let frame = VoiceFrame::decode(&dibits).unwrap();
+        let frame = VoiceFrame::decode(&dibits);
 
         // Even with bit errors, the data should decode correctly.
         for (i, (&got, &want)) in frame.chunks.iter().zip(&data).enumerate() {
@@ -238,13 +240,51 @@ mod tests {
     }
 
     #[test]
+    fn decode_corrects_every_three_bit_error_in_golay_chunks() {
+        // Every pattern of up to 3 errors in a Golay chunk must decode to
+        // the sent frame (#146). A wrong u_0 would also garble u_1..u_6,
+        // since u_0 seeds their PN descrambling.
+        let data = [0x9C4, 0x456, 0x789, 0xABC, 0x3FF, 0x555, 0x001, 0x2A];
+        let clean = build_coded_chunks(&data);
+        let patterns = (0..1u32 << 23).filter(|pattern| pattern.count_ones() <= 3);
+        for pattern in patterns {
+            for chunk in [0, 3] {
+                let mut coded = clean;
+                coded[chunk] ^= pattern;
+                let frame = VoiceFrame::decode(&scramble_into_dibits(&coded));
+                assert_eq!(frame.chunks, data);
+                assert_eq!(
+                    frame.errors[chunk],
+                    pattern.count_ones() as usize,
+                    "u_{chunk}, error pattern {pattern:#025b}"
+                );
+                assert_eq!(frame.total_errors(), pattern.count_ones() as usize);
+            }
+        }
+    }
+
+    #[test]
+    fn decode_never_fails_on_noise() {
+        // Golay (23,12) and Hamming (15,11) are perfect codes: any 72
+        // dibits decode, with at most 3 errors per Golay chunk and 1 per
+        // Hamming chunk.
+        let mut dibits = [Dibit::new(0); VOICE_FRAME_DIBITS];
+        for (index, dibit) in dibits.iter_mut().enumerate() {
+            *dibit = Dibit::new((index * 7 + index / 5) as u8 & 0b11);
+        }
+        let frame = VoiceFrame::decode(&dibits);
+        assert!(frame.errors[..4].iter().all(|&errors| errors <= 3));
+        assert!(frame.errors[4..].iter().all(|&errors| errors <= 1));
+    }
+
+    #[test]
     fn decode_preserves_u7_unprotected() {
         // u_7 has no FEC or PN, so it should pass through directly.
         for val in [0u32, 0x55, 0x7F] {
             let mut data = [0u32; 8];
             data[7] = val;
             let dibits = build_test_frame(&data);
-            let frame = VoiceFrame::decode(&dibits).unwrap();
+            let frame = VoiceFrame::decode(&dibits);
             assert_eq!(frame.chunks[7], val, "u_7 should be {val:#X}");
         }
     }
@@ -253,7 +293,7 @@ mod tests {
     fn total_errors_sums_all_chunks() {
         let data = [0u32; 8];
         let dibits = build_test_frame(&data);
-        let frame = VoiceFrame::decode(&dibits).unwrap();
+        let frame = VoiceFrame::decode(&dibits);
         assert_eq!(frame.total_errors(), 0);
         assert_eq!(frame.total_errors(), frame.errors.iter().sum::<usize>());
     }
@@ -268,8 +308,8 @@ mod tests {
         let dibits_a = build_test_frame(&data_a);
         let dibits_b = build_test_frame(&data_b);
 
-        let frame_a = VoiceFrame::decode(&dibits_a).unwrap();
-        let frame_b = VoiceFrame::decode(&dibits_b).unwrap();
+        let frame_a = VoiceFrame::decode(&dibits_a);
+        let frame_b = VoiceFrame::decode(&dibits_b);
 
         assert_eq!(frame_a.chunks[0], 0x001);
         assert_eq!(frame_b.chunks[0], 0x002);
