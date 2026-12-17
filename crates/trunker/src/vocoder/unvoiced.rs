@@ -506,29 +506,33 @@ mod tests {
         samples
     }
 
+    /// Seed of the reference stream; any value other than the decoder's.
+    const REFERENCE_SEED: u64 = 1;
+
     #[test]
-    fn seeded_noise_matches_unseeded_statistics() {
-        // The decoder draws all frames from one seeded stream. The previous
-        // implementation drew each frame from the thread RNG. Level and
-        // spread of the synthesized noise must be the same.
+    fn decoder_noise_matches_reference_statistics() {
+        // The decoder draws all frames from one seeded stream. Level and
+        // spread of its noise must match those of an independent stream.
+        // Both streams are seeded, so the result is the same on every run.
         const FRAMES: usize = 2000;
-        let seeded_samples = synthesize_unvoiced(FRAMES, crate::vocoder::decode::noise_rng());
-        let unseeded_samples = synthesize_unvoiced(FRAMES, rand::rng());
+        let decoder_samples = synthesize_unvoiced(FRAMES, crate::vocoder::decode::noise_rng());
+        let reference_samples =
+            synthesize_unvoiced(FRAMES, SmallRng::seed_from_u64(REFERENCE_SEED));
 
-        let (seeded_mean, seeded_rms, seeded_abs) = moments(&seeded_samples);
-        let (unseeded_mean, unseeded_rms, unseeded_abs) = moments(&unseeded_samples);
+        let (decoder_mean, decoder_rms, decoder_abs) = moments(&decoder_samples);
+        let (reference_mean, reference_rms, reference_abs) = moments(&reference_samples);
 
         assert!(
-            (seeded_mean - unseeded_mean).abs() < 0.02 * unseeded_rms,
-            "mean: seeded {seeded_mean}, unseeded {unseeded_mean} (RMS {unseeded_rms})"
+            (decoder_mean - reference_mean).abs() < 0.02 * reference_rms,
+            "mean: decoder {decoder_mean}, reference {reference_mean} (RMS {reference_rms})"
         );
         assert!(
-            (seeded_rms - unseeded_rms).abs() / unseeded_rms < 0.03,
-            "RMS: seeded {seeded_rms}, unseeded {unseeded_rms}"
+            (decoder_rms - reference_rms).abs() / reference_rms < 0.03,
+            "RMS: decoder {decoder_rms}, reference {reference_rms}"
         );
         assert!(
-            (seeded_abs - unseeded_abs).abs() / unseeded_abs < 0.03,
-            "mean |x|: seeded {seeded_abs}, unseeded {unseeded_abs}"
+            (decoder_abs - reference_abs).abs() / reference_abs < 0.03,
+            "mean |x|: decoder {decoder_abs}, reference {reference_abs}"
         );
     }
 

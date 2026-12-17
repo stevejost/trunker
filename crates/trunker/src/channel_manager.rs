@@ -1221,6 +1221,7 @@ mod tests {
             header: TsbkHeader {
                 last_block: true,
                 protected: false,
+                // Raw opcode 0x02; under MFID $90 it is MOT_GRG_CN_GRANT.
                 opcode: TsbkOpcode::GroupVoiceChannelGrantUpdate,
                 manufacturer_id: crate::p25::consts::MFID_MOTOROLA,
             },
@@ -1280,30 +1281,26 @@ mod tests {
     #[test]
     fn handle_grants_spawns_exactly_the_in_band_voice_grants() {
         let ident_table = make_ident_table();
-        // 0x6009 and 0x600A are in band, 0x6300 is out of band and
-        // identifier 7 is not in the table.
-        let tsbks = [
-            make_grant_tsbk(0x6009, 100, 1),
-            make_grant_tsbk(0x6300, 100, 1),
-            make_grant_update_tsbk(0x600A, 200, 0x7009, 300),
-            make_motorola_grant_tsbk(0x600A, 3705, 2),
-            make_motorola_grant_tsbk(0x6300, 3705, 2),
+        // 0x6009 is 851.0625 MHz and 0x600A is 851.06875 MHz, both in band.
+        // 0x6300 is 855.80625 MHz, out of band. Identifier 7 is not in the
+        // table.
+        let cases: [(Tsbk, &[u64]); 5] = [
+            (make_grant_tsbk(0x6009, 100, 1), &[851_062_500]),
+            (make_grant_tsbk(0x6300, 100, 1), &[]),
+            (
+                make_grant_update_tsbk(0x600A, 200, 0x7009, 300),
+                &[851_068_750],
+            ),
+            (make_motorola_grant_tsbk(0x600A, 3705, 2), &[851_068_750]),
+            (make_motorola_grant_tsbk(0x6300, 3705, 2), &[]),
         ];
-        for tsbk in &tsbks {
+        for (tsbk, expected) in &cases {
             let mut manager = ChannelManager::new(make_config());
-            let grants = voice_grants(tsbk, &ident_table);
-            manager.handle_grants(&grants);
+            manager.handle_grants(&voice_grants(tsbk, &ident_table));
 
-            let mut expected: Vec<Frequency> = grants
-                .iter()
-                .map(|grant| grant.frequency)
-                .filter(|frequency| manager.is_in_band(*frequency))
-                .collect();
-            expected.sort_unstable_by_key(|frequency| frequency.hz());
-            expected.dedup();
-            let mut active: Vec<Frequency> = manager.active_channels.keys().copied().collect();
-            active.sort_unstable_by_key(|frequency| frequency.hz());
-            assert_eq!(active, expected, "{:?}", tsbk.payload);
+            let mut active: Vec<u64> = manager.active_channels.keys().map(|f| f.hz()).collect();
+            active.sort_unstable();
+            assert_eq!(active, *expected, "{:?}", tsbk.payload);
         }
     }
 
