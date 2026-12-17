@@ -25,7 +25,7 @@ use std::sync::atomic::AtomicBool;
 
 use num_complex::Complex;
 
-use trunker::call_stream::CallEvent;
+use trunker::call_stream::{CallEvent, voice_grants};
 use trunker::channel_manager::{
     ChannelManager, ChannelManagerConfig, IqDelivery, VoiceChannelEvent,
 };
@@ -205,7 +205,7 @@ fn decode_synthetic(signal: &[Complex<f32>]) -> Vec<String> {
     });
     let table = ident_table();
     for (talkgroup, channel) in (100..).zip(CHANNELS) {
-        manager.handle_grant(&grant(channel, talkgroup), &table);
+        manager.handle_grants(&voice_grants(&grant(channel, talkgroup), &table));
     }
     assert_eq!(manager.active_channel_count(), 2);
 

@@ -18,18 +18,21 @@
 //! ```text
 //! cargo test --release -p trunker --test wideband_call_stream -- --ignored
 //! ```
+//!
+//! Set `TRUNKER_WIDEBAND_IQ` to read the capture from another path.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use trunker::call_stream::CallEvent;
+use trunker::call_stream::{CallEvent, voice_grants};
 use trunker::decode::trunked::{self, TrunkedDecoderConfig};
 use trunker::decode::{DecoderEvent, EventSink};
 use trunker::output::call_writer::AudioFormat;
+use trunker::p25::ident::IdentTable;
 use trunker::p25::nid::NidIntegrityPolicy;
-use trunker::p25::tsbk::TsbkPayload;
+use trunker::p25::tsbk::Tsbk;
 use trunker::pipeline::Modulation;
 use trunker::sdr::cf32_reader::Cf32Reader;
 use trunker::sdr::sample_source::SampleSource;
@@ -74,6 +77,7 @@ struct CallRecord {
 struct CollectingSink {
     calls: HashMap<u64, CallRecord>,
     start_order: Vec<u64>,
+    ident_table: IdentTable,
     grant_talkgroups: HashSet<u16>,
     decoded_audio_frames: usize,
     heartbeats: u32,
@@ -130,21 +134,12 @@ impl CollectingSink {
         }
     }
 
-    fn record_grant_talkgroups(&mut self, payload: &TsbkPayload) {
-        match payload {
-            TsbkPayload::GroupVoiceChannelGrant { talkgroup, .. }
-            | TsbkPayload::GroupVoiceChannelGrantUpdateExplicit { talkgroup, .. } => {
-                self.grant_talkgroups.insert(talkgroup.value());
-            }
-            TsbkPayload::GroupVoiceChannelGrantUpdate {
-                talkgroup_a,
-                talkgroup_b,
-                ..
-            } => {
-                self.grant_talkgroups.insert(talkgroup_a.value());
-                self.grant_talkgroups.insert(talkgroup_b.value());
-            }
-            _ => {}
+    /// Track identifier updates and record the talkgroup of every voice
+    /// grant, through the same `voice_grants` the decoder uses.
+    fn record_grant_talkgroups(&mut self, tsbk: &Tsbk) {
+        self.ident_table.update(tsbk);
+        for grant in voice_grants(tsbk, &self.ident_table) {
+            self.grant_talkgroups.insert(grant.talkgroup.value());
         }
     }
 
@@ -157,7 +152,7 @@ impl EventSink for CollectingSink {
     fn handle(&mut self, event: DecoderEvent) -> bool {
         match event {
             DecoderEvent::Call(call_event) => self.record_call_event(call_event),
-            DecoderEvent::Tsbk(tsbk) => self.record_grant_talkgroups(&tsbk.payload),
+            DecoderEvent::Tsbk(tsbk) => self.record_grant_talkgroups(&tsbk),
             DecoderEvent::AudioFrame { .. } => self.decoded_audio_frames += 1,
             DecoderEvent::Heartbeat { .. } => self.heartbeats += 1,
             _ => {}
@@ -166,10 +161,19 @@ impl EventSink for CollectingSink {
     }
 }
 
+/// Environment variable that overrides the capture path (for example
+/// from a worktree without `samples/`).
+const WIDEBAND_PATH_VARIABLE: &str = "TRUNKER_WIDEBAND_IQ";
+
 fn wideband_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(WIDEBAND_PATH)
+    std::env::var_os(WIDEBAND_PATH_VARIABLE).map_or_else(
+        || {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(WIDEBAND_PATH)
+        },
+        PathBuf::from,
+    )
 }
 
 fn decoder_config() -> TrunkedDecoderConfig {
