@@ -9,9 +9,9 @@
 mod hub;
 
 use std::collections::HashMap;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
@@ -19,6 +19,7 @@ use serde::Serialize;
 use trunker::call_stream::{CallAudio, CallEnd, CallEvent, CallStart};
 use trunker::call_tracker::{CallId as EngineCallId, EndReason};
 use trunker::decode::{DecoderEvent, EventSink};
+use trunker::output::level::level_vocoder_block;
 use trunker_wire::{
     AudioFormat, AudioPacket, CallEndReason, CallId, Event, FrameKind, Hello, PROTOCOL_NAME,
     PROTOCOL_VERSION, write_frame,
@@ -35,14 +36,6 @@ const SAMPLE_RATE: u32 = 8000;
 const FRAME_MS: u32 = 20;
 /// Samples in one audio packet (20 ms at 8 kHz).
 const FRAME_SAMPLES: usize = 160;
-
-/// Fixed gain applied to raw vocoder output (+24 dB).
-///
-/// IMBE output peaks near 1000 (-30 dBFS); this puts typical peaks near
-/// -6 dBFS.
-const AUDIO_GAIN: f32 = 16.0;
-/// Highest peak the per-frame limiter allows (-0.9 dBFS of i16 full scale).
-const LIMIT_PEAK: f32 = 29_490.0;
 
 /// Opus bitrate in bits per second; ample for a 4.4 kbps narrowband source.
 const OPUS_BITRATE: i32 = 12_000;
@@ -69,7 +62,7 @@ fn serve(listener: TcpListener, system: String) -> Result<WireSink> {
     let hub = Arc::new(Mutex::new(Hub::default()));
 
     let accept_hub = Arc::clone(&hub);
-    thread::Builder::new()
+    let accept = thread::Builder::new()
         .name("wire-accept".into())
         .spawn(move || hub::accept_loop(listener, accept_hub, hello))
         .context("cannot spawn the wire accept thread")?;
@@ -78,6 +71,8 @@ fn serve(listener: TcpListener, system: String) -> Result<WireSink> {
     Ok(WireSink {
         system,
         hub,
+        accept,
+        local_addr,
         calls: HashMap::new(),
         pcm: Vec::with_capacity(FRAME_SAMPLES),
         packet: vec![0; MAX_PACKET_BYTES],
@@ -94,6 +89,10 @@ struct CallEncoder {
 pub struct WireSink {
     system: String,
     hub: Arc<Mutex<Hub>>,
+    /// Thread accepting new clients, stopped on shutdown.
+    accept: JoinHandle<()>,
+    /// Address the listener is bound to, used to wake the accept thread.
+    local_addr: SocketAddr,
     /// Open calls by call id; each has its own encoder.
     calls: HashMap<CallId, CallEncoder>,
     /// Reused buffer for leveled i16 samples.
@@ -103,18 +102,17 @@ pub struct WireSink {
 }
 
 impl WireSink {
-    /// Disconnect every client after flushing what is already queued.
+    /// Stop accepting clients and disconnect every client after flushing
+    /// what is already queued.
     ///
-    /// Writers are joined one after another. A client that stopped reading
-    /// can hold its writer in a blocked write for up to the hub's write
-    /// timeout (5 s), so with N stalled clients this can take N x 5 s.
+    /// Writers flush in parallel and share one deadline,
+    /// [`hub::SHUTDOWN_FLUSH_TIMEOUT`]; clients that have not taken their
+    /// last frames by then are cut off. Shutdown therefore takes at most
+    /// that long however many clients have stalled.
     pub fn shutdown(self) {
         let writers = lock(&self.hub).close();
-        for writer in writers {
-            if writer.join().is_err() {
-                tracing::warn!("wire writer thread panicked");
-            }
-        }
+        hub::stop_accept_loop(self.accept, self.local_addr);
+        hub::join_writers(writers, hub::SHUTDOWN_FLUSH_TIMEOUT);
     }
 
     fn call_started(&mut self, start: CallStart) {
@@ -156,7 +154,7 @@ impl WireSink {
             );
             return;
         }
-        level_to_i16(&audio.samples, &mut self.pcm);
+        level_vocoder_block(&audio.samples, &mut self.pcm);
         let length = match call.encoder.encode(&self.pcm, &mut self.packet) {
             Ok(length) => length,
             Err(error) => {
@@ -216,21 +214,6 @@ fn create_call_encoder() -> Result<opus::Encoder, opus::Error> {
     encoder.set_packet_loss_perc(0)?;
     encoder.set_dtx(false)?;
     Ok(encoder)
-}
-
-/// Apply [`AUDIO_GAIN`] with a per-frame peak limiter and convert to i16.
-///
-/// The gain for the frame is reduced so its peak lands at [`LIMIT_PEAK`]
-/// at most; the clamp only guards against non-finite input.
-fn level_to_i16(samples: &[f32], out: &mut Vec<i16>) {
-    let peak = samples.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
-    let gain = AUDIO_GAIN.min(LIMIT_PEAK / peak.max(1.0));
-    out.clear();
-    out.extend(
-        samples
-            .iter()
-            .map(|&s| (s * gain).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16),
-    );
 }
 
 /// Map the engine's call id to the wire's.
@@ -412,39 +395,6 @@ mod tests {
         );
         assert_eq!(end_reason(EndReason::Timeout), CallEndReason::Timeout);
         assert_eq!(end_reason(EndReason::Displaced), CallEndReason::Displaced);
-    }
-
-    #[test]
-    fn level_applies_fixed_gain_to_quiet_audio() {
-        let mut out = Vec::new();
-        level_to_i16(&[100.0, -50.0, 0.0], &mut out);
-        assert_eq!(out, [1600, -800, 0]);
-    }
-
-    #[test]
-    fn level_gain_saturates() {
-        // A peak of 1000 x gain would wrap i16; the limiter caps it instead.
-        let loud = 1000.0 * AUDIO_GAIN;
-        let mut out = Vec::new();
-        level_to_i16(&[loud, -loud, loud / 2.0], &mut out);
-        assert_eq!(out[0], LIMIT_PEAK as i16);
-        assert_eq!(out[1], -(LIMIT_PEAK as i16));
-        assert_eq!(out[2], (LIMIT_PEAK / 2.0) as i16);
-    }
-
-    #[test]
-    fn level_limits_typical_vocoder_peak_below_full_scale() {
-        let mut out = Vec::new();
-        level_to_i16(&[2500.0, -2500.0], &mut out);
-        assert!(out.iter().all(|&s| s.unsigned_abs() <= LIMIT_PEAK as u16));
-    }
-
-    #[test]
-    fn level_maps_non_finite_samples_into_range() {
-        let mut out = Vec::new();
-        level_to_i16(&[f32::NAN, f32::INFINITY, 10.0], &mut out);
-        assert_eq!(out.len(), 3);
-        assert_eq!(out[0], 0, "NaN becomes silence");
     }
 
     #[test]
@@ -662,6 +612,42 @@ mod tests {
         expect_start(&mut client, 1);
         expect_end(&mut client, 1, CallEndReason::Timeout);
         assert_closed(&mut client);
+    }
+
+    #[test]
+    fn shutdown_stops_accepting_clients() {
+        let (sink, address) = start_server();
+        sink.shutdown();
+        // The listener is gone: refused, or at worst closed without a hello.
+        if let Ok(mut late) = TcpStream::connect(address) {
+            late.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+            assert_closed(&mut late);
+        }
+    }
+
+    #[test]
+    fn served_audio_uses_the_shared_vocoder_level() {
+        const FRAMES: u32 = 10;
+        let (mut sink, address) = start_server();
+        let mut client = connect(address);
+        sink.handle(started(1, 100, 0));
+        for sequence in 0..FRAMES {
+            sink.handle(audio(1, sequence));
+        }
+
+        expect_start(&mut client, 1);
+        let mut decoder = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono).unwrap();
+        let mut peak = 0;
+        for _ in 0..FRAMES {
+            let packet = read_audio(&mut client);
+            let mut pcm = [0_i16; FRAME_SAMPLES];
+            decoder.decode(&packet.data, &mut pcm, false).unwrap();
+            peak = pcm.iter().map(|s| s.unsigned_abs()).fold(peak, u16::max);
+        }
+        // Raw peak 1000; the fixed +24 dB gain puts it near 16000 (the
+        // codec overshoots a little at this test tone's frame-edge jumps).
+        assert!(peak > 10_000, "decoded peak {peak}, raw level is ~1000");
+        sink.shutdown();
     }
 
     #[test]
