@@ -11,6 +11,7 @@
 //! - Octet 1: MFID in the explicit format (SF = 0), payload otherwise
 //! - Octets 2-8: opcode-specific payload
 
+use crate::p25::consts::{MFID_MOTOROLA, MFID_STANDARD, MFID_STANDARD_ALT};
 use crate::p25::types::{SourceId, TalkgroupId};
 use serde::Serialize;
 use std::fmt;
@@ -24,12 +25,6 @@ const PROTECTED_FLAG: u8 = 0x80;
 const IMPLICIT_MFID_FLAG: u8 = 0x40;
 /// Octet 0 bits holding the link control opcode.
 const OPCODE_MASK: u8 = 0x3F;
-
-/// The standard Project 25 manufacturer IDs, $00 and $01 (TIA-102.AABF-D §7.2).
-pub const STANDARD_MANUFACTURER_IDS: [u8; 2] = [0x00, 0x01];
-/// Motorola's manufacturer ID. Its Group Voice Channel User LC (group
-/// regroup) uses the standard layout with a supergroup as the talkgroup.
-pub const MOTOROLA_MANUFACTURER_ID: u8 = 0x90;
 
 /// Octet 0 of an accepted Group Voice Channel User LC: P = 0, SF = 0,
 /// LCO = 0 (TIA-102.AABF-D §7.3.1 defines it only with SF = 0).
@@ -193,7 +188,7 @@ impl LinkControlFields {
     /// Manufacturer ID: octet 1 in the explicit format, $00 when implicit.
     pub fn manufacturer_id(&self) -> u8 {
         if self.implicit_manufacturer() {
-            STANDARD_MANUFACTURER_IDS[0]
+            MFID_STANDARD
         } else {
             self.0[1]
         }
@@ -262,7 +257,8 @@ impl GroupVoiceTraffic {
     pub fn from_link_control(lc: LinkControlFields) -> Option<Self> {
         let user = Self(lc);
         let accepted_manufacturer =
-            STANDARD_MANUFACTURER_IDS.contains(&user.manufacturer_id()) || user.is_group_regroup();
+            matches!(user.manufacturer_id(), MFID_STANDARD | MFID_STANDARD_ALT)
+                || user.is_group_regroup();
         let usable = lc.raw()[0] == GROUP_VOICE_CHANNEL_USER_OCTET_0
             && accepted_manufacturer
             && user.talkgroup().value() != UNASSIGNED_TALKGROUP;
@@ -270,9 +266,10 @@ impl GroupVoiceTraffic {
     }
 
     /// Whether this is Motorola's group regroup voice channel user, whose
-    /// talkgroup is the supergroup.
+    /// talkgroup is the supergroup: Motorola's Group Voice Channel User LC
+    /// uses the standard layout with a supergroup as the talkgroup.
     pub fn is_group_regroup(&self) -> bool {
-        self.manufacturer_id() == MOTOROLA_MANUFACTURER_ID
+        self.manufacturer_id() == MFID_MOTOROLA
     }
 
     /// Source address of the talker, or `None` when it names no
@@ -531,7 +528,7 @@ mod tests {
 
     #[test]
     fn standard_group_voice_user_is_accepted() {
-        for manufacturer in STANDARD_MANUFACTURER_IDS {
+        for manufacturer in [MFID_STANDARD, MFID_STANDARD_ALT] {
             let user = accepted(group_voice_user(0x00, manufacturer, 3769, 0x1A_2B3C))
                 .expect("standard MFID accepted");
             assert_eq!(user.talkgroup(), TalkgroupId::new(3769));
@@ -542,13 +539,8 @@ mod tests {
 
     #[test]
     fn motorola_group_regroup_user_is_accepted_as_supergroup() {
-        let user = accepted(group_voice_user(
-            0x00,
-            MOTOROLA_MANUFACTURER_ID,
-            0x2D01,
-            1234,
-        ))
-        .expect("Motorola group regroup accepted");
+        let user = accepted(group_voice_user(0x00, MFID_MOTOROLA, 0x2D01, 1234))
+            .expect("Motorola group regroup accepted");
         assert!(user.is_group_regroup());
         assert_eq!(user.talkgroup(), TalkgroupId::new(0x2D01), "supergroup");
         assert_eq!(user.source(), Some(SourceId::new(1234)));
