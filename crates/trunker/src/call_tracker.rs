@@ -67,8 +67,18 @@ pub struct Call {
     pub frequency: Frequency,
     /// Talkgroup for this call.
     pub talkgroup: TalkgroupId,
-    /// Source unit that initiated the call.
+    /// Source unit that initiated the call (zero when unknown).
     pub source: SourceId,
+    /// Whether voice link control has confirmed `source`.
+    ///
+    /// A grant names the requesting unit; link control names the unit
+    /// actually talking (TIA-102.AABF-D §7.3.1).
+    pub source_confirmed: bool,
+    /// Source named by the explicit grant for this call, if any.
+    ///
+    /// Kept when link control corrects `source`, so repeats of that grant
+    /// are still recognised as refreshes.
+    pub granted_source: Option<SourceId>,
     /// Wall-clock time when the grant was received.
     pub start_time: Instant,
     /// Wall-clock time when the call ended.
@@ -133,6 +143,8 @@ impl CallTracker {
             frequency,
             talkgroup,
             source,
+            source_confirmed: false,
+            granted_source: None,
             start_time: Instant::now(),
             end_time: None,
             frame_count: 0,
@@ -156,7 +168,10 @@ impl CallTracker {
     pub fn process_event(&mut self, event: &VoiceChannelEvent) -> Option<Call> {
         match &event.event {
             ReceiverEvent::VoiceFrame(_) => {
-                self.mark_active(event.frequency);
+                if let Some(call) = self.calls.get_mut(&event.frequency) {
+                    call.state = CallState::Active;
+                }
+                self.count_frame(event.frequency);
                 None
             }
             ReceiverEvent::Nid(nid) => match nid.data_unit {
@@ -213,18 +228,25 @@ impl CallTracker {
         self.calls.get(frequency)
     }
 
-    /// Mark a call as active (voice frames arriving).
-    fn mark_active(&mut self, frequency: Frequency) {
+    /// Look up the current call at a frequency for modification.
+    pub fn get_call_mut(&mut self, frequency: &Frequency) -> Option<&mut Call> {
+        self.calls.get_mut(frequency)
+    }
+
+    /// Every tracked call, in no particular order.
+    pub fn calls(&self) -> impl Iterator<Item = &Call> {
+        self.calls.values()
+    }
+
+    /// Count a voice frame against the call at a frequency, if any.
+    pub fn count_frame(&mut self, frequency: Frequency) {
         if let Some(call) = self.calls.get_mut(&frequency) {
-            if call.state == CallState::Pending {
-                call.state = CallState::Active;
-            }
             call.frame_count += 1;
         }
     }
 
     /// End a call and remove it from tracking.
-    fn end_call(&mut self, frequency: Frequency, reason: EndReason) -> Option<Call> {
+    pub fn end_call(&mut self, frequency: Frequency, reason: EndReason) -> Option<Call> {
         self.calls.remove(&frequency).map(|mut call| {
             call.state = CallState::Ended;
             call.end_reason = Some(reason);
@@ -324,6 +346,8 @@ mod tests {
         assert_eq!(call.frame_count, 0);
         assert_eq!(call.talkgroup, test_talkgroup());
         assert_eq!(call.source, test_source());
+        assert!(!call.source_confirmed, "grant sources start unconfirmed");
+        assert_eq!(call.granted_source, None, "set by the caller");
         assert!(call.end_reason.is_none());
     }
 
@@ -355,6 +379,18 @@ mod tests {
         let call = tracker.get_call(&freq).unwrap();
         assert_eq!(call.frame_count, 5);
         assert_eq!(call.state, CallState::Active);
+    }
+
+    #[test]
+    fn count_frame_counts_without_changing_state() {
+        let mut tracker = CallTracker::new();
+        tracker.start_call(test_frequency(), test_talkgroup(), test_source());
+        tracker.count_frame(test_frequency());
+        tracker.count_frame(Frequency::from_hz(1)); // untracked: no-op
+
+        let call = tracker.get_call(&test_frequency()).unwrap();
+        assert_eq!(call.frame_count, 1);
+        assert_eq!(call.state, CallState::Pending, "callers own the state");
     }
 
     #[test]
@@ -558,6 +594,47 @@ mod tests {
                 .iter()
                 .all(|call| call.end_reason == Some(EndReason::Timeout))
         );
+        assert_eq!(tracker.active_call_count(), 0);
+    }
+
+    #[test]
+    fn get_call_mut_edits_tracked_call() {
+        let mut tracker = CallTracker::new();
+        let freq = test_frequency();
+        assert!(tracker.get_call_mut(&freq).is_none());
+        tracker.start_call(freq, test_talkgroup(), SourceId::new(0));
+
+        tracker.get_call_mut(&freq).unwrap().source = test_source();
+
+        assert_eq!(tracker.get_call(&freq).unwrap().source, test_source());
+    }
+
+    #[test]
+    fn calls_lists_every_tracked_call() {
+        let mut tracker = CallTracker::new();
+        assert_eq!(tracker.calls().count(), 0);
+        tracker.start_call(test_frequency(), test_talkgroup(), test_source());
+        tracker.start_call(
+            Frequency::from_hz(851_068_750),
+            TalkgroupId::new(200),
+            test_source(),
+        );
+
+        let mut talkgroups: Vec<u16> = tracker.calls().map(|c| c.talkgroup.value()).collect();
+        talkgroups.sort_unstable();
+        assert_eq!(talkgroups, [100, 200]);
+    }
+
+    #[test]
+    fn end_call_removes_with_given_reason() {
+        let mut tracker = CallTracker::new();
+        let freq = test_frequency();
+        assert!(tracker.end_call(freq, EndReason::Displaced).is_none());
+        tracker.start_call(freq, test_talkgroup(), test_source());
+
+        let ended = tracker.end_call(freq, EndReason::Displaced).unwrap();
+
+        assert_eq!(ended.end_reason, Some(EndReason::Displaced));
         assert_eq!(tracker.active_call_count(), 0);
     }
 }

@@ -7,11 +7,20 @@
 //!
 //! Buffer sizes follow the RF review of live SDR timing: a 55 ms SDR burst,
 //! the 27 ms gap at each LDU boundary, and some network jitter.
+//!
+//! Headroom: the server already levels each call so its peaks stay at or
+//! below [`LIMIT_PEAK`](trunker::output::level::LIMIT_PEAK). Overlapping
+//! calls can sum past full scale, so each mixed frame goes through the
+//! same look-ahead limiter: if the frame's peak would exceed that limit,
+//! the whole frame (both channels) is scaled down so the peak lands there.
+//! A single call plays unchanged, overlaps that would not clip are
+//! untouched, and the stereo balance of a limited frame is kept.
 
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::FRAC_PI_4;
 use std::str::FromStr;
 
+use trunker::output::level::{limited_gain, to_i16};
 use trunker_wire::CallId;
 
 /// Audio samples per 20 ms frame at 8 kHz.
@@ -300,8 +309,9 @@ impl<D: FrameDecoder> Mixer<D> {
     }
 
     /// Produce the next 20 ms of stereo output. Always returns a full
-    /// frame; silence when nothing is playing. Sums saturate at the i16
-    /// limits instead of wrapping.
+    /// frame; silence when nothing is playing. A frame whose mixed peak
+    /// would exceed [`trunker::output::level::LIMIT_PEAK`] is scaled down
+    /// as a whole, so overlapping calls never clip.
     pub fn next_frame(&mut self) -> StereoFrame {
         let mut mix = [0.0f32; STEREO_SAMPLES_PER_FRAME];
         for voice in self.voices.values_mut() {
@@ -315,16 +325,10 @@ impl<D: FrameDecoder> Mixer<D> {
             }
         }
         self.voices.retain(|_, voice| !voice.buffer.finished());
-        mix.map(saturate)
+        // Unity gain, lowered only when the mix would clip.
+        let gain = limited_gain(&mix, 1.0);
+        mix.map(|sample| to_i16(sample * gain))
     }
-}
-
-/// Round and clamp a mixed sample to the i16 range.
-fn saturate(sample: f32) -> i16 {
-    // The clamp keeps the value in range, so the cast cannot wrap.
-    sample
-        .round()
-        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
 }
 
 /// Serialize a stereo frame as interleaved signed 16-bit little-endian.
@@ -339,6 +343,7 @@ pub fn frame_to_s16le(frame: &StereoFrame) -> [u8; STEREO_FRAME_BYTES] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use trunker::output::level::LIMIT_PEAK;
 
     /// Decoder whose output encodes the packet's first byte, so tests can
     /// see which packet played. Concealment plays a fixed marker value.
@@ -466,23 +471,69 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mix_saturates_not_wraps() {
-        let mut mixer = Mixer::new(1);
-        for id in [CallId(1), CallId(2)] {
-            mixer.start_call(id, Pan::LEFT, ConstantDecoder(i16::MAX));
-            mixer.push_audio(id, 0, vec![0]);
-        }
-        let frame = mixer.next_frame();
-        assert_eq!(frame[0], i16::MAX, "left saturates");
-        assert_eq!(frame[1], 0, "right stays silent");
+    /// A full-level call, as leveled by the server.
+    const FULL_LEVEL: i16 = LIMIT_PEAK as i16;
 
+    /// Mix one frame of `levels.len()` overlapping calls, each at `pan`.
+    fn overlap(levels: &[i16], pan: Pan) -> StereoFrame {
         let mut mixer = Mixer::new(1);
-        for id in [CallId(1), CallId(2)] {
-            mixer.start_call(id, Pan::CENTER, ConstantDecoder(i16::MIN));
-            mixer.push_audio(id, 0, vec![0]);
+        for (id, &level) in (0..).zip(levels) {
+            mixer.start_call(CallId(id), pan, ConstantDecoder(level));
+            mixer.push_audio(CallId(id), 0, vec![0]);
         }
-        assert!(mixer.next_frame().iter().all(|&sample| sample == i16::MIN));
+        mixer.next_frame()
+    }
+
+    #[test]
+    fn one_full_level_call_plays_unchanged() {
+        let frame = overlap(&[FULL_LEVEL], Pan::LEFT);
+        assert!(frame.chunks_exact(2).all(|pair| pair == [FULL_LEVEL, 0]));
+
+        let (centre_gain, _) = Pan::CENTER.gains();
+        let centred = (f32::from(FULL_LEVEL) * centre_gain).round() as i16;
+        let frame = overlap(&[FULL_LEVEL], Pan::CENTER);
+        assert!(frame.iter().all(|&sample| sample == centred));
+    }
+
+    #[test]
+    fn overlapping_full_level_calls_are_limited_not_clipped() {
+        for calls in [2, 4] {
+            for level in [FULL_LEVEL, i16::MAX, -FULL_LEVEL, i16::MIN] {
+                let frame = overlap(&vec![level; calls], Pan::CENTER);
+                let expected = FULL_LEVEL * level.signum();
+                assert!(
+                    frame.iter().all(|&sample| sample == expected),
+                    "{calls} calls at {level}: {:?}",
+                    &frame[..2]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overlap_below_the_limit_is_untouched() {
+        let frame = overlap(&[10_000, 10_000], Pan::LEFT);
+        assert!(frame.chunks_exact(2).all(|pair| pair == [20_000, 0]));
+    }
+
+    #[test]
+    fn limiting_scales_both_channels_and_keeps_the_balance() {
+        let mut mixer = Mixer::new(1);
+        for (id, pan, level) in [
+            (1, Pan::LEFT, FULL_LEVEL),
+            (2, Pan::LEFT, FULL_LEVEL),
+            (3, Pan::RIGHT, 10_000),
+        ] {
+            mixer.start_call(CallId(id), pan, ConstantDecoder(level));
+            mixer.push_audio(CallId(id), 0, vec![0]);
+        }
+        // The left sum is twice the limit, so the frame is halved.
+        let frame = mixer.next_frame();
+        assert!(
+            frame
+                .chunks_exact(2)
+                .all(|pair| pair == [FULL_LEVEL, 5_000])
+        );
     }
 
     #[test]
