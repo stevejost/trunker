@@ -54,6 +54,92 @@ pub enum SdrError {
          or rebuild with the `soapy` feature (requires the SoapySDR library)"
     )]
     SdrSupportNotBuilt,
+
+    /// Native SDRplay support was requested from a build without it.
+    #[error(
+        "this p25 build has no native SDRplay support; rebuild with `--features sdrplay` \
+         (requires the SDRplay API 3.15)"
+    )]
+    SdrplaySupportNotBuilt,
+
+    /// The SDRplay API service did not answer `sdrplay_api_Open`.
+    #[error(
+        "SDRplay API service not running: start the SDRplay API service \
+         (Windows: services.msc, Linux: sdrplay_apiService) and try again"
+    )]
+    SdrplayServiceNotRunning,
+
+    /// An SDRplay API call returned an error code.
+    #[error("SDRplay API call {call} failed with code {code} ({name}): {detail}")]
+    SdrplayApi {
+        /// Name of the API function, e.g. `sdrplay_api_Init`.
+        call: &'static str,
+        /// Raw `sdrplay_api_ErrT` code.
+        code: i32,
+        /// Text from `sdrplay_api_GetErrorString`.
+        name: String,
+        /// Message from `sdrplay_api_GetLastError`, plus any hint.
+        detail: String,
+    },
+
+    /// The installed SDRplay API library has the wrong version.
+    #[error(
+        "SDRplay API version mismatch: library reports {found:.2}, trunker needs {expected:.2}"
+    )]
+    SdrplayVersionMismatch {
+        /// Version reported by `sdrplay_api_ApiVersion`.
+        found: f32,
+        /// Version these bindings were written for.
+        expected: f32,
+    },
+
+    /// No SDRplay device matched the request.
+    #[error(
+        "no SDRplay device found{wanted}; available: [{available}]. Check the USB cable, \
+         and close SDRconnect or any other SDRplay app (the device is exclusive)"
+    )]
+    SdrplayDeviceNotFound {
+        /// `" with serial X"`, or empty when any device would do.
+        wanted: String,
+        /// Serial numbers of the devices that were found, comma-separated.
+        available: String,
+    },
+
+    /// The chosen SDRplay device is a model trunker does not drive yet.
+    #[error(
+        "SDRplay device {serial} has hwVer {hardware_version}; only the RSPdx (4) \
+         and RSPdx-R2 (7) are supported"
+    )]
+    SdrplayUnsupportedModel {
+        /// Device serial number.
+        serial: String,
+        /// `hwVer` reported by `sdrplay_api_GetDevices`.
+        hardware_version: u8,
+    },
+
+    /// An SDRplay setting is out of range or used with the wrong input.
+    #[error("invalid SDRplay setting {setting}: {detail}")]
+    SdrplaySetting {
+        /// The CLI flag or parameter, e.g. `--lna-state`.
+        setting: &'static str,
+        /// What was wrong and what is allowed.
+        detail: String,
+    },
+
+    /// The SDR reported that the device was unplugged.
+    #[error("SDR device removed (USB disconnected?)")]
+    DeviceRemoved,
+
+    /// The SDR reported a hardware failure.
+    #[error("SDR device failure reported by the driver")]
+    DeviceFailure,
+
+    /// No samples arrived from the SDR for too long.
+    #[error("SDR stream stalled: no samples for {milliseconds} ms")]
+    StreamStalled {
+        /// How long the stream had been silent, in milliseconds.
+        milliseconds: u128,
+    },
 }
 
 #[cfg(test)]
@@ -107,6 +193,47 @@ mod tests {
         let msg = format!("{err}");
         assert!(msg.contains("activate"));
         assert!(msg.contains("device busy"));
+    }
+
+    #[test]
+    fn sdrplay_api_error_display() {
+        let err = SdrError::SdrplayApi {
+            call: "sdrplay_api_SelectDevice",
+            code: 1,
+            name: "sdrplay_api_Fail".to_string(),
+            detail: "device busy".to_string(),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("sdrplay_api_SelectDevice") && msg.contains("code 1"));
+        assert!(msg.contains("sdrplay_api_Fail") && msg.contains("device busy"));
+    }
+
+    #[test]
+    fn sdrplay_service_and_version_display() {
+        assert!(
+            SdrError::SdrplayServiceNotRunning
+                .to_string()
+                .contains("service not running")
+        );
+        let msg = SdrError::SdrplayVersionMismatch {
+            found: 3.08,
+            expected: 3.15,
+        }
+        .to_string();
+        assert!(msg.contains("3.08") && msg.contains("3.15"));
+    }
+
+    #[test]
+    fn sdr_stream_end_errors_display() {
+        assert!(SdrError::DeviceRemoved.to_string().contains("removed"));
+        assert!(SdrError::DeviceFailure.to_string().contains("failure"));
+        let msg = SdrError::StreamStalled { milliseconds: 2000 }.to_string();
+        assert!(msg.contains("2000 ms"));
+        assert!(
+            SdrError::SdrplaySupportNotBuilt
+                .to_string()
+                .contains("--features sdrplay")
+        );
     }
 
     #[test]

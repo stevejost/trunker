@@ -546,9 +546,10 @@ fn hunt_for_cc(
 /// Files are decoded losslessly, so the output is deterministic. A live
 /// SDR drops IQ for a lagging voice thread rather than stall the radio.
 fn iq_delivery_for(source: &SampleSource) -> IqDelivery {
-    match source {
-        SampleSource::Cf32(_) | SampleSource::U8(_) => IqDelivery::Lossless,
-        SampleSource::Soapy(_) => IqDelivery::DropWhenLagging,
+    if source.is_live() {
+        IqDelivery::DropWhenLagging
+    } else {
+        IqDelivery::Lossless
     }
 }
 
@@ -1604,5 +1605,13 @@ mod tests {
         let line = String::from_utf8(buf).unwrap();
         assert!(line.contains("sdr_chunks=100"));
         assert!(line.contains("overflows=2"));
+    }
+
+    #[test]
+    fn file_input_is_decoded_losslessly() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let reader = crate::sdr::cf32_reader::Cf32Reader::open(file.path(), 2_400_000).unwrap();
+        let source = SampleSource::Cf32(reader);
+        assert_eq!(iq_delivery_for(&source), IqDelivery::Lossless);
     }
 }
