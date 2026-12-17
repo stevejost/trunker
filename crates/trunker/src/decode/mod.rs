@@ -9,6 +9,7 @@ pub mod cc_follow;
 pub mod control_channel;
 pub mod event;
 pub mod heartbeat;
+pub mod quality;
 pub mod trunked;
 
 pub use control_channel::ControlChannelConfig;
