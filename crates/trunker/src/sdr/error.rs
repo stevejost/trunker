@@ -18,6 +18,15 @@ pub enum SdrError {
     #[error("read error on IQ file: {0}")]
     Read(#[from] std::io::Error),
 
+    /// A WAV IQ file has a header trunker cannot read.
+    #[error("WAV IQ file {path}: {source}")]
+    Wav {
+        /// Path to the WAV file.
+        path: PathBuf,
+        /// What is wrong with the header.
+        source: WavError,
+    },
+
     /// Failed to open a SoapySDR device.
     #[error("failed to open SoapySDR device with args '{args}': {detail}")]
     DeviceOpen {
@@ -142,9 +151,96 @@ pub enum SdrError {
     },
 }
 
+/// Errors in the header of a WAV IQ file.
+#[derive(Debug, thiserror::Error)]
+pub enum WavError {
+    /// The file does not start with `RIFF`/`RF64`/`BW64` .. `WAVE`.
+    #[error(
+        "not a WAV file: header is \"{found}\", expected RIFF, RF64 or BW64 then WAVE; \
+         use --format cf32 or u8 for raw IQ"
+    )]
+    BadMagic {
+        /// The first 12 bytes of the file, escaped.
+        found: String,
+    },
+
+    /// The file ends inside the header, before a complete `data` chunk header.
+    #[error("WAV header truncated at byte {offset}: the file ends before the data chunk")]
+    Truncated {
+        /// Byte offset of the read that ran past the end of the file.
+        offset: u64,
+    },
+
+    /// A chunk is shorter than its format requires.
+    #[error("WAV chunk \"{id}\" is {size} bytes; at least {min} are required")]
+    ChunkTooShort {
+        /// Chunk id, escaped.
+        id: String,
+        /// Size the chunk header declares, in bytes.
+        size: u32,
+        /// Minimum size, in bytes.
+        min: u32,
+    },
+
+    /// The `data` chunk comes before any `fmt ` chunk.
+    #[error("WAV data chunk at byte {offset} comes before the fmt chunk; the format is unknown")]
+    DataBeforeFormat {
+        /// Byte offset of the `data` chunk header.
+        offset: u64,
+    },
+
+    /// An RF64/BW64 data size of `0xFFFFFFFF` with no `ds64` chunk.
+    #[error("RF64 data size is 0xFFFFFFFF but the file has no ds64 chunk with the real size")]
+    MissingDs64,
+
+    /// The samples are not 16-bit stereo integer PCM.
+    #[error(
+        "unsupported WAV format: tag {tag:#06x}, {channels} channels, {bits} bits, \
+         {sample_rate} Hz; only 16-bit stereo PCM IQ is supported"
+    )]
+    UnsupportedFormat {
+        /// `wFormatTag` (1 = PCM, 3 = float, 0xFFFE = extensible).
+        tag: u16,
+        /// Number of channels.
+        channels: u16,
+        /// Bits per sample.
+        bits: u16,
+        /// Sample rate, in hertz.
+        sample_rate: u32,
+    },
+
+    /// An I/O error other than end of file while reading the header.
+    #[error("read error in WAV header: {0}")]
+    Io(#[from] std::io::Error),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wav_error_display_names_path_and_values() {
+        let err = SdrError::Wav {
+            path: PathBuf::from("/tmp/rush.wav"),
+            source: WavError::UnsupportedFormat {
+                tag: 3,
+                channels: 2,
+                bits: 32,
+                sample_rate: 6_000_000,
+            },
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("/tmp/rush.wav") && msg.contains("0x0003"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("32 bits") && msg.contains("16-bit stereo PCM"),
+            "{msg}"
+        );
+        let msg = WavError::Truncated { offset: 44 }.to_string();
+        assert!(msg.contains("byte 44"), "{msg}");
+    }
 
     #[test]
     fn open_file_error_display() {
