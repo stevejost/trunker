@@ -1765,11 +1765,14 @@ dependencies = [
  "ctrlc",
  "libc",
  "num-complex",
+ "opus",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.18",
  "tracing",
  "tracing-subscriber",
  "trunker",
+ "trunker-wire",
 ]
 
 [[package]]

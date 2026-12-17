@@ -18,6 +18,9 @@ use trunker::sdr::sample_source::SampleSource;
 use trunker::sdr::soapy_source::{self, SoapySource};
 use trunker::sdr::u8_reader::U8Reader;
 
+mod listen;
+mod mixer;
+
 /// P25 trunked radio decoder — RF in, JSON out.
 #[derive(Parser)]
 #[command(name = "p25", version, about)]
@@ -311,6 +314,32 @@ enum Command {
         #[arg(long, default_value_t = 3)]
         grant_timeout: u64,
     },
+
+    /// Play live calls from a `p25 trunk --serve` server.
+    ///
+    /// Writes 8 kHz stereo s16le PCM to stdout and every server event as a
+    /// JSON line to stderr. Each call is mixed locally at its own pan:
+    ///
+    ///   p25 listen 127.0.0.1:7355 --talkgroup 1234:L | aplay -f S16_LE -r 8000 -c 2
+    Listen {
+        /// Server address, such as 127.0.0.1:7355.
+        address: String,
+
+        /// Talkgroup to play as TG or TG:PAN, where PAN is L, C, R, or a
+        /// number from -1 (left) to 1 (right). Repeatable. Without any,
+        /// every call plays centred.
+        #[arg(long = "talkgroup", value_name = "TG[:PAN]")]
+        talkgroups: Vec<listen::TalkgroupPan>,
+
+        /// System name the talkgroups belong to (as named by the server).
+        #[arg(long, default_value = "p25")]
+        system: String,
+
+        /// Frames (20 ms each) to buffer before a call starts playing.
+        /// 6 suits live SDR; 4 is enough for file input on a LAN.
+        #[arg(long, default_value_t = mixer::DEFAULT_PREFILL_FRAMES)]
+        prefill: usize,
+    },
 }
 
 fn main() -> Result<()> {
@@ -319,8 +348,12 @@ fn main() -> Result<()> {
     // and cannot be individually silenced, corrupting downstream TUI displays.
     // Skip suppression if RUST_LOG is set so debug output is visible.
     // To view logs while piping: `p25 cc ... 2>decode.log | p25 monitor`
+    // `p25 listen` is exempt: its stdout is always piped audio and its
+    // stderr carries the event stream.
+    let cli = Cli::parse();
     let rust_log_set = std::env::var_os("RUST_LOG").is_some();
-    if !std::io::stdout().is_terminal() && !rust_log_set {
+    let is_listen = matches!(cli.command, Command::Listen { .. });
+    if !std::io::stdout().is_terminal() && !rust_log_set && !is_listen {
         suppress_stderr();
     }
 
@@ -331,8 +364,6 @@ fn main() -> Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
-
-    let cli = Cli::parse();
 
     match cli.command {
         Command::Cc {
@@ -502,6 +533,20 @@ fn main() -> Result<()> {
                 grant_timeout: std::time::Duration::from_secs(grant_timeout),
             };
             trunker::monitor::run(config)?;
+        }
+        Command::Listen {
+            address,
+            talkgroups,
+            system,
+            prefill,
+        } => {
+            let config = listen::ListenConfig {
+                address,
+                targets: talkgroups,
+                system,
+                prefill_frames: prefill,
+            };
+            listen::run(&config)?;
         }
     }
 
