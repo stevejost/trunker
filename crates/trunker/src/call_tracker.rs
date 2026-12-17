@@ -74,6 +74,11 @@ pub struct Call {
     /// A grant names the requesting unit; link control names the unit
     /// actually talking (TIA-102.AABF-D §7.3.1).
     pub source_confirmed: bool,
+    /// Source named by the explicit grant for this call, if any.
+    ///
+    /// Kept when link control corrects `source`, so repeats of that grant
+    /// are still recognised as refreshes.
+    pub granted_source: Option<SourceId>,
     /// Wall-clock time when the grant was received.
     pub start_time: Instant,
     /// Wall-clock time when the call ended.
@@ -139,6 +144,7 @@ impl CallTracker {
             talkgroup,
             source,
             source_confirmed: false,
+            granted_source: None,
             start_time: Instant::now(),
             end_time: None,
             frame_count: 0,
@@ -162,7 +168,10 @@ impl CallTracker {
     pub fn process_event(&mut self, event: &VoiceChannelEvent) -> Option<Call> {
         match &event.event {
             ReceiverEvent::VoiceFrame(_) => {
-                self.mark_active(event.frequency);
+                if let Some(call) = self.calls.get_mut(&event.frequency) {
+                    call.state = CallState::Active;
+                }
+                self.count_frame(event.frequency);
                 None
             }
             ReceiverEvent::Nid(nid) => match nid.data_unit {
@@ -229,12 +238,9 @@ impl CallTracker {
         self.calls.values()
     }
 
-    /// Count a voice frame, marking a pending call active.
-    pub fn mark_active(&mut self, frequency: Frequency) {
+    /// Count a voice frame against the call at a frequency, if any.
+    pub fn count_frame(&mut self, frequency: Frequency) {
         if let Some(call) = self.calls.get_mut(&frequency) {
-            if call.state == CallState::Pending {
-                call.state = CallState::Active;
-            }
             call.frame_count += 1;
         }
     }
@@ -341,6 +347,7 @@ mod tests {
         assert_eq!(call.talkgroup, test_talkgroup());
         assert_eq!(call.source, test_source());
         assert!(!call.source_confirmed, "grant sources start unconfirmed");
+        assert_eq!(call.granted_source, None, "set by the caller");
         assert!(call.end_reason.is_none());
     }
 
@@ -372,6 +379,18 @@ mod tests {
         let call = tracker.get_call(&freq).unwrap();
         assert_eq!(call.frame_count, 5);
         assert_eq!(call.state, CallState::Active);
+    }
+
+    #[test]
+    fn count_frame_counts_without_changing_state() {
+        let mut tracker = CallTracker::new();
+        tracker.start_call(test_frequency(), test_talkgroup(), test_source());
+        tracker.count_frame(test_frequency());
+        tracker.count_frame(Frequency::from_hz(1)); // untracked: no-op
+
+        let call = tracker.get_call(&test_frequency()).unwrap();
+        assert_eq!(call.frame_count, 1);
+        assert_eq!(call.state, CallState::Pending, "callers own the state");
     }
 
     #[test]

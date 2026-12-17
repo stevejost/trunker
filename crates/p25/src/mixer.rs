@@ -26,9 +26,6 @@ use trunker_wire::CallId;
 /// Audio samples per 20 ms frame at 8 kHz.
 pub const SAMPLES_PER_FRAME: usize = 160;
 
-/// Gain applied to the mix before limiting: none.
-const MIX_GAIN: f32 = 1.0;
-
 /// Output channels: left and right.
 const STEREO_CHANNELS: usize = 2;
 
@@ -328,7 +325,8 @@ impl<D: FrameDecoder> Mixer<D> {
             }
         }
         self.voices.retain(|_, voice| !voice.buffer.finished());
-        let gain = limited_gain(&mix, MIX_GAIN);
+        // Unity gain, lowered only when the mix would clip.
+        let gain = limited_gain(&mix, 1.0);
         mix.map(|sample| to_i16(sample * gain))
     }
 }

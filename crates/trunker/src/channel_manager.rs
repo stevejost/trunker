@@ -882,6 +882,8 @@ impl ChannelManager {
             }
         };
 
+        pipeline.set_voice_frequency(frequency);
+
         // Seed the Costas loop frequency from the CC's locked state.
         if let Some((_phase, freq)) = self.cc_costas_seed {
             pipeline.seed_costas(0.0, freq);
@@ -1604,7 +1606,28 @@ mod tests {
         ) + Send
         + 'static,
     ) {
-        let (iq_sender, iq_receiver) = crossbeam_channel::bounded::<IqBatch>(IQ_CHANNEL_CAPACITY);
+        insert_scripted_channel_with_capacity(
+            manager,
+            frequency,
+            carrier_acquired,
+            IQ_CHANNEL_CAPACITY,
+            script,
+        );
+    }
+
+    /// [`insert_scripted_channel`] with an IQ queue of `capacity` batches.
+    fn insert_scripted_channel_with_capacity(
+        manager: &mut ChannelManager,
+        frequency: Frequency,
+        carrier_acquired: bool,
+        capacity: usize,
+        script: impl FnOnce(
+            crossbeam_channel::Receiver<IqBatch>,
+            crossbeam_channel::Sender<VoiceThreadMessage>,
+        ) + Send
+        + 'static,
+    ) {
+        let (iq_sender, iq_receiver) = crossbeam_channel::bounded::<IqBatch>(capacity);
         let message_sender = manager.message_sender.clone();
         let join_handle = thread::spawn(move || script(iq_receiver, message_sender));
         manager.active_channels.insert(
@@ -1810,6 +1833,27 @@ mod tests {
         voice_thread_main(test_voice_channel(), iq_receiver, message_sender);
 
         assert_eq!(finished_sequences(&message_receiver), [0, 3]);
+    }
+
+    #[test]
+    fn skip_samples_keeps_nco_phase_coherent() {
+        let mut channel = test_voice_channel();
+        let mut reference = Nco::new(-937_500.0, f64::from(make_config().sample_rate));
+        let probe = Complex::new(1.0, 0.0);
+        let (before_gap, gap) = (IQ_BATCH_SIZE as u64, 3 * IQ_BATCH_SIZE as u64 + 17);
+
+        let (message_sender, _messages) = crossbeam_channel::unbounded();
+        channel.process_batch(&test_batch(0, 1, before_gap as usize), &message_sender);
+        channel.skip_samples(gap);
+        for _ in 0..before_gap + gap {
+            reference.shift(probe);
+        }
+
+        let (after_gap, expected) = (channel.nco.shift(probe), reference.shift(probe));
+        assert!(
+            (after_gap - expected).norm() < 1e-3,
+            "phase after gap {after_gap} differs from continuous {expected}"
+        );
     }
 
     /// A thread handle around a one-slot IQ queue, for delivery tests.
@@ -2058,6 +2102,51 @@ mod tests {
 
         assert_eq!(first.len(), 60);
         assert_eq!(first, second);
+    }
+
+    /// Insert a channel with a one-batch IQ queue whose thread takes no
+    /// batches until `gate` is dropped, then drains its queue.
+    fn insert_gated_channel(
+        manager: &mut ChannelManager,
+        frequency: Frequency,
+        gate: crossbeam_channel::Receiver<()>,
+    ) {
+        insert_scripted_channel_with_capacity(manager, frequency, true, 1, move |iq, messages| {
+            let _ = gate.recv();
+            for batch in iq {
+                let _ = messages.send(batch_done(frequency, &batch));
+            }
+        });
+    }
+
+    #[test]
+    fn dropped_iq_batches_are_summed_and_kept_after_finish() {
+        let mut config = make_config();
+        config.sample_rate = FAKE_SAMPLE_RATE;
+        config.iq_delivery = IqDelivery::DropWhenLagging;
+        let mut manager = ChannelManager::new(config);
+        let (gate_sender, gate) = crossbeam_channel::bounded::<()>(0);
+        for index in 0..2 {
+            let frequency = Frequency::from_hz(852_000_000 + 12_500 * index);
+            insert_gated_channel(&mut manager, frequency, gate.clone());
+        }
+
+        let batches = 10;
+        run_samples(&mut manager, batches * IQ_BATCH_SIZE);
+
+        // Each one-slot queue holds one batch; the rest are dropped.
+        let dropped = manager.dropped_iq_batches();
+        assert_eq!(dropped, 2 * (batches as u64 - 1), "summed across channels");
+
+        drop(gate_sender);
+        let mut events = Vec::new();
+        manager.finish(&mut events);
+        assert_eq!(manager.active_channel_count(), 0);
+        assert_eq!(
+            manager.dropped_iq_batches(),
+            dropped,
+            "stopped channels' drops are kept"
+        );
     }
 
     #[test]

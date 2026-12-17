@@ -709,7 +709,7 @@ fn start_recordings(
             && let Some(displaced) = recorder.start_call(
                 grant.frequency,
                 grant.talkgroup,
-                grant.source.unwrap_or(SourceId::new(0)),
+                grant.source.unwrap_or(SourceId::UNKNOWN),
             )
         {
             log_completed_recording(&displaced);

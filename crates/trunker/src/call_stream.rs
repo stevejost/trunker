@@ -13,8 +13,9 @@
 //!   talkgroup, and its first voice frame announces it.
 //! - Grant updates may be up to a second stale, so they never change an
 //!   active call. Only an explicit grant can displace one: for another
-//!   talkgroup, or for the same talkgroup with a different known source
-//!   (a missed terminator followed by a new key-up).
+//!   talkgroup, or for the same talkgroup with a known source that is
+//!   neither the call's granted source nor its current source (a missed
+//!   terminator followed by a new key-up).
 //! - A terminator ends an active call. A terminator seen while the call is
 //!   pending belongs to the transmission it displaced and is ignored.
 //! - Voice on a channel with no call (hang time after a terminator) starts
@@ -23,6 +24,9 @@
 //!   authoritative for an active call: it fills in or corrects the source
 //!   with [`CallEvent::Updated`], and a talkgroup mismatch displaces the
 //!   call. A call keeps one talkgroup for its whole life.
+//! - Only assignable unit addresses ($000001-$FFFFFB) are sources. "No
+//!   unit" and the special addresses such as ALL unit ($FFFFFF) are
+//!   treated as unknown, so they never become or displace a talker.
 //!
 //! Inputs must be applied in sample order: every voice event earlier than
 //! a grant must be handled before that grant.
@@ -38,9 +42,6 @@ use crate::p25::receiver::ReceiverEvent;
 use crate::p25::tsbk::{Tsbk, TsbkPayload};
 use crate::p25::types::{ChannelNumber, Frequency, SourceId, TalkgroupId};
 use crate::p25::voice::control::GroupVoiceTraffic;
-
-/// Source address meaning "unassigned or unknown" (TIA-102.AABF-D §7.3.1).
-const UNKNOWN_SOURCE: u32 = 0;
 
 /// How a grant relates to the transmission on its channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +61,7 @@ pub struct VoiceGrant {
     /// Talkgroup the channel was granted to.
     pub talkgroup: TalkgroupId,
     /// Requesting unit; `None` when the grant type does not carry one or
-    /// reports it as unassigned.
+    /// it is not an assignable unit address.
     pub source: Option<SourceId>,
     /// Whether this is an explicit grant or a grant update.
     pub kind: GrantKind,
@@ -104,7 +105,7 @@ pub struct CallAudio {
 pub struct CallUpdate {
     /// The call that changed.
     pub id: CallId,
-    /// Transmitting unit; never the unassigned address 0.
+    /// Transmitting unit; always an assignable unit address.
     pub source: SourceId,
 }
 
@@ -213,6 +214,10 @@ impl CallStream {
     /// Announced calls end with [`EndReason::Timeout`] in the order they
     /// were created, so every [`CallEvent::Started`] is matched by a
     /// [`CallEvent::Ended`]. Pending calls end silently.
+    ///
+    /// There is deliberately no separate shutdown reason: to a consumer, a
+    /// call cut off by shutdown is indistinguishable from one whose
+    /// terminator was never received.
     pub fn finish(&mut self, out: &mut Vec<CallEvent>) {
         let mut open: Vec<(CallId, Frequency)> = self
             .tracker
@@ -241,19 +246,24 @@ impl CallStream {
     ///
     /// Motorola repeats the initial grant two or three times with the same
     /// source; those are refreshes, and fill in the source if the call had
-    /// none. A different known source means the terminator was missed and
-    /// a new unit keyed up, so the call is displaced.
+    /// none. The repeats keep the grant's source even after link control
+    /// has corrected the call's source, so a grant matching either one is
+    /// a refresh. Any other known source means the terminator was missed
+    /// and a new unit keyed up, so the call is displaced.
     fn explicit_grant_for_active_call(&mut self, grant: VoiceGrant, out: &mut Vec<CallEvent>) {
-        let current = self
-            .tracker
-            .get_call(&grant.frequency)
-            .map(|call| known_source(call.source));
-        match (current, grant.source) {
-            (Some(Some(current)), Some(granted)) if current != granted => {
+        let (Some(source), Some(call)) = (grant.source, self.tracker.get_call(&grant.frequency))
+        else {
+            return;
+        };
+        match known_source(call.source) {
+            None => {
+                self.set_source(grant.frequency, source, out);
+                self.set_granted_source(grant.frequency, source);
+            }
+            Some(current) if current != source && call.granted_source != Some(source) => {
                 self.replace_call(grant, out);
             }
-            (Some(None), Some(granted)) => self.set_source(grant.frequency, granted, out),
-            _ => {}
+            Some(_) => {}
         }
     }
 
@@ -292,15 +302,12 @@ impl CallStream {
             return;
         };
         match current {
-            Some(current) if current == source => {}
-            Some(_) if confirmed => {
-                self.restart_from_link_control(frequency, user, out);
-                return;
+            Some(current) if current == source => self.confirm_source(frequency),
+            Some(_) if confirmed => self.restart_from_link_control(frequency, user, out),
+            _ => {
+                self.set_source(frequency, source, out);
+                self.confirm_source(frequency);
             }
-            _ => self.set_source(frequency, source, out),
-        }
-        if let Some(call) = self.tracker.get_call_mut(&frequency) {
-            call.source_confirmed = true;
         }
     }
 
@@ -314,10 +321,24 @@ impl CallStream {
     ) {
         self.end_call(frequency, EndReason::Displaced, out);
         self.start_call(frequency, user.talkgroup(), user.source());
-        if let Some(call) = self.tracker.get_call_mut(&frequency) {
-            call.source_confirmed = user.source().is_some();
+        if user.source().is_some() {
+            self.confirm_source(frequency);
         }
         self.announce(frequency, out);
+    }
+
+    /// Record that link control has confirmed the channel's call source.
+    fn confirm_source(&mut self, frequency: Frequency) {
+        if let Some(call) = self.tracker.get_call_mut(&frequency) {
+            call.source_confirmed = true;
+        }
+    }
+
+    /// Record the source an explicit grant named for the channel's call.
+    fn set_granted_source(&mut self, frequency: Frequency, source: SourceId) {
+        if let Some(call) = self.tracker.get_call_mut(&frequency) {
+            call.granted_source = Some(source);
+        }
     }
 
     /// Set an announced call's source and emit [`CallEvent::Updated`].
@@ -338,6 +359,7 @@ impl CallStream {
             && known_source(call.source).is_none()
         {
             call.source = source;
+            call.granted_source = Some(source);
         }
     }
 
@@ -346,6 +368,9 @@ impl CallStream {
     fn replace_call(&mut self, grant: VoiceGrant, out: &mut Vec<CallEvent>) {
         self.end_call(grant.frequency, EndReason::Displaced, out);
         self.start_call(grant.frequency, grant.talkgroup, grant.source);
+        if let Some(source) = grant.source {
+            self.set_granted_source(grant.frequency, source);
+        }
     }
 
     /// Start a pending call and remember its talkgroup for the channel.
@@ -355,7 +380,7 @@ impl CallStream {
         talkgroup: TalkgroupId,
         source: Option<SourceId>,
     ) {
-        let source = source.unwrap_or(SourceId::new(UNKNOWN_SOURCE));
+        let source = source.unwrap_or(SourceId::UNKNOWN);
         self.tracker.start_call(frequency, talkgroup, source);
         self.last_talkgroup.insert(frequency, talkgroup);
     }
@@ -378,15 +403,14 @@ impl CallStream {
                     self.unattributed_frames += 1;
                     return;
                 };
-                self.tracker
-                    .start_call(frequency, talkgroup, SourceId::new(UNKNOWN_SOURCE));
+                self.start_call(frequency, talkgroup, None);
                 CallState::Pending
             }
         };
         if state == CallState::Pending {
             self.announce(frequency, out);
         }
-        self.tracker.mark_active(frequency);
+        self.tracker.count_frame(frequency);
         if let Some(samples) = audio
             && let Some((id, sequence)) = self.tracker.next_audio_sequence(frequency)
         {
@@ -501,9 +525,10 @@ fn terminator_reason(data_unit: DataUnit) -> Option<EndReason> {
     }
 }
 
-/// A source address, or `None` when it is the unassigned address 0.
+/// A source address, or `None` when it names no individual unit (see
+/// [`SourceId::assignable`]).
 fn known_source(source: SourceId) -> Option<SourceId> {
-    (source.value() != UNKNOWN_SOURCE).then_some(source)
+    source.assignable()
 }
 
 /// Build the start event for a call that just became active.
@@ -821,6 +846,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn repeat_grant_after_link_control_correction_is_a_refresh() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        stream.handle_voice_event(&link_control(100, 55), &mut out); // corrects
+        out.clear();
+        stream.handle_grant(grant(100, 4242), &mut out); // repeat of initial grant
+        stream.handle_grant(grant(100, 55), &mut out); // names the LC source
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(describe(&out), ["audio 1 #1"], "one transmission, one call");
+    }
+
+    #[test]
+    fn grant_with_new_source_displaces_link_control_confirmed_call() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 2);
+        stream.handle_voice_event(&link_control(100, 55), &mut out); // confirms 55
+        out.clear();
+        stream.handle_grant(grant(100, 77), &mut out); // neither 4242 nor 55
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "end 1 Displaced frames2",
+                "start 2 tg100 src77",
+                "audio 2 #0"
+            ],
+            "missed terminator, new key-up"
+        );
+    }
+
+    #[test]
+    fn granted_source_filled_in_later_is_remembered() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(update(100), &mut out);
+        stream.handle_grant(grant(100, 4242), &mut out); // fills in pending call
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&link_control(100, 55), &mut out);
+        stream.handle_grant(grant(100, 4242), &mut out); // repeat
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg100 src4242",
+                "audio 1 #0",
+                "update 1 src55",
+                "audio 1 #1"
+            ]
+        );
+    }
+
     // -- Row h: active + explicit grant for another talkgroup --
 
     #[test]
@@ -1062,6 +1139,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn special_unit_address_in_link_control_is_not_a_source() {
+        // SRRCS 851.800 MHz: a group regroup call whose LC names ALL unit
+        // ($FFFFFF), then the real talker, within one transmission.
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(update(3705), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&raw_link_control(0x00, 0x90, 3705, 0xFF_FFFF), &mut out);
+        stream.handle_voice_event(&raw_link_control(0x00, 0x90, 3705, 9_030_523), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg3705 src-",
+                "audio 1 #0",
+                "update 1 src9030523",
+                "audio 1 #1"
+            ],
+            "no Displaced split, no ALL-unit talker"
+        );
+    }
+
+    #[test]
+    fn special_unit_addresses_never_become_sources() {
+        for special in [0xFF_FFFC, 0xFF_FFFD, 0xFF_FFFE, 0xFF_FFFF] {
+            let mut stream = CallStream::new();
+            let mut out = Vec::new();
+            stream.handle_grant(grant(100, special), &mut out);
+            stream.handle_voice_event(&frame_with_audio(), &mut out);
+            stream.handle_voice_event(&link_control(100, special), &mut out);
+            stream.handle_voice_event(&link_control(100, 77), &mut out);
+            assert_eq!(
+                describe(&out),
+                ["start 1 tg100 src-", "audio 1 #0", "update 1 src77"],
+                "{special:#X}"
+            );
+        }
+    }
+
     // -- Row p: active + link control for another talkgroup --
 
     #[test]
@@ -1290,10 +1407,12 @@ mod tests {
     }
 
     #[test]
-    fn voice_grants_unassigned_source_is_none() {
-        let grants = voice_grants(&tsbk(explicit_grant_payload(0)), &ident_table());
-        assert_eq!(grants[0].source, None);
-        assert_eq!(grants[0].kind, GrantKind::Explicit);
+    fn voice_grants_unassigned_or_special_source_is_none() {
+        for source in [0, 0xFF_FFFC, 0xFF_FFFF] {
+            let grants = voice_grants(&tsbk(explicit_grant_payload(source)), &ident_table());
+            assert_eq!(grants[0].source, None, "{source:#X}");
+            assert_eq!(grants[0].kind, GrantKind::Explicit);
+        }
     }
 
     #[test]
