@@ -16,7 +16,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -25,7 +24,7 @@ use num_complex::Complex;
 
 use crate::dsp::nco::Nco;
 use crate::p25::ident::IdentTable;
-use crate::p25::nid::NidIntegrityPolicy;
+use crate::p25::nid::{DataUnit, NidIntegrityPolicy};
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::tsbk::{Tsbk, TsbkPayload};
 use crate::p25::types::{Frequency, Nac, SourceId, TalkgroupId};
@@ -84,20 +83,24 @@ struct VoiceChannel {
     pipeline: ChannelPipeline,
     /// IMBE vocoder decoder (present when `--decode-audio` is enabled).
     decoder: Option<ImbeDecoder>,
+    /// Whether a parity-OK NID has been decoded; audio is decoded only
+    /// after that.
+    carrier_acquired: bool,
 }
 
 /// Handle to a voice channel thread.
 ///
 /// Stored in the manager's HashMap. The actual DSP work runs on the
-/// thread; this handle provides the IQ send channel, shared carrier
-/// state, and metadata for grant refresh, sync and expiry.
+/// thread; this handle provides the IQ send channel and the state for
+/// grant refresh, sync and expiry.
 struct VoiceThreadHandle {
     /// Send sequenced IQ batches to this thread. Drop to signal shutdown.
     iq_sender: crossbeam_channel::Sender<IqBatch>,
     /// Thread join handle for cleanup.
     join_handle: Option<thread::JoinHandle<()>>,
-    /// Whether carrier has been acquired (shared with voice thread).
-    carrier_acquired: Arc<AtomicBool>,
+    /// NAC of the channel's first parity-OK NID; `None` until carrier is
+    /// acquired.
+    locked_nac: Option<Nac>,
     /// Receive frequency of this channel.
     frequency: Frequency,
     /// Talkgroup for the active call.
@@ -106,6 +109,9 @@ struct VoiceThreadHandle {
     source: SourceId,
     /// Sample counter at last grant update (for timeout).
     last_grant_sample: u64,
+    /// Wideband sample of the latest voice activity (see
+    /// [`VoiceThreadHandle::note_event`]); the spawn sample until then.
+    last_activity_sample: u64,
     /// Sequence number of the last batch queued for this thread.
     last_sent_sequence: Option<u64>,
     /// Sequence number of the last batch the thread reported finished.
@@ -117,7 +123,67 @@ struct VoiceThreadHandle {
     max_queue_depth: usize,
 }
 
+/// Why a voice channel is torn down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Expiry {
+    /// No parity-OK NID within the acquisition timeout of the last grant.
+    NoCarrier,
+    /// Neither a grant nor voice activity within the call timeout.
+    Timeout,
+}
+
+/// Whether a data unit belongs to a voice transmission (HDU, LDU1, LDU2,
+/// TDU or TDULC), as opposed to signaling or packet data.
+fn is_voice_data_unit(data_unit: DataUnit) -> bool {
+    matches!(
+        data_unit,
+        DataUnit::VoiceHeader
+            | DataUnit::VoiceLcFrameGroup
+            | DataUnit::VoiceCcFrameGroup
+            | DataUnit::VoiceSimpleTerminator
+            | DataUnit::VoiceLcTerminator
+    )
+}
+
 impl VoiceThreadHandle {
+    /// Update carrier and activity state from an event the thread
+    /// produced at wideband sample `sample_index`.
+    ///
+    /// The first parity-OK NID acquires carrier and locks the channel's
+    /// NAC. Activity is a parity-OK voice NID (see [`is_voice_data_unit`])
+    /// carrying the locked NAC; voice frames are covered by their LDU's
+    /// NID every 180 ms.
+    fn note_event(&mut self, sample_index: u64, event: &ReceiverEvent) {
+        let ReceiverEvent::Nid(nid) = event else {
+            return;
+        };
+        if !nid.parity_ok {
+            return;
+        }
+        let locked_nac = *self.locked_nac.get_or_insert(nid.access_code);
+        if nid.access_code == locked_nac && is_voice_data_unit(nid.data_unit) {
+            self.last_activity_sample = self.last_activity_sample.max(sample_index);
+        }
+    }
+
+    /// Decide whether the channel expires at wideband sample `now`.
+    ///
+    /// A channel without carrier expires `acquisition_timeout` samples
+    /// after the last grant. Any channel expires once both the last grant
+    /// and the last voice activity are older than `call_timeout`, so a
+    /// live transmission outlasts a gap in grant updates.
+    fn expiry(&self, now: u64, call_timeout: u64, acquisition_timeout: u64) -> Option<Expiry> {
+        let grant_age = now.saturating_sub(self.last_grant_sample);
+        let activity_age = now.saturating_sub(self.last_activity_sample);
+        if self.locked_nac.is_none() && grant_age > acquisition_timeout {
+            Some(Expiry::NoCarrier)
+        } else if grant_age > call_timeout && activity_age > call_timeout {
+            Some(Expiry::Timeout)
+        } else {
+            None
+        }
+    }
+
     /// Whether the thread has finished every batch queued for it.
     fn is_caught_up(&self) -> bool {
         self.last_processed_sequence == self.last_sent_sequence
@@ -232,12 +298,11 @@ impl VoiceChannel {
         &mut self,
         batch: &IqBatch,
         sender: &crossbeam_channel::Sender<VoiceThreadMessage>,
-        carrier_acquired: &AtomicBool,
     ) {
         for (offset, &sample) in batch.samples.iter().enumerate() {
             let shifted = self.nco.shift(sample);
             if let Some(event) = self.pipeline.process_sample(shifted) {
-                let event = self.with_context(event, carrier_acquired);
+                let event = self.with_context(event);
                 let sample_index = batch.first_sample + offset as u64;
                 let _ = sender.send(VoiceThreadMessage::Event {
                     sample_index,
@@ -249,23 +314,19 @@ impl VoiceChannel {
 
     /// Attach call context, and decoded audio once carrier is acquired,
     /// to a pipeline event.
-    fn with_context(
-        &mut self,
-        event: ReceiverEvent,
-        carrier_acquired: &AtomicBool,
-    ) -> VoiceChannelEvent {
+    fn with_context(&mut self, event: ReceiverEvent) -> VoiceChannelEvent {
         // Mark carrier acquired on first valid NID decode.
         if let ReceiverEvent::Nid(nid) = &event
             && nid.parity_ok
-            && !carrier_acquired.load(Ordering::Relaxed)
+            && !self.carrier_acquired
         {
-            carrier_acquired.store(true, Ordering::Relaxed);
+            self.carrier_acquired = true;
             tracing::debug!(
                 frequency = %self.frequency,
                 "carrier acquired, audio output enabled"
             );
         }
-        let audio = if carrier_acquired.load(Ordering::Relaxed) {
+        let audio = if self.carrier_acquired {
             self.decode_audio(&event)
         } else {
             None
@@ -304,7 +365,6 @@ fn voice_thread_main(
     mut channel: VoiceChannel,
     iq_receiver: crossbeam_channel::Receiver<IqBatch>,
     message_sender: crossbeam_channel::Sender<VoiceThreadMessage>,
-    carrier_acquired: Arc<AtomicBool>,
 ) {
     let mut next_sample: Option<u64> = None;
     let mut total_skipped: u64 = 0;
@@ -326,7 +386,7 @@ fn voice_thread_main(
         }
         next_sample = Some(batch.first_sample + batch.samples.len() as u64);
 
-        channel.process_batch(&batch, &message_sender, &carrier_acquired);
+        channel.process_batch(&batch, &message_sender);
         let _ = message_sender.send(VoiceThreadMessage::BatchDone {
             frequency: channel.frequency,
             sequence: batch.sequence,
@@ -349,8 +409,8 @@ pub struct ChannelManagerConfig {
     pub center_frequency: Frequency,
     /// Wideband sample rate in hertz.
     pub sample_rate: u32,
-    /// Call timeout in seconds (channels torn down after this long without
-    /// a grant update).
+    /// Call timeout in seconds: a channel is torn down once this long has
+    /// passed with neither a grant update nor voice activity on it.
     pub call_timeout_seconds: f64,
     /// Modulation type for voice channel pipelines.
     pub modulation: Modulation,
@@ -378,6 +438,8 @@ pub struct ChannelManager {
     usable_bandwidth: f64,
     /// Timeout in samples (converted from seconds).
     call_timeout_samples: u64,
+    /// Carrier acquisition timeout in samples.
+    acquisition_timeout_samples: u64,
     /// Active voice channel threads keyed by receive frequency.
     active_channels: HashMap<Frequency, VoiceThreadHandle>,
     /// Pipeline configuration for new voice channels.
@@ -416,6 +478,10 @@ pub struct ChannelManager {
     dropped_iq_batches: u64,
 }
 
+/// Seconds after a grant within which a new voice channel must decode a
+/// parity-OK NID, or be torn down as having no carrier.
+const ACQUISITION_TIMEOUT_SECONDS: f64 = 1.0;
+
 /// Fraction of sample rate considered usable bandwidth.
 /// Signals near the edges of the capture bandwidth are attenuated
 /// by the anti-aliasing filter, so we only accept channels within
@@ -436,6 +502,7 @@ impl ChannelManager {
             sample_rate,
             usable_bandwidth: sample_rate * USABLE_BANDWIDTH_FRACTION,
             call_timeout_samples: timeout_samples,
+            acquisition_timeout_samples: (ACQUISITION_TIMEOUT_SECONDS * sample_rate) as u64,
             active_channels: HashMap::new(),
             pipeline_config: PipelineConfig {
                 sample_rate: config.sample_rate,
@@ -671,7 +738,12 @@ impl ChannelManager {
             VoiceThreadMessage::Event {
                 sample_index,
                 event,
-            } => self.pending.push((sample_index, event)),
+            } => {
+                if let Some(handle) = self.active_channels.get_mut(&event.frequency) {
+                    handle.note_event(sample_index, &event.event);
+                }
+                self.pending.push((sample_index, event));
+            }
             VoiceThreadMessage::BatchDone {
                 frequency,
                 sequence,
@@ -833,18 +905,16 @@ impl ChannelManager {
             nco,
             pipeline,
             decoder,
+            carrier_acquired: false,
         };
 
-        // Create bounded IQ channel and shared carrier state.
         let (iq_sender, iq_receiver) = crossbeam_channel::bounded(IQ_CHANNEL_CAPACITY);
-        let carrier_acquired = Arc::new(AtomicBool::new(false));
-        let carrier_flag = Arc::clone(&carrier_acquired);
         let message_sender = self.message_sender.clone();
 
         let join_handle = thread::Builder::new()
             .name(format!("voice-{}", frequency))
             .spawn(move || {
-                voice_thread_main(channel, iq_receiver, message_sender, carrier_flag);
+                voice_thread_main(channel, iq_receiver, message_sender);
             })
             .expect("failed to spawn voice thread");
 
@@ -861,11 +931,12 @@ impl ChannelManager {
             VoiceThreadHandle {
                 iq_sender,
                 join_handle: Some(join_handle),
-                carrier_acquired,
+                locked_nac: None,
                 frequency,
                 talkgroup,
                 source,
                 last_grant_sample: self.sample_count,
+                last_activity_sample: self.sample_count,
                 last_sent_sequence: None,
                 last_processed_sequence: None,
                 dropped_batches: 0,
@@ -880,49 +951,40 @@ impl ChannelManager {
         offset <= self.usable_bandwidth / 2.0
     }
 
-    /// Remove channels that have not received a grant update within the
-    /// timeout window, or that failed to acquire carrier within 1 second.
+    /// Remove channels whose call is over (no grant update and no voice
+    /// activity within the call timeout), or that failed to acquire
+    /// carrier within [`ACQUISITION_TIMEOUT_SECONDS`] of the last grant.
     ///
     /// Expired channels have their IQ sender dropped, which causes the
     /// voice thread to exit, then the thread is joined. Channels are torn
     /// down in frequency order so the order of their reports is stable.
     fn expire_channels(&mut self) {
-        let timeout = self.call_timeout_samples;
-        let acquisition_timeout = self.sample_rate as u64; // 1 second
-        let current = self.sample_count;
-
-        // Collect frequencies to remove (can't borrow self mutably in retain
-        // and also join threads, so we do two passes).
-        let mut to_remove = Vec::new();
-
-        for (frequency, handle) in &self.active_channels {
-            let age = current.saturating_sub(handle.last_grant_sample);
-
-            if !handle.carrier_acquired.load(Ordering::Relaxed) && age > acquisition_timeout {
-                tracing::info!(
-                    frequency = %handle.frequency,
-                    talkgroup = %handle.talkgroup,
-                    "voice channel expired (no carrier)"
-                );
-                to_remove.push((*frequency, false));
-            } else if age > timeout {
-                tracing::info!(
-                    frequency = %handle.frequency,
-                    talkgroup = %handle.talkgroup,
-                    "voice channel expired"
-                );
-                to_remove.push((*frequency, true));
-            }
-        }
+        let mut to_remove: Vec<(Frequency, Expiry)> = self
+            .active_channels
+            .values()
+            .filter_map(|handle| {
+                let expiry = handle.expiry(
+                    self.sample_count,
+                    self.call_timeout_samples,
+                    self.acquisition_timeout_samples,
+                )?;
+                Some((handle.frequency, expiry))
+            })
+            .collect();
 
         to_remove.sort_unstable();
-        for (frequency, had_carrier) in to_remove {
+        for (frequency, expiry) in to_remove {
             if let Some(handle) = self.active_channels.remove(&frequency) {
+                tracing::info!(
+                    frequency = %frequency,
+                    talkgroup = %handle.talkgroup,
+                    reason = ?expiry,
+                    "voice channel expired"
+                );
                 self.dropped_iq_batches += stop_voice_thread(handle);
-                if had_carrier {
-                    self.expired_timeout += 1;
-                } else {
-                    self.expired_no_carrier += 1;
+                match expiry {
+                    Expiry::Timeout => self.expired_timeout += 1,
+                    Expiry::NoCarrier => self.expired_no_carrier += 1,
                 }
                 self.expired.push(frequency);
             }
@@ -986,6 +1048,10 @@ impl Drop for ChannelManager {
 mod tests {
     use super::*;
     use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
+    use std::sync::atomic::Ordering as AtomicOrdering;
+
+    /// NAC of the test voice channels.
+    const TEST_NAC_VALUE: u16 = 0x5FC;
     use crate::p25::types::ChannelNumber;
 
     fn make_config() -> ChannelManagerConfig {
@@ -1350,7 +1416,7 @@ mod tests {
 
         let handle = manager.active_channels.values().next().unwrap();
         assert!(
-            !handle.carrier_acquired.load(Ordering::Relaxed),
+            handle.locked_nac.is_none(),
             "new channel should not have carrier acquired"
         );
     }
@@ -1546,11 +1612,12 @@ mod tests {
             VoiceThreadHandle {
                 iq_sender,
                 join_handle: Some(join_handle),
-                carrier_acquired: Arc::new(AtomicBool::new(carrier_acquired)),
+                locked_nac: carrier_acquired.then(|| Nac::new(TEST_NAC_VALUE)),
                 frequency,
                 talkgroup: TalkgroupId::new(100),
                 source: SourceId::new(0),
                 last_grant_sample: manager.sample_count,
+                last_activity_sample: manager.sample_count,
                 last_sent_sequence: None,
                 last_processed_sequence: None,
                 dropped_batches: 0,
@@ -1694,6 +1761,7 @@ mod tests {
             })
             .unwrap(),
             decoder: None,
+            carrier_acquired: false,
         }
     }
 
@@ -1722,8 +1790,7 @@ mod tests {
         drop(iq_sender);
         let (message_sender, message_receiver) = crossbeam_channel::unbounded();
 
-        let carrier = Arc::new(AtomicBool::new(false));
-        voice_thread_main(test_voice_channel(), iq_receiver, message_sender, carrier);
+        voice_thread_main(test_voice_channel(), iq_receiver, message_sender);
 
         assert_eq!(finished_sequences(&message_receiver), [0, 1, 2, 3, 4]);
     }
@@ -1740,8 +1807,7 @@ mod tests {
         drop(iq_sender);
         let (message_sender, message_receiver) = crossbeam_channel::unbounded();
 
-        let carrier = Arc::new(AtomicBool::new(false));
-        voice_thread_main(test_voice_channel(), iq_receiver, message_sender, carrier);
+        voice_thread_main(test_voice_channel(), iq_receiver, message_sender);
 
         assert_eq!(finished_sequences(&message_receiver), [0, 3]);
     }
@@ -1752,11 +1818,12 @@ mod tests {
         let handle = VoiceThreadHandle {
             iq_sender,
             join_handle: None,
-            carrier_acquired: Arc::new(AtomicBool::new(false)),
+            locked_nac: None,
             frequency: Frequency::from_hz(851_062_500),
             talkgroup: TalkgroupId::new(100),
             source: SourceId::new(0),
             last_grant_sample: 0,
+            last_activity_sample: 0,
             last_sent_sequence: None,
             last_processed_sequence: None,
             dropped_batches: 0,
@@ -1827,7 +1894,7 @@ mod tests {
         insert_scripted_channel(manager, frequency, true, move |iq, messages| {
             for batch in iq {
                 thread::sleep(delay);
-                counter.fetch_add(batch.samples.len() as u64, Ordering::Relaxed);
+                counter.fetch_add(batch.samples.len() as u64, AtomicOrdering::Relaxed);
                 messages.send(batch_done(frequency, &batch)).unwrap();
             }
         });
@@ -1853,43 +1920,59 @@ mod tests {
         run_samples(&mut manager, fed);
         manager.finish(&mut Vec::new());
 
-        assert_eq!(slow.load(Ordering::Relaxed), fed as u64);
-        assert_eq!(fast.load(Ordering::Relaxed), fed as u64);
+        assert_eq!(slow.load(AtomicOrdering::Relaxed), fed as u64);
+        assert_eq!(fast.load(AtomicOrdering::Relaxed), fed as u64);
         assert_eq!(manager.dropped_iq_batches(), 0);
     }
 
-    fn frame_event(frequency: Frequency, marker: u32) -> VoiceChannelEvent {
+    fn channel_event(frequency: Frequency, event: ReceiverEvent) -> VoiceChannelEvent {
         VoiceChannelEvent {
             frequency,
             talkgroup: TalkgroupId::new(100),
             source: SourceId::new(0),
-            nac: Nac::new(0x5FC),
-            event: ReceiverEvent::VoiceFrame(crate::p25::voice::frame::VoiceFrame {
-                chunks: [marker, 0, 0, 0, 0, 0, 0, 0],
-                errors: [0; 7],
-            }),
+            nac: Nac::new(TEST_NAC_VALUE),
+            event,
             audio: None,
         }
     }
 
-    /// Insert a fake voice thread that emits a voice frame (marked with
-    /// its sample index) at each of `at_samples`, pausing `delay` per
-    /// batch.
+    /// A voice frame whose first codeword is `marker`.
+    fn frame(marker: u32) -> ReceiverEvent {
+        ReceiverEvent::VoiceFrame(crate::p25::voice::frame::VoiceFrame {
+            chunks: [marker, 0, 0, 0, 0, 0, 0, 0],
+            errors: [0; 7],
+        })
+    }
+
+    fn frame_event(frequency: Frequency, marker: u32) -> VoiceChannelEvent {
+        channel_event(frequency, frame(marker))
+    }
+
+    /// Voice frames at `samples`, each marked with its sample index.
+    fn frames_at(samples: Vec<u64>) -> Vec<(u64, ReceiverEvent)> {
+        samples
+            .into_iter()
+            .map(|sample| (sample, frame(sample as u32)))
+            .collect()
+    }
+
+    /// Insert a fake voice thread that emits each scripted event at its
+    /// wideband sample index (ascending), pausing `delay` per batch.
     fn insert_emitting_channel(
         manager: &mut ChannelManager,
         frequency: Frequency,
-        at_samples: Vec<u64>,
+        script: Vec<(u64, ReceiverEvent)>,
         delay: Duration,
     ) {
-        insert_scripted_channel(manager, frequency, true, move |iq, messages| {
+        insert_scripted_channel(manager, frequency, false, move |iq, messages| {
+            let mut script = script.into_iter().peekable();
             for batch in iq {
                 thread::sleep(delay);
                 let end = batch.first_sample + batch.samples.len() as u64;
-                for &sample_index in at_samples
-                    .iter()
-                    .filter(|&&s| (batch.first_sample..end).contains(&s))
+                while let Some((sample_index, event)) =
+                    script.next_if(|(sample_index, _)| *sample_index < end)
                 {
-                    let event = frame_event(frequency, sample_index as u32);
+                    let event = channel_event(frequency, event);
                     let message = VoiceThreadMessage::Event {
                         sample_index,
                         event,
@@ -1920,13 +2003,13 @@ mod tests {
         insert_emitting_channel(
             &mut manager,
             Frequency::from_hz(low),
-            vec![100, 700],
+            frames_at(vec![100, 700]),
             Duration::from_millis(5),
         );
         insert_emitting_channel(
             &mut manager,
             Frequency::from_hz(high),
-            vec![100, 300, 900],
+            frames_at(vec![100, 300, 900]),
             Duration::ZERO,
         );
 
@@ -1956,7 +2039,8 @@ mod tests {
             let mut manager = fake_manager();
             for (index, delay) in delays.into_iter().enumerate() {
                 let frequency = Frequency::from_hz(852_000_000 + 6_250 * index as u64);
-                let at_samples = (0..20).map(|n| 1 + n * 97 + index as u64 * 31).collect();
+                let at_samples =
+                    frames_at((0..20).map(|n| 1 + n * 97 + index as u64 * 31).collect());
                 let delay = Duration::from_micros(delay);
                 insert_emitting_channel(&mut manager, frequency, at_samples, delay);
             }
@@ -1983,7 +2067,12 @@ mod tests {
         config.iq_delivery = IqDelivery::DropWhenLagging;
         let mut manager = ChannelManager::new(config);
         let frequency = Frequency::from_hz(852_000_000);
-        insert_emitting_channel(&mut manager, frequency, vec![1], Duration::from_millis(200));
+        insert_emitting_channel(
+            &mut manager,
+            frequency,
+            frames_at(vec![1]),
+            Duration::from_millis(200),
+        );
 
         let mut events = run_samples(&mut manager, 10);
         manager.sync(&mut events);
@@ -2031,5 +2120,192 @@ mod tests {
 
         assert!(events.is_empty());
         assert!(manager.lagging_channel().is_none());
+    }
+
+    // -------------------------------------------------------------------
+    // Activity-aware expiry (#101)
+    // -------------------------------------------------------------------
+
+    /// Wideband samples per LDU (180 ms) at the fake sample rate.
+    const LDU_SAMPLES: u64 = 4_320;
+
+    /// Call timeout of the fake manager in samples (3 s at 24 kHz).
+    const FAKE_CALL_TIMEOUT: u64 = 72_000;
+
+    fn nid(nac: u16, data_unit: DataUnit, parity_ok: bool) -> ReceiverEvent {
+        ReceiverEvent::Nid(crate::p25::nid::NetworkId {
+            access_code: Nac::new(nac),
+            data_unit,
+            parity_ok,
+        })
+    }
+
+    /// One NID per LDU from `start` (inclusive) to `end` (exclusive).
+    fn nids_every_ldu(
+        start: u64,
+        end: u64,
+        event: impl Fn() -> ReceiverEvent,
+    ) -> Vec<(u64, ReceiverEvent)> {
+        (start..end)
+            .step_by(LDU_SAMPLES as usize)
+            .map(|sample| (sample, event()))
+            .collect()
+    }
+
+    /// Feed silence up to (and including) the first expiry check at or
+    /// after wideband sample `sample`.
+    fn run_through_check_after(manager: &mut ChannelManager, sample: u64) {
+        let target = sample.div_ceil(SYNC_INTERVAL_SAMPLES) * SYNC_INTERVAL_SAMPLES;
+        run_samples(manager, (target - manager.sample_count()) as usize);
+    }
+
+    fn ldu1() -> ReceiverEvent {
+        nid(TEST_NAC_VALUE, DataUnit::VoiceLcFrameGroup, true)
+    }
+
+    #[test]
+    fn live_transmission_survives_a_grant_gap() {
+        let mut manager = fake_manager();
+        let frequency = Frequency::from_hz(852_000_000);
+        // Voice for 12.5 s after the only grant, at sample 0.
+        let transmission_end = 300_000;
+        let script = nids_every_ldu(1_000, transmission_end, ldu1);
+        insert_emitting_channel(&mut manager, frequency, script, Duration::ZERO);
+
+        run_through_check_after(&mut manager, 4 * FAKE_CALL_TIMEOUT);
+        assert!(
+            manager.is_channel_active(frequency),
+            "voice activity keeps the channel past the call timeout"
+        );
+        assert!(manager.take_expired().is_empty());
+
+        run_through_check_after(&mut manager, transmission_end + FAKE_CALL_TIMEOUT);
+        assert!(!manager.is_channel_active(frequency), "expires once idle");
+        assert_eq!(manager.take_expired(), [frequency]);
+        assert_eq!(
+            (manager.expired_timeout(), manager.expired_no_carrier()),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn idle_channel_with_carrier_expires_after_call_timeout() {
+        let mut manager = fake_manager();
+        let frequency = Frequency::from_hz(852_000_000);
+        insert_emitting_channel(&mut manager, frequency, vec![(100, ldu1())], Duration::ZERO);
+
+        run_through_check_after(&mut manager, FAKE_CALL_TIMEOUT - SYNC_INTERVAL_SAMPLES);
+        assert!(
+            manager.is_channel_active(frequency),
+            "within the call timeout"
+        );
+
+        run_through_check_after(&mut manager, FAKE_CALL_TIMEOUT + 100);
+        assert_eq!(manager.take_expired(), [frequency]);
+        assert_eq!(
+            (manager.expired_timeout(), manager.expired_no_carrier()),
+            (1, 0),
+            "carrier was acquired, so this is a call timeout"
+        );
+    }
+
+    #[test]
+    fn only_voice_nids_on_the_locked_nac_count_as_activity() {
+        const OTHER_NAC: u16 = 0x123;
+        let mut manager = fake_manager();
+        let end = 300_000;
+        let channels = [
+            // Locks the NAC with an LDU1, then hears only another NAC.
+            (852_000_000, {
+                let mut script = vec![(100, ldu1())];
+                script.extend(nids_every_ldu(1_000, end, || {
+                    nid(OTHER_NAC, DataUnit::VoiceLcFrameGroup, true)
+                }));
+                script
+            }),
+            // Signaling, not voice.
+            (
+                852_006_250,
+                nids_every_ldu(100, end, || {
+                    nid(TEST_NAC_VALUE, DataUnit::TrunkingSignaling, true)
+                }),
+            ),
+            // Failed parity: carrier is never acquired.
+            (
+                852_012_500,
+                nids_every_ldu(100, end, || {
+                    nid(TEST_NAC_VALUE, DataUnit::VoiceLcFrameGroup, false)
+                }),
+            ),
+            // Control: a valid transmission.
+            (852_018_750, nids_every_ldu(100, end, ldu1)),
+        ];
+        for (frequency_hz, script) in channels {
+            insert_emitting_channel(
+                &mut manager,
+                Frequency::from_hz(frequency_hz),
+                script,
+                Duration::ZERO,
+            );
+        }
+
+        run_through_check_after(&mut manager, FAKE_CALL_TIMEOUT + 1_000);
+
+        let expired: Vec<u64> = manager.take_expired().iter().map(|f| f.hz()).collect();
+        // The channel without carrier goes at the first check (1 s), the
+        // others once the call timeout passes.
+        assert_eq!(expired, [852_012_500, 852_000_000, 852_006_250]);
+        assert_eq!(manager.expired_no_carrier(), 1, "failed-parity channel");
+        assert_eq!(manager.expired_timeout(), 2);
+        assert!(manager.is_channel_active(Frequency::from_hz(852_018_750)));
+    }
+
+    #[test]
+    fn activity_does_not_rescue_a_channel_without_carrier_lock() {
+        // Before any parity-OK NID there is no carrier, and the
+        // acquisition timeout applies whatever else the thread decodes.
+        let mut manager = fake_manager();
+        let frequency = Frequency::from_hz(852_000_000);
+        let script = frames_at((100..60_000).step_by(480).collect());
+        insert_emitting_channel(&mut manager, frequency, script, Duration::ZERO);
+
+        run_samples(&mut manager, FIRST_CHECK);
+
+        assert_eq!(manager.take_expired(), [frequency]);
+        assert_eq!(manager.expired_no_carrier(), 1);
+    }
+
+    #[test]
+    fn expired_channels_are_reported_in_frequency_order() {
+        let mut manager = fake_manager();
+        for frequency_hz in [852_012_500, 852_000_000, 852_025_000, 852_006_250] {
+            insert_fake_channel(&mut manager, Frequency::from_hz(frequency_hz), false, None);
+        }
+
+        run_samples(&mut manager, FIRST_CHECK);
+
+        let expired: Vec<u64> = manager.take_expired().iter().map(|f| f.hz()).collect();
+        assert_eq!(
+            expired,
+            [852_000_000, 852_006_250, 852_012_500, 852_025_000]
+        );
+    }
+
+    #[test]
+    fn note_event_locks_the_first_parity_ok_nac() {
+        let (mut handle, _iq_receiver) = one_slot_handle();
+
+        handle.note_event(10, &nid(0x111, DataUnit::VoiceHeader, false));
+        assert_eq!(handle.locked_nac, None, "failed parity does not lock");
+        handle.note_event(20, &nid(0x222, DataUnit::TrunkingSignaling, true));
+        handle.note_event(30, &nid(0x333, DataUnit::VoiceHeader, true));
+        handle.note_event(40, &frame(0));
+
+        assert_eq!(handle.locked_nac, Some(Nac::new(0x222)));
+        assert_eq!(handle.last_activity_sample, 0, "no voice NID on 0x222");
+        handle.note_event(50, &nid(0x222, DataUnit::VoiceSimpleTerminator, true));
+        assert_eq!(handle.last_activity_sample, 50);
+        handle.note_event(45, &nid(0x222, DataUnit::VoiceLcTerminator, true));
+        assert_eq!(handle.last_activity_sample, 50, "activity never moves back");
     }
 }
