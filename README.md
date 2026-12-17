@@ -131,6 +131,10 @@ without it. Recorded IQ files, `--serve`, and `p25 listen` all work:
    ffmpeg for `ffplay` (`winget install Kitware.CMake Gyan.FFmpeg`).
 4. Build: `cargo build --release -p p25 --no-default-features`
 
+   CMake 4 (the version bundled with Visual Studio 2026) rejects the bundled
+   Opus build script by default; the repo's `.cargo/config.toml` sets
+   `CMAKE_POLICY_VERSION_MINIMUM=3.5` to allow it.
+
 Run the server and listener as above with `target\release\p25.exe`. Pipe the
 listener into `ffplay` from **cmd.exe** or **PowerShell 7.4+**: Windows
 PowerShell 5.1 re-encodes bytes passed between programs and corrupts the
