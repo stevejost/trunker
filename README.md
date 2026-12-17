@@ -93,6 +93,25 @@ Voice events include call context (frequency, talkgroup, source) from the CC gra
 {"nac":"0x5FC","type":"voice_frame","frequency":851.0625,"talkgroup":3769,"source":12345,"imbe":"1234567890ABCDEF123456","errors":0}
 ```
 
+**Measuring voice quality.** Add `--quality` to see how each call sounded
+and why. With `--json-output` it adds a `call_quality` line as each call
+ends, and a `channel_quality` line per channel at the end. The lines show
+what the listener hears (frames clean, corrected, repeated, muted or lost)
+and what caused it (EVM, phase error, SNR estimate, received power, and the
+idle power between calls). In stats mode it adds a `quality:` part to each
+stats line and prints a per-channel table on stderr. `p25 cc --quality`
+prints the control channel's figures. Without the flag the output is
+unchanged. See [docs/QUALITY.md](docs/QUALITY.md) for every field.
+
+```bash
+# The ten worst channels of a run, by impaired frames
+p25 trunk --input wideband.cf32 --center-freq 852350000 --modulation cqpsk \
+  --json-output --quality \
+  | jq -s -c 'map(select(.type == "channel_quality" and .role == "voice"))
+      | sort_by(-.impaired_pct) | .[:10][]
+      | {frequency, impaired_pct, snr_est_db, idle_power_dbfs}'
+```
+
 ### `p25 monitor` — Terminal Monitor
 
 Real-time TUI that displays control channel activity. Reads JSON lines from stdin (piped from `p25 cc`) and renders active grants, system info, and talkgroup activity.
@@ -490,6 +509,7 @@ trunker/
 │   │   ├── dc_block.rs          # DC offset removal
 │   │   ├── agc.rs               # Automatic gain control
 │   │   ├── nco.rs               # Numerically controlled oscillator
+│   │   ├── quality.rs           # Symbol quality: EVM, phase error, SNR estimate
 │   │   ├── interpolator.rs      # Polynomial interpolator
 │   │   ├── diff_decoder.rs      # Differential decoder (CQPSK)
 │   │   └── sync.rs              # 48-bit frame sync word detection
@@ -546,6 +566,7 @@ trunker/
 │   │   ├── allocs.rs            # Band allocation tables
 │   │   ├── scan.rs              # Bit scanning utilities
 │   │   ├── descramble.rs        # Frame descrambling
+│   │   ├── quality.rs           # Frame classes by the repeat/mute rules
 │   │   └── error.rs             # Vocoder error types
 │   │
 │   ├── debug/                   # p25 debug subcommand (diagnostic tools)
