@@ -6,30 +6,41 @@ This document describes every stage of the `trunker` signal processing and proto
 
 ## Signal Flow Overview
 
+This is the pipeline that every channel runs, control or voice. For how `p25 trunk` runs many of them at once, see [Wideband Trunking Architecture](#wideband-trunking-architecture).
+
 ```
-IQ Source (SDR or File)
+IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
     │
     │  Complex<f32> samples @ input sample rate
     ▼
 ┌──────────────────────────────────────────────────────────────────────────┐
+│  NCO Frequency Shift (dsp/nco.rs)                                        │
+│                                                                          │
+│  Moves the channel to 0 Hz: offset = channel frequency − capture centre. │
+│  Skipped when the offset is under 0.1 Hz.                                │
+└───────────────────────────────────┬──────────────────────────────────────┘
+                                    │
+                                    │  Complex<f32> @ input sample rate
+                                    ▼
+┌──────────────────────────────────────────────────────────────────────────┐
 │  Multi-Stage Decimation                                                  │
 │  (pipeline.rs)                                                           │
 │                                                                          │
-│  ┌───────────┐     ┌───────────┐           ┌───────────┐                │
-│  │ Stage 1   │────►│ Stage 2   │──── ···──►│ Stage N   │                │
-│  │ LPF+Dec   │     │ LPF+Dec   │           │ LPF+Dec   │                │
-│  │ (primary) │     │(intermed.)│           │ (primary) │                │
-│  └───────────┘     └───────────┘           └───────────┘                │
+│  ┌───────────┐     ┌───────────┐           ┌───────────┐                 │
+│  │ Stage 1   │────►│ Stage 2   │──── ···──►│ Stage N   │                 │
+│  │ LPF+Dec   │     │ LPF+Dec   │           │ LPF+Dec   │                 │
+│  │ (primary) │     │(intermed.)│           │ (primary) │                 │
+│  └───────────┘     └───────────┘           └───────────┘                 │
 │                                                                          │
-│  Each stage: FIR low-pass at 6250 Hz cutoff, then decimate by factor    │
+│  Each stage: FIR low-pass at 6250 Hz cutoff, then decimate by factor     │
 │  Total: input_rate / 24000                                               │
 └───────────────────────────────────┬──────────────────────────────────────┘
                                     │
                                     │  Complex<f32> @ 24 kHz
                                     ▼
                      ┌──────────────┴──────────────┐
-                     │      Modulation Select       │
-                     └──────┬───────────────┬───────┘
+                     │      Modulation Select      │
+                     └──────┬───────────────┬──────┘
                             │               │
                     C4FM    │               │  CQPSK
                             ▼               ▼
@@ -65,7 +76,7 @@ IQ Source (SDR or File)
 │  State machine that accumulates dibits into data units:                  │
 │                                                                          │
 │  1. NID Decode (32 dibits)                                               │
-│     ├── BCH(63,16,23) error correction — up to 11 bit errors (bch.rs)   │
+│     ├── BCH(63,16,23) error correction — up to 11 bit errors (bch.rs)    │
 │     ├── Extract NAC (12-bit) and DUID (4-bit)                            │
 │     └── Route to data-unit-specific handler based on DUID                │
 │                                                                          │
@@ -109,12 +120,21 @@ IQ Source (SDR or File)
 │  └─────────────────────────────────────────────┘                         │
 │                                                                          │
 │  ┌─────────────────────────────────────────────┐                         │
-│  │ p25 trunk (channel_manager.rs)              │                         │
+│  │ p25 trunk (decode/trunked.rs)               │                         │
 │  │ Wideband: CC + voice channel decode         │                         │
-│  │ → Watches GRP_V_CH_GRANT for new calls      │                         │
-│  │ → Spawns per-channel ChannelPipeline + NCO  │                         │
+│  │ → CC follower picks the control channel     │                         │
+│  │ → ChannelManager spawns a voice pipeline    │                         │
+│  │   thread per granted frequency              │                         │
 │  │ → IMBE vocoder decodes voice frames to PCM  │                         │
-│  │ → Tears down channels on timeout            │                         │
+│  │ → CallStream turns it all into calls        │                         │
+│  │ → JSON, --serve, --output-dir, --quality    │                         │
+│  └─────────────────────────────────────────────┘                         │
+│                                                                          │
+│  ┌─────────────────────────────────────────────┐                         │
+│  │ p25 listen (crates/p25/src/listen.rs)       │                         │
+│  │ Wire client for p25 trunk --serve           │                         │
+│  │ → Mixes calls, pans by talkgroup            │                         │
+│  │ → Stereo s16le PCM to stdout                │                         │
 │  └─────────────────────────────────────────────┘                         │
 │                                                                          │
 │  ┌─────────────────────────────────────────────┐                         │
@@ -132,12 +152,14 @@ IQ Source (SDR or File)
 
 ### 1. IQ Source
 
-**Files:** `sdr/soapy_source.rs`, `sdr/cf32_reader.rs`, `sdr/u8_reader.rs`
+**Files:** `sdr/sdrplay_source.rs`, `sdr/soapy_source.rs`, `sdr/cf32_reader.rs`, `sdr/u8_reader.rs`, `sdr/wav_reader.rs`
 
 | Source | Format | Conversion |
 |---|---|---|
+| SDRplay native (live, `--features sdrplay`) | CS16 from `sdrplay_api` 3.15 | `/ 32768` per component, through a lock-free ring buffer |
 | SoapySDR (live) | CF32 via driver auto-convert | Direct: `Complex<f32>` pairs |
 | CF32 file | 8 bytes/sample (f32 I, f32 Q) | Direct read as `Complex<f32>` |
+| WAV file (SDRconnect, RIFF / RF64 / BW64) | 16-bit stereo PCM, left = I | `/ 32768` per component; sample rate from the header, centre frequency from a `_<digits>HZ` filename |
 | U8 file (RTL-SDR native) | 2 bytes/sample (u8 I, u8 Q) | `(byte - 127.5) / 127.5` per component |
 
 SDRplay RSPdx native format is CS16; RTL-SDR native is CS8. SoapySDR auto-converts both to CF32. Hardware settings (`rfgain_sel`, `biasT_ctrl`, etc.) must be applied **after** `stream.activate()`.
@@ -428,29 +450,53 @@ Every decoded TSBK and voice event is serialized to a single JSON line on stdout
 
 ## Wideband Trunking Architecture
 
-**File:** `channel_manager.rs` — `ChannelManager`
+**Files:** `decode/trunked.rs` (the loop), `decode/cc_follow.rs` (`CcFollower`), `channel_manager.rs` (`ChannelManager`), `call_stream.rs` (`CallStream`), `output/` and `crates/p25/src/serve*` (sinks)
 
-The `p25 trunk` command uses a single wideband IQ stream to decode both the control channel and active voice channels simultaneously:
+The `p25 trunk` command uses a single wideband IQ stream to decode both the control channel and every active voice channel at once:
 
 ```
-Wideband IQ @ input sample rate (e.g., 6 MSPS)
+Wideband IQ @ input sample rate (e.g. 6 MS/s, covering 851.05–853.90 MHz)
     │
-    ├──► CC Pipeline (ChannelPipeline @ center freq)
-    │        │
-    │        ▼
-    │    TSBK events ──► Watch for GRP_V_CH_GRANT
-    │                         │
-    │                         ▼ new grant: (freq, talkgroup, source)
+    ├──► Control channel: NCO(cc offset) ──► ChannelPipeline ──► TSBKs
+    │        ▲                                                     │
+    │        │ CcFollower: on loss, probe each candidate for 1 s;  │
+    │        │ confirm NAC / SysID / site; rebuild pipeline + NCO. │
+    │        │ Candidates: --frequency (repeatable), RFSS_STS,     │
+    │        └─ SCCB alternates. No hardware retune.               │
+    │                                                              ▼
+    │                                     grants (GRP_V_CH_GRANT, _UPDT, MOT_GRG_*)
+    │                                                              │
+    │        ChannelManager: spawn a thread per granted frequency ◄┘
+    │        (--max-voices caps them; drops are counted and reported)
     │
-    ├──► Voice Channel 1: NCO(offset_hz) ──► ChannelPipeline ──► IMBE ──► JSON
-    ├──► Voice Channel 2: NCO(offset_hz) ──► ChannelPipeline ──► IMBE ──► JSON
-    └──► Voice Channel N: NCO(offset_hz) ──► ChannelPipeline ──► IMBE ──► JSON
+    ├──► Voice thread 1: NCO(offset) ──► ChannelPipeline ──► IMBE ──┐
+    ├──► Voice thread 2: NCO(offset) ──► ChannelPipeline ──► IMBE ──┤
+    └──► Voice thread N: NCO(offset) ──► ChannelPipeline ──► IMBE ──┤
+                                                                    │
+         IQ goes to the threads in batches. File input is lossless  │
+         (the reader waits); live input drops batches when a thread │
+         lags, and counts them.                                     │
+                                                                    ▼
+    Events released in sample order (sync watermarks; a bounded reorder
+    buffer in live mode), so output is deterministic for file input
+                                    │
+                                    ▼
+    CallStream: grants + voice → call start · audio · update · end
+    (source from grants and LDU1 link control; quality per call and channel)
+                                    │
+           ┌────────────────────────┼─────────────────────────┐
+           ▼                        ▼                         ▼
+    JSON lines (stdout)      wire server (--serve)      call recorder
+    → p25 monitor, jq        → p25 listen clients       (--output-dir)
 
 Each voice channel:
   - NCO shifts the wideband signal to baseband for that channel
-  - Independent ChannelPipeline (decimation + demod + protocol)
+  - Independent ChannelPipeline (decimation + demod + protocol), with the
+    Costas loop seeded from the control channel's phase and frequency
   - IMBE vocoder decodes voice frames
-  - Torn down after call_timeout seconds with no grant updates
+  - Expires once both the last grant and the last voice are older than
+    call_timeout, or soon after the grant if no carrier ever appears.
+    (A TDU ends the call in CallStream; the channel may carry the next one.)
 ```
 
 ---

@@ -311,23 +311,66 @@ p25 trunk ... | jq 'select(.type == "voice_frame")'
 
 4. **Readability over cleverness.** This is a protocol decoder, not a DSP research project. Code should read like documentation of the P25 specification. Someone with TIA-102 open on one monitor should be able to follow the code on the other.
 
-5. **Hardware agnostic.** SoapySDR abstraction means any supported SDR works. Develop with a $25 RTL-SDR, deploy with an SDRplay RSPdx. Same code, same results.
+5. **Hardware agnostic.** SoapySDR means any supported SDR works, and SDRplay devices also have a native driver. Develop with a $25 RTL-SDR, deploy with an SDRplay RSPdx. Same code, same results.
 
 ---
 
 ## Architecture
 
+### System (`p25 trunk`)
+
+One wideband capture covers the control channel and every voice channel the system uses. The control channel says who talks where. The decoder opens a pipeline on each granted voice frequency. The call engine turns everything into calls.
+
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│ Sample source                                                          │
+│ SDRplay (native API) · SoapySDR · CF32 / U8 / WAV (RIFF, RF64) file    │
+└──────────────────────────────────┬─────────────────────────────────────┘
+                                   │ Complex<f32> @ input rate (e.g. 6 MS/s)
+                ┌──────────────────┴─────────────────────┐
+                ▼                                        ▼
+┌───────────────────────────────┐        ┌───────────────────────────────┐
+│ Control channel               │ grants │ Voice channels                │
+│ channel pipeline (below)      ├───────►│ channel pipeline + IMBE       │
+│ + CC follower: probe the      │        │ vocoder, one thread per       │
+│   candidates, confirm         │        │ granted frequency, started    │
+│   NAC / SysID / site, switch  │        │ and expired by the            │
+│   within the capture          │        │ ChannelManager                │
+└───────────────┬───────────────┘        └───────────────┬───────────────┘
+                │ TSBKs, cc_lost / cc_acquired           │ voice frames, LC, PCM
+                └──────────────────┬─────────────────────┘
+                                   ▼ released in sample order
+┌────────────────────────────────────────────────────────────────────────┐
+│ Call engine (CallStream)                                               │
+│ grants + voice → calls: start · audio · update · end                   │
+│ per-call and per-channel quality metrics (--quality)                   │
+└───────┬──────────────────────────┬───────────────────────────┬─────────┘
+        ▼                          ▼                           ▼
+┌────────────────────┐  ┌──────────────────────┐  ┌──────────────────────┐
+│ JSON lines, stdout │  │ Wire server          │  │ Call recorder        │
+│ → p25 monitor, jq, │  │ (--serve, TCP)       │  │ (--output-dir)       │
+│   files, anything  │  │ → p25 listen clients │  │ {talkgroup}_{call}   │
+│                    │  │   mix and pan calls  │  │ .wav / .opus         │
+└────────────────────┘  └──────────────────────┘  └──────────────────────┘
+```
+
+`p25 cc` is the left column on its own: one channel pipeline on the control channel, printing JSON lines.
+
+### Channel pipeline
+
+Every channel, control or voice, runs the same pipeline:
+
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│              IQ Source (SDR or File)                          │
-│  RTL-SDR (CS8) · SDRplay (CS16) · CF32 file · U8 file       │
+│              NCO frequency shift                             │
+│  channel frequency − capture centre → 0 Hz                   │
 └───────────────────────────┬──────────────────────────────────┘
                             │ Complex<f32> @ input rate
                             ▼
 ┌──────────────────────────────────────────────────────────────┐
 │           Multi-Stage Decimation (≤10x per stage)            │
-│  LPF 6250 Hz ──►  LPF 6250 Hz ──► ··· ──► LPF 6250 Hz      │
-│  e.g. 6M: [5x, 5x, 10x] = 250x total                       │
+│  LPF 6250 Hz ──►  LPF 6250 Hz ──► ··· ──► LPF 6250 Hz        │
+│  e.g. 6M: [5x, 5x, 10x] = 250x total                         │
 └───────────────────────────┬──────────────────────────────────┘
                             │ Complex<f32> @ 24 kHz
                             ▼
@@ -335,26 +378,24 @@ p25 trunk ... | jq 'select(.type == "voice_frame")'
               │                            │
       C4FM    ▼                            ▼   CQPSK
 ┌──────────────────────┐    ┌──────────────────────────────┐
-│  FM Discriminator     │    │  AGC → RRC → Gardner TED     │
-│  DC Block → RRC       │    │  Diff Decoder → Costas PLL   │
-│  M&M Timing → Slicer  │    │  arg() → Rescale → Slicer    │
+│  FM Discriminator    │    │  AGC → RRC → Gardner TED     │
+│  DC Block → RRC      │    │  Diff Decoder → Costas PLL   │
+│  M&M Timing → Slicer │    │  arg() → Rescale → Slicer    │
 └──────────┬───────────┘    └──────────────┬───────────────┘
            │                               │
            └───────────┬───────────────────┘
                        │ Dibits + Sync
                        ▼
 ┌──────────────────────────────────────────────────────────────┐
-│                    Protocol Decoder                           │
-│  Status Deinterleave → NID [BCH(63,16,23)] → Route by DUID  │
+│                    Protocol Decoder                          │
+│  Status Deinterleave → NID [BCH(63,16,23)] → Route by DUID   │
 │                                                              │
-│  TSDU: Deinterleave → Trellis → CRC → TSBK parser           │
-│  Voice: LDU1/LDU2 → Golay/RS FEC → IMBE vocoder → PCM      │
+│  TSDU: Deinterleave → Trellis → CRC → TSBK parser            │
+│  Voice: LDU1/LDU2 → Golay/RS FEC → IMBE vocoder → PCM        │
 └───────────────────────────┬──────────────────────────────────┘
-                            │ Structured events
+                            │ Decoder events
                             ▼
-┌──────────────────────────────────────────────────────────────┐
-│                JSON Serializer → stdout                       │
-└──────────────────────────────────────────────────────────────┘
+                 Call engine and outputs (above)
 ```
 
 For a detailed description of every pipeline stage with parameters, see [docs/DECODER.md](docs/DECODER.md).
@@ -363,7 +404,8 @@ For a detailed description of every pipeline stage with parameters, see [docs/DE
 
 | Layer | Input | Output | Testable With |
 |---|---|---|---|
-| SDR Source | Hardware/File | Complex IQ samples | Recorded `.iq`/`.cf32`/`.u8` files |
+| SDR Source | Hardware/File | Complex IQ samples | Recorded `.iq`/`.cf32`/`.u8`/`.wav` files |
+| NCO | IQ @ input rate | IQ shifted to the channel | Synthetic tones |
 | Decimation | IQ @ input rate | IQ @ 24 kHz | `DecimationConfig` unit tests |
 | Demodulator (C4FM or CQPSK) | IQ @ 24 kHz | Dibit stream | Synthetic IQ, CQPSK modulator |
 | Frame Sync | Dibit stream | Aligned data units | Recorded dibit streams |
@@ -371,7 +413,12 @@ For a detailed description of every pipeline stage with parameters, see [docs/DE
 | Trellis Decoder | 96 coded dibits | 12 corrected bytes | Known test vectors from spec |
 | TSBK Parser | 12 bytes | Typed message structs | Hex-encoded TSBK fixtures |
 | IMBE Vocoder | 88-bit frames | PCM audio (8 kHz) | Bit-exact reference frames |
+| CC Follower | TSBKs, sync state | Which control channel to decode | Scripted TSBK timelines, recording fall-over |
+| ChannelManager | Grants, wideband IQ | Voice pipelines, events in sample order | Lagging-thread and drop tests |
+| Call Engine (CallStream) | Grants, voice events | Call start/audio/update/end, quality | State-machine table tests, gold samples |
 | JSON Serializer | Event structs | JSON lines | Unit tests on structs |
+| Wire Server / Listen | Call events | TCP frames → mixed stereo PCM | Wire round-trips, serve + listen end-to-end |
+| Call Recorder | Call events | One WAV/Opus file per call | Deterministic recordings |
 
 Each layer boundary is a clean interface with a well-defined data type. No layer reaches into another layer's internals.
 
@@ -383,6 +430,7 @@ Each layer boundary is a clean interface with a well-defined data type. No layer
 |---|---|---|
 | Language | Rust | Performance of C, safety guarantees, excellent tooling, `cargo install` distribution |
 | SDR Interface | SoapySDR (via `soapysdr` crate) | Hardware-agnostic, supports all major SDR devices |
+| SDRplay | Native `sdrplay_api` 3.15 (FFI, `--features sdrplay`) | Full RSPdx control on Windows and Linux without SoapySDR |
 | DSP Math | `num-complex` | Standard Rust numerics for complex IQ samples |
 | Serialization | `serde` + `serde_json` | Industry-standard, zero-boilerplate JSON output |
 | CLI | `clap` | Derive-based arg parsing, subcommand support |
