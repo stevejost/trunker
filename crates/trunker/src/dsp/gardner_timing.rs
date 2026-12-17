@@ -296,9 +296,8 @@ mod tests {
 
         let mut symbols = Vec::new();
         for sample in baseband {
-            match timing.process(sample) {
-                Some(SymbolEvent::Symbol(d)) => symbols.push(d),
-                _ => {}
+            if let Some(SymbolEvent::Symbol(d)) = timing.process(sample) {
+                symbols.push(d);
             }
         }
 

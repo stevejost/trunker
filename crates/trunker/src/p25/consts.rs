@@ -105,6 +105,6 @@ mod tests {
 
     #[test]
     fn frame_sync_fits_in_48_bits() {
-        assert!(FRAME_SYNC < (1u64 << FRAME_SYNC_BITS));
+        const { assert!(FRAME_SYNC < (1u64 << FRAME_SYNC_BITS)) };
     }
 }

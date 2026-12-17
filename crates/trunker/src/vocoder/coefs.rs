@@ -220,7 +220,11 @@ const DCT_STANDARD_DEVIATION: [f32; 9] = [
     0.307, 0.241, 0.207, 0.190, 0.179, 0.173, 0.165, 0.170, 0.170,
 ];
 
+// Expected values are full-precision reference outputs ported verbatim from
+// the imbe.rs reference test suite (TIA-102.BABA); digits are intentionally
+// kept as published rather than truncated to f32 precision.
 #[cfg(test)]
+#[allow(clippy::excessive_precision)]
 mod tests {
     use super::*;
     use crate::vocoder::descramble::{Bootstrap, descramble};
@@ -253,9 +257,9 @@ mod tests {
                 );
             }
 
-            // J_6 <= ceil(L/6).
+            // J_6 <= ceil(L/6), where J_6 = amps[5] + 1.
             assert!(
-                amps[5] + 1 <= (l as f32 / 6.0).ceil() as usize,
+                amps[5] < (l as f32 / 6.0).ceil() as usize,
                 "J_6 too large for L={l}: {} > {}",
                 amps[5] + 1,
                 (l as f32 / 6.0).ceil() as usize

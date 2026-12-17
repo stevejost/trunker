@@ -423,7 +423,7 @@ mod tests {
         let bch_word = crate::p25::bch::encode(data);
         let shifted = bch_word << 1;
         // Set overall parity bit so the 64-bit word has even popcount.
-        if shifted.count_ones() % 2 != 0 {
+        if !shifted.count_ones().is_multiple_of(2) {
             shifted | 1
         } else {
             shifted
@@ -788,8 +788,8 @@ mod tests {
     fn make_bad_parity_nid_dibits(nac: u16, duid: u8) -> Vec<Dibit> {
         let word = make_nid_word(nac, duid);
         let mut dibits = u64_to_dibits(word);
-        for i in 16..22 {
-            dibits[i] = Dibit::new(dibits[i].bits() ^ 0x03);
+        for dibit in &mut dibits[16..22] {
+            *dibit = Dibit::new(dibit.bits() ^ 0x03);
         }
         dibits
     }
