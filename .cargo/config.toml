@@ -1,2 +1,9 @@
 [build]
 rustflags = ["-C", "target-cpu=native"]
+
+[env]
+# audiopus_sys 0.2.2 bundles an Opus source tree whose CMakeLists declares
+# cmake_minimum_required below 3.5. CMake 4 refuses that unless a policy
+# minimum is set. Only matters where Opus is built from source (Windows);
+# Linux links the system libopus and never runs CMake.
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"
