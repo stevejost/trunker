@@ -5,6 +5,7 @@
 
 use num_complex::Complex;
 
+use trunker::call_stream::voice_grants;
 use trunker::channel_manager::{
     ChannelManager, ChannelManagerConfig, IqDelivery, SYNC_INTERVAL_SAMPLES,
 };
@@ -141,9 +142,9 @@ fn channel_manager_tracks_multiple_grants() {
     let ident_table = make_ident_table();
 
     // Grant on channel 0x6009: 851062500 Hz (offset = -937500)
-    manager.handle_grant(&make_grant(0x6009, 100, 11111), &ident_table);
+    manager.handle_grants(&voice_grants(&make_grant(0x6009, 100, 11111), &ident_table));
     // Grant on channel 0x600A: 851068750 Hz (offset = -931250)
-    manager.handle_grant(&make_grant(0x600A, 200, 22222), &ident_table);
+    manager.handle_grants(&voice_grants(&make_grant(0x600A, 200, 22222), &ident_table));
 
     assert_eq!(manager.active_channel_count(), 2);
 
@@ -175,13 +176,13 @@ fn channel_manager_rejects_out_of_band() {
     let ident_table = make_ident_table();
 
     // In-band: 851062500 (offset -937500, within +/-960000)
-    manager.handle_grant(&make_grant(0x6009, 100, 11111), &ident_table);
+    manager.handle_grants(&voice_grants(&make_grant(0x6009, 100, 11111), &ident_table));
 
     // Out-of-band: 851006250 + 6250*300 = 852881250 (offset +881250, in-band)
-    manager.handle_grant(&make_grant(0x612C, 200, 22222), &ident_table);
+    manager.handle_grants(&voice_grants(&make_grant(0x612C, 200, 22222), &ident_table));
 
     // Way out-of-band: 851006250 + 6250*768 = 855806250 (offset +3806250)
-    manager.handle_grant(&make_grant(0x6300, 300, 33333), &ident_table);
+    manager.handle_grants(&voice_grants(&make_grant(0x6300, 300, 33333), &ident_table));
 
     assert_eq!(
         manager.active_channel_count(),
@@ -207,8 +208,8 @@ fn channel_manager_timeout_lifecycle() {
     let ident_table = make_ident_table();
 
     // Activate two channels.
-    manager.handle_grant(&make_grant(0x6009, 100, 11111), &ident_table);
-    manager.handle_grant(&make_grant(0x600A, 200, 22222), &ident_table);
+    manager.handle_grants(&voice_grants(&make_grant(0x6009, 100, 11111), &ident_table));
+    manager.handle_grants(&voice_grants(&make_grant(0x600A, 200, 22222), &ident_table));
     assert_eq!(manager.active_channel_count(), 2);
 
     // Run 30k samples (not enough to timeout).
@@ -219,7 +220,7 @@ fn channel_manager_timeout_lifecycle() {
     }
 
     // Refresh only channel 0x6009.
-    manager.handle_grant(&make_grant(0x6009, 100, 11111), &ident_table);
+    manager.handle_grants(&voice_grants(&make_grant(0x6009, 100, 11111), &ident_table));
 
     // Run up to the first expiry check (at SYNC_INTERVAL_SAMPLES): the
     // unrefreshed channel is then older than the 48k timeout.
