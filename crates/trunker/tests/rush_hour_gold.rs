@@ -18,6 +18,9 @@
 //! - the two runs give the same decode (same digest over every line that
 //!   is not a quality line, and the same call events), so the decode is
 //!   deterministic and `--quality` does not change it;
+//! - the quality lines count every voice frame once: each call's decoded
+//!   frames match its end event, and the call and channel lines each sum
+//!   to the decode's voice frames;
 //! - the `channel_quality` lines separate the channels that sound bad
 //!   from the ones that sound clean, with margin.
 //!
@@ -353,23 +356,51 @@ struct ChannelFigures {
     snr_est_db: f64,
 }
 
-/// The voice `channel_quality` lines, keyed by frequency in Hz, and the
-/// number of `call_quality` lines.
-fn quality_figures(lines: &str) -> (BTreeMap<u64, ChannelFigures>, usize) {
-    let mut channels = BTreeMap::new();
-    let mut call_lines = 0;
+/// The quality lines of a `--quality` run.
+#[derive(Debug, Default)]
+struct QualityLines {
+    /// Voice `channel_quality` figures, keyed by frequency in Hz.
+    channels: BTreeMap<u64, ChannelFigures>,
+    /// Decoded frames of each `call_quality` line, keyed by call id.
+    call_decoded_frames: BTreeMap<u64, u64>,
+    /// Decoded frames summed over the voice `channel_quality` lines.
+    channel_decoded_frames: u64,
+}
+
+/// Frame classes that make up a line's decoded frames.
+const DECODED_CLASSES: [&str; 5] = ["clean", "corrected", "repeated", "muted", "silence"];
+
+/// Decoded frames of a quality line: the sum of its frame classes.
+fn decoded_frames(value: &serde_json::Value) -> u64 {
+    let count = |name: &str| {
+        value[name]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{name} missing in {value}"))
+    };
+    DECODED_CLASSES.into_iter().map(count).sum()
+}
+
+fn quality_figures(lines: &str) -> QualityLines {
+    let mut quality = QualityLines::default();
     for line in lines.lines() {
         let value: serde_json::Value = serde_json::from_str(line).expect("a JSON line");
         match line_type(&value) {
-            Some("call_quality") => call_lines += 1,
+            Some("call_quality") => {
+                let id = value["call_id"].as_u64().expect("a call id");
+                let previous = quality
+                    .call_decoded_frames
+                    .insert(id, decoded_frames(&value));
+                assert_eq!(previous, None, "two call_quality lines for call {id}");
+            }
             Some("channel_quality") if value["role"] == "voice" => {
                 let frequency = hertz(value["frequency"].as_f64().expect("a frequency"));
-                channels.insert(frequency, channel_figures(&value));
+                quality.channels.insert(frequency, channel_figures(&value));
+                quality.channel_decoded_frames += decoded_frames(&value);
             }
             _ => {}
         }
     }
-    (channels, call_lines)
+    quality
 }
 
 fn channel_figures(value: &serde_json::Value) -> ChannelFigures {
@@ -431,9 +462,14 @@ fn report(plain: &GoldRun, quality: &GoldRun) {
         sink.peak_calls,
         sink.attributed_frames(),
     );
-    let (channels, call_lines) = quality_figures(&quality.lines);
-    eprintln!("call_quality lines={call_lines}");
-    for (hz, figures) in &channels {
+    let lines = quality_figures(&quality.lines);
+    eprintln!(
+        "call_quality lines={} decoded frames: calls={} channels={}",
+        lines.call_decoded_frames.len(),
+        lines.call_decoded_frames.values().sum::<u64>(),
+        lines.channel_decoded_frames,
+    );
+    for (hz, figures) in &lines.channels {
         eprintln!("{:.4} MHz {figures:?}", *hz as f64 / 1e6);
     }
 }
@@ -471,19 +507,43 @@ fn check_decode(run: &GoldRun) {
     );
 }
 
+/// Check that the quality lines count every voice frame exactly once:
+/// each call's decoded frames are its end event's frame count, and the
+/// call and channel lines each sum to the decode's voice frames.
+fn check_frame_conservation(lines: &QualityLines, sink: &GoldSink) {
+    for (id, decoded) in &lines.call_decoded_frames {
+        let call = sink.calls.get(id).expect("call_quality names a known call");
+        assert_eq!(
+            Some(*decoded),
+            call.frame_count.map(u64::from),
+            "call {id}: call_quality decoded frames vs its end frame count"
+        );
+    }
+    let call_sum: u64 = lines.call_decoded_frames.values().sum();
+    assert_eq!(
+        call_sum, EXPECTED_VOICE_FRAMES as u64,
+        "call_quality frames"
+    );
+    assert_eq!(
+        lines.channel_decoded_frames, EXPECTED_VOICE_FRAMES as u64,
+        "voice channel_quality frames"
+    );
+}
+
 /// Check the `--quality` run's quality lines.
 fn check_quality(run: &GoldRun) {
-    let (channels, call_lines) = quality_figures(&run.lines);
+    let lines = quality_figures(&run.lines);
     assert_eq!(
-        call_lines,
+        lines.call_decoded_frames.len(),
         run.sink.calls.len(),
         "one call_quality per call"
     );
+    check_frame_conservation(&lines, &run.sink);
     for megahertz in WEAK_CHANNELS_MHZ {
-        assert_weak(megahertz, channel(&channels, megahertz));
+        assert_weak(megahertz, channel(&lines.channels, megahertz));
     }
     for megahertz in GOOD_CHANNELS_MHZ {
-        assert_good(megahertz, channel(&channels, megahertz));
+        assert_good(megahertz, channel(&lines.channels, megahertz));
     }
 }
 
@@ -532,6 +592,43 @@ fn digest_ignores_only_quality_lines() {
     assert_eq!(decode_digest(decode).1, 2);
     let changed = "{\"nac\":\"0x5FD\"}\n{\"type\":\"voice_frame\"}\n";
     assert_ne!(decode_digest(decode), decode_digest(changed));
+}
+
+/// Frame conservation passes when the lines match the end events, and
+/// names the call whose counts differ.
+#[test]
+fn frame_conservation_compares_each_call_with_its_end() {
+    let mut sink = GoldSink::default();
+    let record = CallRecord {
+        talkgroup: 100,
+        source_at_start: None,
+        frame_count: None,
+    };
+    sink.start(1, record);
+    sink.end(1, EXPECTED_VOICE_FRAMES as u32);
+    let mut lines = QualityLines {
+        channel_decoded_frames: EXPECTED_VOICE_FRAMES as u64,
+        ..QualityLines::default()
+    };
+    lines
+        .call_decoded_frames
+        .insert(1, EXPECTED_VOICE_FRAMES as u64);
+    check_frame_conservation(&lines, &sink);
+
+    lines.call_decoded_frames.insert(1, 9);
+    let failure = std::panic::catch_unwind(|| check_frame_conservation(&lines, &sink));
+    let message = failure.expect_err("a mismatch must fail");
+    let message = message.downcast_ref::<String>().expect("a formatted panic");
+    assert!(message.contains("call 1"), "{message}");
+}
+
+/// Decoded frames sum the five frame classes, not lost frames.
+#[test]
+fn decoded_frames_sum_the_classes() {
+    let value = serde_json::json!({
+        "clean": 1, "corrected": 2, "repeated": 3, "muted": 4, "silence": 5, "lost": 100
+    });
+    assert_eq!(decoded_frames(&value), 15);
 }
 
 /// The sink flags a call ended twice, one never ended, and one whose

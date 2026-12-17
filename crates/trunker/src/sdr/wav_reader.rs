@@ -84,20 +84,14 @@ const BUFFER_SAMPLES: usize = 65_536;
 
 /// Where the IQ samples are in a WAV file, and at what rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WavLayout {
+struct WavLayout {
     /// Sample rate from the `fmt ` chunk, in hertz (complex samples/s).
-    pub sample_rate: u32,
+    sample_rate: u32,
     /// Byte offset of the first sample.
-    pub data_offset: u64,
+    data_offset: u64,
     /// Bytes of sample data to read: a whole number of samples that the
     /// file really holds.
-    pub data_bytes: u64,
-}
-
-/// The fields of a `fmt ` chunk that matter for IQ.
-#[derive(Debug, Clone, Copy)]
-struct Format {
-    sample_rate: u32,
+    data_bytes: u64,
 }
 
 /// What the chunk walk found before the `data` chunk.
@@ -105,11 +99,12 @@ struct Format {
 struct HeaderState {
     /// `dataSize` from the `ds64` chunk, in bytes.
     ds64_data_bytes: Option<u64>,
-    format: Option<Format>,
+    /// Sample rate from the `fmt ` chunk, in hertz.
+    sample_rate: Option<u32>,
 }
 
 /// Whether `header` (the first 12 bytes of a file) starts a WAV file.
-pub fn has_wav_magic(header: &[u8]) -> bool {
+fn has_wav_magic(header: &[u8]) -> bool {
     let Some(header) = header.get(..RIFF_HEADER_BYTES) else {
         return false;
     };
@@ -154,7 +149,7 @@ pub fn center_frequency_from_filename(path: &Path) -> Option<u64> {
 ///
 /// `file_len` is the length of the whole file in bytes; the data size is
 /// clamped to what the file holds.
-pub fn read_layout<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<WavLayout, WavError> {
+fn read_layout<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<WavLayout, WavError> {
     let mut riff = [0u8; RIFF_HEADER_BYTES];
     read_header_bytes(reader, &mut riff, 0)?;
     if !has_wav_magic(&riff) {
@@ -172,11 +167,13 @@ pub fn read_layout<R: Read + Seek>(reader: &mut R, file_len: u64) -> Result<WavL
         let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
         let body = offset + CHUNK_HEADER_BYTES as u64;
         if &id == CHUNK_DATA {
-            let format = state.format.ok_or(WavError::DataBeforeFormat { offset })?;
+            let sample_rate = state
+                .sample_rate
+                .ok_or(WavError::DataBeforeFormat { offset })?;
             let declared = declared_data_bytes(size, rf64, state.ds64_data_bytes)?;
             let available = file_len.saturating_sub(body);
             return Ok(WavLayout {
-                sample_rate: format.sample_rate,
+                sample_rate,
                 data_offset: body,
                 data_bytes: usable_data_bytes(declared, available),
             });
@@ -209,7 +206,7 @@ fn read_chunk<R: Read>(
         let mut fmt = [0u8; FMT_READ_BYTES];
         let len = (size as usize).min(FMT_READ_BYTES);
         read_header_bytes(reader, &mut fmt[..len], body)?;
-        state.format = Some(parse_format(&fmt[..len])?);
+        state.sample_rate = Some(parse_format(&fmt[..len])?);
     }
     Ok(())
 }
@@ -226,8 +223,9 @@ fn require_size(id: &[u8; 4], size: u32, min: u32) -> Result<(), WavError> {
     Ok(())
 }
 
-/// Check a `fmt ` chunk body (16 to 40 bytes) for 16-bit stereo PCM.
-fn parse_format(fmt: &[u8]) -> Result<Format, WavError> {
+/// Check a `fmt ` chunk body (16 to 40 bytes) for 16-bit stereo PCM, and
+/// return its sample rate in hertz.
+fn parse_format(fmt: &[u8]) -> Result<u32, WavError> {
     let u16_at = |at: usize| u16::from_le_bytes([fmt[at], fmt[at + 1]]);
     let tag = u16_at(0);
     let channels = u16_at(2);
@@ -251,7 +249,7 @@ fn parse_format(fmt: &[u8]) -> Result<Format, WavError> {
             sample_rate,
         });
     }
-    Ok(Format { sample_rate })
+    Ok(sample_rate)
 }
 
 /// The data size the header declares, in bytes.
@@ -361,11 +359,6 @@ impl WavIqReader {
     /// Return the sample rate from the WAV header, in hertz.
     pub fn sample_rate(&self) -> u32 {
         self.layout.sample_rate
-    }
-
-    /// Return where the samples are and how many bytes of them there are.
-    pub fn layout(&self) -> WavLayout {
-        self.layout
     }
 
     /// Read and convert the next chunk of samples into the buffer.
@@ -503,6 +496,61 @@ mod tests {
         let layout = layout_of(&bytes).unwrap();
         assert_eq!(layout.data_offset, 80, "same offset as the SDRconnect file");
         assert_eq!(layout.data_bytes, 8);
+    }
+
+    /// A `ds64` chunk body with `data_bytes` as its dataSize.
+    fn ds64_body(data_bytes: u64) -> Vec<u8> {
+        let mut body = 0u64.to_le_bytes().to_vec(); // riffSize: ignored
+        body.extend_from_slice(&data_bytes.to_le_bytes());
+        body
+    }
+
+    #[test]
+    fn rf64_ds64_size_past_end_of_file_is_clamped() {
+        // SDRconnect's ds64 can declare more data than the file holds.
+        let data = iq_bytes(&[(1, 2), (3, 4)]);
+        let chunks = [chunk(CHUNK_DS64, &ds64_body(1 << 40)), pcm_fmt()];
+        let bytes = riff(MAGIC_RF64, &chunks, SIZE_IN_DS64, &data);
+        assert_eq!(layout_of(&bytes).unwrap().data_bytes, 8);
+    }
+
+    #[test]
+    fn short_ds64_chunk_is_rejected() {
+        let chunks = [chunk(CHUNK_DS64, &[0; 8]), pcm_fmt()];
+        let bytes = riff(MAGIC_RF64, &chunks, SIZE_IN_DS64, &[0; 4]);
+        match layout_of(&bytes) {
+            Err(WavError::ChunkTooShort { id, size, min }) => {
+                assert_eq!((id.as_str(), size, min), ("ds64", 8, DS64_MIN_BYTES));
+            }
+            other => panic!("short ds64: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn zero_sample_rate_is_rejected() {
+        let mut body = fmt_body(FORMAT_TAG_PCM, 2, 16);
+        body[4..8].copy_from_slice(&0u32.to_le_bytes());
+        let bytes = riff(MAGIC_RIFF, &[chunk(CHUNK_FMT, &body)], 4, &[0; 4]);
+        assert!(matches!(
+            layout_of(&bytes),
+            Err(WavError::UnsupportedFormat { sample_rate: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn block_align_mismatch_is_rejected() {
+        // Otherwise valid 2-channel 16-bit PCM, but 8 bytes per sample.
+        let mut body = fmt_body(FORMAT_TAG_PCM, 2, 16);
+        body[12..14].copy_from_slice(&8u16.to_le_bytes());
+        let bytes = riff(MAGIC_RIFF, &[chunk(CHUNK_FMT, &body)], 4, &[0; 4]);
+        assert!(matches!(
+            layout_of(&bytes),
+            Err(WavError::UnsupportedFormat {
+                channels: 2,
+                bits: 16,
+                ..
+            })
+        ));
     }
 
     #[test]

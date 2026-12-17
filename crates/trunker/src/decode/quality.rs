@@ -17,7 +17,7 @@
 //! The counters always run; `--quality` only decides whether anything is
 //! printed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::call_stream::EndedCallQuality;
@@ -70,8 +70,8 @@ pub struct EventQuality {
     pub lost_frames: u16,
     /// LDUs missed within a transmission, found since the previous report.
     pub ldus_missed: u16,
-    /// Transmissions that missed their first LDU since the previous
-    /// report (0 or 1).
+    /// Transmissions that missed at least one LDU, found since the
+    /// previous report (0 or 1).
     pub sync_losses: u16,
     /// Symbols demodulated since the previous report.
     pub symbols: SymbolQuality,
@@ -516,14 +516,12 @@ impl QualityTally {
     /// voice channels with an ended call or idle power, and control
     /// channels.
     pub fn channels(&self, idle_power: &BTreeMap<Frequency, PowerMeter>) -> Vec<ChannelQuality> {
-        let mut voice_frequencies: Vec<Frequency> = self
+        let voice_frequencies: BTreeSet<Frequency> = self
             .voice
             .keys()
             .chain(idle_power.keys())
             .copied()
             .collect();
-        voice_frequencies.sort_unstable();
-        voice_frequencies.dedup();
         let voice = voice_frequencies.into_iter().map(|frequency| {
             let (calls, quality) = self.voice.get(&frequency).copied().unwrap_or_default();
             ChannelQuality {
@@ -782,6 +780,28 @@ mod tests {
         tap.observe(&crypto(0x00), 0);
         let frame = tap.observe(&voice_frame(0), 0).unwrap().frame.unwrap();
         assert!(!frame.encrypted);
+    }
+
+    /// Pins down a known limit: on late entry (no header), an encrypted
+    /// transmission's first LDU is classified before any vote arrives,
+    /// so its frames count as clear. The LDU2's ESS then votes.
+    #[test]
+    fn late_entry_counts_frames_before_the_first_vote_as_clear() {
+        let mut tap = VoiceQualityTap::new(SAMPLE_RATE);
+        tap.observe(&nid(DataUnit::VoiceLcFrameGroup), 0);
+        let early = tap.observe(&invalid_b0_frame(), 0).unwrap().frame.unwrap();
+        assert!(!early.encrypted);
+        assert_eq!(early.class, FrameClass::Repeated);
+
+        tap.observe(&nid(DataUnit::VoiceCcFrameGroup), LDU);
+        tap.observe(&crypto(0x84), LDU);
+        let later = tap
+            .observe(&invalid_b0_frame(), LDU)
+            .unwrap()
+            .frame
+            .unwrap();
+        assert!(later.encrypted);
+        assert_eq!(later.class, FrameClass::Clean);
     }
 
     #[test]

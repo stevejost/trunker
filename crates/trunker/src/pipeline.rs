@@ -321,6 +321,9 @@ pub struct ChannelPipeline {
     idle_from_sample: Option<u64>,
     /// IF power while idle (see `idle_from_sample`) and unsynced.
     idle_power: PowerMeter,
+    /// IF power since the previous symbol, so each symbol's power is the
+    /// mean over its whole symbol period, whatever the sampling phase.
+    symbol_span_power: PowerMeter,
 }
 
 impl ChannelPipeline {
@@ -379,6 +382,7 @@ impl ChannelPipeline {
             symbol_quality: SymbolQuality::default(),
             idle_from_sample: None,
             idle_power: PowerMeter::default(),
+            symbol_span_power: PowerMeter::default(),
         })
     }
 
@@ -396,6 +400,7 @@ impl ChannelPipeline {
         }
         let filtered = current;
         self.measure_idle_power(filtered);
+        self.symbol_span_power.add(filtered.norm_sqr());
 
         // Check sync timeout on every post-decimation sample so it fires
         // even when the demodulator is unlocked and stops producing symbols.
@@ -425,11 +430,12 @@ impl ChannelPipeline {
         match event {
             Some(SymbolEvent::SyncDetected) => {
                 self.unsynced_samples = 0;
+                self.symbol_span_power.take();
                 self.handle_sync();
                 None
             }
             Some(SymbolEvent::Symbol(dibit)) => {
-                self.measure_symbol(filtered);
+                self.measure_symbol();
                 self.handle_symbol(dibit)
             }
             None => None,
@@ -437,22 +443,23 @@ impl ChannelPipeline {
     }
 
     /// Add the latest symbol's decision error and power to the symbol
-    /// quality sums, if it is inside a data unit (synced). `filtered` is
-    /// the IF sample that produced it.
+    /// quality sums, if it is inside a data unit (synced).
     ///
-    /// CQPSK uses the AGC's power estimate; C4FM, which has no AGC, the
-    /// power of the IF sample at the decision point.
-    fn measure_symbol(&mut self, filtered: Complex<f32>) {
+    /// The power is the mean IF power over the symbol period, before any
+    /// AGC. Not the AGC's running estimate, which lags the true power for
+    /// tens of ms after a fresh pipeline starts; and not the power at the
+    /// decision sample alone, which for CQPSK (not a constant envelope)
+    /// depends on the sampling phase.
+    fn measure_symbol(&mut self) {
+        let span_power = self.symbol_span_power.take();
         if !self.synced {
             return;
         }
-        let (error, power) = match &self.demod_path {
-            DemodPath::Cqpsk { demod } => demod.last_symbol_quality(),
-            DemodPath::C4fm { timing, .. } => {
-                (level_error(timing.last_soft_level()), filtered.norm_sqr())
-            }
+        let error = match &self.demod_path {
+            DemodPath::Cqpsk { demod } => demod.last_level_error(),
+            DemodPath::C4fm { timing, .. } => level_error(timing.last_soft_level()),
         };
-        self.symbol_quality.add(error, power);
+        self.symbol_quality.add(error, span_power.mean() as f32);
     }
 
     /// Count an IF sample's power as idle power while the channel is
@@ -853,6 +860,12 @@ mod tests {
     /// CQPSK baseband: `warmup_symbols` idle, then frames of sync plus a
     /// TDU NID.
     fn synthetic_frames_after(warmup_symbols: usize) -> Vec<Complex<f32>> {
+        let dibits = synthetic_dibits(warmup_symbols);
+        crate::dsp::cqpsk_mod::cqpsk_modulate(&dibits, SAMPLES_PER_SYMBOL, 0.2)
+    }
+
+    /// `warmup_symbols` idle dibits, then frames of sync plus a TDU NID.
+    fn synthetic_dibits(warmup_symbols: usize) -> Vec<Dibit> {
         let codeword = crate::p25::bch::encode((TEST_NAC << 4) | TDU_DUID) << 1;
         let nid = codeword | u64::from(!codeword.count_ones().is_multiple_of(2));
         let mut dibits: Vec<Dibit> = (0..warmup_symbols).map(idle).collect();
@@ -866,7 +879,7 @@ mod tests {
                 }
             }));
         }
-        crate::dsp::cqpsk_mod::cqpsk_modulate(&dibits, SAMPLES_PER_SYMBOL, 0.2)
+        dibits
     }
 
     #[test]
@@ -927,6 +940,33 @@ mod tests {
         assert_eq!(pipeline.take_symbol_quality().symbols(), 0, "taken");
     }
 
+    /// `signal` scaled to a mean power of `dbfs` (`|x|²`, 0 dBFS = 1.0).
+    fn scaled_to_dbfs(signal: Vec<Complex<f32>>, dbfs: f64) -> Vec<Complex<f32>> {
+        let power =
+            signal.iter().map(|s| f64::from(s.norm_sqr())).sum::<f64>() / signal.len() as f64;
+        let scale = (10f64.powf(dbfs / 10.0) / power).sqrt() as f32;
+        signal.into_iter().map(|sample| sample * scale).collect()
+    }
+
+    #[test]
+    fn cqpsk_power_is_unbiased_when_a_new_pipeline_syncs_early() {
+        // A fresh voice pipeline whose first sync comes 12.5 ms (60
+        // symbols) after it starts: the AGC has not settled by then.
+        const LEVEL_DBFS: f64 = -40.0;
+        let signal = scaled_to_dbfs(synthetic_frames_after(60), LEVEL_DBFS);
+        let mut pipeline = cqpsk_pipeline(None);
+
+        let nids = count_nids(&mut pipeline, signal);
+
+        assert!(nids >= FRAMES - 2, "decoded {nids} NIDs");
+        let metrics = pipeline.take_symbol_quality().metrics(Modulation::Cqpsk);
+        let power = metrics.power_dbfs.unwrap();
+        assert!(
+            (power - LEVEL_DBFS).abs() < 0.5,
+            "signal at {LEVEL_DBFS} dBFS measured at {power:.2} dBFS"
+        );
+    }
+
     #[test]
     fn idle_power_is_measured_from_100_ms_after_a_terminator() {
         let mut pipeline = cqpsk_pipeline(None);
@@ -959,15 +999,89 @@ mod tests {
         assert!((dbfs - (-40.0)).abs() < 0.5, "idle power {dbfs} dBFS");
     }
 
-    #[test]
-    fn c4fm_pipeline_measures_no_symbols_on_silence() {
-        let mut pipeline = ChannelPipeline::new(PipelineConfig {
+    fn c4fm_pipeline() -> ChannelPipeline {
+        ChannelPipeline::new(PipelineConfig {
             sample_rate: TEST_RATE,
             modulation: Modulation::C4fm,
             nid_integrity: NidIntegrityPolicy::default(),
             sync_timeout_samples: None,
         })
-        .expect("48 kHz is a valid rate");
+        .expect("48 kHz is a valid rate")
+    }
+
+    /// Deviation of the outer C4FM symbols (±3), in hertz.
+    const C4FM_OUTER_DEVIATION_HZ: f32 = 1_800.0;
+
+    /// C4FM baseband (unit amplitude) of the synthetic frames: each dibit's
+    /// level (01 → +3, 00 → +1, 10 → -1, 11 → -3) as an RRC-shaped
+    /// frequency, with the outer levels near ±1800 Hz.
+    fn synthetic_c4fm_frames() -> Vec<Complex<f32>> {
+        let mut shaping = RrcFilter::new(4800.0, TEST_RATE as f32, 0.2, 5);
+        let levels = synthetic_dibits(WARMUP_SYMBOLS)
+            .into_iter()
+            .flat_map(|dibit| {
+                let level = [1.0, 3.0, -1.0, -3.0][usize::from(dibit.bits())];
+                std::iter::once(level).chain(std::iter::repeat_n(0.0, SAMPLES_PER_SYMBOL - 1))
+            });
+        let shaped: Vec<f32> = levels.map(|level| shaping.process(level)).collect();
+        let peak = shaped
+            .iter()
+            .fold(0.0f32, |peak, value| peak.max(value.abs()));
+        let radians_per_hz = std::f32::consts::TAU / TEST_RATE as f32;
+        let mut phase = 0.0f32;
+        shaped
+            .into_iter()
+            .map(|value| {
+                phase += value / peak * C4FM_OUTER_DEVIATION_HZ * radians_per_hz;
+                Complex::from_polar(1.0, phase)
+            })
+            .collect()
+    }
+
+    /// Largest RMS deviation error on the clean synthetic frames, in hertz:
+    /// a third of one 600 Hz level step. The demodulator's own floor on
+    /// this signal (filters and fixed-phase timing) is about 135 Hz.
+    const C4FM_CLEAN_MAX_DEVIATION_ERROR_HZ: f64 = 200.0;
+
+    /// RMS deviation error (Hz) measured by a fresh C4FM pipeline on the
+    /// synthetic frames with white Gaussian noise of RMS `noise_rms`.
+    fn c4fm_deviation_error_hz(noise_rms: f32) -> f64 {
+        use rand::SeedableRng;
+        use rand::rngs::SmallRng;
+        use rand_distr::{Distribution, Normal};
+        let mut rng = SmallRng::seed_from_u64(135);
+        let noise = Normal::new(0.0, noise_rms / std::f32::consts::SQRT_2).unwrap();
+        let signal = synthetic_c4fm_frames()
+            .into_iter()
+            .map(|sample| sample + Complex::new(noise.sample(&mut rng), noise.sample(&mut rng)))
+            .collect();
+        let mut pipeline = c4fm_pipeline();
+        let nids = count_nids(&mut pipeline, signal);
+        assert!(nids >= FRAMES - 2, "noise {noise_rms}: decoded {nids} NIDs");
+        let metrics = pipeline.take_symbol_quality().metrics(Modulation::C4fm);
+        metrics.deviation_error_rms_hz.unwrap()
+    }
+
+    #[test]
+    fn c4fm_deviation_error_is_small_when_clean_and_grows_with_noise() {
+        let errors: Vec<f64> = [0.0, 0.1, 0.2]
+            .into_iter()
+            .map(c4fm_deviation_error_hz)
+            .collect();
+        assert!(
+            errors[0] < C4FM_CLEAN_MAX_DEVIATION_ERROR_HZ,
+            "clean deviation error {:.1} Hz",
+            errors[0]
+        );
+        assert!(
+            errors[0] < errors[1] && errors[1] < errors[2],
+            "deviation error must grow with noise: {errors:.1?} Hz"
+        );
+    }
+
+    #[test]
+    fn c4fm_pipeline_measures_no_symbols_on_silence() {
+        let mut pipeline = c4fm_pipeline();
         feed_silence(&mut pipeline, 5_000);
         assert_eq!(pipeline.take_symbol_quality().symbols(), 0);
         assert_eq!(pipeline.idle_power().samples(), 0);

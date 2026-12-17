@@ -252,24 +252,24 @@ impl CallStream {
     /// the event is applied, so a terminator's quality belongs to the call
     /// it ends; voice that starts a call counts against the new call.
     pub fn handle_voice_event(&mut self, event: &VoiceChannelEvent, out: &mut Vec<CallEvent>) {
-        let counted = self.count_quality(event);
+        let had_call = self.call_quality.contains_key(&event.frequency);
+        if had_call {
+            self.count_quality(event);
+        }
         self.apply_voice_event(event, out);
-        if !counted {
+        if !had_call {
             self.count_quality(event);
         }
     }
 
-    /// Add a voice event's quality to the call on its channel. Returns
-    /// `false` if the channel has no call (the quality is not counted).
-    fn count_quality(&mut self, event: &VoiceChannelEvent) -> bool {
-        let Some(quality) = event.quality else {
-            return true;
-        };
-        let Some(call) = self.call_quality.get_mut(&event.frequency) else {
-            return false;
-        };
-        call.add(&quality);
-        true
+    /// Add a voice event's quality, if it carries any, to the call on its
+    /// channel, if there is one.
+    fn count_quality(&mut self, event: &VoiceChannelEvent) {
+        if let (Some(quality), Some(call)) =
+            (event.quality, self.call_quality.get_mut(&event.frequency))
+        {
+            call.add(&quality);
+        }
     }
 
     /// Apply a voice event to the call lifecycle.

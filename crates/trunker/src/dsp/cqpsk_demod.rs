@@ -58,9 +58,6 @@ pub struct CqpskDemodulator {
     /// Level error of the latest symbol (see [`level_error`]), in levels
     /// (one level = 45° of phase). Measurement only.
     last_level_error: f32,
-    /// AGC input power estimate at the latest symbol (`|x|²`, linear).
-    /// Measurement only.
-    last_power: f32,
 }
 
 impl CqpskDemodulator {
@@ -82,15 +79,13 @@ impl CqpskDemodulator {
             locked: false,
             sync_samples: Vec::with_capacity(SYNC_DIBITS * 2),
             last_level_error: 0.0,
-            last_power: 0.0,
         }
     }
 
-    /// Quality of the latest symbol: its level error (levels, where one
-    /// level is 45° of phase) and the channel power at the AGC input
-    /// (`|x|²`, linear, 0 dBFS = 1.0).
-    pub fn last_symbol_quality(&self) -> (f32, f32) {
-        (self.last_level_error, self.last_power)
+    /// Level error of the latest symbol (see [`level_error`]), in levels:
+    /// one level is 45° of phase.
+    pub fn last_level_error(&self) -> f32 {
+        self.last_level_error
     }
 
     /// Whether the demodulator has locked to a frame sync.
@@ -167,7 +162,6 @@ impl CqpskDemodulator {
         let corrected = self.costas.process(diff_complex);
         let level = corrected.arg() * RESCALE;
         self.last_level_error = level_error(level);
-        self.last_power = self.agc.power_estimate();
 
         // Slice the rescaled level to a dibit.
         let dibit = self.slicer.slice(level);
@@ -331,19 +325,19 @@ mod tests {
 
         let mut demod = CqpskDemodulator::new();
         let mut quality = SymbolQuality::default();
-        let mut previous = demod.last_symbol_quality();
+        let mut previous = demod.last_level_error();
         let mut symbols = 0;
         for sample in clean {
             let i = noise.sample(&mut rng) as f32;
             let q = noise.sample(&mut rng) as f32;
             demod.process(sample + Complex::new(i, q));
-            // The power estimate changes on every sample, so a new pair
-            // means a new symbol.
-            let current = demod.last_symbol_quality();
+            // The level error only changes at a symbol, and on a noisy
+            // signal two symbols never share one exactly.
+            let current = demod.last_level_error();
             if current != previous {
                 symbols += 1;
                 if symbols > SETTLE_SYMBOLS {
-                    quality.add(current.0, current.1);
+                    quality.add(current, 1.0);
                 }
                 previous = current;
             }
@@ -351,20 +345,35 @@ mod tests {
         quality.metrics(Modulation::Cqpsk).snr_est_db.unwrap()
     }
 
+    /// Largest error of the SNR estimate from 8 to 20 dB Es/N0, in dB, as
+    /// documented on `cqpsk_snr_estimate_db`.
+    const SNR_ESTIMATE_TOLERANCE_DB: f64 = 0.6;
+
     #[test]
-    fn snr_estimate_tracks_es_n0_at_12_and_16_db() {
-        for esn0_db in [12.0, 16.0] {
+    fn snr_estimate_tracks_es_n0_from_8_to_20_db() {
+        for esn0_db in [8.0, 12.0, 16.0, 20.0] {
             let estimate = estimated_snr_db(esn0_db);
             assert!(
-                (estimate - esn0_db).abs() <= 1.5,
+                (estimate - esn0_db).abs() <= SNR_ESTIMATE_TOLERANCE_DB,
                 "Es/N0 {esn0_db} dB estimated as {estimate:.2} dB"
             );
         }
     }
 
     #[test]
-    fn symbol_quality_starts_at_zero() {
-        assert_eq!(CqpskDemodulator::new().last_symbol_quality(), (0.0, 0.0));
+    fn snr_estimate_saturates_high_below_8_db() {
+        // The phase error cannot grow without bound, so at low SNR the
+        // estimate stops falling and reads high (about 7 dB).
+        let estimate = estimated_snr_db(4.0);
+        assert!(
+            estimate > 4.0 + 2.0 && estimate < estimated_snr_db(8.0),
+            "Es/N0 4 dB estimated as {estimate:.2} dB"
+        );
+    }
+
+    #[test]
+    fn level_error_starts_at_zero() {
+        assert_eq!(CqpskDemodulator::new().last_level_error(), 0.0);
     }
 
     #[test]

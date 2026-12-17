@@ -9,12 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use num_complex::Complex;
-use serde::Serialize;
 
 use crate::call_stream::{CallEvent, CallInput, CallStream, voice_grants};
-use crate::channel_manager::{
-    ChannelManager, ChannelManagerConfig, DroppedCall, IqDelivery, VoiceChannelEvent,
-};
+use crate::channel_manager::{ChannelManager, ChannelManagerConfig, IqDelivery, VoiceChannelEvent};
 use crate::decode::cc_follow::{CcFollower, FollowEvent, FollowTimings};
 use crate::decode::control_channel::emit_heartbeat_event;
 use crate::decode::event::{DecoderEvent, EventSink};
@@ -479,7 +476,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
     fn report_dropped_calls(&mut self) {
         for dropped in self.voice.channel_manager.drain_dropped_calls() {
             if self.config.json_output {
-                let _ = writeln!(self.out, "{}", voice_dropped_line(&dropped));
+                let _ = writeln!(self.out, "{}", json::voice_dropped_line(&dropped));
             }
         }
     }
@@ -922,38 +919,6 @@ fn log_completed_recording(recording: &CompletedRecording) {
         audio_file = ?recording.audio_file,
         "call recording completed"
     );
-}
-
-/// Why a `voice_dropped` call was not decoded: the `--max-voices` cap.
-const DROP_REASON_MAX_VOICES: &str = "max_voices";
-
-/// A `voice_dropped` line: a granted call that was not decoded.
-#[derive(Debug, Serialize)]
-struct VoiceDroppedJson {
-    /// Event type discriminator (always "voice_dropped").
-    #[serde(rename = "type")]
-    event_type: &'static str,
-    /// Receive frequency of the refused voice channel in MHz.
-    frequency: f64,
-    /// Talkgroup of the refused grant.
-    talkgroup: u16,
-    /// Why it was refused (always [`DROP_REASON_MAX_VOICES`]).
-    reason: &'static str,
-    /// Voice channels active when it was refused.
-    active: usize,
-}
-
-/// Serialize a call dropped at the voice channel cap to a JSON line.
-fn voice_dropped_line(dropped: &DroppedCall) -> String {
-    let line = VoiceDroppedJson {
-        event_type: "voice_dropped",
-        frequency: dropped.frequency.mhz(),
-        talkgroup: dropped.talkgroup.value(),
-        reason: DROP_REASON_MAX_VOICES,
-        active: dropped.active_channels,
-    };
-    // Plain numbers and static strings: serialization cannot fail.
-    serde_json::to_string(&line).unwrap_or_default()
 }
 
 /// Emit a voice channel event as a JSON line with call context.
@@ -1923,19 +1888,6 @@ mod tests {
         assert!(line.ends_with(" dropped_calls=5 (+0)\n"), "{line}");
     }
 
-    #[test]
-    fn voice_dropped_line_names_the_call_and_the_cap() {
-        let dropped = DroppedCall {
-            frequency: Frequency::from_hz(SECOND_IN_BAND_HZ),
-            talkgroup: TalkgroupId::new(200),
-            active_channels: 10,
-        };
-        assert_eq!(
-            voice_dropped_line(&dropped),
-            r#"{"type":"voice_dropped","frequency":851.06875,"talkgroup":200,"reason":"max_voices","active":10}"#
-        );
-    }
-
     /// A JSON-mode decoder capped at one voice channel, which knows the
     /// test channels.
     fn capped_decoder(config: &TrunkedDecoderConfig) -> TrunkedDecoder<'_, Vec<u8>> {
@@ -1971,7 +1923,7 @@ mod tests {
         assert_eq!(types, ["tsbk", "tsbk", "voice_dropped", "tsbk"], "{out}");
         assert_eq!(lines[2]["frequency"], 851.06875);
         assert_eq!(lines[2]["talkgroup"], 200);
-        assert_eq!(lines[2]["active"], 1);
+        assert_eq!(lines[2]["active_channels"], 1);
         let manager = &decoder.voice.channel_manager;
         assert_eq!((manager.dropped_calls(), manager.dropped_grants()), (1, 2));
     }
