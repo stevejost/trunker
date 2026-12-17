@@ -379,7 +379,7 @@ fn hunt_for_cc(
 fn iq_delivery_for(source: &SampleSource) -> IqDelivery {
     match source {
         SampleSource::Cf32(_) | SampleSource::U8(_) => IqDelivery::Lossless,
-        SampleSource::Soapy(_) => IqDelivery::DropWhenLagging,
+        SampleSource::Soapy(_) | SampleSource::Sdrplay(_) => IqDelivery::DropWhenLagging,
     }
 }
 
