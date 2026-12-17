@@ -139,12 +139,11 @@ mod tests {
     #[test]
     fn synthesis_window_taper_is_linear() {
         // The rising taper should be 0.02 * i for i in 0..=50.
-        for i in 0..=50 {
+        for (i, &coefficient) in SYNTHESIS_COEFFICIENTS.iter().enumerate().take(51) {
             let expected = 0.02 * i as f32;
             assert!(
-                (SYNTHESIS_COEFFICIENTS[i] - expected).abs() < 1e-6,
-                "taper mismatch at index {i}: expected {expected}, got {}",
-                SYNTHESIS_COEFFICIENTS[i]
+                (coefficient - expected).abs() < 1e-6,
+                "taper mismatch at index {i}: expected {expected}, got {coefficient}"
             );
         }
     }

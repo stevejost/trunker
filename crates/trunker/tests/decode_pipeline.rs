@@ -77,7 +77,7 @@ fn make_nid_word(nac: u16, duid: u8) -> u64 {
     let data = ((nac & 0x0FFF) << 4) | u16::from(duid & 0x0F);
     let bch_word = trunker::p25::bch::encode(data);
     let shifted = bch_word << 1;
-    if shifted.count_ones() % 2 != 0 {
+    if !shifted.count_ones().is_multiple_of(2) {
         shifted | 1
     } else {
         shifted

@@ -74,10 +74,7 @@ mod tests {
     #[test]
     fn deinterleave_preserves_all_dibits() {
         // Every dibit in the input should appear exactly once in the output.
-        let mut input = [Dibit::new(0); CODING_DIBITS];
-        for i in 0..CODING_DIBITS {
-            input[i] = Dibit::new((i % 4) as u8);
-        }
+        let input: [Dibit; CODING_DIBITS] = std::array::from_fn(|i| Dibit::new((i % 4) as u8));
 
         let output = deinterleave(&input);
 
