@@ -69,6 +69,11 @@ pub struct Call {
     pub talkgroup: TalkgroupId,
     /// Source unit that initiated the call (zero when unknown).
     pub source: SourceId,
+    /// Whether voice link control has confirmed `source`.
+    ///
+    /// A grant names the requesting unit; link control names the unit
+    /// actually talking (TIA-102.AABF-D §7.3.1).
+    pub source_confirmed: bool,
     /// Wall-clock time when the grant was received.
     pub start_time: Instant,
     /// Wall-clock time when the call ended.
@@ -133,6 +138,7 @@ impl CallTracker {
             frequency,
             talkgroup,
             source,
+            source_confirmed: false,
             start_time: Instant::now(),
             end_time: None,
             frame_count: 0,
@@ -334,6 +340,7 @@ mod tests {
         assert_eq!(call.frame_count, 0);
         assert_eq!(call.talkgroup, test_talkgroup());
         assert_eq!(call.source, test_source());
+        assert!(!call.source_confirmed, "grant sources start unconfirmed");
         assert!(call.end_reason.is_none());
     }
 

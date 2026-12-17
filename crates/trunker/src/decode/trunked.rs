@@ -823,6 +823,7 @@ mod tests {
     use crate::p25::nid::{DataUnit, NetworkId};
     use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
     use crate::p25::types::{ChannelNumber, Nac, TalkgroupId};
+    use crate::p25::voice::control::LinkControlFields;
     use crate::p25::voice::frame::VoiceFrame;
     use num_complex::Complex;
 
@@ -937,6 +938,14 @@ mod tests {
         voice_event(ReceiverEvent::Nid(nid), None)
     }
 
+    /// A standard Group Voice Channel User link control.
+    fn link_control(talkgroup: u16, source: u32) -> VoiceChannelEvent {
+        let [_, s2, s1, s0] = source.to_be_bytes();
+        let [t1, t0] = talkgroup.to_be_bytes();
+        let lc = LinkControlFields::new([0x00, 0x00, 0, 0, t1, t0, s2, s1, s0]);
+        voice_event(ReceiverEvent::LinkControl(lc), None)
+    }
+
     /// A sink that keeps call events and can refuse after a limit.
     struct CollectingSink {
         calls: Vec<CallEvent>,
@@ -1001,6 +1010,29 @@ mod tests {
         assert_eq!([first.id, second.id, end.id], [start.id; 3]);
         assert_eq!((first.sequence, second.sequence), (0, 1));
         assert_eq!(end.reason, EndReason::SimpleTerminator);
+    }
+
+    #[test]
+    fn link_control_source_reaches_sink_as_update() {
+        let table = ident_table();
+        let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
+        voice.handle_grants(&grant_update_explicit(0x6009, 100), &table);
+        voice.track_voice_events(&[frame_with_audio(), link_control(100, 55)]);
+
+        let mut sink = CollectingSink::new();
+        assert!(forward_call_events(&mut voice.call_events, Some(&mut sink)));
+
+        let [
+            CallEvent::Started(start),
+            CallEvent::Audio(_),
+            CallEvent::Updated(update),
+        ] = sink.calls.as_slice()
+        else {
+            panic!("expected Started, Audio, Updated: {:?}", sink.calls);
+        };
+        assert_eq!(start.source, None, "grant updates carry no source");
+        assert_eq!(update.id, start.id);
+        assert_eq!(update.source, SourceId::new(55));
     }
 
     #[test]
