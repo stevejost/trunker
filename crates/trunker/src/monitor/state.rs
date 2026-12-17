@@ -236,9 +236,6 @@ impl MonitorState {
                 channel,
                 frequency,
             } => self.apply_rfss_status(system_id, *rfss_id, *site_id, *channel, *frequency),
-            ParsedMessage::EmergencyAlarm { target, source } => {
-                self.add_activity(format!("EMERGENCY: src {source} target {target}"), true);
-            }
             _ => {}
         }
     }
@@ -436,12 +433,12 @@ mod tests {
     #[test]
     fn system_info_populated_from_net_sts_bcst() {
         let mut state = default_state();
-        let json = r#"{"name":"NET_STS_BCST","wacn":"0x0C018","system_id":"0x704","channel":459,"frequency":null}"#;
+        let json = r#"{"name":"NET_STS_BCST","wacn":"0xBEE00","system_id":"0x5F2","channel":215,"frequency":null,"service_class":"0x70"}"#;
         state.process_message(json);
 
-        assert_eq!(state.system_info.wacn.as_deref(), Some("0x0C018"));
-        assert_eq!(state.system_info.system_id.as_deref(), Some("0x704"));
-        assert_eq!(state.system_info.control_channel, Some(459));
+        assert_eq!(state.system_info.wacn.as_deref(), Some("0xBEE00"));
+        assert_eq!(state.system_info.system_id.as_deref(), Some("0x5F2"));
+        assert_eq!(state.system_info.control_channel, Some(215));
     }
 
     #[test]
@@ -456,9 +453,9 @@ mod tests {
     }
 
     #[test]
-    fn identifier_table_populated_from_ch_params_updt() {
+    fn identifier_table_populated_from_iden_up() {
         let mut state = default_state();
-        let json = r#"{"name":"CH_PARAMS_UPDT","identifier":6,"bandwidth":12500,"transmit_offset":-45000000,"channel_spacing":6250,"base_frequency":851006250}"#;
+        let json = r#"{"name":"IDEN_UP","identifier":6,"bandwidth":12500,"transmit_offset":-45000000,"channel_spacing":6250,"base_frequency":851006250}"#;
         state.process_message(json);
 
         let entry = state.identifiers[6].unwrap();
@@ -468,15 +465,15 @@ mod tests {
     }
 
     #[test]
-    fn ident_up_raw_does_not_corrupt_table() {
+    fn ack_rsp_fne_does_not_corrupt_table() {
         let mut state = default_state();
         // First populate identifier 0 with real data
-        let real = r#"{"name":"CH_PARAMS_UPDT","identifier":0,"bandwidth":12500,"transmit_offset":-45000000,"channel_spacing":6250,"base_frequency":851006250}"#;
+        let real = r#"{"name":"IDEN_UP","identifier":0,"bandwidth":12500,"transmit_offset":-45000000,"channel_spacing":6250,"base_frequency":851006250}"#;
         state.process_message(real);
         assert_eq!(state.identifiers[0].unwrap().base_frequency, 851006250);
 
-        // Now feed an IDENT_UP (0x20) raw packet — should NOT overwrite identifier 0
-        let raw = r#"{"nac":"0x5FC","opcode":"0x20","name":"IDENT_UP","last_block":true,"manufacturer_id":0,"data":"A300FFFFFD8A4270"}"#;
+        // Opcode 0x20 is ACK_RSP_FNE; it must not overwrite identifier 0.
+        let raw = r#"{"nac":"0x5FC","opcode":"0x20","name":"ACK_RSP_FNE","last_block":true,"manufacturer_id":0,"additional_info_valid":true,"service_type":35,"source":16777213,"wacn":null,"system_id":null,"target":9060980}"#;
         state.process_message(raw);
         assert_eq!(state.identifiers[0].unwrap().base_frequency, 851006250);
     }
@@ -519,7 +516,7 @@ mod tests {
     fn resolve_frequency_with_ident_table() {
         let mut state = default_state();
         // Set up identifier 6 with known parameters
-        let json = r#"{"name":"CH_PARAMS_UPDT","identifier":6,"bandwidth":12500,"transmit_offset":-45000000,"channel_spacing":6250,"base_frequency":851006250}"#;
+        let json = r#"{"name":"IDEN_UP","identifier":6,"bandwidth":12500,"transmit_offset":-45000000,"channel_spacing":6250,"base_frequency":851006250}"#;
         state.process_message(json);
 
         // Channel 0x6009: identifier=6, index=9
@@ -597,7 +594,7 @@ mod tests {
         let mut state = default_state();
         assert_eq!(state.message_count, 0);
 
-        state.process_message(r#"{"name":"NET_STS_BCST","wacn":"0x0C018","system_id":"0x704","channel":459,"frequency":null}"#);
+        state.process_message(r#"{"name":"NET_STS_BCST","wacn":"0xBEE00","system_id":"0x5F2","channel":215,"frequency":null,"service_class":"0x70"}"#);
         assert_eq!(state.message_count, 1);
 
         state.process_message(r#"{"name":"UNKNOWN","data":"FF"}"#);
@@ -607,7 +604,7 @@ mod tests {
     #[test]
     fn raw_log_capped_at_max() {
         let mut state = default_state();
-        let json = r#"{"name":"NET_STS_BCST","wacn":"0x0C018","system_id":"0x704","channel":459,"frequency":null}"#;
+        let json = r#"{"name":"NET_STS_BCST","wacn":"0xBEE00","system_id":"0x5F2","channel":215,"frequency":null,"service_class":"0x70"}"#;
 
         for _ in 0..600 {
             state.process_message(json);
@@ -632,14 +629,28 @@ mod tests {
     }
 
     #[test]
-    fn emergency_alarm_produces_emergency_event() {
+    fn sccb_does_not_change_system_identity() {
         let mut state = default_state();
-        let json = r#"{"name":"EMERGENCY_ALRM","target":5000,"source":12345}"#;
+        state.process_message(
+            r#"{"name":"NET_STS_BCST","wacn":"0xBEE00","system_id":"0x5F2","channel":215,"frequency":null,"service_class":"0x70"}"#,
+        );
+        state.process_message(
+            r#"{"name":"SCCB","rfss_id":1,"site_id":12,"channel_1":459,"frequency_1":853.875,"service_class_1":"0x04","channel_2":349,"frequency_2":853.1875,"service_class_2":"0x04"}"#,
+        );
+
+        assert_eq!(state.system_info.wacn.as_deref(), Some("0xBEE00"));
+        assert_eq!(state.system_info.system_id.as_deref(), Some("0x5F2"));
+        assert_eq!(state.system_info.control_channel, Some(215));
+    }
+
+    #[test]
+    fn supergroup_grant_creates_grant() {
+        let mut state = default_state();
+        let json = r#"{"name":"MOT_GRG_CN_GRANT","service_options":0,"channel":207,"frequency":852.3,"supergroup":3705,"source":9030523}"#;
         state.process_message(json);
 
-        assert_eq!(state.activity_events.len(), 1);
-        assert!(state.activity_events[0].is_emergency);
-        assert!(state.activity_events[0].description.contains("EMERGENCY"));
+        assert_eq!(state.active_grants[&207].talkgroup, 3705);
+        assert_eq!(state.active_grants[&207].source, Some(9030523));
     }
 
     #[test]
@@ -674,7 +685,7 @@ mod tests {
         assert!(!state.active_grants.contains_key(&24585));
 
         // Now add the identifier
-        let ident = r#"{"name":"CH_PARAMS_UPDT","identifier":6,"bandwidth":12500,"transmit_offset":0,"channel_spacing":12500,"base_frequency":851000000}"#;
+        let ident = r#"{"name":"IDEN_UP","identifier":6,"bandwidth":12500,"transmit_offset":0,"channel_spacing":12500,"base_frequency":851000000}"#;
         state.process_message(ident);
 
         // Grant now resolves and is accepted

@@ -169,7 +169,7 @@ mod tests {
 
         sender
             .send(MonitorEvent::JsonLine(
-                r#"{"name":"NET_STS_BCST","wacn":"0x0C018","system_id":"0x704","channel":459,"frequency":null}"#.to_string(),
+                r#"{"name":"NET_STS_BCST","wacn":"0xBEE00","system_id":"0x5F2","channel":215,"frequency":null,"service_class":"0x70"}"#.to_string(),
             ))
             .unwrap();
         sender
@@ -183,7 +183,7 @@ mod tests {
 
         assert!(!eof);
         assert_eq!(state.message_count, 2);
-        assert_eq!(state.system_info.wacn.as_deref(), Some("0x0C018"));
+        assert_eq!(state.system_info.wacn.as_deref(), Some("0xBEE00"));
         assert!(state.active_grants.contains_key(&100));
     }
 

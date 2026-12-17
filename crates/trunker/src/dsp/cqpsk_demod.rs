@@ -122,6 +122,20 @@ impl CqpskDemodulator {
         *self = Self::new();
     }
 
+    /// Like [`reset_tracking`](Self::reset_tracking), but keep the AGC
+    /// power estimate.
+    ///
+    /// A cold AGC starts at unity gain, so on a real channel (power
+    /// around 1e-5) it needs roughly 100 ms to ramp up, and the channel
+    /// is deaf in that time. The channel power does not change when
+    /// carrier or timing tracking is lost, so a seeded voice channel
+    /// keeps its gain and only restarts the tracking loops.
+    pub fn reset_tracking_keep_agc(&mut self) {
+        let agc = std::mem::take(&mut self.agc);
+        *self = Self::new();
+        self.agc = agc;
+    }
+
     /// Process one complex IF sample through the CQPSK chain.
     ///
     /// Returns `Some(SymbolEvent)` at symbol boundaries, or `None`
@@ -233,6 +247,44 @@ mod tests {
         assert!((mid - 0.0).abs() < 1e-6, "mid should be 0: got {mid}");
         assert!(upper > 0.0, "upper should be positive: got {upper}");
         assert!(lower < 0.0, "lower should be negative: got {lower}");
+    }
+
+    /// Feed a weak tone so the AGC gain climbs well above unity and the
+    /// Costas loop moves away from its cold state.
+    fn run_on_weak_tone(demod: &mut CqpskDemodulator) {
+        for i in 0..5_000 {
+            let sample = Complex::from_polar(3e-3, i as f32 * 0.3);
+            let _ = demod.process(sample);
+        }
+    }
+
+    #[test]
+    fn reset_tracking_keep_agc_keeps_gain_and_resets_loops() {
+        let mut demod = CqpskDemodulator::new();
+        run_on_weak_tone(&mut demod);
+        demod.seed_costas(0.5, 0.01);
+        let (gain_before, ..) = demod.diagnostics();
+        assert!(gain_before > 10.0, "weak tone gain: {gain_before}");
+
+        demod.reset_tracking_keep_agc();
+
+        let (gain_after, phase, frequency, locked) = demod.diagnostics();
+        assert_eq!(gain_after, gain_before, "AGC estimate is kept");
+        assert_eq!((phase, frequency), (0.0, 0.0), "Costas restarts cold");
+        assert!(!locked);
+    }
+
+    #[test]
+    fn reset_tracking_restarts_agc_at_unity() {
+        let mut demod = CqpskDemodulator::new();
+        run_on_weak_tone(&mut demod);
+
+        demod.reset_tracking();
+
+        let (gain, phase, frequency, locked) = demod.diagnostics();
+        assert!((gain - 1.0).abs() < 1e-6, "cold AGC gain: {gain}");
+        assert_eq!((phase, frequency), (0.0, 0.0));
+        assert!(!locked);
     }
 
     #[test]
