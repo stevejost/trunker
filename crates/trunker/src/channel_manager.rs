@@ -260,6 +260,8 @@ pub struct ChannelManager {
     expired_timeout: u64,
     /// Channels expired due to no carrier acquisition within 1 second.
     expired_no_carrier: u64,
+    /// Frequencies torn down since the last [`ChannelManager::take_expired`].
+    expired: Vec<Frequency>,
     /// Receiver for events from all voice threads.
     event_receiver: crossbeam_channel::Receiver<VoiceChannelEvent>,
     /// Sender cloned into each voice thread.
@@ -304,6 +306,7 @@ impl ChannelManager {
             max_channels: config.max_channels,
             expired_timeout: 0,
             expired_no_carrier: 0,
+            expired: Vec::new(),
             event_receiver,
             event_sender,
             iq_batch: Vec::with_capacity(IQ_BATCH_SIZE),
@@ -358,8 +361,12 @@ impl ChannelManager {
     /// Feed one wideband IQ sample to all active voice channel threads.
     ///
     /// Fans out the sample to each voice thread via bounded channels,
-    /// then drains any decoded events from the shared event channel
-    /// into the caller-provided buffer. Also expires timed-out channels.
+    /// expires timed-out channels, then drains any decoded events from the
+    /// shared event channel into the caller-provided buffer.
+    ///
+    /// Draining after expiry means the final events of a joined voice
+    /// thread are returned in the same call that reports its frequency
+    /// through [`ChannelManager::take_expired`].
     pub fn process_sample(&mut self, sample: Complex<f32>, events: &mut Vec<VoiceChannelEvent>) {
         self.sample_count += 1;
 
@@ -369,16 +376,29 @@ impl ChannelManager {
             self.flush_iq_batch();
         }
 
-        // Drain events from voice threads.
-        while let Ok(event) = self.event_receiver.try_recv() {
-            events.push(event);
-        }
-
         // Expire timed-out channels periodically (every 10k samples to
         // avoid HashMap iteration overhead on every sample).
         if self.sample_count.is_multiple_of(10_000) {
             self.expire_channels();
         }
+
+        // Drain events from voice threads.
+        while let Ok(event) = self.event_receiver.try_recv() {
+            events.push(event);
+        }
+    }
+
+    /// Return the frequencies of channels torn down since the last call.
+    ///
+    /// Covers both call-timeout and no-carrier expiry. Each torn-down
+    /// channel is reported exactly once.
+    pub fn take_expired(&mut self) -> Vec<Frequency> {
+        std::mem::take(&mut self.expired)
+    }
+
+    /// Check whether a voice channel pipeline is running at a frequency.
+    pub fn is_channel_active(&self, frequency: Frequency) -> bool {
+        self.active_channels.contains_key(&frequency)
     }
 
     /// Flush the accumulated IQ batch to all voice threads.
@@ -627,6 +647,7 @@ impl ChannelManager {
                 } else {
                     self.expired_no_carrier += 1;
                 }
+                self.expired.push(frequency);
             }
         }
     }
@@ -1169,5 +1190,154 @@ mod tests {
         // Channel expired via call timeout and thread was joined.
         assert_eq!(manager.active_channel_count(), 0);
         assert_eq!(manager.expired_timeout(), 1);
+    }
+
+    /// Sample rate for tests that insert fake voice threads (no DSP), so
+    /// one second of expiry time is only 24,000 samples.
+    const FAKE_SAMPLE_RATE: u32 = 24_000;
+
+    fn fake_manager() -> ChannelManager {
+        let mut config = make_config();
+        config.sample_rate = FAKE_SAMPLE_RATE;
+        ChannelManager::new(config)
+    }
+
+    /// Insert a voice channel whose thread waits for shutdown, then sends
+    /// `final_event` (if any), mimicking a real thread finishing its
+    /// queued IQ batches after the manager drops its sender.
+    fn insert_fake_channel(
+        manager: &mut ChannelManager,
+        frequency: Frequency,
+        carrier_acquired: bool,
+        final_event: Option<VoiceChannelEvent>,
+    ) {
+        let (iq_sender, iq_receiver) = crossbeam_channel::bounded::<IqBatch>(IQ_CHANNEL_CAPACITY);
+        let event_sender = manager.event_sender.clone();
+        let join_handle = thread::spawn(move || {
+            while iq_receiver.recv().is_ok() {}
+            if let Some(event) = final_event {
+                event_sender.send(event).unwrap();
+            }
+        });
+        manager.active_channels.insert(
+            frequency,
+            VoiceThreadHandle {
+                iq_sender,
+                join_handle: Some(join_handle),
+                carrier_acquired: Arc::new(AtomicBool::new(carrier_acquired)),
+                frequency,
+                talkgroup: TalkgroupId::new(100),
+                source: SourceId::new(0),
+                last_grant_sample: manager.sample_count,
+            },
+        );
+    }
+
+    fn run_samples(manager: &mut ChannelManager, count: usize) -> Vec<VoiceChannelEvent> {
+        let silence = Complex::new(0.0, 0.0);
+        let mut events = Vec::new();
+        for _ in 0..count {
+            manager.process_sample(silence, &mut events);
+        }
+        events
+    }
+
+    #[test]
+    fn take_expired_reports_timed_out_frequency_once() {
+        let mut config = make_config();
+        config.call_timeout_seconds = 0.01; // 24000 samples
+        let mut manager = ChannelManager::new(config);
+        let ident_table = make_ident_table();
+        manager.handle_grant(&make_grant_tsbk(0x6009, 100, 12345), &ident_table);
+
+        run_samples(&mut manager, 30_000);
+
+        assert_eq!(
+            manager.take_expired(),
+            [Frequency::from_hz(851_062_500)],
+            "expired frequency should be reported"
+        );
+        assert!(manager.take_expired().is_empty(), "reported only once");
+    }
+
+    #[test]
+    fn take_expired_includes_no_carrier_expiry() {
+        let mut manager = fake_manager();
+        let frequency = Frequency::from_hz(852_000_000);
+        insert_fake_channel(&mut manager, frequency, false, None);
+
+        // 1 s acquisition timeout = 24000 samples; call timeout is 3 s.
+        run_samples(&mut manager, 30_000);
+
+        assert_eq!(manager.expired_no_carrier(), 1);
+        assert_eq!(manager.take_expired(), [frequency]);
+    }
+
+    #[test]
+    fn take_expired_excludes_refreshed_channel() {
+        let mut config = make_config();
+        config.call_timeout_seconds = 0.01; // 24000 samples
+        let mut manager = ChannelManager::new(config);
+        let ident_table = make_ident_table();
+        let grant = make_grant_tsbk(0x6009, 100, 12345);
+        manager.handle_grant(&grant, &ident_table);
+
+        run_samples(&mut manager, 15_000);
+        manager.handle_grant(&grant, &ident_table);
+        run_samples(&mut manager, 15_000);
+
+        assert!(manager.take_expired().is_empty());
+        assert_eq!(manager.active_channel_count(), 1);
+    }
+
+    #[test]
+    fn expired_channel_final_events_drained_before_report() {
+        let mut manager = fake_manager();
+        let frequency = Frequency::from_hz(852_000_000);
+        let final_event = VoiceChannelEvent {
+            frequency,
+            talkgroup: TalkgroupId::new(100),
+            source: SourceId::new(0),
+            nac: Nac::new(0x5FC),
+            event: ReceiverEvent::VoiceFrame(crate::p25::voice::frame::VoiceFrame {
+                chunks: [0; 8],
+                errors: [0; 7],
+            }),
+            audio: None,
+        };
+        insert_fake_channel(&mut manager, frequency, true, Some(final_event));
+
+        // Call timeout is 3 s = 72000 samples; expiry runs every 10k.
+        // Stop at the first sample that reports the expiry.
+        let silence = Complex::new(0.0, 0.0);
+        let mut events = Vec::new();
+        let mut expired = Vec::new();
+        while expired.is_empty() {
+            manager.process_sample(silence, &mut events);
+            expired = manager.take_expired();
+        }
+
+        assert_eq!(expired, [frequency]);
+        assert_eq!(
+            events.len(),
+            1,
+            "the joined thread's final event must be returned with its expiry"
+        );
+    }
+
+    #[test]
+    fn is_channel_active_tracks_spawned_channels() {
+        let mut config = make_config();
+        config.max_channels = Some(1);
+        let mut manager = ChannelManager::new(config);
+        let ident_table = make_ident_table();
+        manager.handle_grant(&make_grant_tsbk(0x6009, 100, 1), &ident_table);
+        manager.handle_grant(&make_grant_tsbk(0x600A, 200, 2), &ident_table);
+
+        assert!(manager.is_channel_active(Frequency::from_hz(851_062_500)));
+        assert!(
+            !manager.is_channel_active(Frequency::from_hz(851_068_750)),
+            "grant rejected by the channel cap has no pipeline"
+        );
     }
 }

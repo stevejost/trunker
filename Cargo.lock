@@ -1762,14 +1762,19 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "crossbeam-channel",
  "ctrlc",
  "libc",
  "num-complex",
+ "opus",
+ "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.18",
  "tracing",
  "tracing-subscriber",
  "trunker",
+ "trunker-wire",
 ]
 
 [[package]]
@@ -3085,6 +3090,15 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tracing",
+]
+
+[[package]]
+name = "trunker-wire"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
