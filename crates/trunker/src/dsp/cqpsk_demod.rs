@@ -14,6 +14,7 @@ use super::agc::Agc;
 use super::costas::CostasLoop;
 use super::diff_decoder::DifferentialDecoder;
 use super::gardner::GardnerTed;
+use super::quality::level_error;
 use super::rrc_filter::ComplexRrcFilter;
 use super::slicer::DibitSlicer;
 use super::sync::SyncDetector;
@@ -54,6 +55,12 @@ pub struct CqpskDemodulator {
     locked: bool,
     /// Symbol-rate samples (rescaled to 4-level) for sync calibration.
     sync_samples: Vec<f32>,
+    /// Level error of the latest symbol (see [`level_error`]), in levels
+    /// (one level = 45° of phase). Measurement only.
+    last_level_error: f32,
+    /// AGC input power estimate at the latest symbol (`|x|²`, linear).
+    /// Measurement only.
+    last_power: f32,
 }
 
 impl CqpskDemodulator {
@@ -74,7 +81,16 @@ impl CqpskDemodulator {
             sync_detector: SyncDetector::new(),
             locked: false,
             sync_samples: Vec::with_capacity(SYNC_DIBITS * 2),
+            last_level_error: 0.0,
+            last_power: 0.0,
         }
+    }
+
+    /// Quality of the latest symbol: its level error (levels, where one
+    /// level is 45° of phase) and the channel power at the AGC input
+    /// (`|x|²`, linear, 0 dBFS = 1.0).
+    pub fn last_symbol_quality(&self) -> (f32, f32) {
+        (self.last_level_error, self.last_power)
     }
 
     /// Whether the demodulator has locked to a frame sync.
@@ -150,6 +166,8 @@ impl CqpskDemodulator {
         let diff_complex = self.diff_decoder.process_complex(symbol);
         let corrected = self.costas.process(diff_complex);
         let level = corrected.arg() * RESCALE;
+        self.last_level_error = level_error(level);
+        self.last_power = self.agc.power_estimate();
 
         // Slice the rescaled level to a dibit.
         let dibit = self.slicer.slice(level);
@@ -285,6 +303,68 @@ mod tests {
         assert!((gain - 1.0).abs() < 1e-6, "cold AGC gain: {gain}");
         assert_eq!((phase, frequency), (0.0, 0.0));
         assert!(!locked);
+    }
+
+    /// Run random dibits with white Gaussian noise at `esn0_db` through
+    /// the demodulator and return the SNR estimate from the phase error
+    /// of every symbol after the loops settle.
+    fn estimated_snr_db(esn0_db: f64) -> f64 {
+        use crate::dsp::cqpsk_mod::cqpsk_modulate;
+        use crate::dsp::quality::SymbolQuality;
+        use crate::p25::types::Dibit;
+        use crate::pipeline::Modulation;
+        use rand::rngs::SmallRng;
+        use rand::{Rng, SeedableRng};
+        use rand_distr::{Distribution, Normal};
+
+        const SAMPLES_PER_SYMBOL: usize = 5;
+        const SETTLE_SYMBOLS: u32 = 2_000;
+        let mut rng = SmallRng::seed_from_u64(135);
+        let dibits: Vec<Dibit> = (0..20_000)
+            .map(|_| Dibit::new(rng.random_range(0..4)))
+            .collect();
+        let clean = cqpsk_modulate(&dibits, SAMPLES_PER_SYMBOL, 0.2);
+        let signal_power =
+            clean.iter().map(|c| f64::from(c.norm_sqr())).sum::<f64>() / clean.len() as f64;
+        let noise_power = signal_power * SAMPLES_PER_SYMBOL as f64 / 10f64.powf(esn0_db / 10.0);
+        let noise = Normal::new(0.0, (noise_power / 2.0).sqrt()).unwrap();
+
+        let mut demod = CqpskDemodulator::new();
+        let mut quality = SymbolQuality::default();
+        let mut previous = demod.last_symbol_quality();
+        let mut symbols = 0;
+        for sample in clean {
+            let i = noise.sample(&mut rng) as f32;
+            let q = noise.sample(&mut rng) as f32;
+            demod.process(sample + Complex::new(i, q));
+            // The power estimate changes on every sample, so a new pair
+            // means a new symbol.
+            let current = demod.last_symbol_quality();
+            if current != previous {
+                symbols += 1;
+                if symbols > SETTLE_SYMBOLS {
+                    quality.add(current.0, current.1);
+                }
+                previous = current;
+            }
+        }
+        quality.metrics(Modulation::Cqpsk).snr_est_db.unwrap()
+    }
+
+    #[test]
+    fn snr_estimate_tracks_es_n0_at_12_and_16_db() {
+        for esn0_db in [12.0, 16.0] {
+            let estimate = estimated_snr_db(esn0_db);
+            assert!(
+                (estimate - esn0_db).abs() <= 1.5,
+                "Es/N0 {esn0_db} dB estimated as {estimate:.2} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn symbol_quality_starts_at_zero() {
+        assert_eq!(CqpskDemodulator::new().last_symbol_quality(), (0.0, 0.0));
     }
 
     #[test]

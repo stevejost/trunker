@@ -28,6 +28,9 @@
 //!   unit" and the special addresses such as ALL unit ($FFFFFF) are
 //!   treated as unknown, so they never become or displace a talker.
 //!
+//! Each call also sums the quality its voice events carry (#135); see
+//! [`CallStream::drain_call_quality`].
+//!
 //! Inputs must be applied in sample order: every voice event earlier than
 //! a grant must be handled before that grant. The channel manager releases
 //! [`CallInput`]s in that order.
@@ -37,6 +40,7 @@ use std::time::SystemTime;
 
 use crate::call_tracker::{Call, CallId, CallState, CallTracker, EndReason};
 use crate::channel_manager::VoiceChannelEvent;
+use crate::decode::quality::CallQuality;
 use crate::p25::ident::IdentTable;
 use crate::p25::nid::DataUnit;
 use crate::p25::receiver::ReceiverEvent;
@@ -157,6 +161,21 @@ pub struct CallEnd {
     pub timestamp: SystemTime,
 }
 
+/// The quality of an announced call, reported when it ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndedCallQuality {
+    /// The call that ended.
+    pub id: CallId,
+    /// Voice channel receive frequency.
+    pub frequency: Frequency,
+    /// Talkgroup of the call.
+    pub talkgroup: TalkgroupId,
+    /// Transmitting unit, if known.
+    pub source: Option<SourceId>,
+    /// Quality sums over the call's voice events.
+    pub quality: CallQuality,
+}
+
 /// A call lifecycle event.
 #[derive(Debug, Clone)]
 pub enum CallEvent {
@@ -180,6 +199,10 @@ pub struct CallStream {
     /// Voice frames dropped because their channel had no call and no
     /// known talkgroup.
     unattributed_frames: u64,
+    /// Quality of each channel's current call (pending or active).
+    call_quality: HashMap<Frequency, CallQuality>,
+    /// Quality of the announced calls ended since the last drain.
+    ended_quality: Vec<EndedCallQuality>,
 }
 
 impl CallStream {
@@ -224,7 +247,33 @@ impl CallStream {
     }
 
     /// Handle an event from a voice channel pipeline.
+    ///
+    /// The event's quality counts against the call on its channel before
+    /// the event is applied, so a terminator's quality belongs to the call
+    /// it ends; voice that starts a call counts against the new call.
     pub fn handle_voice_event(&mut self, event: &VoiceChannelEvent, out: &mut Vec<CallEvent>) {
+        let counted = self.count_quality(event);
+        self.apply_voice_event(event, out);
+        if !counted {
+            self.count_quality(event);
+        }
+    }
+
+    /// Add a voice event's quality to the call on its channel. Returns
+    /// `false` if the channel has no call (the quality is not counted).
+    fn count_quality(&mut self, event: &VoiceChannelEvent) -> bool {
+        let Some(quality) = event.quality else {
+            return true;
+        };
+        let Some(call) = self.call_quality.get_mut(&event.frequency) else {
+            return false;
+        };
+        call.add(&quality);
+        true
+    }
+
+    /// Apply a voice event to the call lifecycle.
+    fn apply_voice_event(&mut self, event: &VoiceChannelEvent, out: &mut Vec<CallEvent>) {
         match &event.event {
             ReceiverEvent::VoiceFrame(_) => {
                 self.handle_voice_frame(event.frequency, event.audio.as_ref(), out);
@@ -283,6 +332,18 @@ impl CallStream {
     /// talkgroup had ever been assigned to it.
     pub fn unattributed_frames(&self) -> u64 {
         self.unattributed_frames
+    }
+
+    /// Hand over the quality of the announced calls ended since the last
+    /// drain, in the order their [`CallEvent::Ended`] events were made.
+    pub fn drain_call_quality(&mut self) -> std::vec::Drain<'_, EndedCallQuality> {
+        self.ended_quality.drain(..)
+    }
+
+    /// Whether any ended call's quality waits to be drained. Cheap: the
+    /// decoder asks on every wideband sample.
+    pub fn has_ended_call_quality(&self) -> bool {
+        !self.ended_quality.is_empty()
     }
 
     /// An explicit grant for an active call's own talkgroup.
@@ -426,6 +487,7 @@ impl CallStream {
         let source = source.unwrap_or(SourceId::UNKNOWN);
         self.tracker.start_call(frequency, talkgroup, source);
         self.last_talkgroup.insert(frequency, talkgroup);
+        self.call_quality.insert(frequency, CallQuality::default());
     }
 
     /// Count a voice frame against the channel's call, announcing the
@@ -492,9 +554,17 @@ impl CallStream {
     /// announced. Does nothing when the channel has no call.
     fn end_call(&mut self, frequency: Frequency, reason: EndReason, out: &mut Vec<CallEvent>) {
         let announced = self.is_active(frequency);
+        let quality = self.call_quality.remove(&frequency).unwrap_or_default();
         if let Some(call) = self.tracker.remove_call(frequency)
             && announced
         {
+            self.ended_quality.push(EndedCallQuality {
+                id: call.id,
+                frequency,
+                talkgroup: call.talkgroup,
+                source: call.source.assignable(),
+                quality,
+            });
             out.push(CallEvent::Ended(CallEnd {
                 id: call.id,
                 reason,
@@ -601,11 +671,13 @@ fn call_start(call: &Call) -> CallStart {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::quality::{EventQuality, FrameQuality};
     use crate::p25::nid::NetworkId;
     use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
     use crate::p25::types::Nac;
     use crate::p25::voice::control::LinkControlFields;
     use crate::p25::voice::frame::VoiceFrame;
+    use crate::vocoder::FrameClass;
 
     const FREQUENCY_HZ: u64 = 851_062_500;
 
@@ -640,6 +712,7 @@ mod tests {
             nac: Nac::new(0x5FC),
             event,
             audio,
+            quality: None,
         }
     }
 
@@ -1425,6 +1498,89 @@ mod tests {
         assert_eq!(stream.active_call_count(), 0);
         stream.handle_voice_event(&frame_with_audio(), &mut out);
         assert_eq!(out.len(), 1, "finish forgets last talkgroups");
+    }
+
+    // -- Voice quality (#135) --
+
+    /// `event` carrying the quality of one frame of class `class` (or of
+    /// no frame), with `lost` frames lost.
+    fn with_quality(
+        mut event: VoiceChannelEvent,
+        class: Option<FrameClass>,
+        lost: u16,
+    ) -> VoiceChannelEvent {
+        event.quality = Some(EventQuality {
+            frame: class.map(|class| FrameQuality {
+                class,
+                corrected_bits: 0,
+                encrypted: false,
+            }),
+            lost_frames: lost,
+            ..EventQuality::default()
+        });
+        event
+    }
+
+    fn clean_frame() -> VoiceChannelEvent {
+        with_quality(frame_with_audio(), Some(FrameClass::Clean), 0)
+    }
+
+    #[test]
+    fn ended_call_quality_includes_the_terminator_losses() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant(100, 4242), &mut out);
+        stream.handle_voice_event(&clean_frame(), &mut out);
+        stream.handle_voice_event(&clean_frame(), &mut out);
+        assert!(!stream.has_ended_call_quality(), "the call is still on");
+        stream.handle_voice_event(&with_quality(terminator(), None, 7), &mut out);
+        assert!(stream.has_ended_call_quality());
+
+        let ended: Vec<_> = stream.drain_call_quality().collect();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].id, CallId::new(1));
+        assert_eq!(ended[0].talkgroup, TalkgroupId::new(100));
+        assert_eq!(ended[0].source, Some(SourceId::new(4242)));
+        assert_eq!((ended[0].quality.clean, ended[0].quality.lost), (2, 7));
+        assert!(!stream.has_ended_call_quality());
+        assert_eq!(stream.drain_call_quality().count(), 0, "drained once");
+    }
+
+    #[test]
+    fn hang_time_call_counts_its_first_frame() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        stream.handle_voice_event(&terminator(), &mut out);
+        stream.drain_call_quality().for_each(drop);
+        stream.handle_voice_event(&clean_frame(), &mut out);
+        stream.finish(&mut out);
+
+        let ended: Vec<_> = stream.drain_call_quality().collect();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].id, CallId::new(2));
+        assert_eq!(ended[0].quality.clean, 1, "the frame that started the call");
+    }
+
+    #[test]
+    fn silent_or_unattributed_calls_report_no_quality() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_voice_event(&clean_frame(), &mut out); // no talkgroup
+        stream.handle_grant(grant(100, 4242), &mut out);
+        stream.handle_grant(grant(200, 7), &mut out); // displaces a silent call
+        stream.finish(&mut out);
+        assert_eq!(stream.drain_call_quality().count(), 0);
+    }
+
+    #[test]
+    fn ended_call_quality_is_in_end_order() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        stream.handle_grant(grant(200, 7), &mut out);
+        stream.handle_voice_event(&clean_frame(), &mut out);
+        stream.finish(&mut out);
+        let ids: Vec<CallId> = stream.drain_call_quality().map(|c| c.id).collect();
+        assert_eq!(ids, [CallId::new(1), CallId::new(2)]);
     }
 
     #[test]

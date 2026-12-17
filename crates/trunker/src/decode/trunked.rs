@@ -19,6 +19,7 @@ use crate::decode::cc_follow::{CcFollower, FollowEvent, FollowTimings};
 use crate::decode::control_channel::emit_heartbeat_event;
 use crate::decode::event::{DecoderEvent, EventSink};
 use crate::decode::heartbeat::HeartbeatState;
+use crate::decode::quality::QualityTally;
 use crate::dsp::nco::Nco;
 use crate::output::call_recorder::{CallRecorder, CompletedRecording};
 use crate::output::call_writer::AudioFormat;
@@ -94,12 +95,38 @@ pub fn decode_trunked(
     running: &Arc<AtomicBool>,
     event_sink: Option<&mut dyn EventSink>,
 ) -> anyhow::Result<()> {
-    let decoder = TrunkedDecoder::new(
+    let mut stdout = std::io::LineWriter::new(std::io::stdout().lock());
+    decode_trunked_to(source, config, false, running, event_sink, &mut stdout)
+}
+
+/// [`decode_trunked`], writing JSON lines to `out` instead of stdout, and
+/// with `quality` (`--quality`) reporting voice quality (#135).
+///
+/// With `quality`, `--json-output` adds a `call_quality` line as each
+/// call ends and a `channel_quality` line per channel at the end of the
+/// run; stats mode appends a `quality:` part to each stats line and
+/// prints a per-channel table on stderr at the end. Without it, the
+/// output is exactly that of [`decode_trunked`].
+///
+/// `out` is a trait object, not a generic, so the decoder (and the DSP
+/// it inlines) is compiled in this crate: a generic instantiated in the
+/// binary crate cannot inline this crate's sample loop, which made the
+/// whole decode about 35% slower.
+pub fn decode_trunked_to(
+    source: &mut SampleSource,
+    config: &TrunkedDecoderConfig,
+    quality: bool,
+    running: &Arc<AtomicBool>,
+    event_sink: Option<&mut dyn EventSink>,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    let mut decoder = TrunkedDecoder::new(
         config,
         iq_delivery_for(source),
         source.sdr_stats_handles(),
-        std::io::LineWriter::new(std::io::stdout().lock()),
+        out,
     )?;
+    decoder.quality = quality.then(|| QualityTally::new(config.modulation));
     decoder.run(source, running, event_sink)
 }
 
@@ -139,6 +166,8 @@ struct TrunkedDecoder<'a, W: Write> {
     config: &'a TrunkedDecoderConfig,
     /// Control channel pipeline, on the follower's frequency.
     cc_pipeline: ChannelPipeline,
+    /// Frequency `cc_pipeline` is tuned to.
+    cc_frequency: Frequency,
     /// Shifts the control channel to baseband, if it is off center.
     cc_nco: Option<Nco>,
     /// Chooses and watches the control channel frequency.
@@ -171,6 +200,8 @@ struct TrunkedDecoder<'a, W: Write> {
     samples_since_report: u64,
     /// Seconds of signal reported in stats mode so far.
     total_elapsed_seconds: u64,
+    /// Voice quality figures, with `--quality`.
+    quality: Option<QualityTally>,
 }
 
 impl<'a, W: Write> TrunkedDecoder<'a, W> {
@@ -187,11 +218,13 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             &control_channel_candidates(config),
             FollowTimings::at_sample_rate(config.sample_rate),
         )?;
-        let (cc_pipeline, cc_nco) = control_channel_receiver(config, cc_follower.frequency())?;
+        let cc_frequency = cc_follower.frequency();
+        let (cc_pipeline, cc_nco) = control_channel_receiver(config, cc_frequency)?;
         let sample_rate = u64::from(config.sample_rate);
         Ok(Self {
             config,
             cc_pipeline,
+            cc_frequency,
             cc_nco,
             cc_follower,
             follow_events: Vec::new(),
@@ -211,6 +244,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             stats_interval_samples: sample_rate * STATS_INTERVAL_SECONDS,
             samples_since_report: 0,
             total_elapsed_seconds: 0,
+            quality: None,
         })
     }
 
@@ -380,8 +414,14 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         for event in self.follow_events.drain(..) {
             match event {
                 FollowEvent::Tune(frequency) => {
+                    note_control_quality(
+                        &mut self.cc_pipeline,
+                        self.cc_frequency,
+                        self.quality.as_mut(),
+                    );
                     (self.cc_pipeline, self.cc_nco) =
                         control_channel_receiver(self.config, frequency)?;
+                    self.cc_frequency = frequency;
                 }
                 FollowEvent::Acquired(acquired) => {
                     if self.config.json_output {
@@ -453,6 +493,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             &mut self.stats,
             self.config.json_output,
             &mut self.out,
+            self.quality.as_mut(),
             sink,
         )
     }
@@ -483,6 +524,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             return;
         }
         self.total_elapsed_seconds += STATS_INTERVAL_SECONDS;
+        let quality = self.quality.as_mut().map(QualityTally::stats_suffix);
         report_stats(
             &mut self.stats,
             self.total_elapsed_seconds,
@@ -490,6 +532,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             &self.voice.channel_manager,
             &self.cc_pipeline,
             self.sdr_handles.as_ref(),
+            quality,
         );
         self.samples_since_report = 0;
     }
@@ -502,7 +545,14 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         self.voice.channel_manager.finish(&mut self.voice_events);
         self.dispatch_voice_events(sink.as_deref_mut());
         self.voice.finish();
+        report_call_quality(
+            &mut self.voice.call_stream,
+            self.quality.as_mut(),
+            self.config.json_output,
+            &mut self.out,
+        );
         self.voice.deliver_call_events(sink);
+        self.report_channel_quality();
 
         tracing::info!(
             samples = self.cc_pipeline.sample_count(),
@@ -522,6 +572,42 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         ) {
             tracing::warn!("{warning}");
         }
+    }
+
+    /// With `--quality`, report every channel's quality at the end of the
+    /// run: `channel_quality` lines with `--json-output`, else a table on
+    /// stderr.
+    fn report_channel_quality(&mut self) {
+        note_control_quality(
+            &mut self.cc_pipeline,
+            self.cc_frequency,
+            self.quality.as_mut(),
+        );
+        let Some(tally) = self.quality.as_ref() else {
+            return;
+        };
+        let idle_power = self.voice.channel_manager.idle_power();
+        if !self.config.json_output {
+            eprint!("{}", tally.summary_table(idle_power));
+            return;
+        }
+        for channel in tally.channels(idle_power) {
+            let line = json::channel_quality_line(&channel, tally.modulation());
+            let _ = writeln!(self.out, "{line}");
+        }
+    }
+}
+
+/// Take a control channel pipeline's symbol quality and, with
+/// `--quality`, add it to the tally for the channel at `frequency`.
+fn note_control_quality(
+    pipeline: &mut ChannelPipeline,
+    frequency: Frequency,
+    quality: Option<&mut QualityTally>,
+) {
+    let symbols = pipeline.take_symbol_quality();
+    if let Some(tally) = quality {
+        tally.note_control_symbols(frequency, &symbols);
     }
 }
 
@@ -572,10 +658,18 @@ fn dispatch_voice_events<S: EventSink + ?Sized>(
     stats: &mut TrunkStats,
     json_output: bool,
     out: &mut impl Write,
+    mut quality: Option<&mut QualityTally>,
     mut sink: Option<&mut S>,
 ) -> bool {
     process_voice_events(voice_events, stats, json_output, out);
+    if !json_output && let Some(tally) = quality.as_deref_mut() {
+        note_interval_quality(voice_events, tally);
+    }
     voice.handle_call_inputs(voice_events);
+    // This runs on every wideband sample: check before draining.
+    if voice.call_stream.has_ended_call_quality() {
+        report_call_quality(&mut voice.call_stream, quality, json_output, out);
+    }
 
     // Forward voice frames, decoded audio and call events to the sink.
     forward_voice_events(voice_events, sink.as_deref_mut()) && voice.deliver_call_events(sink)
@@ -594,6 +688,36 @@ fn process_voice_events(
         }
         if json_output {
             emit_voice_event(voice_event, out);
+        }
+    }
+}
+
+/// Count the quality of voice events in the stats interval.
+fn note_interval_quality(voice_events: &[CallInput], tally: &mut QualityTally) {
+    for voice_event in voice_events.iter().filter_map(CallInput::voice_event) {
+        if let Some(quality) = &voice_event.quality {
+            tally.note_voice_event(voice_event.frequency, quality);
+        }
+    }
+}
+
+/// Take the quality of the calls ended so far from the call stream and,
+/// with `--quality`, add it to the tally and print a `call_quality` line
+/// per call in JSON mode.
+fn report_call_quality(
+    call_stream: &mut CallStream,
+    mut quality: Option<&mut QualityTally>,
+    json_output: bool,
+    out: &mut impl Write,
+) {
+    for ended in call_stream.drain_call_quality() {
+        let Some(tally) = quality.as_deref_mut() else {
+            continue;
+        };
+        tally.note_ended_call(&ended);
+        if json_output {
+            let line = json::call_quality_line(&ended, tally.modulation());
+            let _ = writeln!(out, "{line}");
         }
     }
 }
@@ -738,6 +862,7 @@ fn report_stats(
     channel_manager: &ChannelManager,
     cc_pipeline: &ChannelPipeline,
     sdr_handles: Option<&SdrStatsHandles>,
+    quality: Option<String>,
 ) {
     let avg_power = if stats.iq_power_count > 0 {
         (stats.iq_power_sum / stats.iq_power_count as f64) as f32
@@ -759,6 +884,7 @@ fn report_stats(
         dropped_calls: channel_manager.dropped_calls(),
         sdr_stats: sdr_handles.map(|h| h.snapshot()),
         iq_power_db,
+        quality,
     };
     stats.iq_power_sum = 0.0;
     stats.iq_power_count = 0;
@@ -923,6 +1049,8 @@ struct StatsSnapshot {
     sdr_stats: Option<(u64, u64)>,
     /// Average raw IQ power (|sample|^2) over this interval.
     iq_power_db: f32,
+    /// The interval's voice quality suffix, with `--quality`.
+    quality: Option<String>,
 }
 
 impl TrunkStats {
@@ -975,7 +1103,7 @@ impl TrunkStats {
         }
 
         self.write_dropped_calls(snap.dropped_calls, out);
-        let _ = writeln!(out);
+        let _ = writeln!(out, "{}", snap.quality.as_deref().unwrap_or_default());
 
         // Reset interval counters.
         self.cc_syncs = 0;
@@ -1000,11 +1128,13 @@ impl TrunkStats {
 mod tests {
     use super::*;
     use crate::call_tracker::EndReason;
+    use crate::decode::quality::{EventQuality, FrameQuality};
     use crate::p25::nid::{DataUnit, NetworkId};
     use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
     use crate::p25::types::{ChannelNumber, Nac, SourceId, TalkgroupId};
     use crate::p25::voice::control::LinkControlFields;
     use crate::p25::voice::frame::VoiceFrame;
+    use crate::vocoder::FrameClass;
     use num_complex::Complex;
 
     /// Channel 0x6009 resolves to this in-band frequency.
@@ -1099,6 +1229,7 @@ mod tests {
             nac: Nac::new(0x5FC),
             event,
             audio,
+            quality: None,
         })
     }
 
@@ -1679,6 +1810,7 @@ mod tests {
             dropped_calls: 0,
             sdr_stats: None,
             iq_power_db: -30.0,
+            quality: None,
         };
         let mut buf = Vec::new();
         stats.report(&snap, &mut buf);
@@ -1703,6 +1835,7 @@ mod tests {
             dropped_calls: 0,
             sdr_stats: None,
             iq_power_db: -100.0,
+            quality: None,
         };
         let mut buf = Vec::new();
         stats.report(&snap, &mut buf);
@@ -1724,6 +1857,7 @@ mod tests {
             dropped_calls: 0,
             sdr_stats: Some((100, 2)),
             iq_power_db: -30.0,
+            quality: None,
         };
         let mut buf = Vec::new();
         stats.report(&snap, &mut buf);
@@ -1743,10 +1877,35 @@ mod tests {
             dropped_calls,
             sdr_stats: None,
             iq_power_db: -30.0,
+            quality: None,
         };
         let mut buf = Vec::new();
         stats.report(&snap, &mut buf);
         String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn trunk_stats_report_appends_the_quality_suffix_last() {
+        let mut stats = TrunkStats::new();
+        let snap = StatsSnapshot {
+            elapsed_seconds: 10,
+            tsbk_count: 0,
+            active_voices: 0,
+            costas_freq: 0.0,
+            expired_timeout: 0,
+            expired_no_carrier: 0,
+            dropped_calls: 2,
+            sdr_stats: None,
+            iq_power_db: -30.0,
+            quality: Some(" quality: vf=0 impaired=- snr=- worst=-".to_string()),
+        };
+        let mut buf = Vec::new();
+        stats.report(&snap, &mut buf);
+        let line = String::from_utf8(buf).unwrap();
+        assert!(
+            line.ends_with(" dropped_calls=2 (+2) quality: vf=0 impaired=- snr=- worst=-\n"),
+            "{line}"
+        );
     }
 
     #[test]
@@ -1815,6 +1974,110 @@ mod tests {
         assert_eq!(lines[2]["active"], 1);
         let manager = &decoder.voice.channel_manager;
         assert_eq!((manager.dropped_calls(), manager.dropped_grants()), (1, 2));
+    }
+
+    /// A clean voice frame on the in-band channel, carrying its quality.
+    fn frame_with_quality() -> CallInput {
+        let CallInput::Voice(mut event) = frame_with_audio() else {
+            unreachable!("frame_with_audio is a voice input")
+        };
+        event.quality = Some(EventQuality {
+            frame: Some(FrameQuality {
+                class: FrameClass::Clean,
+                corrected_bits: 0,
+                encrypted: false,
+            }),
+            ..EventQuality::default()
+        });
+        CallInput::Voice(event)
+    }
+
+    /// The `type` of each JSON line `decoder` printed that reports quality.
+    fn quality_lines(decoder: &TrunkedDecoder<'_, Vec<u8>>) -> Vec<serde_json::Value> {
+        String::from_utf8(decoder.out.clone())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| {
+                line["type"]
+                    .as_str()
+                    .is_some_and(|t| t.ends_with("_quality"))
+            })
+            .collect()
+    }
+
+    /// Run one call (a grant, two clean frames, a terminator) through a
+    /// JSON-mode decoder, with or without `--quality`, then shut down.
+    fn decode_one_call(
+        config: &TrunkedDecoderConfig,
+        quality: bool,
+    ) -> TrunkedDecoder<'_, Vec<u8>> {
+        let mut decoder = capped_decoder(config);
+        decoder.quality = quality.then(|| QualityTally::new(config.modulation));
+        decoder
+            .voice
+            .handle_grants(&grant(0x6009, 100, 4242), &ident_table());
+        decoder.voice_events = vec![frame_with_quality(), frame_with_quality(), terminator()];
+        decoder.dispatch_voice_events(None::<&mut CollectingSink>);
+        decoder.finish(None::<&mut CollectingSink>);
+        decoder
+    }
+
+    #[test]
+    fn quality_lines_report_each_call_and_each_channel_in_json() {
+        let mut config = decoder_config(None);
+        config.json_output = true;
+        let decoder = decode_one_call(&config, true);
+
+        let lines = quality_lines(&decoder);
+        let types: Vec<&str> = lines.iter().map(|l| l["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            types,
+            ["call_quality", "channel_quality", "channel_quality"]
+        );
+        let call = &lines[0];
+        assert_eq!(call["frequency"], 851.0625);
+        assert_eq!(call["talkgroup"], 100);
+        assert_eq!(call["source"], 4242);
+        assert_eq!(call["clean"], 2);
+        assert_eq!(call["frames_expected"], 2);
+        assert_eq!(call["impaired_pct"], 0.0);
+        // Voice channel first (851.0625 MHz), then the control channel at
+        // the center (852 MHz).
+        assert_eq!(
+            (lines[1]["role"].as_str(), lines[1]["calls"].as_u64()),
+            (Some("voice"), Some(1))
+        );
+        assert_eq!(lines[2]["role"], "control");
+        assert_eq!(lines[2]["frequency"], 852.0);
+    }
+
+    #[test]
+    fn without_quality_nothing_new_is_printed() {
+        let mut config = decoder_config(None);
+        config.json_output = true;
+        let with = decode_one_call(&config, true);
+        let without = decode_one_call(&config, false);
+
+        assert!(quality_lines(&without).is_empty());
+        let with_out = String::from_utf8(with.out.clone()).unwrap();
+        let decode_lines: Vec<&str> = with_out
+            .lines()
+            .filter(|line| !line.contains("_quality\""))
+            .collect();
+        let without_out = String::from_utf8(without.out.clone()).unwrap();
+        assert_eq!(decode_lines, without_out.lines().collect::<Vec<_>>());
+        assert!(!without_out.is_empty());
+    }
+
+    #[test]
+    fn quality_lines_are_not_printed_in_stats_mode() {
+        let config = decoder_config(None);
+        let decoder = decode_one_call(&config, true);
+        assert!(decoder.out.is_empty());
+        let tally = decoder.quality.as_ref().unwrap();
+        let channels = tally.channels(decoder.voice.channel_manager.idle_power());
+        assert_eq!(channels[0].quality.clean, 2, "still tallied for the table");
     }
 
     #[test]

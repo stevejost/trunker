@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::decode::DecoderEvent;
 use crate::decode::heartbeat::HeartbeatState;
+use crate::decode::quality::{CallQuality, ChannelQuality, ChannelRole};
 use crate::dsp::nco::Nco;
+use crate::dsp::quality::PowerMeter;
 use crate::output::event_handler;
 use crate::output::json;
 use crate::output::time::format_utc_timestamp;
@@ -18,6 +20,7 @@ use crate::output::wav::WavWriter;
 use crate::p25::ident::IdentTable;
 use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::receiver::ReceiverEvent;
+use crate::p25::types::Frequency;
 use crate::pipeline::{self, ChannelPipeline, PipelineConfig};
 use crate::sdr::sample_source::SampleSource;
 use crate::vocoder::ImbeDecoder;
@@ -38,6 +41,12 @@ pub struct ControlChannelConfig {
     pub audio_file: Option<String>,
     /// Heartbeat interval in seconds (0 = disabled).
     pub heartbeat_seconds: u64,
+    /// Print the control channel's `channel_quality` line at the end
+    /// (`--quality`, #135).
+    pub quality: bool,
+    /// Frequency of the decoded channel, for the quality report (0 when
+    /// unknown).
+    pub channel_frequency: Frequency,
 }
 
 /// Run the control channel decode pipeline.
@@ -131,12 +140,42 @@ pub fn decode_control_channel(
         tracing::info!("WAV file finalized");
     }
 
+    report_control_quality(&mut pipeline, config, &mut stdout);
+
     tracing::info!(
         samples = pipeline.sample_count(),
         tsbks = tsbk_count,
         "decode complete"
     );
     Ok(())
+}
+
+/// With `--quality`, print the control channel's `channel_quality` line.
+fn report_control_quality(
+    pipeline: &mut ChannelPipeline,
+    config: &ControlChannelConfig,
+    out: &mut impl Write,
+) {
+    if config.quality {
+        let line = control_quality_line(pipeline, config);
+        let _ = writeln!(out, "{line}");
+    }
+}
+
+/// The `channel_quality` line of a control channel decode: the symbol
+/// quality of every data unit the pipeline decoded.
+fn control_quality_line(pipeline: &mut ChannelPipeline, config: &ControlChannelConfig) -> String {
+    let channel = ChannelQuality {
+        frequency: config.channel_frequency,
+        role: ChannelRole::Control,
+        calls: 0,
+        quality: CallQuality {
+            symbols: pipeline.take_symbol_quality(),
+            ..CallQuality::default()
+        },
+        idle_power: PowerMeter::default(),
+    };
+    json::channel_quality_line(&channel, config.modulation)
 }
 
 /// Emit a heartbeat event as a JSON line.
@@ -178,6 +217,8 @@ mod tests {
             decode_audio: false,
             audio_file: None,
             heartbeat_seconds: 10,
+            quality: false,
+            channel_frequency: Frequency::from_hz(0),
         };
         assert_eq!(config.sample_rate, 2_400_000);
         assert_eq!(config.heartbeat_seconds, 10);
@@ -199,6 +240,38 @@ mod tests {
         let line = String::from_utf8(buf).unwrap();
         assert!(line.contains("\"type\":\"heartbeat\""));
         assert!(line.ends_with('\n'));
+    }
+
+    #[test]
+    fn control_quality_line_reports_symbols_only() {
+        let config = ControlChannelConfig {
+            sample_rate: 48_000,
+            offset_hz: 0.0,
+            modulation: pipeline::Modulation::Cqpsk,
+            nid_integrity: NidIntegrityPolicy::Strict,
+            decode_audio: false,
+            audio_file: None,
+            heartbeat_seconds: 0,
+            quality: true,
+            channel_frequency: Frequency::from_hz(853_450_000),
+        };
+        let mut pipeline = ChannelPipeline::new(PipelineConfig {
+            sample_rate: config.sample_rate,
+            modulation: config.modulation,
+            nid_integrity: config.nid_integrity,
+            sync_timeout_samples: None,
+        })
+        .unwrap();
+        let line = control_quality_line(&mut pipeline, &config);
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["type"], "channel_quality");
+        assert_eq!(value["role"], "control");
+        assert_eq!(value["frequency"], 853.45);
+        assert_eq!(value["frames_expected"], 0);
+        assert_eq!(value["symbols"], 0);
+        assert!(value["snr_est_db"].is_null());
+        assert!(value["clean_pct"].is_null());
+        assert!(value["idle_power_dbfs"].is_null());
     }
 
     #[test]
