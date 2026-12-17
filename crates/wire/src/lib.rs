@@ -27,6 +27,7 @@ mod message;
 pub use error::WireError;
 pub use frame::{Frame, FrameKind, MAX_FRAME_LENGTH, read_frame, write_frame};
 pub use message::{
+    AUDIO_CHANNELS, AUDIO_CODEC, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ,
     AudioFormat, AudioPacket, CallEndReason, CallId, Command, Event, Hello, PROTOCOL_NAME,
     PROTOCOL_VERSION, Target,
 };

@@ -9,7 +9,7 @@
 mod hub;
 
 use std::collections::HashMap;
-use std::net::{SocketAddr, TcpListener};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
@@ -21,21 +21,12 @@ use trunker::call_tracker::{CallId as EngineCallId, EndReason};
 use trunker::decode::{DecoderEvent, EventSink};
 use trunker::output::level::level_vocoder_block;
 use trunker_wire::{
-    AudioFormat, AudioPacket, CallEndReason, CallId, Event, FrameKind, Hello, PROTOCOL_NAME,
-    PROTOCOL_VERSION, write_frame,
+    AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ, AudioFormat, AudioPacket, CallEndReason, CallId,
+    Event, FrameKind, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, write_frame,
 };
 
 use crate::lock;
 use hub::{Hub, SharedFrame};
-
-/// Codec name announced in [`Hello`].
-const CODEC: &str = "opus";
-/// Audio sample rate in hertz (IMBE vocoder output).
-const SAMPLE_RATE: u32 = 8000;
-/// Duration of one audio packet in milliseconds (one IMBE frame).
-const FRAME_MS: u32 = 20;
-/// Samples in one audio packet (20 ms at 8 kHz).
-const FRAME_SAMPLES: usize = 160;
 
 /// Opus bitrate in bits per second; ample for a 4.4 kbps narrowband source.
 const OPUS_BITRATE: i32 = 12_000;
@@ -61,10 +52,13 @@ fn serve(listener: TcpListener, system: String) -> Result<WireSink> {
     let hello = hello_frame().context("cannot encode the wire hello frame")?;
     let hub = Arc::new(Mutex::new(Hub::default()));
 
+    let accept_listener = listener
+        .try_clone()
+        .context("cannot share the wire listener with its accept thread")?;
     let accept_hub = Arc::clone(&hub);
     let accept = thread::Builder::new()
         .name("wire-accept".into())
-        .spawn(move || hub::accept_loop(listener, accept_hub, hello))
+        .spawn(move || hub::accept_loop(accept_listener, accept_hub, hello))
         .context("cannot spawn the wire accept thread")?;
 
     tracing::info!(%local_addr, %system, "wire server listening");
@@ -72,9 +66,9 @@ fn serve(listener: TcpListener, system: String) -> Result<WireSink> {
         system,
         hub,
         accept,
-        local_addr,
+        listener,
         calls: HashMap::new(),
-        pcm: Vec::with_capacity(FRAME_SAMPLES),
+        pcm: Vec::with_capacity(AUDIO_FRAME_SAMPLES),
         packet: vec![0; MAX_PACKET_BYTES],
     })
 }
@@ -96,8 +90,9 @@ pub struct WireSink {
     hub: Arc<Mutex<Hub>>,
     /// Thread accepting new clients, stopped on shutdown.
     accept: JoinHandle<()>,
-    /// Address the listener is bound to, used to wake the accept thread.
-    local_addr: SocketAddr,
+    /// The accept thread's listener, held open until shutdown so the
+    /// accept thread can always be woken.
+    listener: TcpListener,
     /// Open calls by call id; each has its own encoder.
     calls: HashMap<CallId, OpenCall>,
     /// Reused buffer for leveled i16 samples.
@@ -116,7 +111,7 @@ impl WireSink {
     /// that long however many clients have stalled.
     pub fn shutdown(self) {
         let writers = lock(&self.hub).close();
-        hub::stop_accept_loop(self.accept, self.local_addr);
+        hub::stop_accept_loop(self.accept, &self.listener);
         hub::join_writers(writers, hub::SHUTDOWN_FLUSH_TIMEOUT);
     }
 
@@ -132,7 +127,8 @@ impl WireSink {
             call_id,
             system: self.system.clone(),
             talkgroup,
-            source: start.source.map(|s| s.value()).filter(|&s| s != 0),
+            // The engine reports only assignable units, never 0.
+            source: start.source.map(|source| source.value()),
             frequency_hz: start.frequency.hz(),
             slot: None,
             timestamp_ms: unix_millis(start.timestamp),
@@ -177,7 +173,7 @@ impl WireSink {
         let Some(encoder) = call.encoder.as_mut() else {
             return;
         };
-        if audio.samples.len() != FRAME_SAMPLES {
+        if audio.samples.len() != AUDIO_FRAME_SAMPLES {
             tracing::warn!(
                 ?call_id,
                 samples = audio.samples.len(),
@@ -236,8 +232,11 @@ impl EventSink for WireSink {
 /// No FEC or DTX: the transport never loses packets, and clients need a
 /// steady 20 ms cadence for their jitter buffers.
 fn create_call_encoder() -> Result<opus::Encoder, opus::Error> {
-    let mut encoder =
-        opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip)?;
+    let mut encoder = opus::Encoder::new(
+        AUDIO_SAMPLE_RATE_HZ,
+        opus::Channels::Mono,
+        opus::Application::Voip,
+    )?;
     encoder.set_signal(opus::Signal::Voice)?;
     encoder.set_bandwidth(opus::Bandwidth::Narrowband)?;
     encoder.set_bitrate(opus::Bitrate::Bits(OPUS_BITRATE))?;
@@ -275,12 +274,7 @@ fn hello_frame() -> Option<SharedFrame> {
     let hello = Hello {
         protocol: PROTOCOL_NAME.into(),
         version: PROTOCOL_VERSION,
-        audio: AudioFormat {
-            codec: CODEC.into(),
-            sample_rate: SAMPLE_RATE,
-            channels: 1,
-            frame_ms: FRAME_MS,
-        },
+        audio: AudioFormat::v1(),
     };
     json_frame(FrameKind::Hello, &hello)
 }
@@ -367,18 +361,18 @@ mod tests {
         }
     }
 
-    fn started(id: u64, talkgroup: u16, source: u32) -> DecoderEvent {
+    fn started(id: u64, talkgroup: u16, source: Option<u32>) -> DecoderEvent {
         DecoderEvent::Call(CallEvent::Started(CallStart {
             id: EngineCallId::new(id),
             talkgroup: TalkgroupId::new(talkgroup),
-            source: Some(SourceId::new(source)),
+            source: source.map(SourceId::new),
             frequency: Frequency::from_hz(FREQUENCY_HZ),
             timestamp: SystemTime::UNIX_EPOCH + Duration::from_millis(STARTED_MS),
         }))
     }
 
     fn audio(id: u64, sequence: u32) -> DecoderEvent {
-        let samples = (0..FRAME_SAMPLES)
+        let samples = (0..AUDIO_FRAME_SAMPLES)
             .map(|i| (i as f32 * 0.25).sin() * 1000.0)
             .collect();
         DecoderEvent::Call(CallEvent::Audio(CallAudio {
@@ -454,6 +448,12 @@ mod tests {
         assert_eq!(hello.audio.sample_rate, 8000);
         assert_eq!(hello.audio.channels, 1);
         assert_eq!(hello.audio.frame_ms, 20);
+        assert_eq!(hello.audio, AudioFormat::v1());
+    }
+
+    #[test]
+    fn one_vocoder_block_is_one_wire_packet() {
+        assert_eq!(AUDIO_FRAME_SAMPLES, trunker::vocoder::SAMPLES_PER_FRAME);
     }
 
     #[test]
@@ -461,8 +461,8 @@ mod tests {
         let (mut sink, address) = start_server();
         let mut client = connect(address);
 
-        sink.handle(started(1, 100, 0));
-        sink.handle(started(2, 200, 0));
+        sink.handle(started(1, 100, None));
+        sink.handle(started(2, 200, None));
         assert_eq!(sink.calls.len(), 2, "one encoder per call");
         for sequence in 0..3 {
             sink.handle(audio(1, sequence));
@@ -474,15 +474,15 @@ mod tests {
         expect_start(&mut client, 1);
         expect_start(&mut client, 2);
         let mut decoders =
-            [1, 2].map(|_| opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono).unwrap());
+            [1, 2].map(|_| opus::Decoder::new(AUDIO_SAMPLE_RATE_HZ, opus::Channels::Mono).unwrap());
         for sequence in 0..3 {
             for (index, decoder) in decoders.iter_mut().enumerate() {
                 let packet = read_audio(&mut client);
                 assert_eq!(packet.call_id, CallId(index as u64 + 1));
                 assert_eq!(packet.sequence, sequence);
-                let mut pcm = [0_i16; FRAME_SAMPLES];
+                let mut pcm = [0_i16; AUDIO_FRAME_SAMPLES];
                 let decoded = decoder.decode(&packet.data, &mut pcm, false).unwrap();
-                assert_eq!(decoded, FRAME_SAMPLES, "one packet per 20 ms input");
+                assert_eq!(decoded, AUDIO_FRAME_SAMPLES, "one packet per 20 ms input");
             }
         }
         expect_end(&mut client, 1, CallEndReason::Terminator);
@@ -496,10 +496,10 @@ mod tests {
         let short_block = DecoderEvent::Call(CallEvent::Audio(CallAudio {
             id: EngineCallId::new(1),
             sequence: 0,
-            samples: vec![0.0; FRAME_SAMPLES / 2],
+            samples: vec![0.0; AUDIO_FRAME_SAMPLES / 2],
         }));
 
-        assert!(sink.handle(started(1, 100, 0)));
+        assert!(sink.handle(started(1, 100, None)));
         assert!(sink.handle(short_block), "wrong-size block is skipped");
         assert!(
             sink.handle(audio(99, 0)),
@@ -548,7 +548,7 @@ mod tests {
             }]),
         );
 
-        sink.handle(started(1, 100, 0));
+        sink.handle(started(1, 100, None));
         sink.handle(audio(1, 0));
         sink.handle(audio(1, 1));
         sink.handle(ended(1, EndReason::LcTerminator));
@@ -566,7 +566,7 @@ mod tests {
             unreachable!("checked by expect_start");
         };
         assert_eq!((system.as_str(), talkgroup), (SYSTEM, 100));
-        assert_eq!(source, None, "source 0 is reported as absent");
+        assert_eq!(source, None, "unknown source is absent");
         assert_eq!((frequency_hz, timestamp_ms), (FREQUENCY_HZ, STARTED_MS));
         assert_eq!(read_audio(&mut everything).sequence, 0);
         assert_eq!(read_audio(&mut everything).sequence, 1);
@@ -581,8 +581,8 @@ mod tests {
     #[test]
     fn late_joiner_gets_replayed_start_then_live_audio() {
         let (mut sink, address) = start_server();
-        sink.handle(started(1, 100, 0));
-        sink.handle(started(2, 200, 5_001_234));
+        sink.handle(started(1, 100, None));
+        sink.handle(started(2, 200, Some(5_001_234)));
         sink.handle(audio(2, 0));
         sink.handle(ended(1, EndReason::Timeout));
 
@@ -608,7 +608,7 @@ mod tests {
     fn call_update_reaches_clients_and_late_joiners() {
         let (mut sink, address) = start_server();
         let mut early = connect(address);
-        sink.handle(started(1, 100, 0));
+        sink.handle(started(1, 100, None));
         sink.handle(audio(1, 0));
         assert!(sink.handle(updated(1, 5_001_234)));
         assert!(
@@ -657,7 +657,7 @@ mod tests {
             assert_closed(&mut bad);
         }
 
-        sink.handle(started(1, 100, 0));
+        sink.handle(started(1, 100, None));
         expect_start(&mut good, 1);
         sink.shutdown();
     }
@@ -709,7 +709,7 @@ mod tests {
 
         // The server still works for a new client.
         let mut client = connect(address);
-        sink.handle(started(1, 100, 0));
+        sink.handle(started(1, 100, None));
         expect_start(&mut client, 1);
         sink.shutdown();
     }
@@ -719,7 +719,7 @@ mod tests {
         let (mut sink, address) = start_server();
         let leaver = connect(address);
         let mut stayer = connect(address);
-        sink.handle(started(1, 100, 0));
+        sink.handle(started(1, 100, None));
         drop(leaver);
         for sequence in 0..50 {
             sink.handle(audio(1, sequence));
@@ -738,7 +738,7 @@ mod tests {
     fn shutdown_flushes_queued_frames_then_closes() {
         let (mut sink, address) = start_server();
         let mut client = connect(address);
-        sink.handle(started(1, 100, 0));
+        sink.handle(started(1, 100, None));
         sink.handle(ended(1, EndReason::Timeout));
         sink.shutdown();
 
@@ -763,17 +763,17 @@ mod tests {
         const FRAMES: u32 = 10;
         let (mut sink, address) = start_server();
         let mut client = connect(address);
-        sink.handle(started(1, 100, 0));
+        sink.handle(started(1, 100, None));
         for sequence in 0..FRAMES {
             sink.handle(audio(1, sequence));
         }
 
         expect_start(&mut client, 1);
-        let mut decoder = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono).unwrap();
+        let mut decoder = opus::Decoder::new(AUDIO_SAMPLE_RATE_HZ, opus::Channels::Mono).unwrap();
         let mut peak = 0;
         for _ in 0..FRAMES {
             let packet = read_audio(&mut client);
-            let mut pcm = [0_i16; FRAME_SAMPLES];
+            let mut pcm = [0_i16; AUDIO_FRAME_SAMPLES];
             decoder.decode(&packet.data, &mut pcm, false).unwrap();
             peak = pcm.iter().map(|s| s.unsigned_abs()).fold(peak, u16::max);
         }
