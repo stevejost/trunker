@@ -140,10 +140,12 @@ struct JitterBuffer {
 }
 
 impl JitterBuffer {
+    /// Create an empty buffer. `prefill` is clamped to
+    /// 1..=[`MAX_QUEUE_FRAMES`] so the queue stays bounded.
     fn new(prefill: usize) -> Self {
         Self {
             packets: BTreeMap::new(),
-            prefill,
+            prefill: prefill.clamp(1, MAX_QUEUE_FRAMES),
             next_sequence: None,
             playing: false,
             ended: false,
@@ -170,7 +172,7 @@ impl JitterBuffer {
 
     /// Whether enough is queued to start playing.
     fn ready(&self) -> bool {
-        self.packets.len() >= self.prefill.max(1) || (self.ended && !self.packets.is_empty())
+        self.packets.len() >= self.prefill || (self.ended && !self.packets.is_empty())
     }
 
     /// Whether the call has ended and everything queued has played.
@@ -248,7 +250,8 @@ pub struct Mixer<D> {
 }
 
 impl<D: FrameDecoder> Mixer<D> {
-    /// Create an empty mixer whose calls prefill `prefill` frames.
+    /// Create an empty mixer whose calls prefill `prefill` frames
+    /// (clamped to 1..=[`MAX_QUEUE_FRAMES`]).
     pub fn new(prefill: usize) -> Self {
         Self {
             voices: HashMap::new(),
@@ -492,6 +495,18 @@ mod tests {
     }
 
     #[test]
+    fn hard_panned_calls_stay_on_their_own_channel() {
+        let mut mixer = Mixer::new(1);
+        mixer.start_call(CallId(1), Pan::LEFT, ConstantDecoder(1000));
+        mixer.start_call(CallId(2), Pan::RIGHT, ConstantDecoder(-2000));
+        mixer.push_audio(CallId(1), 0, vec![0]);
+        mixer.push_audio(CallId(2), 0, vec![0]);
+        let frame = mixer.next_frame();
+        // cos(pi/2) leaves a ~-4e-8 residual that must round to exactly 0.
+        assert!(frame.chunks_exact(2).all(|pair| pair == [1000, -2000]));
+    }
+
+    #[test]
     fn unknown_call_audio_ignored() {
         let mut mixer = marker_mixer(1);
         assert!(!mixer.push_audio(CallId(99), 0, vec![50]));
@@ -609,6 +624,59 @@ mod tests {
         let first_kept = count - u32::try_from(DEFAULT_PREFILL_FRAMES).unwrap();
         let first_kept = i16::try_from(first_kept + 10).unwrap();
         assert_eq!(next_left(&mut mixer), first_kept);
+    }
+
+    #[test]
+    fn jitter_overflow_during_playback_resumes_at_oldest_kept_packet() {
+        let mut mixer = marker_mixer(2);
+        push(&mut mixer, 0);
+        push(&mut mixer, 1);
+        assert_eq!(next_left(&mut mixer), 10);
+        // Packets 1..=16 queued: one past the maximum, so only the newest
+        // two (15 and 16) are kept.
+        let last = u32::try_from(MAX_QUEUE_FRAMES).unwrap() + 1;
+        for sequence in 2..=last {
+            push(&mut mixer, sequence);
+        }
+        assert_eq!(next_left(&mut mixer), 25, "no concealment for the trim");
+        assert_eq!(next_left(&mut mixer), 26);
+    }
+
+    #[test]
+    fn jitter_prefill_is_clamped_to_queue_bounds() {
+        assert_eq!(JitterBuffer::new(0).prefill, 1);
+        assert_eq!(
+            JitterBuffer::new(MAX_QUEUE_FRAMES).prefill,
+            MAX_QUEUE_FRAMES
+        );
+        assert_eq!(
+            JitterBuffer::new(MAX_QUEUE_FRAMES + 5).prefill,
+            MAX_QUEUE_FRAMES
+        );
+    }
+
+    #[test]
+    fn jitter_queue_never_exceeds_max_with_largest_prefill() {
+        for prefill in [MAX_QUEUE_FRAMES, MAX_QUEUE_FRAMES + 5] {
+            let mut buffer = JitterBuffer::new(prefill);
+            for sequence in 0..100 {
+                buffer.push(sequence, vec![0]);
+                assert!(
+                    buffer.packets.len() <= MAX_QUEUE_FRAMES,
+                    "prefill {prefill}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jitter_overflow_keeps_newest_packet_with_zero_prefill() {
+        let mut buffer = JitterBuffer::new(0);
+        let last = u32::try_from(MAX_QUEUE_FRAMES).unwrap();
+        for sequence in 0..=last {
+            buffer.push(sequence, vec![0]);
+        }
+        assert_eq!(buffer.packets.keys().copied().collect::<Vec<_>>(), [last]);
     }
 
     #[test]

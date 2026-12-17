@@ -15,15 +15,17 @@ use std::thread;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
+use serde::Serialize;
 use trunker::call_stream::{CallAudio, CallEnd, CallEvent, CallStart};
-use trunker::call_tracker::EndReason;
+use trunker::call_tracker::{CallId as EngineCallId, EndReason};
 use trunker::decode::{DecoderEvent, EventSink};
 use trunker_wire::{
     AudioFormat, AudioPacket, CallEndReason, CallId, Event, FrameKind, Hello, PROTOCOL_NAME,
     PROTOCOL_VERSION, write_frame,
 };
 
-use hub::{Hub, SharedFrame, lock};
+use crate::lock;
+use hub::{Hub, SharedFrame};
 
 /// Codec name announced in [`Hello`].
 const CODEC: &str = "opus";
@@ -93,7 +95,7 @@ pub struct WireSink {
     system: String,
     hub: Arc<Mutex<Hub>>,
     /// Open calls by call id; each has its own encoder.
-    calls: HashMap<u64, CallEncoder>,
+    calls: HashMap<CallId, CallEncoder>,
     /// Reused buffer for leveled i16 samples.
     pcm: Vec<i16>,
     /// Reused buffer for one encoded Opus packet.
@@ -102,6 +104,10 @@ pub struct WireSink {
 
 impl WireSink {
     /// Disconnect every client after flushing what is already queued.
+    ///
+    /// Writers are joined one after another. A client that stopped reading
+    /// can hold its writer in a blocked write for up to the hub's write
+    /// timeout (5 s), so with N stalled clients this can take N x 5 s.
     pub fn shutdown(self) {
         let writers = lock(&self.hub).close();
         for writer in writers {
@@ -112,7 +118,7 @@ impl WireSink {
     }
 
     fn call_started(&mut self, start: CallStart) {
-        let call_id = start.id.value();
+        let call_id = wire_call_id(start.id);
         let talkgroup = u32::from(start.talkgroup.value());
         match create_call_encoder() {
             Ok(encoder) => {
@@ -120,11 +126,11 @@ impl WireSink {
                     .insert(call_id, CallEncoder { encoder, talkgroup });
             }
             Err(error) => {
-                tracing::warn!(call_id, %error, "cannot create Opus encoder; call has no audio");
+                tracing::warn!(?call_id, %error, "cannot create Opus encoder; call has no audio");
             }
         }
         let event = Event::CallStart {
-            call_id: CallId(call_id),
+            call_id,
             system: self.system.clone(),
             talkgroup,
             source: start.source.map(|s| s.value()).filter(|&s| s != 0),
@@ -132,19 +138,19 @@ impl WireSink {
             slot: None,
             timestamp_ms: unix_millis(start.timestamp),
         };
-        if let Some(frame) = json_frame(FrameKind::Event, serde_json::to_vec(&event)) {
+        if let Some(frame) = json_frame(FrameKind::Event, &event) {
             lock(&self.hub).call_started(call_id, frame);
         }
     }
 
     fn call_audio(&mut self, audio: &CallAudio) {
-        let call_id = audio.id.value();
+        let call_id = wire_call_id(audio.id);
         let Some(call) = self.calls.get_mut(&call_id) else {
             return;
         };
         if audio.samples.len() != FRAME_SAMPLES {
             tracing::warn!(
-                call_id,
+                ?call_id,
                 samples = audio.samples.len(),
                 "skipping audio block that is not 20 ms"
             );
@@ -154,12 +160,12 @@ impl WireSink {
         let length = match call.encoder.encode(&self.pcm, &mut self.packet) {
             Ok(length) => length,
             Err(error) => {
-                tracing::warn!(call_id, sequence = audio.sequence, %error, "Opus encode failed");
+                tracing::warn!(?call_id, sequence = audio.sequence, %error, "Opus encode failed");
                 return;
             }
         };
         let packet = AudioPacket {
-            call_id: CallId(call_id),
+            call_id,
             sequence: audio.sequence,
             data: self.packet[..length].to_vec(),
         };
@@ -169,15 +175,15 @@ impl WireSink {
     }
 
     fn call_ended(&mut self, end: &CallEnd) {
-        let call_id = end.id.value();
+        let call_id = wire_call_id(end.id);
         self.calls.remove(&call_id);
         let event = Event::CallEnd {
-            call_id: CallId(call_id),
+            call_id,
             reason: end_reason(end.reason),
             frame_count: end.frame_count,
             timestamp_ms: unix_millis(end.timestamp),
         };
-        if let Some(frame) = json_frame(FrameKind::Event, serde_json::to_vec(&event)) {
+        if let Some(frame) = json_frame(FrameKind::Event, &event) {
             lock(&self.hub).call_ended(call_id, frame);
         }
     }
@@ -227,6 +233,11 @@ fn level_to_i16(samples: &[f32], out: &mut Vec<i16>) {
     );
 }
 
+/// Map the engine's call id to the wire's.
+fn wire_call_id(id: EngineCallId) -> CallId {
+    CallId(id.value())
+}
+
 /// Map the engine's end reason to the wire's.
 fn end_reason(reason: EndReason) -> CallEndReason {
     match reason {
@@ -256,12 +267,12 @@ fn hello_frame() -> Option<SharedFrame> {
             frame_ms: FRAME_MS,
         },
     };
-    json_frame(FrameKind::Hello, serde_json::to_vec(&hello))
+    json_frame(FrameKind::Hello, &hello)
 }
 
-/// Wrap a serialized JSON message in a complete frame, logging on failure.
-fn json_frame(kind: FrameKind, json: serde_json::Result<Vec<u8>>) -> Option<SharedFrame> {
-    match json {
+/// Serialize a message as a complete JSON frame, logging on failure.
+fn json_frame(kind: FrameKind, message: &impl Serialize) -> Option<SharedFrame> {
+    match serde_json::to_vec(message) {
         Ok(payload) => raw_frame(kind, &payload),
         Err(error) => {
             tracing::warn!(?kind, %error, "cannot serialize wire message");
@@ -288,7 +299,6 @@ mod tests {
     use std::io::{ErrorKind, Write as _};
     use std::net::{SocketAddr, TcpStream};
     use std::time::{Duration, Instant};
-    use trunker::call_tracker::CallId as EngineCallId;
     use trunker::p25::types::{Frequency, SourceId, TalkgroupId};
     use trunker_wire::{Command, Target, read_frame};
 
@@ -487,6 +497,30 @@ mod tests {
             }
         }
         expect_end(&mut client, 1, CallEndReason::Terminator);
+        sink.shutdown();
+    }
+
+    #[test]
+    fn unusable_audio_is_dropped_and_sink_stays_open() {
+        let (mut sink, address) = start_server();
+        let mut client = connect(address);
+        let short_block = DecoderEvent::Call(CallEvent::Audio(CallAudio {
+            id: EngineCallId::new(1),
+            sequence: 0,
+            samples: vec![0.0; FRAME_SAMPLES / 2],
+        }));
+
+        assert!(sink.handle(started(1, 100, 0)));
+        assert!(sink.handle(short_block), "wrong-size block is skipped");
+        assert!(
+            sink.handle(audio(99, 0)),
+            "audio for an unknown call is dropped"
+        );
+        assert!(sink.handle(ended(1, EndReason::Timeout)));
+
+        // Start then end, with no audio frame in between.
+        expect_start(&mut client, 1);
+        expect_end(&mut client, 1, CallEndReason::Timeout);
         sink.shutdown();
     }
 

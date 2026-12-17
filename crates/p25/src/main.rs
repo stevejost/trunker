@@ -3,8 +3,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use trunker::decode::ControlChannelConfig;
 use trunker::decode::TrunkedDecoderConfig;
 use trunker::decode::control_channel;
@@ -21,6 +21,28 @@ use trunker::sdr::u8_reader::U8Reader;
 mod listen;
 mod mixer;
 mod serve;
+
+/// Lock a mutex, recovering the data if another thread panicked holding it.
+///
+/// The shared state here (mixer, client registry) holds no invariant a
+/// panic mid-update could break badly enough to matter.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Parse `--prefill`: a frame count from 1 to [`mixer::MAX_QUEUE_FRAMES`].
+///
+/// The jitter buffer trims an over-full queue down to the prefill depth, so
+/// a prefill at or above the maximum depth would leave the queue unbounded.
+fn parse_prefill(text: &str) -> Result<usize, String> {
+    let max = mixer::MAX_QUEUE_FRAMES;
+    match text.parse::<usize>() {
+        Ok(frames) if (1..=max).contains(&frames) => Ok(frames),
+        _ => Err(format!(
+            "prefill must be a whole number of frames from 1 to {max} (20 ms each)"
+        )),
+    }
+}
 
 /// P25 trunked radio decoder — RF in, JSON out.
 #[derive(Parser)]
@@ -353,7 +375,7 @@ enum Command {
 
         /// Frames (20 ms each) to buffer before a call starts playing.
         /// 6 suits live SDR; 4 is enough for file input on a LAN.
-        #[arg(long, default_value_t = mixer::DEFAULT_PREFILL_FRAMES)]
+        #[arg(long, default_value_t = mixer::DEFAULT_PREFILL_FRAMES, value_parser = parse_prefill)]
         prefill: usize,
     },
 }

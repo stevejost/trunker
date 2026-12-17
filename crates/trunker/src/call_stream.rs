@@ -235,7 +235,8 @@ mod tests {
     use super::*;
     use crate::p25::nid::{DataUnit, NetworkId};
     use crate::p25::receiver::ReceiverEvent;
-    use crate::p25::types::Nac;
+    use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
+    use crate::p25::types::{ChannelNumber, Nac};
     use crate::p25::voice::frame::VoiceFrame;
 
     const FREQUENCY_HZ: u64 = 851_062_500;
@@ -558,5 +559,84 @@ mod tests {
             .filter(|e| matches!(e, CallEvent::Started(_)))
             .count();
         assert_eq!(starts, 3);
+    }
+
+    // -- voice_grants --
+
+    /// Channel 9 on identifier 6 resolves to `FREQUENCY_HZ`.
+    const KNOWN_CHANNEL: u16 = 0x6009;
+    /// Identifier 7 is absent from the test table.
+    const UNKNOWN_CHANNEL: u16 = 0x7009;
+
+    fn ident_table() -> IdentTable {
+        let mut table = IdentTable::new();
+        table.update(&tsbk(TsbkPayload::IdentifierUpdate {
+            identifier: 6,
+            bandwidth: 12_500,
+            transmit_offset: -45_000_000,
+            channel_spacing: 6_250,
+            base_frequency: 851_006_250,
+        }));
+        table
+    }
+
+    fn tsbk(payload: TsbkPayload) -> Tsbk {
+        Tsbk {
+            header: TsbkHeader {
+                last_block: true,
+                protected: false,
+                // voice_grants reads only the payload.
+                opcode: TsbkOpcode::Unknown(0),
+                manufacturer_id: 0,
+            },
+            payload,
+        }
+    }
+
+    #[test]
+    fn voice_grants_keeps_grant_source() {
+        let grants = voice_grants(
+            &tsbk(TsbkPayload::GroupVoiceChannelGrant {
+                channel: ChannelNumber::new(KNOWN_CHANNEL),
+                talkgroup: TalkgroupId::new(100),
+                source: SourceId::new(4242),
+            }),
+            &ident_table(),
+        );
+        assert_eq!(grants, [grant(100, 4242)]);
+    }
+
+    #[test]
+    fn voice_grants_update_skips_unresolvable_half() {
+        let grants = voice_grants(
+            &tsbk(TsbkPayload::GroupVoiceChannelGrantUpdate {
+                channel_a: ChannelNumber::new(UNKNOWN_CHANNEL),
+                talkgroup_a: TalkgroupId::new(100),
+                channel_b: ChannelNumber::new(KNOWN_CHANNEL),
+                talkgroup_b: TalkgroupId::new(200),
+            }),
+            &ident_table(),
+        );
+        assert_eq!(grants, [grant(200, 0)], "updates carry no source");
+    }
+
+    #[test]
+    fn voice_grants_explicit_update_uses_receive_channel() {
+        let grants = voice_grants(
+            &tsbk(TsbkPayload::GroupVoiceChannelGrantUpdateExplicit {
+                service_options: 0,
+                transmit_channel: ChannelNumber::new(UNKNOWN_CHANNEL),
+                receive_channel: ChannelNumber::new(KNOWN_CHANNEL),
+                talkgroup: TalkgroupId::new(300),
+            }),
+            &ident_table(),
+        );
+        assert_eq!(grants, [grant(300, 0)]);
+    }
+
+    #[test]
+    fn voice_grants_ignores_non_grant_payloads() {
+        let grants = voice_grants(&tsbk(TsbkPayload::Unknown { data: [0; 8] }), &ident_table());
+        assert!(grants.is_empty());
     }
 }

@@ -17,7 +17,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 const AUDIO_HEADER_BYTES: usize = 12;
 
 /// Engine-assigned identifier for one call, unique per server run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CallId(pub u64);
 
