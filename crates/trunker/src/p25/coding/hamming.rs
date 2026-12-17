@@ -43,27 +43,17 @@ pub mod standard {
         (data << 4) | parity
     }
 
-    /// Try to decode the given 15-bit word to the nearest codeword,
-    /// correcting up to 1 bit error.
+    /// Decode the given 15-bit word to the nearest codeword.
     ///
-    /// Returns `Some((data, error_count))` on success, where `data` is
-    /// the 11 recovered data bits and `error_count` is 0 or 1. Returns
-    /// `None` if the syndrome maps to an uncorrectable error pattern.
-    pub fn decode(word: u16) -> Option<(u16, usize)> {
+    /// Returns `(data, error_count)`, where `data` is the 11 recovered data
+    /// bits and `error_count` is 0 or 1. The code is perfect: each of the
+    /// 15 nonzero syndromes names one bit position, so decoding never
+    /// fails. Two or more errors give a wrong codeword.
+    pub fn decode(word: u16) -> (u16, usize) {
         debug_assert!(word >> 15 == 0, "word must be 15 bits, got {word:#X}");
-
-        let s = syndrome(word, &PARITY_CHECK);
-        if s == 0 {
-            return Some((word >> 4, 0));
-        }
-
-        LOCATIONS.get(s).and_then(|&location| {
-            if location == 0 {
-                None
-            } else {
-                Some(((word ^ location) >> 4, 1))
-            }
-        })
+        // The syndrome has 4 bits, so the index is always in bounds.
+        let location = LOCATIONS[syndrome(word, &PARITY_CHECK)];
+        ((word ^ location) >> 4, location.count_ones() as usize)
     }
 
     /// Generator matrix (parity submatrix), without the identity part.
@@ -83,8 +73,8 @@ pub mod standard {
 
     /// Maps 4-bit syndrome values to single-bit error locations.
     ///
-    /// A zero entry means the syndrome corresponds to a multi-bit error
-    /// that cannot be corrected (returns `None`).
+    /// Only syndrome 0 (no error) has a zero entry; every other syndrome
+    /// is the column of **H** for exactly one bit position.
     const LOCATIONS: [u16; 16] = [
         0,                  // 0b0000: no error
         0b0000000000000001, // 0b0001
@@ -201,7 +191,7 @@ mod tests {
             let data = data as u16;
             assert_eq!(
                 standard::decode(standard::encode(data)),
-                Some((data, 0)),
+                (data, 0),
                 "round-trip failed for data {data:#013b}"
             );
         }
@@ -217,40 +207,54 @@ mod tests {
             let corrupted = encoded ^ (1 << bit);
             assert_eq!(
                 standard::decode(corrupted),
-                Some((data, 1)),
+                (data, 1),
                 "single-bit correction failed at position {bit}"
             );
         }
     }
 
     #[test]
-    fn standard_two_bit_errors_detected_as_one() {
-        // Two-bit errors are detected as single-bit errors with an
-        // incorrect correction — this is expected Hamming behavior.
+    fn standard_corrects_every_single_error_on_every_codeword() {
+        for data in 0..1u16 << 11 {
+            let encoded = standard::encode(data);
+            assert_eq!(standard::decode(encoded), (data, 0));
+            for bit in 0..15 {
+                assert_eq!(
+                    standard::decode(encoded ^ (1 << bit)),
+                    (data, 1),
+                    "data {data:#05X}, error at bit {bit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn standard_two_bit_errors_miscorrect_as_one() {
+        // The code is perfect, so a two-bit error is one bit from another
+        // codeword: it decodes to wrong data with an error count of 1.
         let data = 0b10101010101u16;
         let encoded = standard::encode(data);
 
         for i in 0..15u32 {
             for j in (i + 1)..15 {
                 let corrupted = encoded ^ (1 << i) ^ (1 << j);
-                let result = standard::decode(corrupted);
-                // Should decode (possibly to wrong data), not return None
-                let (_, error_count) = result.unwrap();
-                assert_eq!(error_count, 1, "two-bit error at {i},{j} not detected");
+                let (decoded, error_count) = standard::decode(corrupted);
+                assert_ne!(decoded, data, "two-bit error at {i},{j}");
+                assert_eq!(error_count, 1, "two-bit error at {i},{j}");
             }
         }
     }
 
     #[test]
     fn standard_decode_all_zeros() {
-        assert_eq!(standard::decode(0), Some((0, 0)));
+        assert_eq!(standard::decode(0), (0, 0));
     }
 
     #[test]
     fn standard_decode_all_ones() {
         let encoded = standard::encode(0b11111111111);
         assert_eq!(encoded, 0b111111111111111);
-        assert_eq!(standard::decode(encoded), Some((0b11111111111, 0)));
+        assert_eq!(standard::decode(encoded), (0b11111111111, 0));
     }
 
     // ---- Shortened (10,6,3) tests ----
@@ -287,6 +291,21 @@ mod tests {
                 Some((data, 1)),
                 "single-bit correction failed at position {bit}"
             );
+        }
+    }
+
+    #[test]
+    fn shortened_corrects_every_single_error_on_every_codeword() {
+        for data in 0..1u8 << 6 {
+            let encoded = shortened::encode(data);
+            assert_eq!(shortened::decode(encoded), Some((data, 0)));
+            for bit in 0..10 {
+                assert_eq!(
+                    shortened::decode(encoded ^ (1 << bit)),
+                    Some((data, 1)),
+                    "data {data:#04X}, error at bit {bit}"
+                );
+            }
         }
     }
 

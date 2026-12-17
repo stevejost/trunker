@@ -319,6 +319,37 @@ mod tests {
     }
 
     #[test]
+    fn corrects_every_pattern_up_to_two_errors_on_every_codeword() {
+        let patterns: Vec<u16> = (0..=u16::MAX)
+            .filter(|pattern| pattern.count_ones() <= 2)
+            .collect();
+        assert_eq!(patterns.len(), 1 + 16 + 120);
+        for data in 0..=u8::MAX {
+            let encoded = encode(data);
+            for &pattern in &patterns {
+                assert_eq!(
+                    decode(encoded ^ pattern),
+                    Some((data, pattern.count_ones() as usize)),
+                    "data {data:#04X}, error pattern {pattern:#018b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn three_errors_never_decode_to_the_original_data() {
+        // Beyond the radius the decoder may fail or miscorrect, but it can
+        // never land back on the sent codeword, and it must not panic.
+        let data: u8 = 0b10101011;
+        let encoded = encode(data);
+        for pattern in (0..=u16::MAX).filter(|pattern| pattern.count_ones() == 3) {
+            if let Some((decoded, _)) = decode(encoded ^ pattern) {
+                assert_ne!(decoded, data, "error pattern {pattern:#018b}");
+            }
+        }
+    }
+
+    #[test]
     fn encode_all_zeros() {
         assert_eq!(encode(0), 0);
     }

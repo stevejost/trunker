@@ -324,10 +324,9 @@ impl FrameGroupReceiver {
             _ => State::Done,
         };
 
-        match VoiceFrame::decode(&frame_array) {
-            Ok(frame) => Some(FrameGroupEvent::VoiceFrame(frame)),
-            Err(err) => Some(FrameGroupEvent::Error(err)),
-        }
+        Some(FrameGroupEvent::VoiceFrame(VoiceFrame::decode(
+            &frame_array,
+        )))
     }
 
     /// Collect an extra piece dibit.

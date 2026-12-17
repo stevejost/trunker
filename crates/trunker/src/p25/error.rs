@@ -46,20 +46,6 @@ pub enum P25Error {
         duid: u8,
     },
 
-    /// Golay standard (23,12,7) decoding failed on a voice frame chunk.
-    #[error("Golay decode failed on voice chunk u_{chunk}")]
-    VoiceGolayDecode {
-        /// Which chunk (0..=3) failed.
-        chunk: usize,
-    },
-
-    /// Hamming standard (15,11,3) decoding failed on a voice frame chunk.
-    #[error("Hamming decode failed on voice chunk u_{chunk}")]
-    VoiceHammingDecode {
-        /// Which chunk (4..=6) failed.
-        chunk: usize,
-    },
-
     /// Reed-Solomon short (24,12,13) decode failed (link control).
     #[error("Reed-Solomon short decode failed: unrecoverable errors in link control")]
     RsShortUnrecoverable,

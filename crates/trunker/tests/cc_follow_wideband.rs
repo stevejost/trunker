@@ -68,7 +68,12 @@ const BASELINE_TSBKS: usize = 9_897;
 const MAX_TSBKS_LOST: usize = 60;
 
 /// Voice frames in a single-frequency run of the whole capture.
-const BASELINE_VOICE_FRAMES: usize = 11_064;
+///
+/// Re-measured for #146 with this test's config and only 852.350 MHz
+/// listed: the complete Golay (23,12) decoder keeps 103 frames the old
+/// one dropped (11,102 -> 11,205 in `p25 trunk --json-output`, which
+/// agrees with this run). This constant was 11,064 before.
+const BASELINE_VOICE_FRAMES: usize = 11_205;
 
 /// Largest fraction of voice frames the probe may cost (one call is
 /// granted in the first 1.25 s).

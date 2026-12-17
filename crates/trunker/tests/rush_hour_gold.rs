@@ -72,14 +72,20 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // build). That JSON is byte-identical to the epic/live-sdr build's on the
 // CF32 conversion of the capture (md5 f83589e142a3ea34cad512f19745b554).
 // An intended change to the decode must re-measure them.
+//
+// Re-measured on fix/golay (#146): the complete Golay (23,12) decoder adds
+// 557 voice frames (56,435 -> 56,992) that the old decoder dropped as
+// uncorrectable, and 557 lines. Every frame decoded before is unchanged
+// and every other line is identical; only the digest, the line count and
+// the voice frame count moved.
 
 /// FNV-1a digest of the default JSON output (every line).
-const EXPECTED_DECODE_DIGEST: u64 = 0x6c38_43d7_b48b_4547;
+const EXPECTED_DECODE_DIGEST: u64 = 0x00d5_1be4_12b8_8985;
 /// JSON lines in the default output.
-const EXPECTED_LINES: usize = 90_469;
+const EXPECTED_LINES: usize = 91_026;
 
 /// `voice_frame` lines in the decode.
-const EXPECTED_VOICE_FRAMES: usize = 56_435;
+const EXPECTED_VOICE_FRAMES: usize = 56_992;
 /// Distinct voice channel frequencies carrying voice frames.
 const EXPECTED_VOICE_FREQUENCIES: usize = 23;
 /// Distinct talkgroups carrying voice frames.
@@ -93,7 +99,7 @@ const EXPECTED_SOURCED_CALLS: usize = 319;
 /// a pipeline can run with no call, e.g. after a terminator.)
 const EXPECTED_PEAK_CALLS: usize = 10;
 
-/// Fewest voice frames that must belong to a call. All 56,435 did when
+/// Fewest voice frames that must belong to a call. All 56,992 did when
 /// measured; frames heard on a channel no grant has named yet would not.
 const MIN_ATTRIBUTED_FRACTION: f64 = 0.999;
 
@@ -105,8 +111,9 @@ const GOOD_CHANNELS_MHZ: [f64; 3] = [851.05, 853.9, 853.2625];
 
 // Quality thresholds sit in the gaps between the two groups, with margin
 // on both sides. Measured: the weak channels 17.0-18.1 degrees, 10.6-11.2
-// dB, 21.2-33.0 % impaired; the good ones 10.2-12.3 degrees, 14.7-17.0 dB,
-// 0.0-0.96 % impaired.
+// dB, 20.8-32.4 % impaired (21.2-33.0 % before #146: recovered frames that
+// were lost are now repeats or corrected); the good ones 10.2-12.3
+// degrees, 14.7-17.0 dB, 0.0-0.96 % impaired.
 
 /// A weak channel's RMS phase error is at least this, in degrees.
 const WEAK_MIN_PHASE_ERROR_DEG: f64 = 15.5;
