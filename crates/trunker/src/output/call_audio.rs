@@ -1,139 +1,157 @@
-//! Output directory structure for per-call audio files.
+//! File names for per-call audio recordings.
 //!
-//! Generates file paths following the convention:
-//! `{output_dir}/{date}/{talkgroup}_{timestamp}.{ext}`
+//! A recording is named `{output_dir}/{talkgroup}_{call_id}.{ext}`. The
+//! call id comes from the call stream, so names depend only on the decoded
+//! signal: a file decode gives the same names on every run, and no two
+//! calls of one run share a name.
 //!
-//! Directories are created on demand. No rotation or cleanup
+//! Call ids restart at 1 with each run, so a file left in the directory by
+//! an earlier run is never overwritten: the recording takes the first free
+//! `{talkgroup}_{call_id}_{n}.{ext}` instead.
+//!
+//! The output directory is created on demand. No rotation or cleanup
 //! (Unix philosophy: user manages disk).
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
-use super::time::decompose_system_time;
+use crate::call_tracker::CallId;
 use crate::p25::types::TalkgroupId;
 
-/// Generate an audio file path for a call recording.
+/// Highest numbered suffix tried when a recording name is already taken.
+const MAX_NAME_SUFFIX: u32 = 999;
+
+/// Choose an unused path for a call recording, creating `output_dir` if
+/// it does not exist.
 ///
-/// Path format: `{output_dir}/{YYYY-MM-DD}/{talkgroup}_{YYYYMMDD_HHMMSS}.{extension}`
+/// The existence check and the later file creation are not atomic: two
+/// processes recording into one directory at once can still collide.
 ///
-/// Creates the date subdirectory if it does not exist.
+/// Returns an error if the directory cannot be created or every numbered
+/// alternative up to [`MAX_NAME_SUFFIX`] is taken.
 pub fn call_audio_path(
     output_dir: &Path,
     talkgroup: TalkgroupId,
-    timestamp: SystemTime,
+    call_id: CallId,
     extension: &str,
 ) -> std::io::Result<PathBuf> {
-    let (date_dir, filename) = format_path_components(talkgroup, timestamp, extension)?;
-    let dir = output_dir.join(&date_dir);
-    fs::create_dir_all(&dir)?;
-    Ok(dir.join(filename))
-}
-
-/// Format the date subdirectory and filename without touching the filesystem.
-///
-/// Returns `(date_dir, filename)` where:
-/// - `date_dir` is `"YYYY-MM-DD"`
-/// - `filename` is `"{talkgroup}_{YYYYMMDD_HHMMSS}.{extension}"`
-///
-/// Returns an error if the timestamp is before the Unix epoch.
-fn format_path_components(
-    talkgroup: TalkgroupId,
-    timestamp: SystemTime,
-    extension: &str,
-) -> std::io::Result<(String, String)> {
-    let (year, month, day, hour, minute, second) = decompose_system_time(timestamp)?;
-    let date_dir = format!("{year:04}-{month:02}-{day:02}");
-    let filename = format!(
-        "{tg}_{year:04}{month:02}{day:02}_{hour:02}{minute:02}{second:02}.{extension}",
-        tg = talkgroup.value(),
-    );
-    Ok((date_dir, filename))
+    fs::create_dir_all(output_dir)?;
+    let stem = format!("{}_{}", talkgroup.value(), call_id.value());
+    let first = output_dir.join(format!("{stem}.{extension}"));
+    if !first.exists() {
+        return Ok(first);
+    }
+    (1..=MAX_NAME_SUFFIX)
+        .map(|n| output_dir.join(format!("{stem}_{n}.{extension}")))
+        .find(|path| !path.exists())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "{stem}.{extension} and its {MAX_NAME_SUFFIX} numbered alternatives \
+                     already exist in {}",
+                    output_dir.display()
+                ),
+            )
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
-    /// Create a SystemTime from a known UTC timestamp.
-    fn system_time_from_epoch_secs(secs: u64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    fn path_in(dir: &Path, talkgroup: u16, call_id: u64, extension: &str) -> PathBuf {
+        call_audio_path(
+            dir,
+            TalkgroupId::new(talkgroup),
+            CallId::new(call_id),
+            extension,
+        )
+        .unwrap()
     }
 
     #[test]
-    fn format_components_epoch() {
-        // 1970-01-01 00:00:00 UTC
-        let ts = system_time_from_epoch_secs(0);
-        let (date_dir, filename) =
-            format_path_components(TalkgroupId::new(100), ts, "wav").unwrap();
-        assert_eq!(date_dir, "1970-01-01");
-        assert_eq!(filename, "100_19700101_000000.wav");
-    }
-
-    #[test]
-    fn format_components_known_timestamp() {
-        // 2026-02-20 15:30:45 UTC = 1771601445 epoch seconds
-        let ts = system_time_from_epoch_secs(1771601445);
-        let (date_dir, filename) = format_path_components(TalkgroupId::new(42), ts, "wav").unwrap();
-        assert_eq!(date_dir, "2026-02-20");
-        assert_eq!(filename, "42_20260220_153045.wav");
-    }
-
-    #[test]
-    fn format_components_large_talkgroup() {
-        let ts = system_time_from_epoch_secs(1771601445);
-        let (_, filename) = format_path_components(TalkgroupId::new(65535), ts, "wav").unwrap();
-        assert_eq!(filename, "65535_20260220_153045.wav");
-    }
-
-    #[test]
-    fn format_components_opus_extension() {
-        let ts = system_time_from_epoch_secs(1771601445);
-        let (_, filename) = format_path_components(TalkgroupId::new(100), ts, "opus").unwrap();
-        assert_eq!(filename, "100_20260220_153045.opus");
-    }
-
-    #[test]
-    fn call_audio_path_creates_directory() {
+    fn name_is_talkgroup_and_call_id() {
         let dir = tempfile::tempdir().unwrap();
-        let ts = system_time_from_epoch_secs(1771601445);
-        let path = call_audio_path(dir.path(), TalkgroupId::new(100), ts, "wav").unwrap();
-
-        assert!(
-            path.parent().unwrap().exists(),
-            "date directory should exist"
+        assert_eq!(
+            path_in(dir.path(), 100, 7, "wav"),
+            dir.path().join("100_7.wav")
         );
-        assert_eq!(path.file_name().unwrap(), "100_20260220_153045.wav");
-        assert!(
-            path.parent().unwrap().ends_with("2026-02-20"),
-            "path should contain date subdirectory"
+        assert_eq!(
+            path_in(dir.path(), 65535, 12, "opus"),
+            dir.path().join("65535_12.opus")
         );
     }
 
     #[test]
-    fn call_audio_path_opus_extension() {
+    fn name_is_the_same_on_every_call() {
         let dir = tempfile::tempdir().unwrap();
-        let ts = system_time_from_epoch_secs(1771601445);
-        let path = call_audio_path(dir.path(), TalkgroupId::new(100), ts, "opus").unwrap();
-
-        assert_eq!(path.file_name().unwrap(), "100_20260220_153045.opus");
-        assert!(
-            path.extension().is_some_and(|ext| ext == "opus"),
-            "path should have .opus extension"
+        let first = path_in(dir.path(), 100, 7, "wav");
+        assert_eq!(
+            path_in(dir.path(), 100, 7, "wav"),
+            first,
+            "nothing written yet"
         );
     }
 
     #[test]
-    fn call_audio_path_idempotent() {
+    fn same_talkgroup_calls_get_distinct_names() {
         let dir = tempfile::tempdir().unwrap();
-        let ts = system_time_from_epoch_secs(1771601445);
+        assert_ne!(
+            path_in(dir.path(), 100, 1, "wav"),
+            path_in(dir.path(), 100, 2, "wav")
+        );
+    }
 
-        // Calling twice should not fail (directory already exists).
-        let path1 = call_audio_path(dir.path(), TalkgroupId::new(100), ts, "wav").unwrap();
-        let path2 = call_audio_path(dir.path(), TalkgroupId::new(200), ts, "wav").unwrap();
+    #[test]
+    fn creates_missing_output_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("recordings").join("site12");
+        let path = path_in(&nested, 100, 1, "wav");
+        assert!(nested.is_dir());
+        assert_eq!(path.parent(), Some(nested.as_path()));
+    }
 
-        assert_eq!(path1.parent(), path2.parent());
-        assert_ne!(path1.file_name(), path2.file_name());
+    #[test]
+    fn existing_file_is_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("100_1.wav"), b"earlier run").unwrap();
+        fs::write(dir.path().join("100_1_1.wav"), b"earlier run").unwrap();
+
+        assert_eq!(
+            path_in(dir.path(), 100, 1, "wav"),
+            dir.path().join("100_1_2.wav")
+        );
+        assert_eq!(
+            path_in(dir.path(), 100, 1, "opus"),
+            dir.path().join("100_1.opus"),
+            "another extension is another name"
+        );
+    }
+
+    #[test]
+    fn error_when_every_alternative_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("100_1.wav"), b"").unwrap();
+        for n in 1..=MAX_NAME_SUFFIX {
+            fs::write(dir.path().join(format!("100_1_{n}.wav")), b"").unwrap();
+        }
+
+        let error =
+            call_audio_path(dir.path(), TalkgroupId::new(100), CallId::new(1), "wav").unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(error.to_string().contains("100_1.wav"), "{error}");
+    }
+
+    #[test]
+    fn error_when_output_directory_cannot_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not_a_directory");
+        fs::write(&file, b"").unwrap();
+
+        let result = call_audio_path(&file, TalkgroupId::new(100), CallId::new(1), "wav");
+
+        assert!(result.is_err());
     }
 }
