@@ -257,7 +257,7 @@ impl CallStream {
         else {
             return;
         };
-        match known_source(call.source) {
+        match call.source.assignable() {
             None => {
                 self.set_source(grant.frequency, source, out);
                 self.set_granted_source(grant.frequency, source);
@@ -295,7 +295,7 @@ impl CallStream {
         else {
             return;
         };
-        let (current, confirmed) = (known_source(call.source), call.source_confirmed);
+        let (current, confirmed) = (call.source.assignable(), call.source_confirmed);
         if call.talkgroup != user.talkgroup() {
             self.restart_from_link_control(frequency, user, out);
             return;
@@ -358,7 +358,7 @@ impl CallStream {
     fn fill_in_source(&mut self, grant: VoiceGrant) {
         if let Some(source) = grant.source
             && let Some(call) = self.tracker.get_call_mut(&grant.frequency)
-            && known_source(call.source).is_none()
+            && call.source.assignable().is_none()
         {
             call.source = source;
             call.granted_source = Some(source);
@@ -451,7 +451,7 @@ impl CallStream {
     /// announced. Does nothing when the channel has no call.
     fn end_call(&mut self, frequency: Frequency, reason: EndReason, out: &mut Vec<CallEvent>) {
         let announced = self.is_active(frequency);
-        if let Some(call) = self.tracker.end_call(frequency, reason)
+        if let Some(call) = self.tracker.remove_call(frequency)
             && announced
         {
             out.push(CallEvent::Ended(CallEnd {
@@ -510,7 +510,7 @@ fn grant_assignments(payload: &TsbkPayload) -> Vec<GrantAssignment> {
         } => vec![(
             *channel,
             *talkgroup,
-            known_source(*source),
+            source.assignable(),
             GrantKind::Explicit,
         )],
         TsbkPayload::GroupVoiceChannelGrantUpdate {
@@ -546,18 +546,12 @@ fn terminator_reason(data_unit: DataUnit) -> Option<EndReason> {
     }
 }
 
-/// A source address, or `None` when it names no individual unit (see
-/// [`SourceId::assignable`]).
-fn known_source(source: SourceId) -> Option<SourceId> {
-    source.assignable()
-}
-
 /// Build the start event for a call that just became active.
 fn call_start(call: &Call) -> CallStart {
     CallStart {
         id: call.id,
         talkgroup: call.talkgroup,
-        source: known_source(call.source),
+        source: call.source.assignable(),
         frequency: call.frequency,
         timestamp: SystemTime::now(),
     }
@@ -583,7 +577,7 @@ mod tests {
         VoiceGrant {
             frequency: frequency(),
             talkgroup: TalkgroupId::new(talkgroup),
-            source: known_source(SourceId::new(source)),
+            source: SourceId::new(source).assignable(),
             kind: GrantKind::Explicit,
         }
     }

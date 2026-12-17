@@ -21,16 +21,13 @@ use std::f32::consts::FRAC_PI_4;
 use std::str::FromStr;
 
 use trunker::output::level::{limited_gain, to_i16};
-use trunker_wire::CallId;
-
-/// Audio samples per 20 ms frame at 8 kHz.
-pub const SAMPLES_PER_FRAME: usize = 160;
+use trunker_wire::{AUDIO_FRAME_SAMPLES, CallId};
 
 /// Output channels: left and right.
 const STEREO_CHANNELS: usize = 2;
 
 /// Interleaved samples in one stereo output frame.
-pub const STEREO_SAMPLES_PER_FRAME: usize = SAMPLES_PER_FRAME * STEREO_CHANNELS;
+pub const STEREO_SAMPLES_PER_FRAME: usize = AUDIO_FRAME_SAMPLES * STEREO_CHANNELS;
 
 /// Bytes in one stereo output frame of s16le samples.
 pub const STEREO_FRAME_BYTES: usize = STEREO_SAMPLES_PER_FRAME * size_of::<i16>();
@@ -46,7 +43,7 @@ pub const MAX_QUEUE_FRAMES: usize = 15;
 pub const MAX_CONCEALED_FRAMES: usize = 3;
 
 /// One 20 ms mono frame of 8 kHz audio.
-pub type MonoFrame = [i16; SAMPLES_PER_FRAME];
+pub type MonoFrame = [i16; AUDIO_FRAME_SAMPLES];
 
 /// One 20 ms stereo frame, interleaved left then right.
 pub type StereoFrame = [i16; STEREO_SAMPLES_PER_FRAME];
@@ -353,11 +350,11 @@ mod tests {
 
     impl FrameDecoder for MarkerDecoder {
         fn decode(&mut self, packet: &[u8]) -> MonoFrame {
-            [i16::from(packet.first().copied().unwrap_or(0)); SAMPLES_PER_FRAME]
+            [i16::from(packet.first().copied().unwrap_or(0)); AUDIO_FRAME_SAMPLES]
         }
 
         fn conceal(&mut self) -> MonoFrame {
-            [CONCEAL_MARKER; SAMPLES_PER_FRAME]
+            [CONCEAL_MARKER; AUDIO_FRAME_SAMPLES]
         }
     }
 
@@ -366,11 +363,11 @@ mod tests {
 
     impl FrameDecoder for ConstantDecoder {
         fn decode(&mut self, _packet: &[u8]) -> MonoFrame {
-            [self.0; SAMPLES_PER_FRAME]
+            [self.0; AUDIO_FRAME_SAMPLES]
         }
 
         fn conceal(&mut self) -> MonoFrame {
-            [0; SAMPLES_PER_FRAME]
+            [0; AUDIO_FRAME_SAMPLES]
         }
     }
 
