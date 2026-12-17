@@ -649,7 +649,8 @@ mod tests {
     fn bad_client_input_disconnects_only_that_client() {
         let (mut sink, address) = start_server();
         let mut good = connect(address);
-        let garbage: [&[u8]; 2] = [&[0, 0, 0, 1, 0x7F], &[0xFF, 0xFF, 0xFF, 0xFF]];
+        // An audio frame from a client, and an oversized length prefix.
+        let garbage: [&[u8]; 2] = [&[0, 0, 0, 1, 3], &[0xFF, 0xFF, 0xFF, 0xFF]];
         for bytes in garbage {
             let mut bad = connect(address);
             bad.write_all(bytes).unwrap();
@@ -658,6 +659,26 @@ mod tests {
 
         sink.handle(started(1, 100, 0));
         expect_start(&mut good, 1);
+        sink.shutdown();
+    }
+
+    #[test]
+    fn client_frame_of_unknown_kind_is_skipped() {
+        let (sink, address) = start_server();
+        let mut client = connect(address);
+        write_frame(&mut client, FrameKind::Unknown(0x7F), b"future").unwrap();
+        let only_200 = vec![Target {
+            system: SYSTEM.into(),
+            talkgroup: 200,
+        }];
+        send_command(
+            &mut client,
+            &Command::Subscribe {
+                targets: only_200.clone(),
+            },
+        );
+        // Still connected: the command after the unknown frame applies.
+        wait_for_filter(&sink, &hub::AudioFilter::Targets(only_200));
         sink.shutdown();
     }
 

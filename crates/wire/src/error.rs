@@ -20,10 +20,6 @@ pub enum WireError {
     #[error("frame length {0} is too short to contain a kind byte")]
     FrameTooShort(u32),
 
-    /// A frame carried a kind byte this version does not know.
-    #[error("unknown frame kind {0:#04x}")]
-    UnknownKind(u8),
-
     /// A frame of one kind was received where another was expected.
     #[error("expected {expected:?} frame, got {actual:?}")]
     UnexpectedKind {

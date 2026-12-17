@@ -387,12 +387,20 @@ fn read_loop(mut stream: TcpStream, filter: &Mutex<AudioFilter>, peer: SocketAdd
 
 /// Apply one client frame to its filter; returns false to disconnect.
 ///
-/// Non-command frames are a protocol violation. A command frame whose JSON
+/// Frames of kinds this version does not know are skipped; other
+/// non-command frames are a protocol violation. A command frame whose JSON
 /// does not parse is ignored and the previous filter is kept.
 fn apply_frame(frame: &Frame, filter: &Mutex<AudioFilter>, peer: SocketAddr) -> bool {
-    if frame.kind != FrameKind::Command {
-        tracing::warn!(%peer, kind = ?frame.kind, "client sent a non-command frame; disconnecting");
-        return false;
+    match frame.kind {
+        FrameKind::Command => {}
+        FrameKind::Unknown(byte) => {
+            tracing::debug!(%peer, kind = byte, "skipping client frame of unknown kind");
+            return true;
+        }
+        kind => {
+            tracing::warn!(%peer, ?kind, "client sent a non-command frame; disconnecting");
+            return false;
+        }
     }
     match frame.json::<Command>(FrameKind::Command) {
         Ok(command) => {
@@ -625,6 +633,18 @@ mod tests {
             payload: vec![0; 12],
         };
         assert!(!apply_frame(&frame, &filter, test_peer()));
+    }
+
+    #[test]
+    fn unknown_kind_frame_is_skipped_and_filter_kept() {
+        let previous = AudioFilter::Targets(vec![target("srrcs", 42)]);
+        let filter = Mutex::new(previous.clone());
+        let frame = Frame {
+            kind: FrameKind::Unknown(0x7F),
+            payload: b"{\"type\":\"subscribe_all\"}".to_vec(),
+        };
+        assert!(apply_frame(&frame, &filter, test_peer()));
+        assert_eq!(*lock(&filter), previous);
     }
 
     #[test]

@@ -13,6 +13,9 @@
 //! | 3    | server -> client | [`AudioPacket`]: call id, sequence, Opus packet |
 //! | 4    | client -> server | [`Command`] as JSON                             |
 //!
+//! Receivers skip frames of any other kind ([`FrameKind::Unknown`]), so
+//! later revisions can add kinds without breaking older peers.
+//!
 //! The same byte stream works over a pipe, TCP, or one WebSocket binary
 //! message per frame.
 
