@@ -177,10 +177,10 @@ mod tests {
             (1 << 7) - 1,  // u_7: 7 ones
         ];
 
-        for i in 0..8 {
+        for (i, &expected_chunk) in expected.iter().enumerate() {
             assert_eq!(
                 descramble(&dibits, i),
-                expected[i],
+                expected_chunk,
                 "chunk u_{i} all-ones mismatch"
             );
         }
