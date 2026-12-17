@@ -41,7 +41,7 @@ use crate::dsp::nco::Nco;
 use crate::p25::nid::{DataUnit, NidIntegrityPolicy};
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::types::{Frequency, Nac, SourceId, TalkgroupId};
-use crate::pipeline::{ChannelPipeline, Modulation, PipelineConfig};
+use crate::pipeline::{ChannelPipeline, DecimationError, Modulation, PipelineConfig};
 use crate::vocoder::{AudioBuffer, ImbeDecoder, ReceivedFrame, SAMPLES_PER_FRAME};
 
 /// A voice channel event with call context.
@@ -1059,7 +1059,7 @@ impl ChannelManager {
         let source = source.unwrap_or(SourceId::UNKNOWN);
         let offset_hz = frequency.hz() as f64 - self.center_frequency_hz;
         let nco = Nco::new(offset_hz, self.sample_rate);
-        let mut pipeline = match ChannelPipeline::new(self.pipeline_config) {
+        let pipeline = match self.new_voice_pipeline(frequency) {
             Ok(p) => p,
             Err(e) => {
                 tracing::error!(
@@ -1070,18 +1070,6 @@ impl ChannelManager {
                 return;
             }
         };
-
-        pipeline.set_voice_frequency(frequency);
-
-        // Seed the Costas loop frequency from the CC's locked state.
-        if let Some((_phase, freq)) = self.cc_costas_seed {
-            pipeline.seed_costas(0.0, freq);
-            tracing::debug!(
-                frequency = %frequency,
-                seed_freq = freq,
-                "seeded voice channel Costas frequency from CC"
-            );
-        }
 
         let decoder = if self.decode_audio {
             Some(ImbeDecoder::new())
@@ -1136,6 +1124,27 @@ impl ChannelManager {
                 max_queue_depth: 0,
             },
         );
+    }
+
+    /// Build the decode pipeline for the voice channel at `frequency`,
+    /// seeded with the control channel's Costas state when one is known.
+    ///
+    /// The phase matters as much as the frequency: the LO error rotates
+    /// every channel's differential symbols by the same angle, and a
+    /// loop started at phase 0 can lock 90 degrees off (#116).
+    fn new_voice_pipeline(&self, frequency: Frequency) -> Result<ChannelPipeline, DecimationError> {
+        let mut pipeline = ChannelPipeline::new(self.pipeline_config)?;
+        pipeline.set_voice_frequency(frequency);
+        if let Some((phase, freq)) = self.cc_costas_seed {
+            pipeline.seed_costas(phase, freq);
+            tracing::debug!(
+                frequency = %frequency,
+                seed_phase = phase,
+                seed_freq = freq,
+                "seeded voice channel Costas loop from CC"
+            );
+        }
+        Ok(pipeline)
     }
 
     /// Check whether a frequency falls within the usable capture bandwidth.
@@ -1710,20 +1719,31 @@ mod tests {
         let seed_freq = 0.005_f32;
         manager.cc_costas_seed = Some((0.3, seed_freq));
 
-        // Activate a voice channel via grant. The pipeline is now
-        // inside the thread, so we verify indirectly: the channel
-        // was successfully created with the seed set.
+        // A new voice pipeline starts from the CC's phase and frequency.
+        let pipeline = manager
+            .new_voice_pipeline(Frequency::from_hz(851_062_500))
+            .expect("2.4 MS/s is a valid rate");
+        assert_eq!(pipeline.costas_state(), Some((0.3, seed_freq)));
+
+        // Activating a channel via grant leaves the seed in place for
+        // future channels.
         let grant = make_grant_tsbk(0x6009, 100, 12345);
         manager.handle_grants(&voice_grants(&grant, &ident_table));
         assert_eq!(manager.active_channel_count(), 1);
-
-        // The Costas seed was consumed during activate_channel.
-        // We can verify it's still set on the manager for future channels.
         assert_eq!(
             manager.cc_costas_seed,
             Some((0.3, seed_freq)),
             "Costas seed should persist for future channels"
         );
+    }
+
+    #[test]
+    fn unseeded_voice_pipeline_starts_cold() {
+        let manager = ChannelManager::new(make_config());
+        let pipeline = manager
+            .new_voice_pipeline(Frequency::from_hz(851_062_500))
+            .expect("2.4 MS/s is a valid rate");
+        assert_eq!(pipeline.costas_state(), Some((0.0, 0.0)));
     }
 
     #[test]
