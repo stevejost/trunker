@@ -479,6 +479,59 @@ mod tests {
         assert!(has_nonzero, "unvoiced signal should be non-zero");
     }
 
+    /// Mean, RMS and mean absolute value of `samples`.
+    fn moments(samples: &[f32]) -> (f64, f64, f64) {
+        let count = samples.len() as f64;
+        let mean = samples.iter().map(|&s| f64::from(s)).sum::<f64>() / count;
+        let power = samples.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / count;
+        let mean_abs = samples.iter().map(|&s| f64::from(s).abs()).sum::<f64>() / count;
+        (mean, power.sqrt(), mean_abs)
+    }
+
+    /// Synthesize `frames` consecutive all-unvoiced frames, drawing all
+    /// noise from `rng`, and return the time-domain samples.
+    fn synthesize_unvoiced<R: Rng>(frames: usize, mut rng: R) -> Vec<f32> {
+        let params = BaseParams::new(42);
+        let voice = VoiceDecisions::new(0, &params);
+        let enhanced = EnhancedSpectrals::from_values(&[10.0; 18]);
+
+        let mut previous = UnvoicedDft::default();
+        let mut samples = Vec::with_capacity(frames * SAMPLES_PER_FRAME);
+        for _ in 0..frames {
+            let current = UnvoicedDft::new(&params, &voice, &enhanced, &mut rng);
+            let unvoiced = Unvoiced::new(&current, &previous);
+            samples.extend((0..SAMPLES_PER_FRAME).map(|n| unvoiced.get(n)));
+            previous = current;
+        }
+        samples
+    }
+
+    #[test]
+    fn seeded_noise_matches_unseeded_statistics() {
+        // The decoder draws all frames from one seeded stream. The previous
+        // implementation drew each frame from the thread RNG. Level and
+        // spread of the synthesized noise must be the same.
+        const FRAMES: usize = 2000;
+        let seeded_samples = synthesize_unvoiced(FRAMES, crate::vocoder::decode::noise_rng());
+        let unseeded_samples = synthesize_unvoiced(FRAMES, rand::rng());
+
+        let (seeded_mean, seeded_rms, seeded_abs) = moments(&seeded_samples);
+        let (unseeded_mean, unseeded_rms, unseeded_abs) = moments(&unseeded_samples);
+
+        assert!(
+            (seeded_mean - unseeded_mean).abs() < 0.02 * unseeded_rms,
+            "mean: seeded {seeded_mean}, unseeded {unseeded_mean} (RMS {unseeded_rms})"
+        );
+        assert!(
+            (seeded_rms - unseeded_rms).abs() / unseeded_rms < 0.03,
+            "RMS: seeded {seeded_rms}, unseeded {unseeded_rms}"
+        );
+        assert!(
+            (seeded_abs - unseeded_abs).abs() / unseeded_abs < 0.03,
+            "mean |x|: seeded {seeded_abs}, unseeded {unseeded_abs}"
+        );
+    }
+
     #[test]
     fn unvoiced_denominator_always_positive() {
         // Verify that the denominator w_s(n)^2 + w_s(n-N)^2 > 0 for all
