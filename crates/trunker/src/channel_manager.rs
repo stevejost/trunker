@@ -5,12 +5,22 @@
 //! grant updates stop. Each active voice channel gets its own
 //! [`ChannelPipeline`] running on a dedicated thread, fed IQ samples
 //! via a bounded crossbeam channel.
+//!
+//! # Determinism
+//!
+//! Voice threads tag each decoded event with the wideband sample that
+//! produced it. The manager holds events back until a sync point, then
+//! releases them in sample order. With [`IqDelivery::Lossless`] (file
+//! input) a sync waits for every voice thread to catch up, so decoding
+//! the same input twice produces the same events in the same order.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Duration;
 
+use crossbeam_channel::{RecvTimeoutError, TrySendError};
 use num_complex::Complex;
 
 use crate::dsp::nco::Nco;
@@ -42,6 +52,22 @@ pub struct VoiceChannelEvent {
     pub audio: Option<Vec<f32>>,
 }
 
+/// How IQ batches reach a voice thread that falls behind the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IqDelivery {
+    /// Wait for room in a lagging thread's queue, so every sample reaches
+    /// every voice thread, and wait for voice threads at each sync point.
+    ///
+    /// Use for file input: decoding the same file twice produces the same
+    /// voice events in the same order.
+    Lossless,
+    /// Drop batches for a lagging thread and never wait for voice threads.
+    ///
+    /// Use for live SDR input, where a slow voice thread must never stall
+    /// the radio.
+    DropWhenLagging,
+}
+
 /// An active voice channel with its DSP pipeline.
 ///
 /// Owned by the voice thread; moved into the thread at spawn time.
@@ -64,7 +90,7 @@ struct VoiceChannel {
 ///
 /// Stored in the manager's HashMap. The actual DSP work runs on the
 /// thread; this handle provides the IQ send channel, shared carrier
-/// state, and metadata for grant refresh and expiry.
+/// state, and metadata for grant refresh, sync and expiry.
 struct VoiceThreadHandle {
     /// Send sequenced IQ batches to this thread. Drop to signal shutdown.
     iq_sender: crossbeam_channel::Sender<IqBatch>,
@@ -80,6 +106,44 @@ struct VoiceThreadHandle {
     source: SourceId,
     /// Sample counter at last grant update (for timeout).
     last_grant_sample: u64,
+    /// Sequence number of the last batch queued for this thread.
+    last_sent_sequence: Option<u64>,
+    /// Sequence number of the last batch the thread reported finished.
+    last_processed_sequence: Option<u64>,
+    /// Batches not delivered because the thread's queue was full
+    /// ([`IqDelivery::DropWhenLagging`] only).
+    dropped_batches: u64,
+    /// Deepest IQ queue seen when sending a batch, in batches.
+    max_queue_depth: usize,
+}
+
+impl VoiceThreadHandle {
+    /// Whether the thread has finished every batch queued for it.
+    fn is_caught_up(&self) -> bool {
+        self.last_processed_sequence == self.last_sent_sequence
+    }
+
+    /// Queue a batch for the thread under the given delivery policy.
+    ///
+    /// Records the batch as sent only if it was queued.
+    fn send(&mut self, batch: IqBatch, delivery: IqDelivery) {
+        self.max_queue_depth = self.max_queue_depth.max(self.iq_sender.len());
+        let sequence = batch.sequence;
+        let queued = match delivery {
+            IqDelivery::Lossless => self.iq_sender.send(batch).is_ok(),
+            IqDelivery::DropWhenLagging => match self.iq_sender.try_send(batch) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    self.dropped_batches += 1;
+                    false
+                }
+                Err(TrySendError::Disconnected(_)) => false,
+            },
+        };
+        if queued {
+            self.last_sent_sequence = Some(sequence);
+        }
+    }
 }
 
 /// Number of IQ samples per batch sent to voice threads.
@@ -98,116 +162,184 @@ const IQ_BATCH_SIZE: usize = 512;
 /// channels, so per-channel cost is ~32 KB for the channel's batch queue.
 const IQ_CHANNEL_CAPACITY: usize = 2048;
 
+/// Wideband samples between periodic sync points: 100 batches (51,200
+/// samples, ~21 ms at 2.4 MS/s).
+///
+/// At each sync point the manager releases voice events in sample order
+/// and checks channel expiry, so this is also the expiry granularity.
+/// With [`IqDelivery::Lossless`] each sync waits for the voice threads to
+/// drain; at 20 batches that idle time cost ~15% of full-file wall time,
+/// at 100 batches it is lost in the noise.
+pub const SYNC_INTERVAL_SAMPLES: u64 = 100 * IQ_BATCH_SIZE as u64;
+
+/// How long a sync waits for a voice thread before checking whether the
+/// thread has died.
+const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Post-decimation samples without frame sync before a voice pipeline
+/// resets its demodulator: 12,000 at the 24 kHz IF (0.5 s).
+///
+/// Without a reset, a CQPSK demodulator that misses initial acquisition
+/// stays unlocked for the whole call, so a sub-symbol change in the start
+/// sample can cost the entire call.
+const VOICE_SYNC_TIMEOUT_SAMPLES: u32 = 12_000;
+
 /// A sequenced batch of IQ samples sent to voice threads.
 ///
-/// The sequence number allows voice threads to detect dropped batches
-/// and advance the NCO phase to maintain coherence.
+/// The first sample index lets voice threads tag events with the wideband
+/// sample that produced them and detect dropped batches.
 struct IqBatch {
     /// Monotonic batch sequence number (per manager).
     sequence: u64,
+    /// Wideband sample index (manager `sample_count`) of the first sample.
+    first_sample: u64,
     /// The IQ samples in this batch.
     samples: Arc<[Complex<f32>]>,
 }
 
-/// Voice thread entry point.
-///
-/// Receives IQ samples from the manager thread, runs the full DSP
-/// pipeline (NCO shift, demod, decode), and sends decoded events
-/// back to the manager via the event channel.
-fn voice_thread_main(
-    mut channel: VoiceChannel,
-    iq_receiver: crossbeam_channel::Receiver<IqBatch>,
-    event_sender: crossbeam_channel::Sender<VoiceChannelEvent>,
-    carrier_acquired: Arc<AtomicBool>,
-) {
-    // Drain batches that accumulated while the OS was scheduling this
-    // thread. These are stale — processing them would just produce a
-    // burst of "dropped IQ batches" warnings since the thread missed
-    // the intervening sends that filled the channel.
-    let mut drained = 0u64;
-    while iq_receiver.try_recv().is_ok() {
-        drained += 1;
+/// A message from a voice thread to the manager.
+enum VoiceThreadMessage {
+    /// A decoded event and the wideband sample index that produced it.
+    Event {
+        /// Wideband sample index (manager `sample_count`) of the sample
+        /// whose processing completed the event.
+        sample_index: u64,
+        /// The decoded event with call context.
+        event: VoiceChannelEvent,
+    },
+    /// The thread has finished every sample of batch `sequence`; all of
+    /// that batch's events were sent before this message.
+    BatchDone {
+        /// Receive frequency of the reporting voice channel.
+        frequency: Frequency,
+        /// Sequence number of the finished batch.
+        sequence: u64,
+    },
+}
+
+impl VoiceChannel {
+    /// Skip `count` samples lost to dropped batches: advance the NCO to
+    /// keep its phase coherent and clear the decimation filters so stale
+    /// samples don't convolve with post-gap samples.
+    fn skip_samples(&mut self, count: u64) {
+        self.nco.advance(count);
+        self.pipeline.reset_filters();
     }
-    if drained > 0 {
-        tracing::debug!(
-            frequency = %channel.frequency,
-            drained_batches = drained,
-            "drained stale startup batches"
-        );
-    }
 
-    // First batch initializes the expected sequence; subsequent batches
-    // detect gaps. This avoids a false gap when a voice thread starts
-    // mid-stream (the global batch_sequence may already be large).
-    let mut expected_sequence: Option<u64> = None;
-    let mut total_dropped: u64 = 0;
-    let mut batches_processed: u64 = 0;
-
-    while let Ok(batch) = iq_receiver.recv() {
-        // Detect dropped batches and advance NCO phase to maintain coherence.
-        if let Some(expected) = expected_sequence
-            && batch.sequence > expected
-        {
-            let dropped = batch.sequence - expected;
-            let skipped_samples = dropped * IQ_BATCH_SIZE as u64;
-            channel.nco.advance(skipped_samples);
-            total_dropped += dropped;
-            // Rate-limit logging: first drop, then every 1000 batches.
-            if total_dropped == dropped || batches_processed.is_multiple_of(1000) {
-                tracing::warn!(
-                    frequency = %channel.frequency,
-                    dropped_batches = dropped,
-                    total_dropped = total_dropped,
-                    "dropped IQ batches, advanced NCO phase"
-                );
-            }
-        }
-        expected_sequence = Some(batch.sequence + 1);
-        batches_processed += 1;
-
-        for &sample in batch.samples.iter() {
-            let shifted = channel.nco.shift(sample);
-            if let Some(event) = channel.pipeline.process_sample(shifted) {
-                // Mark carrier acquired on first valid NID decode.
-                if let ReceiverEvent::Nid(nid) = &event
-                    && nid.parity_ok
-                    && !carrier_acquired.load(Ordering::Relaxed)
-                {
-                    carrier_acquired.store(true, Ordering::Relaxed);
-                    tracing::debug!(
-                        frequency = %channel.frequency,
-                        "carrier acquired, audio output enabled"
-                    );
-                }
-
-                // Decode audio only after carrier is acquired.
-                let audio = if carrier_acquired.load(Ordering::Relaxed) {
-                    if let (Some(decoder), ReceiverEvent::VoiceFrame(vf)) =
-                        (channel.decoder.as_mut(), &event)
-                    {
-                        let received = ReceivedFrame::from(vf);
-                        let mut buffer: AudioBuffer = [0.0; SAMPLES_PER_FRAME];
-                        decoder.decode(received, &mut buffer);
-                        Some(buffer.to_vec())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                let _ = event_sender.send(VoiceChannelEvent {
-                    frequency: channel.frequency,
-                    talkgroup: channel.talkgroup,
-                    source: channel.source,
-                    nac: channel.pipeline.current_nac(),
+    /// Run one batch through the pipeline and send each decoded event,
+    /// tagged with the wideband sample that completed it.
+    fn process_batch(
+        &mut self,
+        batch: &IqBatch,
+        sender: &crossbeam_channel::Sender<VoiceThreadMessage>,
+        carrier_acquired: &AtomicBool,
+    ) {
+        for (offset, &sample) in batch.samples.iter().enumerate() {
+            let shifted = self.nco.shift(sample);
+            if let Some(event) = self.pipeline.process_sample(shifted) {
+                let event = self.with_context(event, carrier_acquired);
+                let sample_index = batch.first_sample + offset as u64;
+                let _ = sender.send(VoiceThreadMessage::Event {
+                    sample_index,
                     event,
-                    audio,
                 });
             }
         }
     }
+
+    /// Attach call context, and decoded audio once carrier is acquired,
+    /// to a pipeline event.
+    fn with_context(
+        &mut self,
+        event: ReceiverEvent,
+        carrier_acquired: &AtomicBool,
+    ) -> VoiceChannelEvent {
+        // Mark carrier acquired on first valid NID decode.
+        if let ReceiverEvent::Nid(nid) = &event
+            && nid.parity_ok
+            && !carrier_acquired.load(Ordering::Relaxed)
+        {
+            carrier_acquired.store(true, Ordering::Relaxed);
+            tracing::debug!(
+                frequency = %self.frequency,
+                "carrier acquired, audio output enabled"
+            );
+        }
+        let audio = if carrier_acquired.load(Ordering::Relaxed) {
+            self.decode_audio(&event)
+        } else {
+            None
+        };
+        VoiceChannelEvent {
+            frequency: self.frequency,
+            talkgroup: self.talkgroup,
+            source: self.source,
+            nac: self.pipeline.current_nac(),
+            event,
+            audio,
+        }
+    }
+
+    /// Decode a voice frame event to PCM, if audio decoding is enabled.
+    fn decode_audio(&mut self, event: &ReceiverEvent) -> Option<Vec<f32>> {
+        let (Some(decoder), ReceiverEvent::VoiceFrame(vf)) = (self.decoder.as_mut(), event) else {
+            return None;
+        };
+        let mut buffer: AudioBuffer = [0.0; SAMPLES_PER_FRAME];
+        decoder.decode(ReceivedFrame::from(vf), &mut buffer);
+        Some(buffer.to_vec())
+    }
+}
+
+/// Voice thread entry point.
+///
+/// Receives IQ batches from the manager thread, runs the full DSP
+/// pipeline (NCO shift, demod, decode), and sends decoded events back to
+/// the manager, followed by a [`VoiceThreadMessage::BatchDone`] per batch.
+///
+/// Every queued batch is processed, starting with the first: the batches
+/// queued before the thread is scheduled are the start of the call (HDU
+/// and first LDU1), not stale data.
+fn voice_thread_main(
+    mut channel: VoiceChannel,
+    iq_receiver: crossbeam_channel::Receiver<IqBatch>,
+    message_sender: crossbeam_channel::Sender<VoiceThreadMessage>,
+    carrier_acquired: Arc<AtomicBool>,
+) {
+    let mut next_sample: Option<u64> = None;
+    let mut total_skipped: u64 = 0;
+
+    while let Ok(batch) = iq_receiver.recv() {
+        // A gap means the manager dropped batches for this thread.
+        if let Some(expected) = next_sample
+            && batch.first_sample > expected
+        {
+            let skipped = batch.first_sample - expected;
+            channel.skip_samples(skipped);
+            total_skipped += skipped;
+            tracing::debug!(
+                frequency = %channel.frequency,
+                skipped_samples = skipped,
+                total_skipped,
+                "dropped IQ batches, advanced NCO phase and reset filters"
+            );
+        }
+        next_sample = Some(batch.first_sample + batch.samples.len() as u64);
+
+        channel.process_batch(&batch, &message_sender, &carrier_acquired);
+        let _ = message_sender.send(VoiceThreadMessage::BatchDone {
+            frequency: channel.frequency,
+            sequence: batch.sequence,
+        });
+    }
     // iq_receiver disconnected — sender was dropped, thread exits cleanly.
+    if total_skipped > 0 {
+        tracing::warn!(
+            frequency = %channel.frequency,
+            skipped_samples = total_skipped,
+            "voice thread lost IQ samples to dropped batches"
+        );
+    }
 }
 
 /// Configuration for the channel manager.
@@ -229,6 +361,9 @@ pub struct ChannelManagerConfig {
     /// Maximum number of simultaneous voice channel pipelines.
     /// `None` means no limit.
     pub max_channels: Option<usize>,
+    /// What to do when a voice thread falls behind: wait (file input) or
+    /// drop IQ batches (live SDR input).
+    pub iq_delivery: IqDelivery,
 }
 
 /// Manages voice channel pipelines for wideband trunking.
@@ -262,14 +397,23 @@ pub struct ChannelManager {
     expired_no_carrier: u64,
     /// Frequencies torn down since the last [`ChannelManager::take_expired`].
     expired: Vec<Frequency>,
-    /// Receiver for events from all voice threads.
-    event_receiver: crossbeam_channel::Receiver<VoiceChannelEvent>,
+    /// Receiver for messages from all voice threads.
+    message_receiver: crossbeam_channel::Receiver<VoiceThreadMessage>,
     /// Sender cloned into each voice thread.
-    event_sender: crossbeam_channel::Sender<VoiceChannelEvent>,
+    message_sender: crossbeam_channel::Sender<VoiceThreadMessage>,
+    /// Received voice events not yet released, tagged with their wideband
+    /// sample index.
+    pending: Vec<(u64, VoiceChannelEvent)>,
     /// Accumulates IQ samples before flushing as a batch to voice threads.
     iq_batch: Vec<Complex<f32>>,
-    /// Monotonic batch sequence number for gap detection.
+    /// Wideband sample index of the first sample in `iq_batch`.
+    iq_batch_first_sample: u64,
+    /// Monotonic batch sequence number.
     batch_sequence: u64,
+    /// Whether to wait for or drop batches for lagging voice threads.
+    iq_delivery: IqDelivery,
+    /// IQ batches dropped for voice threads that have since been stopped.
+    dropped_iq_batches: u64,
 }
 
 /// Fraction of sample rate considered usable bandwidth.
@@ -283,7 +427,9 @@ impl ChannelManager {
     pub fn new(config: ChannelManagerConfig) -> Self {
         let sample_rate = config.sample_rate as f64;
         let timeout_samples = (config.call_timeout_seconds * sample_rate) as u64;
-        let (event_sender, event_receiver) = crossbeam_channel::unbounded();
+        // Unbounded, so a voice thread never blocks on it and a blocking
+        // IQ send from the manager cannot deadlock.
+        let (message_sender, message_receiver) = crossbeam_channel::unbounded();
 
         Self {
             center_frequency_hz: config.center_frequency.hz() as f64,
@@ -295,10 +441,9 @@ impl ChannelManager {
                 sample_rate: config.sample_rate,
                 modulation: config.modulation,
                 nid_integrity: config.nid_integrity,
-                // Voice channels disable the sync timeout — they need
-                // 250 ms-1 s for initial acquisition. Zombie channels
-                // are handled by the acquisition timeout instead.
-                sync_timeout_samples: None,
+                // Reset a demodulator that has not found frame sync in
+                // 0.5 s, so a failed initial acquisition can retry.
+                sync_timeout_samples: Some(VOICE_SYNC_TIMEOUT_SAMPLES),
             },
             decode_audio: config.decode_audio,
             sample_count: 0,
@@ -307,10 +452,14 @@ impl ChannelManager {
             expired_timeout: 0,
             expired_no_carrier: 0,
             expired: Vec::new(),
-            event_receiver,
-            event_sender,
+            message_receiver,
+            message_sender,
+            pending: Vec::new(),
             iq_batch: Vec::with_capacity(IQ_BATCH_SIZE),
+            iq_batch_first_sample: 0,
             batch_sequence: 0,
+            iq_delivery: config.iq_delivery,
+            dropped_iq_batches: 0,
         }
     }
 
@@ -360,38 +509,78 @@ impl ChannelManager {
 
     /// Feed one wideband IQ sample to all active voice channel threads.
     ///
-    /// Fans out the sample to each voice thread via bounded channels,
-    /// expires timed-out channels, then drains any decoded events from the
-    /// shared event channel into the caller-provided buffer.
+    /// Samples are batched and fanned out to each voice thread. Every
+    /// [`SYNC_INTERVAL_SAMPLES`] samples the manager syncs (see
+    /// [`ChannelManager::sync`]), then expires timed-out channels. Decoded
+    /// events are appended to `events` in sample order: only at sync
+    /// points with [`IqDelivery::Lossless`], as they arrive with
+    /// [`IqDelivery::DropWhenLagging`].
     ///
-    /// Draining after expiry means the final events of a joined voice
-    /// thread are returned in the same call that reports its frequency
-    /// through [`ChannelManager::take_expired`].
+    /// The final events of a voice thread stopped by expiry are returned
+    /// in the same call that reports its frequency through
+    /// [`ChannelManager::take_expired`].
     pub fn process_sample(&mut self, sample: Complex<f32>, events: &mut Vec<VoiceChannelEvent>) {
         self.sample_count += 1;
 
-        // Accumulate samples into a batch before sending to voice threads.
+        if self.iq_batch.is_empty() {
+            self.iq_batch_first_sample = self.sample_count;
+        }
         self.iq_batch.push(sample);
         if self.iq_batch.len() >= IQ_BATCH_SIZE {
             self.flush_iq_batch();
         }
 
-        // Expire timed-out channels periodically (every 10k samples to
-        // avoid HashMap iteration overhead on every sample).
-        if self.sample_count.is_multiple_of(10_000) {
+        if self.sample_count.is_multiple_of(SYNC_INTERVAL_SAMPLES) {
+            self.sync(events);
             self.expire_channels();
+            // A stopped thread may have sent events after the sync.
+            self.receive_available();
+            self.release_pending(events);
+        } else if self.iq_delivery == IqDelivery::DropWhenLagging {
+            self.receive_available();
+            self.release_pending(events);
         }
+    }
 
-        // Drain events from voice threads.
-        while let Ok(event) = self.event_receiver.try_recv() {
-            events.push(event);
+    /// Bring voice threads up to the current sample and release their
+    /// events in sample order.
+    ///
+    /// Call before acting on a control channel input (such as a grant),
+    /// so that voice events from earlier samples are handled first. With
+    /// [`IqDelivery::Lossless`] this blocks until every voice thread has
+    /// processed every sample fed so far. With
+    /// [`IqDelivery::DropWhenLagging`] it releases only what has arrived.
+    pub fn sync(&mut self, events: &mut Vec<VoiceChannelEvent>) {
+        self.flush_iq_batch();
+        if self.iq_delivery == IqDelivery::Lossless {
+            self.wait_for_voice_threads();
         }
+        self.receive_available();
+        self.release_pending(events);
+    }
+
+    /// Stop every voice thread and release the events they produced from
+    /// the samples already fed, in sample order. Call at end of input.
+    ///
+    /// Channels stopped here are not reported by
+    /// [`ChannelManager::take_expired`].
+    pub fn finish(&mut self, events: &mut Vec<VoiceChannelEvent>) {
+        self.flush_iq_batch();
+        let mut frequencies: Vec<Frequency> = self.active_channels.keys().copied().collect();
+        frequencies.sort_unstable();
+        for frequency in frequencies {
+            if let Some(handle) = self.active_channels.remove(&frequency) {
+                self.dropped_iq_batches += stop_voice_thread(handle);
+            }
+        }
+        self.receive_available();
+        self.release_pending(events);
     }
 
     /// Return the frequencies of channels torn down since the last call.
     ///
     /// Covers both call-timeout and no-carrier expiry. Each torn-down
-    /// channel is reported exactly once.
+    /// channel is reported exactly once, in frequency order.
     pub fn take_expired(&mut self) -> Vec<Frequency> {
         std::mem::take(&mut self.expired)
     }
@@ -405,7 +594,7 @@ impl ChannelManager {
     ///
     /// Converts the batch buffer to an `Arc` slice and sends a clone to
     /// each voice thread. This amortizes crossbeam channel overhead across
-    /// `IQ_BATCH_SIZE` samples per send.
+    /// up to `IQ_BATCH_SIZE` samples per send.
     fn flush_iq_batch(&mut self) {
         if self.iq_batch.is_empty() {
             return;
@@ -416,19 +605,93 @@ impl ChannelManager {
         self.batch_sequence += 1;
         self.iq_batch.clear();
 
-        for handle in self.active_channels.values() {
+        for handle in self.active_channels.values_mut() {
             let batch = IqBatch {
                 sequence,
+                first_sample: self.iq_batch_first_sample,
                 samples: Arc::clone(&samples),
             };
-            if handle.iq_sender.try_send(batch).is_err() {
-                tracing::trace!(
-                    frequency = %handle.frequency,
-                    sequence = sequence,
-                    "voice thread lagging, dropped IQ batch"
-                );
+            handle.send(batch, self.iq_delivery);
+        }
+    }
+
+    /// Block until every voice thread has finished every batch queued
+    /// for it, collecting their messages.
+    ///
+    /// A thread that exits without catching up (a panic) is logged and no
+    /// longer waited for.
+    fn wait_for_voice_threads(&mut self) {
+        while let Some(frequency) = self.lagging_channel() {
+            match self.message_receiver.recv_timeout(SYNC_POLL_INTERVAL) {
+                Ok(message) => self.accept_message(message),
+                Err(RecvTimeoutError::Timeout) => self.abandon_if_exited(frequency),
+                // Unreachable: the manager holds a sender.
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         }
+    }
+
+    /// Return the frequency of a voice thread that has not finished every
+    /// batch queued for it.
+    fn lagging_channel(&self) -> Option<Frequency> {
+        self.active_channels
+            .values()
+            .find(|handle| !handle.is_caught_up())
+            .map(|handle| handle.frequency)
+    }
+
+    /// Stop waiting for a voice thread that has exited.
+    fn abandon_if_exited(&mut self, frequency: Frequency) {
+        let Some(handle) = self.active_channels.get_mut(&frequency) else {
+            return;
+        };
+        let exited = handle
+            .join_handle
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished);
+        if exited {
+            tracing::error!(
+                frequency = %frequency,
+                "voice thread exited before finishing its IQ batches"
+            );
+            handle.last_processed_sequence = handle.last_sent_sequence;
+        }
+    }
+
+    /// Take every message voice threads have sent so far, without waiting.
+    fn receive_available(&mut self) {
+        while let Ok(message) = self.message_receiver.try_recv() {
+            self.accept_message(message);
+        }
+    }
+
+    /// Hold a voice event for release, or record a thread's progress.
+    fn accept_message(&mut self, message: VoiceThreadMessage) {
+        match message {
+            VoiceThreadMessage::Event {
+                sample_index,
+                event,
+            } => self.pending.push((sample_index, event)),
+            VoiceThreadMessage::BatchDone {
+                frequency,
+                sequence,
+            } => {
+                if let Some(handle) = self.active_channels.get_mut(&frequency) {
+                    handle.last_processed_sequence = Some(sequence);
+                }
+            }
+        }
+    }
+
+    /// Append held events to `events`, ordered by sample index, then by
+    /// frequency.
+    ///
+    /// The sort is stable, so events one thread produced at the same
+    /// sample keep their order.
+    fn release_pending(&mut self, events: &mut Vec<VoiceChannelEvent>) {
+        self.pending
+            .sort_by_key(|(sample_index, event)| (*sample_index, event.frequency));
+        events.extend(self.pending.drain(..).map(|(_, event)| event));
     }
 
     /// Return the number of currently active voice channels.
@@ -449,6 +712,18 @@ impl ChannelManager {
     /// Channels expired due to no carrier acquisition within 1 second.
     pub fn expired_no_carrier(&self) -> u64 {
         self.expired_no_carrier
+    }
+
+    /// Total IQ batches dropped for lagging voice threads.
+    ///
+    /// Always zero with [`IqDelivery::Lossless`].
+    pub fn dropped_iq_batches(&self) -> u64 {
+        let active: u64 = self
+            .active_channels
+            .values()
+            .map(|handle| handle.dropped_batches)
+            .sum();
+        self.dropped_iq_batches + active
     }
 
     /// Update the Costas loop seed from the control channel pipeline.
@@ -564,12 +839,12 @@ impl ChannelManager {
         let (iq_sender, iq_receiver) = crossbeam_channel::bounded(IQ_CHANNEL_CAPACITY);
         let carrier_acquired = Arc::new(AtomicBool::new(false));
         let carrier_flag = Arc::clone(&carrier_acquired);
-        let event_sender = self.event_sender.clone();
+        let message_sender = self.message_sender.clone();
 
         let join_handle = thread::Builder::new()
             .name(format!("voice-{}", frequency))
             .spawn(move || {
-                voice_thread_main(channel, iq_receiver, event_sender, carrier_flag);
+                voice_thread_main(channel, iq_receiver, message_sender, carrier_flag);
             })
             .expect("failed to spawn voice thread");
 
@@ -591,6 +866,10 @@ impl ChannelManager {
                 talkgroup,
                 source,
                 last_grant_sample: self.sample_count,
+                last_sent_sequence: None,
+                last_processed_sequence: None,
+                dropped_batches: 0,
+                max_queue_depth: 0,
             },
         );
     }
@@ -605,7 +884,8 @@ impl ChannelManager {
     /// timeout window, or that failed to acquire carrier within 1 second.
     ///
     /// Expired channels have their IQ sender dropped, which causes the
-    /// voice thread to exit, then the thread is joined.
+    /// voice thread to exit, then the thread is joined. Channels are torn
+    /// down in frequency order so the order of their reports is stable.
     fn expire_channels(&mut self) {
         let timeout = self.call_timeout_samples;
         let acquisition_timeout = self.sample_rate as u64; // 1 second
@@ -635,13 +915,10 @@ impl ChannelManager {
             }
         }
 
+        to_remove.sort_unstable();
         for (frequency, had_carrier) in to_remove {
-            if let Some(mut handle) = self.active_channels.remove(&frequency) {
-                // Drop sender to signal the voice thread to exit.
-                drop(handle.iq_sender);
-                if let Some(jh) = handle.join_handle.take() {
-                    let _ = jh.join();
-                }
+            if let Some(handle) = self.active_channels.remove(&frequency) {
+                self.dropped_iq_batches += stop_voice_thread(handle);
                 if had_carrier {
                     self.expired_timeout += 1;
                 } else {
@@ -652,24 +929,51 @@ impl ChannelManager {
         }
     }
 
-    /// Shut down all active voice channel threads.
+    /// Shut down all active voice channel threads, discarding their
+    /// remaining events.
     ///
-    /// Drops all IQ senders and joins all threads. Called on
-    /// `ChannelManager` drop to ensure clean shutdown.
+    /// Called on `ChannelManager` drop to ensure clean shutdown. Use
+    /// [`ChannelManager::finish`] to keep the events instead.
     pub fn shutdown(&mut self) {
-        // Flush any partial batch so voice threads get all samples.
-        self.flush_iq_batch();
-
-        // Drain remaining events before shutdown.
-        while self.event_receiver.try_recv().is_ok() {}
-
-        for (_frequency, mut handle) in self.active_channels.drain() {
-            drop(handle.iq_sender);
-            if let Some(jh) = handle.join_handle.take() {
-                let _ = jh.join();
-            }
-        }
+        let mut discarded = Vec::new();
+        self.finish(&mut discarded);
     }
+}
+
+/// Stop a voice thread and log its IQ delivery metrics.
+///
+/// Dropping the IQ sender makes the thread exit once it has processed its
+/// queued batches; the thread is then joined. Returns the number of IQ
+/// batches dropped for the thread.
+fn stop_voice_thread(handle: VoiceThreadHandle) -> u64 {
+    let VoiceThreadHandle {
+        iq_sender,
+        join_handle,
+        frequency,
+        dropped_batches,
+        max_queue_depth,
+        ..
+    } = handle;
+    drop(iq_sender);
+    if let Some(join_handle) = join_handle
+        && join_handle.join().is_err()
+    {
+        tracing::error!(frequency = %frequency, "voice thread panicked");
+    }
+    tracing::debug!(
+        frequency = %frequency,
+        dropped_batches,
+        max_queue_depth,
+        "voice thread stopped"
+    );
+    if dropped_batches > 0 {
+        tracing::warn!(
+            frequency = %frequency,
+            dropped_batches,
+            "voice thread lagged; IQ batches were dropped"
+        );
+    }
+    dropped_batches
 }
 
 impl Drop for ChannelManager {
@@ -693,8 +997,24 @@ mod tests {
             nid_integrity: NidIntegrityPolicy::default(),
             decode_audio: false,
             max_channels: None,
+            iq_delivery: IqDelivery::Lossless,
         }
     }
+
+    /// Call timeout for expiry tests: 48,000 samples at 2.4 MS/s, less
+    /// than one sync interval, so the first expiry check can fire.
+    const SHORT_TIMEOUT_SECONDS: f64 = 0.02;
+
+    /// Samples fed before a grant refresh in refresh tests.
+    const BEFORE_REFRESH: usize = 30_000;
+
+    /// Samples fed after a refresh, ending on the first expiry check:
+    /// an unrefreshed channel is then 51,200 samples old (expired), a
+    /// refreshed one 21,200 (kept).
+    const AFTER_REFRESH: usize = SYNC_INTERVAL_SAMPLES as usize - BEFORE_REFRESH;
+
+    /// Samples up to and including the first expiry check.
+    const FIRST_CHECK: usize = SYNC_INTERVAL_SAMPLES as usize;
 
     fn make_ident_table() -> IdentTable {
         let mut table = IdentTable::new();
@@ -824,7 +1144,7 @@ mod tests {
     #[test]
     fn grant_update_refreshes_existing_channel() {
         let mut config = make_config();
-        config.call_timeout_seconds = 0.01; // 24000 samples
+        config.call_timeout_seconds = SHORT_TIMEOUT_SECONDS;
         let mut manager = ChannelManager::new(config);
         let ident_table = make_ident_table();
 
@@ -835,22 +1155,14 @@ mod tests {
         manager.handle_grant(&grant_b, &ident_table);
         assert_eq!(manager.active_channel_count(), 2);
 
-        // Advance 15000 samples (not yet expired).
-        let silence = Complex::new(0.0, 0.0);
-        let mut events = Vec::new();
-        for _ in 0..15_000 {
-            manager.process_sample(silence, &mut events);
-        }
+        run_samples(&mut manager, BEFORE_REFRESH);
 
         // Grant update refreshes both channels.
         let update = make_grant_update_tsbk(0x6009, 100, 0x600A, 200);
         manager.handle_grant(&update, &ident_table);
 
-        // Advance another 15000 samples. Without refresh, total would
-        // exceed the 24000-sample timeout.
-        for _ in 0..15_000 {
-            manager.process_sample(silence, &mut events);
-        }
+        // Without the refresh, both would expire at this expiry check.
+        run_samples(&mut manager, AFTER_REFRESH);
 
         assert_eq!(
             manager.active_channel_count(),
@@ -875,8 +1187,7 @@ mod tests {
     #[test]
     fn channels_expire_after_timeout() {
         let mut config = make_config();
-        // Very short timeout: 0.01 seconds = 24000 samples at 2.4 MS/s
-        config.call_timeout_seconds = 0.01;
+        config.call_timeout_seconds = SHORT_TIMEOUT_SECONDS;
         let mut manager = ChannelManager::new(config);
         let ident_table = make_ident_table();
 
@@ -884,12 +1195,7 @@ mod tests {
         manager.handle_grant(&grant, &ident_table);
         assert_eq!(manager.active_channel_count(), 1);
 
-        // Process enough samples to trigger timeout + expiry check.
-        let silence = Complex::new(0.0, 0.0);
-        let mut events = Vec::new();
-        for _ in 0..30_000 {
-            manager.process_sample(silence, &mut events);
-        }
+        run_samples(&mut manager, FIRST_CHECK);
 
         assert_eq!(
             manager.active_channel_count(),
@@ -901,28 +1207,17 @@ mod tests {
     #[test]
     fn grant_refresh_prevents_timeout() {
         let mut config = make_config();
-        config.call_timeout_seconds = 0.01; // 24000 samples
+        config.call_timeout_seconds = SHORT_TIMEOUT_SECONDS;
         let mut manager = ChannelManager::new(config);
         let ident_table = make_ident_table();
 
         let grant = make_grant_tsbk(0x6009, 100, 12345);
         manager.handle_grant(&grant, &ident_table);
 
-        let silence = Complex::new(0.0, 0.0);
-        let mut events = Vec::new();
-        // Process 15000 samples (not enough to timeout).
-        for _ in 0..15_000 {
-            manager.process_sample(silence, &mut events);
-        }
-
-        // Refresh the grant.
+        run_samples(&mut manager, BEFORE_REFRESH);
         manager.handle_grant(&grant, &ident_table);
-
-        // Process another 15000 samples. Without refresh, total would be
-        // 30000 > 24000 timeout. With refresh, only 15000 since last grant.
-        for _ in 0..15_000 {
-            manager.process_sample(silence, &mut events);
-        }
+        // Without the refresh, the channel would expire at this check.
+        run_samples(&mut manager, AFTER_REFRESH);
 
         assert_eq!(
             manager.active_channel_count(),
@@ -1172,7 +1467,7 @@ mod tests {
     #[test]
     fn expired_channel_thread_is_joined() {
         let mut config = make_config();
-        config.call_timeout_seconds = 0.01; // 24000 samples
+        config.call_timeout_seconds = SHORT_TIMEOUT_SECONDS;
         let mut manager = ChannelManager::new(config);
         let ident_table = make_ident_table();
 
@@ -1180,12 +1475,7 @@ mod tests {
         manager.handle_grant(&grant, &ident_table);
         assert_eq!(manager.active_channel_count(), 1);
 
-        // Process enough samples to trigger expiry.
-        let silence = Complex::new(0.0, 0.0);
-        let mut events = Vec::new();
-        for _ in 0..30_000 {
-            manager.process_sample(silence, &mut events);
-        }
+        run_samples(&mut manager, FIRST_CHECK);
 
         // Channel expired via call timeout and thread was joined.
         assert_eq!(manager.active_channel_count(), 0);
@@ -1202,23 +1492,55 @@ mod tests {
         ChannelManager::new(config)
     }
 
-    /// Insert a voice channel whose thread waits for shutdown, then sends
-    /// `final_event` (if any), mimicking a real thread finishing its
-    /// queued IQ batches after the manager drops its sender.
+    /// Insert a voice channel whose thread acknowledges each IQ batch,
+    /// then on shutdown sends `final_event` (if any), mimicking a real
+    /// thread finishing its queued IQ batches after the manager drops its
+    /// sender.
     fn insert_fake_channel(
         manager: &mut ChannelManager,
         frequency: Frequency,
         carrier_acquired: bool,
         final_event: Option<VoiceChannelEvent>,
     ) {
-        let (iq_sender, iq_receiver) = crossbeam_channel::bounded::<IqBatch>(IQ_CHANNEL_CAPACITY);
-        let event_sender = manager.event_sender.clone();
-        let join_handle = thread::spawn(move || {
-            while iq_receiver.recv().is_ok() {}
+        insert_scripted_channel(manager, frequency, carrier_acquired, move |iq, messages| {
+            let mut last_sample = 0;
+            while let Ok(batch) = iq.recv() {
+                last_sample = batch.first_sample + batch.samples.len() as u64 - 1;
+                messages.send(batch_done(frequency, &batch)).unwrap();
+            }
             if let Some(event) = final_event {
-                event_sender.send(event).unwrap();
+                let sample_index = last_sample;
+                let message = VoiceThreadMessage::Event {
+                    sample_index,
+                    event,
+                };
+                messages.send(message).unwrap();
             }
         });
+    }
+
+    fn batch_done(frequency: Frequency, batch: &IqBatch) -> VoiceThreadMessage {
+        VoiceThreadMessage::BatchDone {
+            frequency,
+            sequence: batch.sequence,
+        }
+    }
+
+    /// Register a voice channel whose thread runs `script` on its IQ
+    /// receiver and the manager's message sender.
+    fn insert_scripted_channel(
+        manager: &mut ChannelManager,
+        frequency: Frequency,
+        carrier_acquired: bool,
+        script: impl FnOnce(
+            crossbeam_channel::Receiver<IqBatch>,
+            crossbeam_channel::Sender<VoiceThreadMessage>,
+        ) + Send
+        + 'static,
+    ) {
+        let (iq_sender, iq_receiver) = crossbeam_channel::bounded::<IqBatch>(IQ_CHANNEL_CAPACITY);
+        let message_sender = manager.message_sender.clone();
+        let join_handle = thread::spawn(move || script(iq_receiver, message_sender));
         manager.active_channels.insert(
             frequency,
             VoiceThreadHandle {
@@ -1229,6 +1551,10 @@ mod tests {
                 talkgroup: TalkgroupId::new(100),
                 source: SourceId::new(0),
                 last_grant_sample: manager.sample_count,
+                last_sent_sequence: None,
+                last_processed_sequence: None,
+                dropped_batches: 0,
+                max_queue_depth: 0,
             },
         );
     }
@@ -1245,12 +1571,12 @@ mod tests {
     #[test]
     fn take_expired_reports_timed_out_frequency_once() {
         let mut config = make_config();
-        config.call_timeout_seconds = 0.01; // 24000 samples
+        config.call_timeout_seconds = SHORT_TIMEOUT_SECONDS;
         let mut manager = ChannelManager::new(config);
         let ident_table = make_ident_table();
         manager.handle_grant(&make_grant_tsbk(0x6009, 100, 12345), &ident_table);
 
-        run_samples(&mut manager, 30_000);
+        run_samples(&mut manager, FIRST_CHECK);
 
         assert_eq!(
             manager.take_expired(),
@@ -1267,7 +1593,7 @@ mod tests {
         insert_fake_channel(&mut manager, frequency, false, None);
 
         // 1 s acquisition timeout = 24000 samples; call timeout is 3 s.
-        run_samples(&mut manager, 30_000);
+        run_samples(&mut manager, FIRST_CHECK);
 
         assert_eq!(manager.expired_no_carrier(), 1);
         assert_eq!(manager.take_expired(), [frequency]);
@@ -1276,15 +1602,15 @@ mod tests {
     #[test]
     fn take_expired_excludes_refreshed_channel() {
         let mut config = make_config();
-        config.call_timeout_seconds = 0.01; // 24000 samples
+        config.call_timeout_seconds = SHORT_TIMEOUT_SECONDS;
         let mut manager = ChannelManager::new(config);
         let ident_table = make_ident_table();
         let grant = make_grant_tsbk(0x6009, 100, 12345);
         manager.handle_grant(&grant, &ident_table);
 
-        run_samples(&mut manager, 15_000);
+        run_samples(&mut manager, BEFORE_REFRESH);
         manager.handle_grant(&grant, &ident_table);
-        run_samples(&mut manager, 15_000);
+        run_samples(&mut manager, AFTER_REFRESH);
 
         assert!(manager.take_expired().is_empty());
         assert_eq!(manager.active_channel_count(), 1);
@@ -1339,5 +1665,371 @@ mod tests {
             !manager.is_channel_active(Frequency::from_hz(851_068_750)),
             "grant rejected by the channel cap has no pipeline"
         );
+    }
+
+    // -------------------------------------------------------------------
+    // Deterministic delivery and ordering (#102)
+    // -------------------------------------------------------------------
+
+    fn test_batch(sequence: u64, first_sample: u64, len: usize) -> IqBatch {
+        IqBatch {
+            sequence,
+            first_sample,
+            samples: vec![Complex::new(0.0, 0.0); len].into(),
+        }
+    }
+
+    fn test_voice_channel() -> VoiceChannel {
+        let config = make_config();
+        VoiceChannel {
+            frequency: Frequency::from_hz(851_062_500),
+            talkgroup: TalkgroupId::new(100),
+            source: SourceId::new(0),
+            nco: Nco::new(-937_500.0, f64::from(config.sample_rate)),
+            pipeline: ChannelPipeline::new(PipelineConfig {
+                sample_rate: config.sample_rate,
+                modulation: config.modulation,
+                nid_integrity: config.nid_integrity,
+                sync_timeout_samples: Some(VOICE_SYNC_TIMEOUT_SAMPLES),
+            })
+            .unwrap(),
+            decoder: None,
+        }
+    }
+
+    /// Batch sequences a voice thread reported finished.
+    fn finished_sequences(messages: &crossbeam_channel::Receiver<VoiceThreadMessage>) -> Vec<u64> {
+        messages
+            .try_iter()
+            .filter_map(|message| match message {
+                VoiceThreadMessage::BatchDone { sequence, .. } => Some(sequence),
+                VoiceThreadMessage::Event { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn voice_thread_processes_batches_queued_before_it_starts() {
+        // Batches queued before the thread runs are the start of the
+        // call; none may be discarded.
+        let (iq_sender, iq_receiver) = crossbeam_channel::bounded(IQ_CHANNEL_CAPACITY);
+        for sequence in 0..5 {
+            let first_sample = 1 + sequence * IQ_BATCH_SIZE as u64;
+            iq_sender
+                .send(test_batch(sequence, first_sample, IQ_BATCH_SIZE))
+                .unwrap();
+        }
+        drop(iq_sender);
+        let (message_sender, message_receiver) = crossbeam_channel::unbounded();
+
+        let carrier = Arc::new(AtomicBool::new(false));
+        voice_thread_main(test_voice_channel(), iq_receiver, message_sender, carrier);
+
+        assert_eq!(finished_sequences(&message_receiver), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn voice_thread_continues_after_dropped_batches() {
+        let (iq_sender, iq_receiver) = crossbeam_channel::bounded(IQ_CHANNEL_CAPACITY);
+        iq_sender.send(test_batch(0, 1, IQ_BATCH_SIZE)).unwrap();
+        // Batches 1 and 2 were dropped by the manager.
+        let after_gap = 1 + 3 * IQ_BATCH_SIZE as u64;
+        iq_sender
+            .send(test_batch(3, after_gap, IQ_BATCH_SIZE))
+            .unwrap();
+        drop(iq_sender);
+        let (message_sender, message_receiver) = crossbeam_channel::unbounded();
+
+        let carrier = Arc::new(AtomicBool::new(false));
+        voice_thread_main(test_voice_channel(), iq_receiver, message_sender, carrier);
+
+        assert_eq!(finished_sequences(&message_receiver), [0, 3]);
+    }
+
+    /// A thread handle around a one-slot IQ queue, for delivery tests.
+    fn one_slot_handle() -> (VoiceThreadHandle, crossbeam_channel::Receiver<IqBatch>) {
+        let (iq_sender, iq_receiver) = crossbeam_channel::bounded(1);
+        let handle = VoiceThreadHandle {
+            iq_sender,
+            join_handle: None,
+            carrier_acquired: Arc::new(AtomicBool::new(false)),
+            frequency: Frequency::from_hz(851_062_500),
+            talkgroup: TalkgroupId::new(100),
+            source: SourceId::new(0),
+            last_grant_sample: 0,
+            last_sent_sequence: None,
+            last_processed_sequence: None,
+            dropped_batches: 0,
+            max_queue_depth: 0,
+        };
+        (handle, iq_receiver)
+    }
+
+    #[test]
+    fn drop_when_lagging_drops_batches_for_a_full_queue() {
+        let (mut handle, _iq_receiver) = one_slot_handle();
+
+        handle.send(test_batch(0, 1, 4), IqDelivery::DropWhenLagging);
+        handle.send(test_batch(1, 5, 4), IqDelivery::DropWhenLagging);
+
+        assert_eq!(handle.dropped_batches, 1);
+        assert_eq!(
+            handle.last_sent_sequence,
+            Some(0),
+            "only the first was queued"
+        );
+        assert_eq!(handle.max_queue_depth, 1);
+    }
+
+    #[test]
+    fn lossless_waits_for_room_in_a_full_queue() {
+        let (mut handle, iq_receiver) = one_slot_handle();
+        let consumer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            iq_receiver
+                .iter()
+                .map(|batch| batch.sequence)
+                .collect::<Vec<_>>()
+        });
+
+        for sequence in 0..3 {
+            handle.send(
+                test_batch(sequence, 1 + sequence * 4, 4),
+                IqDelivery::Lossless,
+            );
+        }
+        let VoiceThreadHandle { iq_sender, .. } = handle;
+        drop(iq_sender);
+
+        assert_eq!(consumer.join().unwrap(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn lossless_send_to_exited_thread_is_not_recorded() {
+        let (mut handle, iq_receiver) = one_slot_handle();
+        drop(iq_receiver);
+
+        handle.send(test_batch(0, 1, 4), IqDelivery::Lossless);
+
+        assert_eq!(handle.last_sent_sequence, None);
+        assert!(handle.is_caught_up(), "nothing to wait for");
+    }
+
+    /// Insert a fake voice thread that counts the IQ samples it receives,
+    /// pausing `delay` per batch to lag behind the manager.
+    fn insert_counting_channel(
+        manager: &mut ChannelManager,
+        frequency: Frequency,
+        delay: Duration,
+    ) -> Arc<std::sync::atomic::AtomicU64> {
+        let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = Arc::clone(&received);
+        insert_scripted_channel(manager, frequency, true, move |iq, messages| {
+            for batch in iq {
+                thread::sleep(delay);
+                counter.fetch_add(batch.samples.len() as u64, Ordering::Relaxed);
+                messages.send(batch_done(frequency, &batch)).unwrap();
+            }
+        });
+        received
+    }
+
+    #[test]
+    fn lossless_delivers_every_sample_to_every_thread() {
+        let mut manager = fake_manager();
+        let slow = insert_counting_channel(
+            &mut manager,
+            Frequency::from_hz(852_000_000),
+            Duration::from_micros(200),
+        );
+        let fast = insert_counting_channel(
+            &mut manager,
+            Frequency::from_hz(852_006_250),
+            Duration::ZERO,
+        );
+
+        // Not a whole number of batches: finish must flush the remainder.
+        let fed = 20 * IQ_BATCH_SIZE + 100;
+        run_samples(&mut manager, fed);
+        manager.finish(&mut Vec::new());
+
+        assert_eq!(slow.load(Ordering::Relaxed), fed as u64);
+        assert_eq!(fast.load(Ordering::Relaxed), fed as u64);
+        assert_eq!(manager.dropped_iq_batches(), 0);
+    }
+
+    fn frame_event(frequency: Frequency, marker: u32) -> VoiceChannelEvent {
+        VoiceChannelEvent {
+            frequency,
+            talkgroup: TalkgroupId::new(100),
+            source: SourceId::new(0),
+            nac: Nac::new(0x5FC),
+            event: ReceiverEvent::VoiceFrame(crate::p25::voice::frame::VoiceFrame {
+                chunks: [marker, 0, 0, 0, 0, 0, 0, 0],
+                errors: [0; 7],
+            }),
+            audio: None,
+        }
+    }
+
+    /// Insert a fake voice thread that emits a voice frame (marked with
+    /// its sample index) at each of `at_samples`, pausing `delay` per
+    /// batch.
+    fn insert_emitting_channel(
+        manager: &mut ChannelManager,
+        frequency: Frequency,
+        at_samples: Vec<u64>,
+        delay: Duration,
+    ) {
+        insert_scripted_channel(manager, frequency, true, move |iq, messages| {
+            for batch in iq {
+                thread::sleep(delay);
+                let end = batch.first_sample + batch.samples.len() as u64;
+                for &sample_index in at_samples
+                    .iter()
+                    .filter(|&&s| (batch.first_sample..end).contains(&s))
+                {
+                    let event = frame_event(frequency, sample_index as u32);
+                    let message = VoiceThreadMessage::Event {
+                        sample_index,
+                        event,
+                    };
+                    messages.send(message).unwrap();
+                }
+                messages.send(batch_done(frequency, &batch)).unwrap();
+            }
+        });
+    }
+
+    /// (frequency, marker) for each released voice frame.
+    fn frame_markers(events: &[VoiceChannelEvent]) -> Vec<(u64, u32)> {
+        events
+            .iter()
+            .filter_map(|event| match &event.event {
+                ReceiverEvent::VoiceFrame(frame) => Some((event.frequency.hz(), frame.chunks[0])),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sync_releases_events_in_sample_order() {
+        let mut manager = fake_manager();
+        let (low, high) = (852_000_000, 852_006_250);
+        // The low channel lags, so its events arrive last.
+        insert_emitting_channel(
+            &mut manager,
+            Frequency::from_hz(low),
+            vec![100, 700],
+            Duration::from_millis(5),
+        );
+        insert_emitting_channel(
+            &mut manager,
+            Frequency::from_hz(high),
+            vec![100, 300, 900],
+            Duration::ZERO,
+        );
+
+        let mut events = run_samples(&mut manager, 1000);
+        assert!(
+            events.is_empty(),
+            "lossless mode releases only at sync points"
+        );
+        manager.sync(&mut events);
+
+        assert_eq!(
+            frame_markers(&events),
+            [
+                (low, 100),
+                (high, 100),
+                (high, 300),
+                (low, 700),
+                (high, 900)
+            ],
+            "ordered by sample index, then frequency"
+        );
+    }
+
+    #[test]
+    fn sync_is_deterministic_under_scheduling_jitter() {
+        let run = |delays: [u64; 3]| {
+            let mut manager = fake_manager();
+            for (index, delay) in delays.into_iter().enumerate() {
+                let frequency = Frequency::from_hz(852_000_000 + 6_250 * index as u64);
+                let at_samples = (0..20).map(|n| 1 + n * 97 + index as u64 * 31).collect();
+                let delay = Duration::from_micros(delay);
+                insert_emitting_channel(&mut manager, frequency, at_samples, delay);
+            }
+            let mut events = Vec::new();
+            for _ in 0..4 {
+                events.extend(run_samples(&mut manager, 500));
+                manager.sync(&mut events);
+            }
+            manager.finish(&mut events);
+            frame_markers(&events)
+        };
+
+        let first = run([0, 3_000, 500]);
+        let second = run([2_000, 0, 0]);
+
+        assert_eq!(first.len(), 60);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn drop_when_lagging_sync_does_not_wait() {
+        let mut config = make_config();
+        config.sample_rate = FAKE_SAMPLE_RATE;
+        config.iq_delivery = IqDelivery::DropWhenLagging;
+        let mut manager = ChannelManager::new(config);
+        let frequency = Frequency::from_hz(852_000_000);
+        insert_emitting_channel(&mut manager, frequency, vec![1], Duration::from_millis(200));
+
+        let mut events = run_samples(&mut manager, 10);
+        manager.sync(&mut events);
+        assert!(
+            events.is_empty(),
+            "the lagging thread's event has not arrived"
+        );
+
+        manager.finish(&mut events);
+        assert_eq!(frame_markers(&events), [(852_000_000, 1)]);
+    }
+
+    #[test]
+    fn finish_returns_events_produced_after_shutdown_starts() {
+        let mut manager = fake_manager();
+        let frequency = Frequency::from_hz(852_000_000);
+        insert_fake_channel(
+            &mut manager,
+            frequency,
+            true,
+            Some(frame_event(frequency, 7)),
+        );
+        run_samples(&mut manager, 10);
+
+        let mut events = Vec::new();
+        manager.finish(&mut events);
+
+        assert_eq!(frame_markers(&events), [(852_000_000, 7)]);
+        assert_eq!(manager.active_channel_count(), 0);
+        assert!(manager.take_expired().is_empty(), "finish is not expiry");
+    }
+
+    #[test]
+    fn sync_stops_waiting_for_an_exited_thread() {
+        let mut manager = fake_manager();
+        let frequency = Frequency::from_hz(852_000_000);
+        // Takes one batch, then exits without reporting it finished.
+        insert_scripted_channel(&mut manager, frequency, true, |iq, _messages| {
+            let _ = iq.recv();
+        });
+        run_samples(&mut manager, 10);
+
+        let mut events = Vec::new();
+        manager.sync(&mut events);
+
+        assert!(events.is_empty());
+        assert!(manager.lagging_channel().is_none());
     }
 }
