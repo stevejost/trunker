@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::call_stream::{CallEvent, CallStream, VoiceGrant, voice_grants};
-use crate::channel_manager::{ChannelManager, ChannelManagerConfig, VoiceChannelEvent};
+use crate::channel_manager::{ChannelManager, ChannelManagerConfig, IqDelivery, VoiceChannelEvent};
 use crate::decode::cc_hunter;
 use crate::decode::control_channel::emit_heartbeat_event;
 use crate::decode::event::{DecoderEvent, EventSink};
@@ -107,7 +107,7 @@ pub fn decode_trunked(
     }
     tsbk_count += collected_tsbks.len() as u64;
 
-    let mut voice = VoiceCalls::new(config);
+    let mut voice = VoiceCalls::new(config, iq_delivery_for(source));
     let mut voice_events = Vec::new();
     let mut pacer = config
         .realtime
@@ -152,6 +152,24 @@ pub fn decode_trunked(
             None => iq_sample,
         };
         if let Some(event) = cc_pipeline.process_sample(cc_sample) {
+            // A TSBK may carry a grant: handle every voice event from
+            // earlier samples first, so calls see inputs in sample order.
+            if matches!(event, ReceiverEvent::Tsbk(_)) {
+                voice_events.clear();
+                voice.channel_manager.sync(&mut voice_events);
+                if !dispatch_voice_events(
+                    &mut voice,
+                    &voice_events,
+                    &mut stats,
+                    config.json_output,
+                    &mut stdout,
+                    event_sink.as_deref_mut(),
+                ) {
+                    tracing::info!("event sink requested shutdown");
+                    break;
+                }
+            }
+
             let nac = cc_pipeline.current_nac();
 
             // Keep voice channel Costas seed in sync with CC's locked state.
@@ -204,20 +222,14 @@ pub fn decode_trunked(
         voice
             .channel_manager
             .process_sample(iq_sample, &mut voice_events);
-        process_voice_events(
+        if !dispatch_voice_events(
+            &mut voice,
             &voice_events,
-            voice.recorder.as_mut(),
             &mut stats,
             config.json_output,
             &mut stdout,
-        );
-        voice.track_voice_events(&voice_events);
-        voice.handle_expired_channels();
-
-        // Forward voice frames, decoded audio and call events to the sink.
-        let sink_open = forward_voice_events(&voice_events, event_sink.as_deref_mut())
-            && forward_call_events(&mut voice.call_events, event_sink.as_deref_mut());
-        if !sink_open {
+            event_sink.as_deref_mut(),
+        ) {
             tracing::info!("event sink requested shutdown");
             break;
         }
@@ -269,14 +281,27 @@ pub fn decode_trunked(
         }
     }
 
-    // Finalize open recordings and end open calls on shutdown.
+    // Handle the voice events of samples already fed, then finalize open
+    // recordings and end open calls.
+    let active_voice_channels = voice.channel_manager.active_channel_count();
+    voice_events.clear();
+    voice.channel_manager.finish(&mut voice_events);
+    dispatch_voice_events(
+        &mut voice,
+        &voice_events,
+        &mut stats,
+        config.json_output,
+        &mut stdout,
+        event_sink.as_deref_mut(),
+    );
     voice.finish();
     forward_call_events(&mut voice.call_events, event_sink);
 
     tracing::info!(
         samples = cc_pipeline.sample_count(),
         tsbks = tsbk_count,
-        active_voice_channels = voice.channel_manager.active_channel_count(),
+        active_voice_channels,
+        dropped_iq_batches = voice.channel_manager.dropped_iq_batches(),
         "trunked decode complete"
     );
     Ok(())
@@ -345,6 +370,44 @@ fn hunt_for_cc(
 // ---------------------------------------------------------------------------
 // Voice event processing
 // ---------------------------------------------------------------------------
+
+/// Choose how IQ reaches voice threads for a sample source.
+///
+/// Files are decoded losslessly, so the output is deterministic. A live
+/// SDR drops IQ for a lagging voice thread rather than stall the radio.
+fn iq_delivery_for(source: &SampleSource) -> IqDelivery {
+    match source {
+        SampleSource::Cf32(_) | SampleSource::U8(_) => IqDelivery::Lossless,
+        SampleSource::Soapy(_) => IqDelivery::DropWhenLagging,
+    }
+}
+
+/// Hand released voice events to every consumer: recorder, stats, JSON
+/// output, call stream, expiry handling and the event sink.
+///
+/// Returns `false` if the sink requested shutdown.
+fn dispatch_voice_events<S: EventSink + ?Sized>(
+    voice: &mut VoiceCalls,
+    voice_events: &[VoiceChannelEvent],
+    stats: &mut TrunkStats,
+    json_output: bool,
+    out: &mut impl Write,
+    mut sink: Option<&mut S>,
+) -> bool {
+    process_voice_events(
+        voice_events,
+        voice.recorder.as_mut(),
+        stats,
+        json_output,
+        out,
+    );
+    voice.track_voice_events(voice_events);
+    voice.handle_expired_channels();
+
+    // Forward voice frames, decoded audio and call events to the sink.
+    forward_voice_events(voice_events, sink.as_deref_mut())
+        && forward_call_events(&mut voice.call_events, sink)
+}
 
 /// Process voice channel events: update recorder, count frames, emit JSON.
 fn process_voice_events(
@@ -441,7 +504,7 @@ struct VoiceCalls {
 
 impl VoiceCalls {
     /// Build the channel manager and recorder from the decoder config.
-    fn new(config: &TrunkedDecoderConfig) -> Self {
+    fn new(config: &TrunkedDecoderConfig, iq_delivery: IqDelivery) -> Self {
         let channel_manager = ChannelManager::new(ChannelManagerConfig {
             center_frequency: Frequency::from_hz(config.center_frequency),
             sample_rate: config.sample_rate,
@@ -450,6 +513,7 @@ impl VoiceCalls {
             modulation: config.modulation,
             decode_audio: config.decode_audio,
             max_channels: config.max_voices,
+            iq_delivery,
         });
         let recorder = config
             .output_dir
@@ -840,6 +904,7 @@ mod tests {
             nid_integrity: NidIntegrityPolicy::default(),
             decode_audio: false,
             max_channels: None,
+            iq_delivery: IqDelivery::Lossless,
         }
     }
 
@@ -1047,7 +1112,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let table = ident_table();
         let mut config = manager_config();
-        config.call_timeout_seconds = 0.01; // 24000 samples
+        config.call_timeout_seconds = 0.02; // 48000 samples, under one sync interval
         let recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
         let mut voice = VoiceCalls::with_parts(ChannelManager::new(config), Some(recorder));
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
@@ -1056,7 +1121,7 @@ mod tests {
         assert!(recorder_of(&voice).has_active_recording(&frequency));
 
         let mut events = Vec::new();
-        for _ in 0..30_000 {
+        for _ in 0..crate::channel_manager::SYNC_INTERVAL_SAMPLES {
             voice
                 .channel_manager
                 .process_sample(Complex::new(0.0, 0.0), &mut events);
