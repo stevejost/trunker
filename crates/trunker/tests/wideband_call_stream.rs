@@ -12,15 +12,17 @@
 //! - every call's talkgroup was named by a voice grant on the control channel;
 //! - nearly every decoded audio frame is attributed to a call.
 //!
-//! The capture is git-ignored (4.5 GB), so the test is `#[ignore]` and skips
-//! itself when the file is absent. Run with:
+//! The capture is git-ignored (4.5 GB), so the test is `#[ignore]`. A
+//! missing capture fails the test unless `TRUNKER_ALLOW_MISSING_SAMPLES=1`
+//! is set; set `TRUNKER_WIDEBAND_IQ` to read it from another path. Run with:
 //!
 //! ```text
 //! cargo test --release -p trunker --test wideband_call_stream -- --ignored
 //! ```
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -34,8 +36,13 @@ use trunker::pipeline::Modulation;
 use trunker::sdr::cf32_reader::Cf32Reader;
 use trunker::sdr::sample_source::SampleSource;
 
-/// Wideband capture, relative to the workspace root.
-const WIDEBAND_PATH: &str = "samples/iq/srrcs_wideband_852350000_2400k_cf32.iq";
+use common::{Sample, require_sample};
+
+/// Wideband capture.
+const WIDEBAND: Sample = Sample {
+    path: "samples/iq/srrcs_wideband_852350000_2400k_cf32.iq",
+    variable: "TRUNKER_WIDEBAND_IQ",
+};
 
 /// Capture sample rate in samples per second.
 const SAMPLE_RATE: u32 = 2_400_000;
@@ -166,12 +173,6 @@ impl EventSink for CollectingSink {
     }
 }
 
-fn wideband_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(WIDEBAND_PATH)
-}
-
 fn decoder_config() -> TrunkedDecoderConfig {
     TrunkedDecoderConfig {
         sample_rate: SAMPLE_RATE,
@@ -219,11 +220,9 @@ fn contract_violations(sink: &CollectingSink) -> Vec<String> {
 #[test]
 #[ignore = "needs the 4.5 GB wideband capture in samples/iq/"]
 fn wideband_call_events_hold_contract() {
-    let path = wideband_path();
-    if !path.exists() {
-        eprintln!("skipping: {} not found", path.display());
+    let Some(path) = require_sample(&WIDEBAND) else {
         return;
-    }
+    };
     let reader = Cf32Reader::open(&path, SAMPLE_RATE).expect("open wideband capture");
     let mut source = SampleSource::Cf32(reader);
     let running = Arc::new(AtomicBool::new(true));
