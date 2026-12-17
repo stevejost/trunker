@@ -159,7 +159,10 @@ const PATTERNS: [u32; 256] = {
     table
 };
 
+// Codeword literals are written `data_parity`, so the underscore marks the
+// boundary between data and parity bits rather than equal-size groups.
 #[cfg(test)]
+#[allow(clippy::unusual_byte_groupings)]
 mod tests {
     use super::*;
 

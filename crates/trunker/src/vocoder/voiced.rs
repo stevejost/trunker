@@ -197,7 +197,11 @@ impl<'a> Voiced<'a> {
     }
 }
 
+// Expected values are full-precision reference outputs ported verbatim from
+// the imbe.rs reference test suite (TIA-102.BABA); digits are intentionally
+// kept as published rather than truncated to f32 precision.
 #[cfg(test)]
+#[allow(clippy::excessive_precision)]
 mod tests {
     use super::*;
     use crate::vocoder::descramble::{Bootstrap, descramble};

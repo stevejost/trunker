@@ -486,7 +486,7 @@ mod tests {
     #[test]
     fn hexbits_to_bytes_basic() {
         // 12 hexbits (72 bits) -> 9 bytes
-        let hexbits: Vec<Hexbit> = (0..12).map(|i| Hexbit::new(i)).collect();
+        let hexbits: Vec<Hexbit> = (0..12).map(Hexbit::new).collect();
         let mut bytes = [0u8; 9];
         hexbits_to_bytes(&hexbits, &mut bytes);
 

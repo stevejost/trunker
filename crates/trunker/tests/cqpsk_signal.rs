@@ -9,6 +9,11 @@
 //! 0, 45, 90, 135, 180, 225, 270, 315 degrees. Each input dibit
 //! causes a phase change of +45, +135, -135, or -45 degrees.
 
+// Table 21 of TIA-102.BAAA-B publishes the diagonal I/Q levels as the
+// four-digit literal 0.7071; the table and the tests that check it keep
+// the spec value verbatim rather than substituting `FRAC_1_SQRT_2`.
+#![allow(clippy::approx_constant)]
+
 use num_complex::Complex;
 use std::f32::consts::PI;
 use trunker::p25::types::Dibit;
@@ -84,6 +89,7 @@ const CQPSK_TABLE: [[(u8, f32, f32); 4]; 8] = [
 ///
 /// Converts a sequence of dibits to I/Q symbol values using the
 /// CQPSK phase state lookup table.
+#[derive(Default)]
 pub struct CqpskModulator {
     phase_state: u8,
 }
@@ -218,9 +224,8 @@ fn table_21_iq_magnitudes_are_correct() {
     // All constellation points should have magnitude 1.0.
     let epsilon = 0.001;
 
-    for state in 0..8 {
-        for dibit in 0..4 {
-            let (_, i, q) = CQPSK_TABLE[state][dibit];
+    for (state, row) in CQPSK_TABLE.iter().enumerate() {
+        for (dibit, &(_, i, q)) in row.iter().enumerate() {
             let mag = (i * i + q * q).sqrt();
             assert!(
                 (mag - 1.0).abs() < epsilon,
@@ -371,9 +376,8 @@ fn all_32_state_transitions_covered() {
     // Verify the table has 8 states * 4 dibits = 32 transitions,
     // and every next-state is in range 0-7.
     let mut transition_count = 0;
-    for state in 0..8 {
-        for dibit in 0..4 {
-            let (next, _, _) = CQPSK_TABLE[state][dibit];
+    for (state, row) in CQPSK_TABLE.iter().enumerate() {
+        for &(next, _, _) in row {
             assert!(next < 8, "invalid next state {} from state {}", next, state);
             transition_count += 1;
         }
@@ -387,8 +391,7 @@ fn even_odd_state_alternation() {
     // (0, 2, 4, 6) and odd-numbered symbols land on odd phase states
     // (1, 3, 5, 7), or vice versa. Starting from state 0 (even),
     // the first transition should go to an odd state.
-    for dibit in 0..4 {
-        let (next, _, _) = CQPSK_TABLE[0][dibit];
+    for (dibit, &(next, _, _)) in CQPSK_TABLE[0].iter().enumerate() {
         assert!(
             next % 2 == 1,
             "from state 0, dibit {}: expected odd next state, got {}",
@@ -399,8 +402,7 @@ fn even_odd_state_alternation() {
 
     // From any odd state, next should be even.
     for state in [1, 3, 5, 7] {
-        for dibit in 0..4 {
-            let (next, _, _) = CQPSK_TABLE[state][dibit];
+        for (dibit, &(next, _, _)) in CQPSK_TABLE[state].iter().enumerate() {
             assert!(
                 next % 2 == 0,
                 "from state {}, dibit {}: expected even next state, got {}",
