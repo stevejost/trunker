@@ -5,19 +5,24 @@
 //! per-client writer threads drain the queues onto the sockets. Nothing in
 //! here blocks the decode thread: a client whose queue is full is dropped.
 //!
+//! Resource limits: at most [`MAX_CLIENTS`] clients are registered; a
+//! client is removed as soon as its reader thread sees the connection end,
+//! and idle connections get a heartbeat so a peer that vanished without
+//! closing is noticed when the write fails. Accept errors back off.
+//!
 //! On shutdown the hub is closed (no new clients), the accept thread is
 //! woken and joined, and writers get one shared deadline to flush before
 //! their sockets are cut.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
-use trunker_wire::{CallId, Command, Frame, FrameKind, read_frame};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
+use trunker_wire::{CallId, Command, Frame, FrameKind, read_frame, write_frame};
 
 use crate::lock;
 use crate::mixer::MAX_QUEUE_FRAMES;
@@ -49,6 +54,24 @@ const JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Longest shutdown waits to connect to its own listener to wake the
 /// accept thread.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Most clients registered at once. Each costs two threads, a socket and
+/// a queue of up to [`CLIENT_QUEUE_FRAMES`] frames; connections beyond
+/// this are closed without a hello.
+pub const MAX_CLIENTS: usize = 64;
+
+/// How long a connection may go without a frame before the writer sends
+/// a heartbeat. Writing is what reveals a peer that vanished without
+/// closing the connection.
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Pause after a failed `accept`, so a persistent failure such as running
+/// out of file descriptors does not spin the accept thread.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Hub-assigned identifier of one registered client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ClientId(u64);
 
 /// Which calls' audio a client receives. Events are never filtered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,7 +168,9 @@ fn shut_down(socket: Option<&TcpStream>) {
 /// Connected clients and the calls currently in progress.
 #[derive(Default)]
 pub struct Hub {
-    clients: Vec<Client>,
+    clients: BTreeMap<ClientId, Client>,
+    /// Identifier for the next registered client.
+    next_client_id: u64,
     /// Call id to its encoded `call_start` frame, replayed to late joiners.
     open_calls: BTreeMap<CallId, SharedFrame>,
     /// Set by [`Hub::close`]; a closed hub registers no new clients.
@@ -158,23 +183,46 @@ impl Hub {
     /// Runs under the hub lock, so the client sees every later event exactly
     /// once and never an event for a call before that call's start.
     ///
-    /// After [`Hub::close`] the client is refused: its socket is shut down
-    /// and nothing is queued.
-    pub fn add_client(&mut self, client: Client, hello: &SharedFrame) {
+    /// After [`Hub::close`], or with [`MAX_CLIENTS`] already registered,
+    /// the client is refused: its socket is shut down and nothing is
+    /// queued. Returns the new client's id, or `None` if it was refused.
+    pub fn add_client(&mut self, client: Client, hello: &SharedFrame) -> Option<ClientId> {
         if self.closed {
             tracing::info!(peer = %client.peer, "server shutting down; refusing client");
             shut_down(client.socket.as_ref());
-            return;
+            return None;
+        }
+        if self.clients.len() >= MAX_CLIENTS {
+            tracing::warn!(
+                peer = %client.peer,
+                max_clients = MAX_CLIENTS,
+                "client limit reached; refusing client"
+            );
+            shut_down(client.socket.as_ref());
+            return None;
         }
         let greeting = std::iter::once(hello).chain(self.open_calls.values());
         for frame in greeting {
             if let Err(error) = client.sender.try_send(Arc::clone(frame)) {
                 client.disconnect(&error);
-                return;
+                return None;
             }
         }
         tracing::info!(peer = %client.peer, open_calls = self.open_calls.len(), "client connected");
-        self.clients.push(client);
+        let id = ClientId(self.next_client_id);
+        self.next_client_id += 1;
+        self.clients.insert(id, client);
+        Some(id)
+    }
+
+    /// Remove a client whose connection ended. Dropping it closes its
+    /// queue, so its writer thread exits. Unknown ids (clients already
+    /// dropped for being slow, or taken by [`Hub::close`]) are ignored.
+    pub fn remove_client(&mut self, id: ClientId) {
+        if let Some(client) = self.clients.remove(&id) {
+            tracing::info!(peer = %client.peer, "client disconnected");
+            shut_down(client.socket.as_ref());
+        }
     }
 
     /// Record a started call and send its start event to every client.
@@ -202,7 +250,7 @@ impl Hub {
 
     /// Send an audio frame to clients subscribed to `(system, talkgroup)`.
     pub fn send_audio(&mut self, system: &str, talkgroup: u32, frame: &SharedFrame) {
-        self.clients.retain(|client| {
+        self.clients.retain(|_, client| {
             if !lock(&client.filter).wants(system, talkgroup) {
                 return true;
             }
@@ -217,8 +265,8 @@ impl Hub {
     pub fn close(&mut self) -> Vec<ClosingWriter> {
         self.closed = true;
         self.open_calls.clear();
-        self.clients
-            .drain(..)
+        std::mem::take(&mut self.clients)
+            .into_values()
             .filter_map(Client::into_closing_writer)
             .collect()
     }
@@ -232,7 +280,7 @@ impl Hub {
     #[cfg(test)]
     pub fn filters(&self) -> Vec<AudioFilter> {
         self.clients
-            .iter()
+            .values()
             .map(|client| lock(&client.filter).clone())
             .collect()
     }
@@ -245,7 +293,7 @@ impl Hub {
 
     /// Send a frame to every client, dropping any that cannot take it.
     fn broadcast(&mut self, frame: &SharedFrame) {
-        self.clients.retain(|client| try_send(client, frame));
+        self.clients.retain(|_, client| try_send(client, frame));
     }
 }
 
@@ -294,12 +342,24 @@ pub fn accept_loop(listener: TcpListener, hub: Arc<Mutex<Hub>>, hello: SharedFra
         if lock(&hub).is_closed() {
             break;
         }
-        let result = stream.and_then(|stream| connect_client(stream, &hub, &hello));
-        if let Err(error) = result {
-            tracing::warn!(%error, "failed to accept wire client");
-        }
+        accept_one(stream, &hub, &hello);
     }
     tracing::debug!("wire accept loop stopped");
+}
+
+/// Register one accepted connection, or back off after a failed accept.
+fn accept_one(stream: io::Result<TcpStream>, hub: &Arc<Mutex<Hub>>, hello: &SharedFrame) {
+    match stream {
+        Ok(stream) => {
+            if let Err(error) = connect_client(stream, hub, hello) {
+                tracing::warn!(%error, "failed to set up wire client");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, backoff = ?ACCEPT_ERROR_BACKOFF, "failed to accept wire client");
+            thread::sleep(ACCEPT_ERROR_BACKOFF);
+        }
+    }
 }
 
 /// Wake a closed hub's accept loop by connecting to `listen_address`,
@@ -329,40 +389,58 @@ fn wake_address(mut address: SocketAddr) -> SocketAddr {
     address
 }
 
-/// Spawn a client's reader and writer threads and register it.
-fn connect_client(stream: TcpStream, hub: &Mutex<Hub>, hello: &SharedFrame) -> std::io::Result<()> {
+/// Register a client and spawn its writer and reader threads.
+///
+/// The reader starts only once the client is registered, so the client
+/// is removed however soon its connection ends.
+fn connect_client(stream: TcpStream, hub: &Arc<Mutex<Hub>>, hello: &SharedFrame) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let peer = stream.peer_addr()?;
     let (sender, receiver) = bounded(CLIENT_QUEUE_FRAMES);
     let filter = Arc::new(Mutex::new(AudioFilter::All));
-
     let reader_stream = stream.try_clone()?;
-    let reader_filter = Arc::clone(&filter);
-    thread::Builder::new()
-        .name(format!("wire-read-{peer}"))
-        .spawn(move || read_loop(reader_stream, &reader_filter, peer))?;
 
     let writer_stream = stream.try_clone()?;
     let writer = thread::Builder::new()
         .name(format!("wire-write-{peer}"))
-        .spawn(move || write_loop(writer_stream, &receiver))?;
+        .spawn(move || write_loop(writer_stream, &receiver, HEARTBEAT_INTERVAL))?;
 
     let client = Client {
         peer: peer.to_string(),
         sender,
-        filter,
+        filter: Arc::clone(&filter),
         socket: Some(stream),
         writer: Some(writer),
     };
-    lock(hub).add_client(client, hello);
+    let Some(id) = lock(hub).add_client(client, hello) else {
+        return Ok(());
+    };
+    let reader_hub = Arc::clone(hub);
+    let reader = thread::Builder::new()
+        .name(format!("wire-read-{peer}"))
+        .spawn(move || {
+            read_loop(reader_stream, &filter, peer);
+            lock(&reader_hub).remove_client(id);
+        });
+    if let Err(error) = reader {
+        lock(hub).remove_client(id);
+        return Err(error);
+    }
     Ok(())
 }
 
-/// Write queued frames to the socket until the queue closes or a write fails.
-fn write_loop(mut stream: TcpStream, frames: &Receiver<SharedFrame>) {
-    for frame in frames {
-        if let Err(error) = stream.write_all(&frame) {
+/// Write queued frames to the socket until the queue closes or a write
+/// fails, sending a heartbeat whenever `heartbeat_interval` passes
+/// without a frame.
+fn write_loop(mut stream: TcpStream, frames: &Receiver<SharedFrame>, heartbeat_interval: Duration) {
+    loop {
+        let result = match frames.recv_timeout(heartbeat_interval) {
+            Ok(frame) => stream.write_all(&frame).map_err(Into::into),
+            Err(RecvTimeoutError::Timeout) => write_frame(&mut stream, FrameKind::Heartbeat, &[]),
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if let Err(error) = result {
             tracing::debug!(%error, "wire client write failed");
             break;
         }
@@ -718,7 +796,7 @@ mod tests {
 
     /// Register a client on a real socket; the returned peer reads only if
     /// the test makes it.
-    fn socket_client(hub: &Mutex<Hub>, listener: &TcpListener) -> TcpStream {
+    fn socket_client(hub: &Arc<Mutex<Hub>>, listener: &TcpListener) -> TcpStream {
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server_side, _) = listener.accept().unwrap();
         connect_client(server_side, hub, &frame(1)).unwrap();
@@ -731,7 +809,7 @@ mod tests {
         const FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
         const FRAMES: u64 = 64;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let hub = Mutex::new(Hub::default());
+        let hub = Arc::new(Mutex::new(Hub::default()));
         let _peers: Vec<TcpStream> = (0..STALLED_CLIENTS)
             .map(|_| socket_client(&hub, &listener))
             .collect();
@@ -761,7 +839,7 @@ mod tests {
     #[test]
     fn healthy_writers_join_without_waiting_for_the_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let hub = Mutex::new(Hub::default());
+        let hub = Arc::new(Mutex::new(Hub::default()));
         let mut peer = socket_client(&hub, &listener);
         lock(&hub).call_started(CallId(1), frame(2));
 
@@ -773,5 +851,105 @@ mod tests {
         let mut flushed = Vec::new();
         std::io::Read::read_to_end(&mut peer, &mut flushed).unwrap();
         assert_eq!(flushed, [1, 2], "hello and the queued frame, then EOF");
+    }
+
+    #[test]
+    fn client_beyond_the_limit_is_refused() {
+        let mut hub = Hub::default();
+        let mut receivers = Vec::new();
+        for _ in 0..MAX_CLIENTS {
+            let (client, receiver, _) = test_client(AudioFilter::All);
+            assert!(hub.add_client(client, &frame(1)).is_some());
+            receivers.push(receiver);
+        }
+
+        let (extra, extra_receiver, _) = test_client(AudioFilter::All);
+        assert_eq!(hub.add_client(extra, &frame(1)), None);
+        assert_eq!(hub.client_count(), MAX_CLIENTS);
+        assert!(
+            extra_receiver.recv().is_err(),
+            "no hello, and the queue is closed"
+        );
+    }
+
+    #[test]
+    fn removed_client_frees_its_slot_and_queue() {
+        let mut hub = Hub::default();
+        let (client, receiver, _) = test_client(AudioFilter::All);
+        let id = hub.add_client(client, &frame(1)).unwrap();
+        let (other, other_receiver, _) = test_client(AudioFilter::All);
+        let other_id = hub.add_client(other, &frame(1)).unwrap();
+        assert_ne!(id, other_id);
+
+        hub.remove_client(id);
+        hub.remove_client(id); // already gone: ignored
+        assert_eq!(hub.client_count(), 1);
+        assert_eq!(received(&receiver), [1], "hello only");
+        assert!(receiver.recv().is_err(), "queue closed");
+        hub.call_started(CallId(1), frame(2));
+        assert_eq!(received(&other_receiver), [1, 2], "other client kept");
+    }
+
+    #[test]
+    fn idle_writer_sends_heartbeats() {
+        const INTERVAL: Duration = Duration::from_millis(20);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(WRITE_TIMEOUT)).unwrap();
+        let (server_side, _) = listener.accept().unwrap();
+        let (sender, receiver) = bounded::<SharedFrame>(1);
+        let writer = thread::spawn(move || write_loop(server_side, &receiver, INTERVAL));
+
+        for _ in 0..2 {
+            let heartbeat = read_frame(&mut peer).unwrap();
+            assert_eq!(heartbeat.kind, FrameKind::Heartbeat);
+            assert!(heartbeat.payload.is_empty());
+        }
+        drop(sender);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn writer_with_traffic_sends_no_heartbeat() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server_side, _) = listener.accept().unwrap();
+        let (sender, receiver) = bounded::<SharedFrame>(4);
+        let writer = thread::spawn(move || write_loop(server_side, &receiver, WRITE_TIMEOUT));
+        sender.send(frame(7)).unwrap();
+        drop(sender);
+        writer.join().unwrap();
+
+        let mut written = Vec::new();
+        std::io::Read::read_to_end(&mut peer, &mut written).unwrap();
+        assert_eq!(written, [7]);
+    }
+
+    #[test]
+    fn accept_error_backs_off_and_registers_nothing() {
+        let hub = Arc::new(Mutex::new(Hub::default()));
+        let started = Instant::now();
+        accept_one(
+            Err(io::Error::other("too many open files")),
+            &hub,
+            &frame(1),
+        );
+        assert!(started.elapsed() >= ACCEPT_ERROR_BACKOFF);
+        assert_eq!(lock(&hub).client_count(), 0);
+    }
+
+    #[test]
+    fn closed_connection_is_removed_by_its_reader() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub = Arc::new(Mutex::new(Hub::default()));
+        let peer = socket_client(&hub, &listener);
+        assert_eq!(lock(&hub).client_count(), 1);
+
+        drop(peer);
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        while lock(&hub).client_count() > 0 {
+            assert!(Instant::now() < deadline, "client never reaped");
+            thread::sleep(JOIN_POLL_INTERVAL);
+        }
     }
 }

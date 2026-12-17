@@ -364,6 +364,8 @@ fn handle_frame(
             tracing::warn!(kind = ?frame.kind, "ignoring unexpected frame from server");
             Ok(())
         }
+        // Only there to keep an idle connection checked.
+        FrameKind::Heartbeat => Ok(()),
         FrameKind::Unknown(byte) => {
             tracing::debug!(
                 kind = byte,
@@ -655,6 +657,19 @@ mod tests {
         );
         assert_eq!(lock(&mixer).call_count(), 1, "event after it was applied");
         assert_eq!(String::from_utf8(events).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn heartbeat_is_skipped_silently() {
+        let mixer = Mutex::new(CallMixer::new(2));
+        let mut events = Vec::new();
+        let heartbeat = Frame {
+            kind: FrameKind::Heartbeat,
+            payload: Vec::new(),
+        };
+        handle_frame(heartbeat, &mixer, &config(&[]), &mut events).unwrap();
+        assert!(events.is_empty(), "not an event");
+        assert_eq!(lock(&mixer).call_count(), 0);
     }
 
     #[test]
