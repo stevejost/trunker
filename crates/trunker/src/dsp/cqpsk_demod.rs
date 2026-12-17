@@ -14,6 +14,7 @@ use super::agc::Agc;
 use super::costas::CostasLoop;
 use super::diff_decoder::DifferentialDecoder;
 use super::gardner::GardnerTed;
+use super::quality::level_error;
 use super::rrc_filter::ComplexRrcFilter;
 use super::slicer::DibitSlicer;
 use super::sync::SyncDetector;
@@ -54,6 +55,9 @@ pub struct CqpskDemodulator {
     locked: bool,
     /// Symbol-rate samples (rescaled to 4-level) for sync calibration.
     sync_samples: Vec<f32>,
+    /// Level error of the latest symbol (see [`level_error`]), in levels
+    /// (one level = 45° of phase). Measurement only.
+    last_level_error: f32,
 }
 
 impl CqpskDemodulator {
@@ -74,7 +78,14 @@ impl CqpskDemodulator {
             sync_detector: SyncDetector::new(),
             locked: false,
             sync_samples: Vec::with_capacity(SYNC_DIBITS * 2),
+            last_level_error: 0.0,
         }
+    }
+
+    /// Level error of the latest symbol (see [`level_error`]), in levels:
+    /// one level is 45° of phase.
+    pub fn last_level_error(&self) -> f32 {
+        self.last_level_error
     }
 
     /// Whether the demodulator has locked to a frame sync.
@@ -150,6 +161,7 @@ impl CqpskDemodulator {
         let diff_complex = self.diff_decoder.process_complex(symbol);
         let corrected = self.costas.process(diff_complex);
         let level = corrected.arg() * RESCALE;
+        self.last_level_error = level_error(level);
 
         // Slice the rescaled level to a dibit.
         let dibit = self.slicer.slice(level);
@@ -285,6 +297,83 @@ mod tests {
         assert!((gain - 1.0).abs() < 1e-6, "cold AGC gain: {gain}");
         assert_eq!((phase, frequency), (0.0, 0.0));
         assert!(!locked);
+    }
+
+    /// Run random dibits with white Gaussian noise at `esn0_db` through
+    /// the demodulator and return the SNR estimate from the phase error
+    /// of every symbol after the loops settle.
+    fn estimated_snr_db(esn0_db: f64) -> f64 {
+        use crate::dsp::cqpsk_mod::cqpsk_modulate;
+        use crate::dsp::quality::SymbolQuality;
+        use crate::p25::types::Dibit;
+        use crate::pipeline::Modulation;
+        use rand::rngs::SmallRng;
+        use rand::{Rng, SeedableRng};
+        use rand_distr::{Distribution, Normal};
+
+        const SAMPLES_PER_SYMBOL: usize = 5;
+        const SETTLE_SYMBOLS: u32 = 2_000;
+        let mut rng = SmallRng::seed_from_u64(135);
+        let dibits: Vec<Dibit> = (0..20_000)
+            .map(|_| Dibit::new(rng.random_range(0..4)))
+            .collect();
+        let clean = cqpsk_modulate(&dibits, SAMPLES_PER_SYMBOL, 0.2);
+        let signal_power =
+            clean.iter().map(|c| f64::from(c.norm_sqr())).sum::<f64>() / clean.len() as f64;
+        let noise_power = signal_power * SAMPLES_PER_SYMBOL as f64 / 10f64.powf(esn0_db / 10.0);
+        let noise = Normal::new(0.0, (noise_power / 2.0).sqrt()).unwrap();
+
+        let mut demod = CqpskDemodulator::new();
+        let mut quality = SymbolQuality::default();
+        let mut previous = demod.last_level_error();
+        let mut symbols = 0;
+        for sample in clean {
+            let i = noise.sample(&mut rng) as f32;
+            let q = noise.sample(&mut rng) as f32;
+            demod.process(sample + Complex::new(i, q));
+            // The level error only changes at a symbol, and on a noisy
+            // signal two symbols never share one exactly.
+            let current = demod.last_level_error();
+            if current != previous {
+                symbols += 1;
+                if symbols > SETTLE_SYMBOLS {
+                    quality.add(current, 1.0);
+                }
+                previous = current;
+            }
+        }
+        quality.metrics(Modulation::Cqpsk).snr_est_db.unwrap()
+    }
+
+    /// Largest error of the SNR estimate from 8 to 20 dB Es/N0, in dB, as
+    /// documented on `cqpsk_snr_estimate_db`.
+    const SNR_ESTIMATE_TOLERANCE_DB: f64 = 0.6;
+
+    #[test]
+    fn snr_estimate_tracks_es_n0_from_8_to_20_db() {
+        for esn0_db in [8.0, 12.0, 16.0, 20.0] {
+            let estimate = estimated_snr_db(esn0_db);
+            assert!(
+                (estimate - esn0_db).abs() <= SNR_ESTIMATE_TOLERANCE_DB,
+                "Es/N0 {esn0_db} dB estimated as {estimate:.2} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn snr_estimate_saturates_high_below_8_db() {
+        // The phase error cannot grow without bound, so at low SNR the
+        // estimate stops falling and reads high (about 7 dB).
+        let estimate = estimated_snr_db(4.0);
+        assert!(
+            estimate > 4.0 + 2.0 && estimate < estimated_snr_db(8.0),
+            "Es/N0 4 dB estimated as {estimate:.2} dB"
+        );
+    }
+
+    #[test]
+    fn level_error_starts_at_zero() {
+        assert_eq!(CqpskDemodulator::new().last_level_error(), 0.0);
     }
 
     #[test]
