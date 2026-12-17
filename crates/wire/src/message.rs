@@ -1,6 +1,6 @@
 //! Message types carried inside wire frames.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{Frame, FrameKind, WireError};
 
@@ -9,8 +9,10 @@ pub const PROTOCOL_NAME: &str = "trunker";
 
 /// Protocol version sent in [`Hello`].
 ///
-/// Bump only for incompatible changes. Adding optional JSON fields or new
-/// event types is compatible: clients must ignore what they do not know.
+/// Bump only for incompatible changes. Adding optional JSON fields, event
+/// types, call end reasons or frame kinds is compatible: receivers ignore
+/// what they do not know ([`Event::Unknown`], [`CallEndReason::Unknown`],
+/// [`FrameKind::Unknown`]).
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Size of the fixed audio header: call id (8 bytes) + sequence (4 bytes).
@@ -55,8 +57,11 @@ pub struct Hello {
 }
 
 /// Why a call ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+///
+/// Serialized as a snake_case string. A reason added by a later protocol
+/// revision deserializes as [`CallEndReason::Unknown`], so the call still
+/// ends on clients that predate it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallEndReason {
     /// The radio sent an end-of-transmission terminator.
     Terminator,
@@ -64,10 +69,48 @@ pub enum CallEndReason {
     Timeout,
     /// A new call replaced this one on the same channel.
     Displaced,
+    /// A reason this version does not know. Servers never send it.
+    Unknown,
+}
+
+impl CallEndReason {
+    /// Every reason with a wire name of its own.
+    const KNOWN: [Self; 3] = [Self::Terminator, Self::Timeout, Self::Displaced];
+
+    /// The reason's name on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Terminator => "terminator",
+            Self::Timeout => "timeout",
+            Self::Displaced => "displaced",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl Serialize for CallEndReason {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CallEndReason {
+    /// Any string is accepted; names this version does not know become
+    /// [`CallEndReason::Unknown`].
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Ok(Self::KNOWN
+            .into_iter()
+            .find(|reason| reason.as_str() == name)
+            .unwrap_or(Self::Unknown))
+    }
 }
 
 /// A server-to-client event. Sent to every client regardless of
 /// subscriptions, so user interfaces can show all activity.
+///
+/// An event type added by a later protocol revision deserializes as
+/// [`Event::Unknown`], which clients ignore.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -92,8 +135,7 @@ pub enum Event {
     ///
     /// Sent when voice link control names the talker, typically within
     /// half a second of [`Event::CallStart`]. A call keeps one talkgroup
-    /// for its whole life, so only the source is updated. Added in
-    /// protocol version 1; clients that predate it ignore it.
+    /// for its whole life, so only the source is updated.
     CallUpdate {
         /// The call that changed.
         call_id: CallId,
@@ -111,6 +153,10 @@ pub enum Event {
         /// Wall-clock end time in milliseconds since the Unix epoch.
         timestamp_ms: u64,
     },
+    /// An event type this version does not know; its fields are dropped.
+    /// Servers never send it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A client-to-server request.
@@ -250,6 +296,52 @@ mod tests {
     fn end_reason_is_snake_case() {
         let json = serde_json::to_string(&CallEndReason::Displaced).unwrap();
         assert_eq!(json, "\"displaced\"");
+    }
+
+    #[test]
+    fn end_reasons_round_trip() {
+        for reason in CallEndReason::KNOWN {
+            let json = serde_json::to_string(&reason).unwrap();
+            assert_eq!(
+                serde_json::from_str::<CallEndReason>(&json).unwrap(),
+                reason
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_end_reason_still_ends_the_call() {
+        let json = r#"{"type":"call_end","call_id":1,"reason":"preempted",
+                       "frame_count":3,"timestamp_ms":0}"#;
+        let event: Event = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            event,
+            Event::CallEnd {
+                call_id: CallId(1),
+                reason: CallEndReason::Unknown,
+                frame_count: 3,
+                timestamp_ms: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn end_reason_must_be_a_string() {
+        let json = r#"{"type":"call_end","call_id":1,"reason":7,
+                       "frame_count":3,"timestamp_ms":0}"#;
+        assert!(serde_json::from_str::<Event>(json).is_err());
+    }
+
+    #[test]
+    fn unknown_event_type_is_tolerated() {
+        let json = r#"{"type":"call_hold","call_id":1}"#;
+        let event: Event = serde_json::from_str(json).unwrap();
+        assert_eq!(event, Event::Unknown);
+    }
+
+    #[test]
+    fn event_without_type_is_rejected() {
+        assert!(serde_json::from_str::<Event>(r#"{"call_id":1}"#).is_err());
     }
 
     #[test]

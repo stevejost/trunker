@@ -364,12 +364,20 @@ fn handle_frame(
             tracing::warn!(kind = ?frame.kind, "ignoring unexpected frame from server");
             Ok(())
         }
+        FrameKind::Unknown(byte) => {
+            tracing::debug!(
+                kind = byte,
+                "skipping frame of a kind this client does not know"
+            );
+            Ok(())
+        }
     }
 }
 
 /// Log an event as a JSON line and apply it to the mixer.
 ///
-/// Event types this client does not know are still logged, then ignored.
+/// The line is the server's JSON as sent, so fields and event types this
+/// client does not know are logged too; such events are then ignored.
 fn handle_event(
     payload: &[u8],
     mixer: &Mutex<CallMixer>,
@@ -394,9 +402,11 @@ fn handle_event(
             talkgroup,
             ..
         }) => start_call(mixer, config, call_id, &system, talkgroup),
+        // Every end reason, known or not, ends the call.
         Ok(Event::CallEnd { call_id, .. }) => lock(mixer).end_call(call_id),
         // Logged above; the mixer does not need the talker.
-        Ok(Event::CallUpdate { .. }) | Err(_) => {}
+        Ok(Event::CallUpdate { .. } | Event::Unknown) => {}
+        Err(error) => tracing::warn!(%error, "ignoring malformed event"),
     }
     Ok(())
 }
@@ -627,6 +637,63 @@ mod tests {
         assert_eq!(logged["type"], "call_update");
         assert_eq!(logged["source"], 42);
         assert_eq!(lock(&mixer).call_count(), 1, "update does not end the call");
+    }
+
+    #[test]
+    fn unknown_frame_kind_is_skipped_without_disconnecting() {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, FrameKind::Unknown(9), b"from the future").unwrap();
+        let start = serde_json::to_vec(&call_start(5, 1)).unwrap();
+        write_frame(&mut bytes, FrameKind::Event, &start).unwrap();
+        let mixer = Mutex::new(CallMixer::new(2));
+        let mut events = Vec::new();
+
+        let stopped = receive(&mut bytes.as_slice(), &mixer, &config(&[]), &mut events);
+        assert!(
+            matches!(stopped, ListenError::ServerClosed),
+            "read on to the end of the stream: {stopped:?}"
+        );
+        assert_eq!(lock(&mixer).call_count(), 1, "event after it was applied");
+        assert_eq!(String::from_utf8(events).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn unknown_end_reason_ends_the_call() {
+        let config = config(&[]);
+        let mixer = Mutex::new(CallMixer::new(2));
+        let mut events = Vec::new();
+        let start = serde_json::to_vec(&call_start(5, 1)).unwrap();
+        let end = br#"{"type":"call_end","call_id":5,"reason":"preempted",
+                      "frame_count":0,"timestamp_ms":0}"#;
+        handle_event(&start, &mixer, &config, &mut events).unwrap();
+        handle_event(end, &mixer, &config, &mut events).unwrap();
+
+        // An ended call with nothing queued is removed on the next tick.
+        lock(&mixer).next_frame();
+        assert_eq!(lock(&mixer).call_count(), 0, "call ended");
+        let logged = String::from_utf8(events).unwrap();
+        assert!(logged.contains("preempted"), "logged as sent: {logged}");
+    }
+
+    #[test]
+    fn unknown_event_type_is_logged_and_ignored() {
+        let config = config(&[]);
+        let mixer = Mutex::new(CallMixer::new(2));
+        let mut events = Vec::new();
+        let start = serde_json::to_vec(&call_start(5, 1)).unwrap();
+        handle_event(&start, &mixer, &config, &mut events).unwrap();
+        handle_event(
+            br#"{"type":"call_hold","call_id":5}"#,
+            &mixer,
+            &config,
+            &mut events,
+        )
+        .unwrap();
+
+        lock(&mixer).next_frame();
+        assert_eq!(lock(&mixer).call_count(), 1, "call untouched");
+        let logged = String::from_utf8(events).unwrap();
+        assert!(logged.lines().nth(1).unwrap().contains("call_hold"));
     }
 
     #[test]
