@@ -7,7 +7,7 @@
 use serde::Serialize;
 
 use crate::p25::ident::IdentTable;
-use crate::p25::tsbk::{Tsbk, TsbkPayload};
+use crate::p25::tsbk::{AcknowledgedAddress, Tsbk, TsbkPayload};
 use crate::p25::types::{Frequency, Nac, SourceId, TalkgroupId};
 use crate::p25::voice::control::LinkControlFields;
 use crate::p25::voice::crypto::CryptoControlFields;
@@ -86,24 +86,70 @@ pub enum TsbkFields {
         /// Source unit ID.
         source: u32,
     },
-    /// Emergency alarm.
-    EmergencyAlarm {
-        /// Target unit or talkgroup ID.
+    /// Telephone interconnect channel grant update.
+    TelephoneInterconnectChannelGrantUpdate {
+        /// Service options byte.
+        service_options: u8,
+        /// Channel number.
+        channel: u16,
+        /// Receive frequency in MHz, or null.
+        frequency: Option<f64>,
+        /// Call timer in milliseconds.
+        call_timer_ms: u64,
+        /// Target unit ID.
         target: u32,
-        /// Source unit ID.
-        source: u32,
     },
     /// SNDCP data channel grant.
     SndcpDataChannelGrant {
-        /// Data channel number.
-        data_channel: u16,
-        /// Data channel frequency in MHz, or null.
-        frequency: Option<f64>,
+        /// Service options byte.
+        service_options: u8,
+        /// Transmit channel number.
+        transmit_channel: u16,
+        /// Transmit frequency in MHz, or null.
+        transmit_frequency: Option<f64>,
+        /// Receive channel number.
+        receive_channel: u16,
+        /// Receive frequency in MHz, or null.
+        receive_frequency: Option<f64>,
+        /// Target unit ID.
+        target: u32,
+    },
+    /// SNDCP data channel announcement - explicit.
+    SndcpDataChannelAnnouncementExplicit {
+        /// Autonomous access flag.
+        autonomous_access: bool,
+        /// Requested access flag.
+        requested_access: bool,
+        /// Transmit channel number.
+        transmit_channel: u16,
+        /// Transmit frequency in MHz, or null.
+        transmit_frequency: Option<f64>,
+        /// Receive channel number.
+        receive_channel: u16,
+        /// Receive frequency in MHz, or null.
+        receive_frequency: Option<f64>,
+        /// Data access control value.
+        data_access_control: u16,
+    },
+    /// Acknowledge response from the FNE.
+    AcknowledgeResponseFne {
+        /// Additional information valid flag.
+        additional_info_valid: bool,
+        /// Acknowledged service type.
+        service_type: u8,
+        /// Source unit ID, or null when the address is a WACN and system ID.
+        source: Option<u32>,
+        /// WACN (hex string), or null when the address is a unit.
+        wacn: Option<String>,
+        /// System ID (hex string), or null when the address is a unit.
+        system_id: Option<String>,
         /// Target unit ID.
         target: u32,
     },
     /// Deny response.
     DenyResponse {
+        /// Additional information valid flag.
+        additional_info_valid: bool,
         /// Denied service type.
         service_type: u8,
         /// Deny reason code.
@@ -159,10 +205,33 @@ pub enum TsbkFields {
         /// Source unit ID.
         source: u32,
     },
-    /// Power control broadcast (raw payload).
-    PowerControlBroadcast {
-        /// Raw payload as hex string.
-        data: String,
+    /// Synchronization broadcast (system time).
+    SynchronizationBroadcast {
+        /// UTC time ("2026-02-17T04:17:53.700Z"), or null when invalid.
+        system_time: Option<String>,
+        /// Microslot within the minute (7.5 ms units).
+        microslot: u16,
+        /// The 24 flag bits (hex string).
+        flags: String,
+    },
+    /// Secondary control channel broadcast.
+    SecondaryControlChannelBroadcast {
+        /// RFSS identifier.
+        rfss_id: u8,
+        /// Site identifier.
+        site_id: u8,
+        /// First alternate control channel number.
+        channel_1: u16,
+        /// First alternate control channel frequency in MHz, or null.
+        frequency_1: Option<f64>,
+        /// First channel's System Service Class (hex string).
+        service_class_1: String,
+        /// Second alternate control channel number.
+        channel_2: u16,
+        /// Second alternate control channel frequency in MHz, or null.
+        frequency_2: Option<f64>,
+        /// Second channel's System Service Class (hex string).
+        service_class_2: String,
     },
     /// Network status broadcast.
     NetworkStatusBroadcast {
@@ -174,6 +243,8 @@ pub enum TsbkFields {
         channel: u16,
         /// Control channel frequency in MHz, or null.
         frequency: Option<f64>,
+        /// System Service Class (hex string).
+        service_class: String,
     },
     /// RFSS status broadcast.
     RfssStatusBroadcast {
@@ -200,21 +271,6 @@ pub enum TsbkFields {
         channel: u16,
         /// Control channel frequency in MHz, or null.
         frequency: Option<f64>,
-    },
-    /// Identifier candidate from opcode 0x20 (not auto-applied to ident table).
-    IdentCandidate {
-        /// 4-bit identifier.
-        identifier: u8,
-        /// Channel bandwidth in hertz.
-        bandwidth: u32,
-        /// Transmit offset in hertz.
-        transmit_offset: i64,
-        /// Channel spacing in hertz.
-        channel_spacing: u32,
-        /// Base frequency in hertz.
-        base_frequency: u64,
-        /// Raw payload bytes as hex string.
-        raw_data: String,
     },
     /// Motorola group regroup add command (MOT_GRG_ADD_CMD).
     MotorolaGroupRegroupAdd {
@@ -269,6 +325,30 @@ fn format_mhz(hz: u64) -> f64 {
     hz as f64 / 1_000_000.0
 }
 
+/// JSON fields of an ACK_RSP_FNE: the address is a unit (`source`) or a
+/// WACN and system ID, and the other is null.
+fn acknowledge_response_fields(
+    additional_info_valid: bool,
+    service_type: u8,
+    address: &AcknowledgedAddress,
+    target: SourceId,
+) -> TsbkFields {
+    let (source, wacn, system_id) = match address {
+        AcknowledgedAddress::Unit(source) => (Some(source.value()), None, None),
+        AcknowledgedAddress::System { wacn, system_id } => {
+            (None, Some(wacn.to_string()), Some(system_id.to_string()))
+        }
+    };
+    TsbkFields::AcknowledgeResponseFne {
+        additional_info_valid,
+        service_type,
+        source,
+        wacn,
+        system_id,
+        target: target.value(),
+    }
+}
+
 /// Build a JSON-serializable representation of a decoded TSBK.
 pub fn to_json_value(nac: Nac, tsbk: &Tsbk, ident_table: &IdentTable) -> TsbkJson {
     let fields = match &tsbk.payload {
@@ -321,26 +401,64 @@ pub fn to_json_value(nac: Nac, tsbk: &Tsbk, ident_table: &IdentTable) -> TsbkJso
             source: source.value(),
         },
 
-        TsbkPayload::EmergencyAlarm { target, source } => TsbkFields::EmergencyAlarm {
+        TsbkPayload::TelephoneInterconnectChannelGrantUpdate {
+            service_options,
+            channel,
+            call_timer,
+            target,
+        } => TsbkFields::TelephoneInterconnectChannelGrantUpdate {
+            service_options: *service_options,
+            channel: channel.value(),
+            frequency: resolve_mhz(ident_table, *channel),
+            call_timer_ms: call_timer.as_millis() as u64,
             target: target.value(),
-            source: source.value(),
         },
 
         TsbkPayload::SndcpDataChannelGrant {
-            data_channel,
+            service_options,
+            transmit_channel,
+            receive_channel,
             target,
         } => TsbkFields::SndcpDataChannelGrant {
-            data_channel: data_channel.value(),
-            frequency: resolve_mhz(ident_table, *data_channel),
+            service_options: *service_options,
+            transmit_channel: transmit_channel.value(),
+            transmit_frequency: resolve_mhz(ident_table, *transmit_channel),
+            receive_channel: receive_channel.value(),
+            receive_frequency: resolve_mhz(ident_table, *receive_channel),
             target: target.value(),
         },
 
+        TsbkPayload::SndcpDataChannelAnnouncementExplicit {
+            autonomous_access,
+            requested_access,
+            transmit_channel,
+            receive_channel,
+            data_access_control,
+        } => TsbkFields::SndcpDataChannelAnnouncementExplicit {
+            autonomous_access: *autonomous_access,
+            requested_access: *requested_access,
+            transmit_channel: transmit_channel.value(),
+            transmit_frequency: resolve_mhz(ident_table, *transmit_channel),
+            receive_channel: receive_channel.value(),
+            receive_frequency: resolve_mhz(ident_table, *receive_channel),
+            data_access_control: *data_access_control,
+        },
+
+        TsbkPayload::AcknowledgeResponseFne {
+            additional_info_valid,
+            service_type,
+            address,
+            target,
+        } => acknowledge_response_fields(*additional_info_valid, *service_type, address, *target),
+
         TsbkPayload::DenyResponse {
+            additional_info_valid,
             service_type,
             reason,
             additional,
             target,
         } => TsbkFields::DenyResponse {
+            additional_info_valid: *additional_info_valid,
             service_type: *service_type,
             reason: *reason,
             additional: additional.value(),
@@ -397,19 +515,42 @@ pub fn to_json_value(nac: Nac, tsbk: &Tsbk, ident_table: &IdentTable) -> TsbkJso
             source: source.value(),
         },
 
-        TsbkPayload::PowerControlBroadcast { data } => TsbkFields::PowerControlBroadcast {
-            data: data.iter().map(|b| format!("{b:02X}")).collect::<String>(),
+        TsbkPayload::SynchronizationBroadcast {
+            flags,
+            system_time,
+            microslot,
+        } => TsbkFields::SynchronizationBroadcast {
+            system_time: system_time.map(|time| time.to_string()),
+            microslot: *microslot,
+            flags: format!("0x{flags:06X}"),
+        },
+
+        TsbkPayload::SecondaryControlChannelBroadcast {
+            rfss_id,
+            site_id,
+            channels: [first, second],
+        } => TsbkFields::SecondaryControlChannelBroadcast {
+            rfss_id: rfss_id.value(),
+            site_id: site_id.value(),
+            channel_1: first.channel.value(),
+            frequency_1: resolve_mhz(ident_table, first.channel),
+            service_class_1: first.service_class.to_string(),
+            channel_2: second.channel.value(),
+            frequency_2: resolve_mhz(ident_table, second.channel),
+            service_class_2: second.service_class.to_string(),
         },
 
         TsbkPayload::NetworkStatusBroadcast {
             wacn,
             system_id,
             channel,
+            service_class,
         } => TsbkFields::NetworkStatusBroadcast {
             wacn: format!("0x{:05X}", wacn.value()),
             system_id: format!("0x{:03X}", system_id.value()),
             channel: channel.value(),
             frequency: resolve_mhz(ident_table, *channel),
+            service_class: service_class.to_string(),
         },
 
         TsbkPayload::RfssStatusBroadcast {
@@ -436,25 +577,6 @@ pub fn to_json_value(nac: Nac, tsbk: &Tsbk, ident_table: &IdentTable) -> TsbkJso
             site_id: site_id.value(),
             channel: channel.value(),
             frequency: resolve_mhz(ident_table, *channel),
-        },
-
-        TsbkPayload::IdentCandidate {
-            identifier,
-            bandwidth,
-            transmit_offset,
-            channel_spacing,
-            base_frequency,
-            raw_data,
-        } => TsbkFields::IdentCandidate {
-            identifier: *identifier,
-            bandwidth: *bandwidth,
-            transmit_offset: *transmit_offset,
-            channel_spacing: *channel_spacing,
-            base_frequency: *base_frequency,
-            raw_data: raw_data
-                .iter()
-                .map(|b| format!("{b:02X}"))
-                .collect::<String>(),
         },
 
         TsbkPayload::MotorolaGroupRegroupAdd {
@@ -959,7 +1081,7 @@ mod tests {
         let json = to_json_line(nac, &parsed, &table);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
 
-        assert_eq!(v["name"], "CH_PARAMS_UPDT");
+        assert_eq!(v["name"], "IDEN_UP");
         assert_eq!(v["identifier"], 6);
         assert_eq!(v["bandwidth"], 12_500);
         assert_eq!(v["channel_spacing"], 6_250);
@@ -968,7 +1090,7 @@ mod tests {
 
     #[test]
     fn json_network_status_broadcast() {
-        let data: [u8; 10] = [0xB9, 0x00, 0xCA, 0xFC, 0x2B, 0xCF, 0x5B, 0xDC, 0xE7, 0x51];
+        let data: [u8; 10] = [0xBB, 0x00, 0xCA, 0xFC, 0x2B, 0xCF, 0x5B, 0xDC, 0xE7, 0x51];
         let tsbk_bytes = make_tsbk_with_crc(&data);
         let parsed = tsbk::parse(&tsbk_bytes).unwrap();
         let nac = Nac::new(0x293);
@@ -981,6 +1103,7 @@ mod tests {
         assert_eq!(v["wacn"], "0xFC2BC");
         assert_eq!(v["system_id"], "0xF5B");
         assert_eq!(v["channel"], 0xDCE7);
+        assert_eq!(v["service_class"], "0x51");
     }
 
     #[test]
@@ -1087,13 +1210,146 @@ mod tests {
 
     #[test]
     fn json_unparsed_motorola_message_is_unknown() {
-        // 0x09/$90 is not an emergency alarm.
+        // 0x09/$90 is not a telephone interconnect grant update.
         let data = [0x89, 0x90, 0xC0, 0x80, 0xC0, 0x00, 0x00, 0x00, 0x08, 0x00];
         let v = json_value(&data, &IdentTable::new());
 
         assert_eq!(v["name"], "UNKNOWN");
         assert_eq!(v["opcode"], "0x09");
         assert_eq!(v["data"], "C080C00000000800");
+    }
+
+    #[test]
+    fn json_srrcs_network_status_broadcast() {
+        let data = [0xBB, 0x00, 0x00, 0xBE, 0xE0, 0x05, 0xF2, 0x00, 0xD7, 0x70];
+        let v = json_value(&data, &srrcs_ident_table());
+
+        assert_eq!(v["name"], "NET_STS_BCST");
+        assert_eq!(v["opcode"], "0x3B");
+        assert_eq!(v["wacn"], "0xBEE00");
+        assert_eq!(v["system_id"], "0x5F2");
+        assert_eq!(v["frequency"], 852.35);
+        assert_eq!(v["service_class"], "0x70");
+    }
+
+    #[test]
+    fn json_secondary_control_channel_broadcast() {
+        let data = [0xB9, 0x00, 0x01, 0x0C, 0x01, 0xCB, 0x04, 0x01, 0x5D, 0x04];
+        let v = json_value(&data, &srrcs_ident_table());
+
+        assert_eq!(v["name"], "SCCB");
+        assert_eq!(v["opcode"], "0x39");
+        assert_eq!(v["rfss_id"], 1);
+        assert_eq!(v["site_id"], 12);
+        assert_eq!(v["channel_1"], 0x01CB);
+        assert_eq!(v["frequency_1"], 853.875);
+        assert_eq!(v["service_class_1"], "0x04");
+        assert_eq!(v["channel_2"], 0x015D);
+        assert_eq!(v["frequency_2"], 853.1875);
+        assert_eq!(v["service_class_2"], "0x04");
+        assert!(v.get("wacn").is_none(), "SCCB carries no WACN: {v}");
+    }
+
+    #[test]
+    fn json_secondary_control_channel_without_ident_table() {
+        let data = [0xB9, 0x00, 0x01, 0x0C, 0x01, 0xCB, 0x04, 0x01, 0x5D, 0x04];
+        let v = json_value(&data, &IdentTable::new());
+
+        assert!(v["frequency_1"].is_null());
+        assert!(v["frequency_2"].is_null());
+    }
+
+    #[test]
+    fn json_synchronization_broadcast() {
+        let data = [0xB0, 0x00, 0x00, 0x04, 0x2A, 0x34, 0x51, 0x22, 0x3B, 0xF8];
+        let v = json_value(&data, &IdentTable::new());
+
+        assert_eq!(v["name"], "SYNC_BCST");
+        assert_eq!(v["system_time"], "2026-02-17T04:17:53.700Z");
+        assert_eq!(v["microslot"], 7160);
+        assert_eq!(v["flags"], "0x00042A");
+    }
+
+    #[test]
+    fn json_synchronization_broadcast_invalid_time_is_null() {
+        let data = [0xB0, 0x00, 0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00, 0x00];
+        let v = json_value(&data, &IdentTable::new());
+
+        assert_eq!(v["name"], "SYNC_BCST");
+        assert!(v["system_time"].is_null());
+    }
+
+    #[test]
+    fn json_sndcp_data_channel_grant() {
+        let data = [0x94, 0x00, 0x00, 0x00, 0x07, 0xFF, 0xFF, 0x8A, 0x1F, 0x74];
+        let v = json_value(&data, &srrcs_ident_table());
+
+        assert_eq!(v["name"], "SNDCP_DATA_CH_GRANT");
+        assert_eq!(v["transmit_channel"], 7);
+        assert_eq!(v["transmit_frequency"], 851.05);
+        assert_eq!(v["receive_channel"], 0xFFFF);
+        assert!(v["receive_frequency"].is_null());
+        assert_eq!(v["target"], 0x8A1F74);
+    }
+
+    #[test]
+    fn json_sndcp_data_channel_announcement() {
+        let data = [0x96, 0x00, 0x00, 0xC0, 0x00, 0x07, 0xFF, 0xFF, 0x00, 0x01];
+        let v = json_value(&data, &srrcs_ident_table());
+
+        assert_eq!(v["name"], "SNDCP_DATA_CH_ANN_EXP");
+        assert_eq!(v["autonomous_access"], true);
+        assert_eq!(v["requested_access"], true);
+        assert_eq!(v["transmit_frequency"], 851.05);
+        assert_eq!(v["data_access_control"], 1);
+    }
+
+    #[test]
+    fn json_acknowledge_response_fne_unit() {
+        let data = [0xA0, 0x00, 0xA3, 0x00, 0xFF, 0xFF, 0xFD, 0x8A, 0x1F, 0x74];
+        let v = json_value(&data, &IdentTable::new());
+
+        assert_eq!(v["name"], "ACK_RSP_FNE");
+        assert_eq!(v["additional_info_valid"], true);
+        assert_eq!(v["service_type"], 0x23);
+        assert_eq!(v["source"], 0xFFFFFD);
+        assert!(v["wacn"].is_null());
+        assert!(v["system_id"].is_null());
+        assert_eq!(v["target"], 0x8A1F74);
+    }
+
+    #[test]
+    fn json_acknowledge_response_fne_system() {
+        let data = [0xA0, 0x00, 0xE9, 0xBE, 0xE0, 0x05, 0xF2, 0x8A, 0x29, 0x51];
+        let v = json_value(&data, &IdentTable::new());
+
+        assert!(v["source"].is_null());
+        assert_eq!(v["wacn"], "0xBEE00");
+        assert_eq!(v["system_id"], "0x5F2");
+    }
+
+    #[test]
+    fn json_deny_response() {
+        let data = [0xA7, 0x00, 0x80, 0x77, 0x00, 0x0E, 0xBD, 0x89, 0xDD, 0xD6];
+        let v = json_value(&data, &IdentTable::new());
+
+        assert_eq!(v["name"], "DENY_RSP");
+        assert_eq!(v["opcode"], "0x27");
+        assert_eq!(v["additional_info_valid"], true);
+        assert_eq!(v["service_type"], 0);
+        assert_eq!(v["reason"], 0x77);
+        assert_eq!(v["additional"], 3773);
+    }
+
+    #[test]
+    fn json_telephone_interconnect_grant_update() {
+        let data = [0x89, 0x00, 0x80, 0x00, 0x07, 0x02, 0x58, 0x8A, 0x1F, 0x74];
+        let v = json_value(&data, &srrcs_ident_table());
+
+        assert_eq!(v["name"], "TELE_INT_CH_GRANT_UPDT");
+        assert_eq!(v["frequency"], 851.05);
+        assert_eq!(v["call_timer_ms"], 60_000);
+        assert_eq!(v["target"], 0x8A1F74);
     }
 
     #[test]
