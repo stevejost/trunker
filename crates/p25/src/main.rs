@@ -12,6 +12,7 @@ use trunker::decode::heartbeat;
 use trunker::decode::trunked;
 use trunker::output::call_writer::AudioFormat;
 use trunker::p25::nid::NidIntegrityPolicy;
+use trunker::p25::types::Frequency;
 use trunker::pipeline;
 use trunker::sdr::cf32_reader::Cf32Reader;
 use trunker::sdr::sample_source::SampleSource;
@@ -230,6 +231,12 @@ enum Command {
         /// Disable heartbeat JSON output.
         #[arg(long)]
         no_heartbeat: bool,
+
+        /// Report demodulator quality (#135): print a `channel_quality`
+        /// JSON line for the control channel at the end (EVM, SNR
+        /// estimate, power). Without it the output is unchanged.
+        #[arg(long)]
+        quality: bool,
     },
 
     /// Decode a wideband P25 trunked system (control + voice channels).
@@ -362,6 +369,16 @@ enum Command {
         /// System name used in served events and subscriptions.
         #[arg(long, default_value = "p25", requires = "serve")]
         system: String,
+
+        /// Report voice quality (#135): what the listener hears (frames
+        /// clean, corrected, repeated, muted or lost) and why (EVM, SNR
+        /// estimate, power, idle power). With --json-output, a
+        /// `call_quality` line as each call ends and a `channel_quality`
+        /// line per channel at the end; otherwise a `quality:` part on
+        /// each stats line and a per-channel table on stderr at the end.
+        /// Without it the output is unchanged.
+        #[arg(long)]
+        quality: bool,
     },
 
     /// Diagnostic tools for inspecting IQ files and debugging the DSP pipeline.
@@ -448,6 +465,7 @@ fn main() -> Result<()> {
             buffer_ms,
             heartbeat_interval,
             no_heartbeat,
+            quality,
         } => {
             let running = setup_signal_handler()?;
             let settings = parse_settings(&device_settings.settings)?;
@@ -493,6 +511,11 @@ fn main() -> Result<()> {
                 heartbeat_seconds,
                 "starting control channel decoder"
             );
+            let channel_hz = if frequency != 0 {
+                frequency
+            } else {
+                center_freq
+            };
             let cc_config = ControlChannelConfig {
                 sample_rate,
                 offset_hz,
@@ -501,6 +524,8 @@ fn main() -> Result<()> {
                 decode_audio,
                 audio_file,
                 heartbeat_seconds,
+                quality,
+                channel_frequency: Frequency::from_hz(channel_hz),
             };
             control_channel::decode_control_channel(&mut sample_source, &cc_config, &running)?;
             check_device_error(&sample_source);
@@ -530,6 +555,7 @@ fn main() -> Result<()> {
             no_realtime,
             serve,
             system,
+            quality,
         } => {
             let running = setup_signal_handler()?;
             let settings = parse_settings(&device_settings.settings)?;
@@ -606,8 +632,15 @@ fn main() -> Result<()> {
             let event_sink = wire_sink
                 .as_mut()
                 .map(|sink| sink as &mut dyn trunker::decode::EventSink);
-            let result =
-                trunked::decode_trunked(&mut sample_source, &trunk_config, &running, event_sink);
+            // The writer, and its stdout lock, is dropped when the decode returns.
+            let result = trunked::decode_trunked_to(
+                &mut sample_source,
+                &trunk_config,
+                quality,
+                &running,
+                event_sink,
+                &mut std::io::LineWriter::new(std::io::stdout().lock()),
+            );
             if let Some(sink) = wire_sink {
                 sink.shutdown();
             }
@@ -1231,6 +1264,41 @@ mod tests {
             }
             _ => panic!("expected Trunk command"),
         }
+    }
+
+    #[test]
+    fn cli_quality_is_off_by_default_and_parses_on_trunk_and_cc() {
+        let trunk = |extra: &[&str]| {
+            let args = [
+                "p25",
+                "trunk",
+                "--input",
+                "test.iq",
+                "--center-freq",
+                "852000000",
+            ];
+            match Cli::try_parse_from(args.iter().chain(extra))
+                .unwrap()
+                .command
+            {
+                Command::Trunk { quality, .. } => quality,
+                _ => panic!("expected Trunk"),
+            }
+        };
+        assert!(!trunk(&[]));
+        assert!(trunk(&["--quality"]));
+        let cc = |extra: &[&str]| {
+            let args = ["p25", "cc", "--input", "test.iq"];
+            match Cli::try_parse_from(args.iter().chain(extra))
+                .unwrap()
+                .command
+            {
+                Command::Cc { quality, .. } => quality,
+                _ => panic!("expected Cc"),
+            }
+        };
+        assert!(!cc(&[]));
+        assert!(cc(&["--quality"]));
     }
 
     #[test]

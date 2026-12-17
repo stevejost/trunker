@@ -28,7 +28,7 @@
 //! [`ChannelManager::late_voice_events`]), so a grant is never applied
 //! before earlier voice.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -37,7 +37,9 @@ use crossbeam_channel::{RecvTimeoutError, TrySendError};
 use num_complex::Complex;
 
 use crate::call_stream::{CallInput, VoiceGrant};
+use crate::decode::quality::{EventQuality, VoiceQualityTap};
 use crate::dsp::nco::Nco;
+use crate::dsp::quality::PowerMeter;
 use crate::p25::nid::{DataUnit, NidIntegrityPolicy};
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::types::{Frequency, Nac, SourceId, TalkgroupId};
@@ -62,6 +64,9 @@ pub struct VoiceChannelEvent {
     /// Present only when `--decode-audio` is enabled and the event is a
     /// `VoiceFrame`. Contains 160 samples (20 ms at 8 kHz).
     pub audio: Option<Vec<f32>>,
+    /// Quality measured up to this event (#135): present on voice frame
+    /// and NID events.
+    pub quality: Option<EventQuality>,
 }
 
 /// How IQ batches reach a voice thread that falls behind the caller.
@@ -101,6 +106,8 @@ struct VoiceChannel {
     /// Whether a parity-OK NID has been decoded; audio is decoded only
     /// after that.
     carrier_acquired: bool,
+    /// Frame classification and lost-frame counting for this channel.
+    quality: VoiceQualityTap,
 }
 
 /// Handle to a voice channel thread.
@@ -327,6 +334,14 @@ enum VoiceThreadMessage {
         /// The decoded event with call context.
         event: VoiceChannelEvent,
     },
+    /// The thread is exiting; the power its channel measured while idle.
+    /// Sent after every event.
+    IdlePower {
+        /// Receive frequency of the reporting voice channel.
+        frequency: Frequency,
+        /// IF power while the channel was idle.
+        idle_power: PowerMeter,
+    },
     /// The thread has finished every sample of batch `sequence`; all of
     /// that batch's events were sent before this message.
     BatchDone {
@@ -394,8 +409,8 @@ impl VoiceChannel {
         for (offset, &sample) in batch.samples.iter().enumerate() {
             let shifted = self.nco.shift(sample);
             if let Some(event) = self.pipeline.process_sample(shifted) {
-                let event = self.with_context(event);
                 let sample_index = batch.first_sample + offset as u64;
+                let event = self.with_context(event, sample_index);
                 let _ = sender.send(VoiceThreadMessage::Event {
                     sample_index,
                     event,
@@ -404,9 +419,10 @@ impl VoiceChannel {
         }
     }
 
-    /// Attach call context, and decoded audio once carrier is acquired,
-    /// to a pipeline event.
-    fn with_context(&mut self, event: ReceiverEvent) -> VoiceChannelEvent {
+    /// Attach call context, quality, and decoded audio once carrier is
+    /// acquired, to a pipeline event completed at wideband sample
+    /// `sample_index`.
+    fn with_context(&mut self, event: ReceiverEvent, sample_index: u64) -> VoiceChannelEvent {
         // Mark carrier acquired on first valid NID decode.
         if let ReceiverEvent::Nid(nid) = &event
             && nid.parity_ok
@@ -423,6 +439,13 @@ impl VoiceChannel {
         } else {
             None
         };
+        let quality = self
+            .quality
+            .observe(&event, sample_index)
+            .map(|quality| EventQuality {
+                symbols: self.pipeline.take_symbol_quality(),
+                ..quality
+            });
         VoiceChannelEvent {
             frequency: self.frequency,
             talkgroup: self.talkgroup,
@@ -430,6 +453,7 @@ impl VoiceChannel {
             nac: self.pipeline.current_nac(),
             event,
             audio,
+            quality,
         }
     }
 
@@ -486,6 +510,10 @@ fn voice_thread_main(
         });
     }
     // iq_receiver disconnected — sender was dropped, thread exits cleanly.
+    let _ = message_sender.send(VoiceThreadMessage::IdlePower {
+        frequency: channel.frequency,
+        idle_power: channel.pipeline.idle_power(),
+    });
     if total_skipped > 0 {
         tracing::warn!(
             frequency = %channel.frequency,
@@ -578,6 +606,8 @@ pub struct ChannelManager {
     /// Threads of expired channels, not yet joined, keyed by their
     /// channel's frequency ([`IqDelivery::DropWhenLagging`] only).
     stopping_threads: Vec<(Frequency, thread::JoinHandle<()>)>,
+    /// Idle power reported by exited voice threads, per frequency.
+    idle_power: BTreeMap<Frequency, PowerMeter>,
 }
 
 /// Seconds of signal between warnings about calls dropped at the voice
@@ -788,6 +818,7 @@ impl ChannelManager {
             iq_delivery: config.iq_delivery,
             dropped_iq_batches: 0,
             stopping_threads: Vec::new(),
+            idle_power: BTreeMap::new(),
         }
     }
 
@@ -1007,6 +1038,14 @@ impl ChannelManager {
                 sample_index,
                 event,
             } => self.accept_event(sample_index, event),
+            VoiceThreadMessage::IdlePower {
+                frequency,
+                idle_power,
+            } => self
+                .idle_power
+                .entry(frequency)
+                .or_default()
+                .merge(&idle_power),
             VoiceThreadMessage::BatchDone {
                 frequency,
                 sequence,
@@ -1158,6 +1197,13 @@ impl ChannelManager {
         self.capacity.peak_demand
     }
 
+    /// Power each voice channel measured while idle (see
+    /// [`ChannelPipeline::idle_power`]), summed over the threads that have
+    /// exited; every thread has after [`ChannelManager::finish`].
+    pub fn idle_power(&self) -> &BTreeMap<Frequency, PowerMeter> {
+        &self.idle_power
+    }
+
     /// Hand over the calls dropped at the cap since the last call, in
     /// the order their grants arrived.
     pub fn drain_dropped_calls(&mut self) -> std::vec::Drain<'_, DroppedCall> {
@@ -1266,6 +1312,7 @@ impl ChannelManager {
             pipeline,
             decoder,
             carrier_acquired: false,
+            quality: VoiceQualityTap::new(self.pipeline_config.sample_rate),
         };
 
         let (iq_sender, iq_receiver) = crossbeam_channel::bounded(IQ_CHANNEL_CAPACITY);
@@ -1472,6 +1519,7 @@ mod tests {
     use crate::call_stream::{CallEvent, CallStream, GrantKind, VoiceGrant, voice_grants};
     use crate::p25::ident::IdentTable;
     use crate::p25::tsbk::{Tsbk, TsbkHeader, TsbkOpcode, TsbkPayload};
+    use crate::vocoder::FrameClass;
     use std::sync::atomic::Ordering as AtomicOrdering;
     use std::time::Instant;
 
@@ -2388,6 +2436,7 @@ mod tests {
                 errors: [0; 7],
             }),
             audio: None,
+            quality: None,
         };
         insert_fake_channel(&mut manager, frequency, true, Some(final_event));
 
@@ -2455,6 +2504,7 @@ mod tests {
             .unwrap(),
             decoder: None,
             carrier_acquired: false,
+            quality: VoiceQualityTap::new(config.sample_rate),
         }
     }
 
@@ -2464,7 +2514,7 @@ mod tests {
             .try_iter()
             .filter_map(|message| match message {
                 VoiceThreadMessage::BatchDone { sequence, .. } => Some(sequence),
-                VoiceThreadMessage::Event { .. } => None,
+                VoiceThreadMessage::Event { .. } | VoiceThreadMessage::IdlePower { .. } => None,
             })
             .collect()
     }
@@ -2649,6 +2699,7 @@ mod tests {
             nac: Nac::new(TEST_NAC_VALUE),
             event,
             audio: None,
+            quality: None,
         }
     }
 
@@ -3139,6 +3190,51 @@ mod tests {
         let mut inputs = Vec::new();
         manager.release_ready(&mut inputs);
         assert_eq!(frame_markers(&inputs), [(852_000_000, 7)]);
+    }
+
+    #[test]
+    fn idle_power_reports_merge_per_frequency() {
+        let mut manager = fake_manager();
+        let low = Frequency::from_hz(851_000_000);
+        let high = Frequency::from_hz(852_000_000);
+        let report = |frequency, power: f32| {
+            let mut idle_power = PowerMeter::default();
+            idle_power.add(power);
+            VoiceThreadMessage::IdlePower {
+                frequency,
+                idle_power,
+            }
+        };
+        manager.accept_message(report(high, 1e-6));
+        manager.accept_message(report(low, 1e-4));
+        manager.accept_message(report(high, 3e-6));
+
+        let idle_power = manager.idle_power();
+        let frequencies: Vec<Frequency> = idle_power.keys().copied().collect();
+        assert_eq!(frequencies, [low, high], "ascending frequency");
+        assert_eq!(idle_power[&high].samples(), 2);
+        let high_dbfs = idle_power[&high].dbfs().unwrap();
+        assert!(
+            (high_dbfs - -56.99).abs() < 0.01,
+            "mean of 1e-6 and 3e-6: {high_dbfs}"
+        );
+    }
+
+    #[test]
+    fn voice_events_carry_frame_quality_but_other_events_do_not() {
+        let mut channel = test_voice_channel();
+        let frame_event = channel.with_context(frame(0), 0);
+        let quality = frame_event.quality.expect("a voice frame has quality");
+        assert_eq!(quality.frame.map(|f| f.class), Some(FrameClass::Clean));
+        assert_eq!(quality.symbols.symbols(), 0, "no symbols were measured");
+
+        let nid_event = channel.with_context(ldu1(), 1);
+        assert!(nid_event.quality.is_some_and(|q| q.frame.is_none()));
+        let lc_event = channel.with_context(
+            ReceiverEvent::LinkControl(crate::p25::voice::control::LinkControlFields::new([0; 9])),
+            2,
+        );
+        assert!(lc_event.quality.is_none());
     }
 
     // -------------------------------------------------------------------
