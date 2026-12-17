@@ -38,11 +38,31 @@ pub enum EndReason {
     SimpleTerminator,
     /// Grant timed out without terminator.
     Timeout,
+    /// A new grant replaced this call on the same frequency.
+    Displaced,
+}
+
+/// Identifier for one call, unique within a [`CallTracker`]'s lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CallId(u64);
+
+impl CallId {
+    /// Create a call identifier from a raw value.
+    pub fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Return the raw identifier value.
+    pub fn value(self) -> u64 {
+        self.0
+    }
 }
 
 /// Metadata for a single voice call.
 #[derive(Debug, Clone)]
 pub struct Call {
+    /// Identifier assigned when the call was started.
+    pub id: CallId,
     /// Receive frequency of this call in hertz.
     pub frequency: Frequency,
     /// Talkgroup for this call.
@@ -78,6 +98,8 @@ impl Call {
 pub struct CallTracker {
     /// Active calls keyed by receive frequency.
     calls: HashMap<Frequency, Call>,
+    /// Identifier for the next call started.
+    next_id: u64,
 }
 
 impl CallTracker {
@@ -85,6 +107,7 @@ impl CallTracker {
     pub fn new() -> Self {
         Self {
             calls: HashMap::new(),
+            next_id: 1,
         }
     }
 
@@ -98,7 +121,10 @@ impl CallTracker {
         talkgroup: TalkgroupId,
         source: SourceId,
     ) -> Option<Call> {
+        let id = CallId(self.next_id);
+        self.next_id += 1;
         let call = Call {
+            id,
             frequency,
             talkgroup,
             source,
@@ -111,7 +137,7 @@ impl CallTracker {
         let displaced = self.calls.insert(frequency, call);
         displaced.map(|mut old| {
             old.state = CallState::Ended;
-            old.end_reason = Some(EndReason::Timeout);
+            old.end_reason = Some(EndReason::Displaced);
             old.end_time = Some(Instant::now());
             old
         })
@@ -230,6 +256,25 @@ mod tests {
             }),
             audio: None,
         }
+    }
+
+    #[test]
+    fn each_call_gets_a_distinct_id() {
+        let mut tracker = CallTracker::new();
+        let first_freq = test_frequency();
+        let second_freq = Frequency::from_hz(851_087_500);
+        tracker.start_call(first_freq, test_talkgroup(), test_source());
+        tracker.start_call(second_freq, test_talkgroup(), test_source());
+
+        let first = tracker.get_call(&first_freq).unwrap().id;
+        let second = tracker.get_call(&second_freq).unwrap().id;
+        assert_ne!(first, second);
+
+        // A replacement call on the same frequency also gets a new id.
+        tracker.start_call(first_freq, TalkgroupId::new(200), test_source());
+        let replacement = tracker.get_call(&first_freq).unwrap().id;
+        assert_ne!(replacement, first);
+        assert_ne!(replacement, second);
     }
 
     #[test]
@@ -362,7 +407,7 @@ mod tests {
         let old_call = displaced.expect("should return displaced call");
         assert_eq!(old_call.talkgroup, TalkgroupId::new(100));
         assert_eq!(old_call.state, CallState::Ended);
-        assert_eq!(old_call.end_reason, Some(EndReason::Timeout));
+        assert_eq!(old_call.end_reason, Some(EndReason::Displaced));
         assert_eq!(old_call.frame_count, 1);
         assert!(old_call.end_time.is_some());
 
