@@ -107,6 +107,13 @@ impl CollectingSink {
                         .push(format!("audio for unstarted call {id}")),
                 }
             }
+            CallEvent::Updated(update) => {
+                let id = update.id.value();
+                if self.calls.get(&id).is_none_or(|call| call.ended) {
+                    self.violations
+                        .push(format!("update for call {id} outside start..end"));
+                }
+            }
             CallEvent::Ended(end) => {
                 let id = end.id.value();
                 match self.calls.get_mut(&id) {
