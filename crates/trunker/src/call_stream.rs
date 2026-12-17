@@ -19,6 +19,10 @@
 //!   pending belongs to the transmission it displaced and is ignored.
 //! - Voice on a channel with no call (hang time after a terminator) starts
 //!   a call for the talkgroup most recently assigned to that channel.
+//! - Voice link control (GRP_V_CH_USR, TIA-102.AABF-D §7.3.1) is
+//!   authoritative for an active call: it fills in or corrects the source
+//!   with [`CallEvent::Updated`], and a talkgroup mismatch displaces the
+//!   call. A call keeps one talkgroup for its whole life.
 //!
 //! Inputs must be applied in sample order: every voice event earlier than
 //! a grant must be handled before that grant.
@@ -33,6 +37,7 @@ use crate::p25::nid::DataUnit;
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::tsbk::{Tsbk, TsbkPayload};
 use crate::p25::types::{ChannelNumber, Frequency, SourceId, TalkgroupId};
+use crate::p25::voice::control::GroupVoiceTraffic;
 
 /// Source address meaning "unassigned or unknown" (TIA-102.AABF-D §7.3.1).
 const UNKNOWN_SOURCE: u32 = 0;
@@ -185,6 +190,11 @@ impl CallStream {
                     self.handle_terminator(event.frequency, reason, out);
                 }
             }
+            ReceiverEvent::LinkControl(lc) => {
+                if let Some(user) = GroupVoiceTraffic::from_link_control(*lc) {
+                    self.handle_link_control(event.frequency, user, out);
+                }
+            }
             _ => {}
         }
     }
@@ -245,6 +255,69 @@ impl CallStream {
             (Some(None), Some(granted)) => self.set_source(grant.frequency, granted, out),
             _ => {}
         }
+    }
+
+    /// Apply a Group Voice Channel User link control to an active call.
+    ///
+    /// Link control is Reed-Solomon protected and names the talkgroup and
+    /// unit actually on the channel, so it is authoritative:
+    /// - another talkgroup displaces the call;
+    /// - an unknown or grant-only source is replaced and confirmed, with
+    ///   [`CallEvent::Updated`] if it changed;
+    /// - a different source after a confirmed one means the terminator was
+    ///   missed and a new unit keyed up during hang time, so the call is
+    ///   displaced.
+    ///
+    /// Pending calls and idle channels ignore link control: a TDULC's LC
+    /// arrives after its terminator has already ended the call.
+    fn handle_link_control(
+        &mut self,
+        frequency: Frequency,
+        user: GroupVoiceTraffic,
+        out: &mut Vec<CallEvent>,
+    ) {
+        let Some(call) = self
+            .tracker
+            .get_call(&frequency)
+            .filter(|call| call.state == CallState::Active)
+        else {
+            return;
+        };
+        let (current, confirmed) = (known_source(call.source), call.source_confirmed);
+        if call.talkgroup != user.talkgroup() {
+            self.restart_from_link_control(frequency, user, out);
+            return;
+        }
+        let Some(source) = user.source() else {
+            return;
+        };
+        match current {
+            Some(current) if current == source => {}
+            Some(_) if confirmed => {
+                self.restart_from_link_control(frequency, user, out);
+                return;
+            }
+            _ => self.set_source(frequency, source, out),
+        }
+        if let Some(call) = self.tracker.get_call_mut(&frequency) {
+            call.source_confirmed = true;
+        }
+    }
+
+    /// Displace the call on a channel with an announced call for the link
+    /// control's talkgroup and source.
+    fn restart_from_link_control(
+        &mut self,
+        frequency: Frequency,
+        user: GroupVoiceTraffic,
+        out: &mut Vec<CallEvent>,
+    ) {
+        self.end_call(frequency, EndReason::Displaced, out);
+        self.start_call(frequency, user.talkgroup(), user.source());
+        if let Some(call) = self.tracker.get_call_mut(&frequency) {
+            call.source_confirmed = user.source().is_some();
+        }
+        self.announce(frequency, out);
     }
 
     /// Set an announced call's source and emit [`CallEvent::Updated`].
@@ -450,6 +523,7 @@ mod tests {
     use crate::p25::nid::NetworkId;
     use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
     use crate::p25::types::Nac;
+    use crate::p25::voice::control::LinkControlFields;
     use crate::p25::voice::frame::VoiceFrame;
 
     const FREQUENCY_HZ: u64 = 851_062_500;
@@ -513,6 +587,27 @@ mod tests {
 
     fn terminator() -> VoiceChannelEvent {
         nid(DataUnit::VoiceSimpleTerminator)
+    }
+
+    /// A link control word with the given octet 0 and MFID.
+    fn raw_link_control(
+        octet_0: u8,
+        manufacturer: u8,
+        talkgroup: u16,
+        source: u32,
+    ) -> VoiceChannelEvent {
+        let [_, s2, s1, s0] = source.to_be_bytes();
+        let [t1, t0] = talkgroup.to_be_bytes();
+        let bytes = [octet_0, manufacturer, 0, 0, t1, t0, s2, s1, s0];
+        voice_event(
+            ReceiverEvent::LinkControl(LinkControlFields::new(bytes)),
+            None,
+        )
+    }
+
+    /// A standard Group Voice Channel User link control.
+    fn link_control(talkgroup: u16, source: u32) -> VoiceChannelEvent {
+        raw_link_control(0x00, 0x00, talkgroup, source)
     }
 
     /// Start a call on the test frequency and feed it `frames` voice frames.
@@ -905,6 +1000,158 @@ mod tests {
         stream.handle_voice_event(&terminator(), &mut out);
         assert!(out.is_empty());
         assert_eq!(stream.active_call_count(), 0);
+    }
+
+    // -- Row o: active + link control for its talkgroup --
+
+    #[test]
+    fn link_control_fills_in_unknown_source() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(update(100), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&link_control(100, 55), &mut out);
+        stream.handle_voice_event(&link_control(100, 55), &mut out); // repeat
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg100 src-",
+                "audio 1 #0",
+                "update 1 src55",
+                "audio 1 #1"
+            ]
+        );
+    }
+
+    #[test]
+    fn link_control_corrects_grant_source() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_voice_event(&link_control(100, 55), &mut out);
+        assert_eq!(describe(&out), ["update 1 src55"]);
+    }
+
+    #[test]
+    fn link_control_confirming_grant_source_emits_nothing() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_voice_event(&link_control(100, 4242), &mut out);
+        stream.handle_voice_event(&link_control(100, 0), &mut out); // unassigned
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn new_source_after_confirmed_source_starts_new_call() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 2);
+        stream.handle_voice_event(&link_control(100, 4242), &mut out); // confirms
+        out.clear();
+        stream.handle_voice_event(&link_control(100, 77), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "end 1 Displaced frames2",
+                "start 2 tg100 src77",
+                "audio 2 #0"
+            ],
+            "missed terminator, new talker during hang time"
+        );
+    }
+
+    // -- Row p: active + link control for another talkgroup --
+
+    #[test]
+    fn link_control_talkgroup_mismatch_displaces_call() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_voice_event(&link_control(200, 9), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_grant(update(100), &mut out); // stale, ignored
+        stream.handle_voice_event(&link_control(200, 9), &mut out); // confirms
+        stream.handle_voice_event(&terminator(), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out); // hang time
+        assert_eq!(
+            describe(&out),
+            [
+                "end 1 Displaced frames1",
+                "start 2 tg200 src9",
+                "audio 2 #0",
+                "end 2 SimpleTerminator frames1",
+                "start 3 tg200 src-",
+                "audio 3 #0"
+            ],
+            "the link control talkgroup becomes the channel's talkgroup"
+        );
+    }
+
+    #[test]
+    fn call_started_by_link_control_ends_even_without_frames() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        stream.handle_voice_event(&link_control(200, 0), &mut out);
+        stream.handle_channel_expired(frequency(), &mut out);
+        assert_eq!(
+            describe(&out)[2..],
+            [
+                "end 1 Displaced frames1",
+                "start 2 tg200 src-",
+                "end 2 Timeout frames0"
+            ]
+        );
+        assert_call_invariants(&out);
+    }
+
+    #[test]
+    fn motorola_supergroup_link_control_is_authoritative() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_voice_event(&raw_link_control(0x00, 0x90, 0x2D01, 9), &mut out);
+        assert_eq!(
+            describe(&out),
+            ["end 1 Displaced frames1", "start 2 tg11521 src9"]
+        );
+    }
+
+    #[test]
+    fn rejected_link_control_changes_nothing() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        for (octet_0, manufacturer) in [(0x80, 0x00), (0x42, 0x00), (0x00, 0xA4)] {
+            stream.handle_voice_event(&raw_link_control(octet_0, manufacturer, 200, 9), &mut out);
+        }
+        stream.handle_voice_event(&link_control(0, 9), &mut out); // talkgroup 0
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    // -- Row q: pending or idle + link control --
+
+    #[test]
+    fn link_control_ignored_without_active_call() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_voice_event(&link_control(200, 9), &mut out); // idle
+        assert_eq!(stream.active_call_count(), 0);
+        stream.handle_grant(grant(100, 4242), &mut out);
+        stream.handle_voice_event(&link_control(200, 9), &mut out); // pending
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(describe(&out), ["start 1 tg100 src4242", "audio 1 #0"]);
+    }
+
+    #[test]
+    fn link_control_after_lc_terminator_is_ignored() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_voice_event(&nid(DataUnit::VoiceLcTerminator), &mut out);
+        stream.handle_voice_event(&link_control(100, 55), &mut out); // TDULC's LC
+        assert_eq!(describe(&out), ["end 1 LcTerminator frames1"]);
     }
 
     // -- Row r: channel expired --
