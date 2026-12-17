@@ -27,6 +27,10 @@ pub enum FrameKind {
     Audio,
     /// Client request such as a subscription change (JSON).
     Command,
+    /// Server keep-alive with an empty payload, sent when a connection has
+    /// been idle so that a client which vanished without closing is
+    /// noticed. Clients ignore it.
+    Heartbeat,
     /// A kind added by a later revision of the protocol, carrying its raw
     /// byte. Receivers skip these frames: the length prefix keeps the
     /// stream in sync.
@@ -41,6 +45,7 @@ impl FrameKind {
             Self::Event => 2,
             Self::Audio => 3,
             Self::Command => 4,
+            Self::Heartbeat => 5,
             Self::Unknown(byte) => byte,
         }
     }
@@ -53,6 +58,7 @@ impl FrameKind {
             2 => Self::Event,
             3 => Self::Audio,
             4 => Self::Command,
+            5 => Self::Heartbeat,
             other => Self::Unknown(other),
         }
     }
@@ -231,6 +237,7 @@ mod tests {
             FrameKind::Event,
             FrameKind::Audio,
             FrameKind::Command,
+            FrameKind::Heartbeat,
             FrameKind::Unknown(0),
             FrameKind::Unknown(0xFF),
         ] {

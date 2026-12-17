@@ -682,6 +682,38 @@ mod tests {
         sink.shutdown();
     }
 
+    /// Wait until the hub has `expected` clients registered.
+    fn wait_for_client_count(sink: &WireSink, expected: usize) {
+        let deadline = Instant::now() + READ_TIMEOUT;
+        while lock(&sink.hub).client_count() != expected {
+            assert!(
+                Instant::now() < deadline,
+                "client count stuck at {}, expected {expected}",
+                lock(&sink.hub).client_count()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn hundreds_of_closed_connections_are_reaped_without_traffic() {
+        // Far more than MAX_CLIENTS: every slot must be freed again.
+        const CONNECTIONS: usize = 300;
+        let (mut sink, address) = start_server();
+        for _ in 0..CONNECTIONS {
+            let client = connect(address);
+            wait_for_client_count(&sink, 1);
+            drop(client);
+            wait_for_client_count(&sink, 0);
+        }
+
+        // The server still works for a new client.
+        let mut client = connect(address);
+        sink.handle(started(1, 100, 0));
+        expect_start(&mut client, 1);
+        sink.shutdown();
+    }
+
     #[test]
     fn client_disconnect_mid_call_keeps_server_running() {
         let (mut sink, address) = start_server();

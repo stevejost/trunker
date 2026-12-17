@@ -12,6 +12,7 @@
 //! | 2    | server -> client | [`Event`] as JSON                               |
 //! | 3    | server -> client | [`AudioPacket`]: call id, sequence, Opus packet |
 //! | 4    | client -> server | [`Command`] as JSON                             |
+//! | 5    | server -> client | Heartbeat on an idle connection; empty, ignored |
 //!
 //! Receivers skip frames of any other kind ([`FrameKind::Unknown`]), so
 //! later revisions can add kinds without breaking older peers.
