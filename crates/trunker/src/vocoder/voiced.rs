@@ -205,8 +205,7 @@ impl<'a> Voiced<'a> {
 
         // Eq 136: quadratic phase with smooth frequency sweep.
         let phase = self.prev.phase.get(l)
-            + (self.prev.params.fundamental_frequency * l as f32
-                + self.smooth_delta_omega[l - 1])
+            + (self.prev.params.fundamental_frequency * l as f32 + self.smooth_delta_omega[l - 1])
                 * n_f
             + (self.fundamental_frequency - self.prev.params.fundamental_frequency)
                 * l as f32
@@ -250,19 +249,13 @@ impl<'a> Voiced<'a> {
 /// Precompute per-harmonic smooth frequency deltas for l = 1..=7 (Eqs 137-138).
 ///
 /// Returns delta_omega_l values used in the smooth phase formula (Eq 136).
-fn compute_smooth_delta_omega(
-    w0: f32,
-    w0_prev: f32,
-    phase: &Phase,
-    prev: &PrevFrame,
-) -> [f32; 7] {
+fn compute_smooth_delta_omega(w0: f32, w0_prev: f32, phase: &Phase, prev: &PrevFrame) -> [f32; 7] {
     let big_n = SAMPLES_PER_FRAME as f32;
     let mut result = [0.0f32; 7];
 
     for l in 1..=7 {
         // Eq 137: delta_phi_l = phi_l(0) - phi_l(-1) - [w0(-1) + w0(0)] * l * N / 2
-        let delta_phi =
-            phase.get(l) - prev.phase.get(l) - (w0_prev + w0) * l as f32 * big_n / 2.0;
+        let delta_phi = phase.get(l) - prev.phase.get(l) - (w0_prev + w0) * l as f32 * big_n / 2.0;
 
         // Eq 138: delta_omega_l = (1/N) * wrap_to_pi(delta_phi_l)
         let wrapped = delta_phi - 2.0 * PI * ((delta_phi + PI) / (2.0 * PI)).floor();
@@ -272,7 +265,11 @@ fn compute_smooth_delta_omega(
     result
 }
 
+// Expected values are full-precision reference outputs ported verbatim from
+// the imbe.rs reference test suite (TIA-102.BABA); digits are intentionally
+// kept as published rather than truncated to f32 precision.
 #[cfg(test)]
+#[allow(clippy::excessive_precision)]
 mod tests {
     use super::*;
     use crate::vocoder::descramble::{Bootstrap, descramble};
@@ -459,8 +456,13 @@ mod tests {
 
     /// Build a voiced-voiced scenario with close w0 values to trigger smooth
     /// interpolation for l < 8. Returns (Voiced, prev, params).
-    fn setup_smooth_scenario() -> (PrevFrame, BaseParams, Phase, EnhancedSpectrals, VoiceDecisions)
-    {
+    fn setup_smooth_scenario() -> (
+        PrevFrame,
+        BaseParams,
+        Phase,
+        EnhancedSpectrals,
+        VoiceDecisions,
+    ) {
         // period=32 -> w0 ~ 0.1757, L=16
         let params = BaseParams::new(32);
         // Use same period for prev so w0_prev == w0 (delta = 0, smooth eligible).
@@ -484,7 +486,13 @@ mod tests {
         // Update prev phase for consistency.
         let prev_rng = SmallRng::seed_from_u64(7);
         let prev_pb = PhaseBase::default();
-        prev.phase = Phase::new(&prev_pb, &prev.params, &PrevFrame::default(), &prev.voice, prev_rng);
+        prev.phase = Phase::new(
+            &prev_pb,
+            &prev.params,
+            &PrevFrame::default(),
+            &prev.voice,
+            prev_rng,
+        );
         prev.phase_base = prev_pb;
 
         (prev, params, phase, enhanced, voice)
@@ -533,10 +541,8 @@ mod tests {
         let voiced_smooth = Voiced::new(&params, &prev, &phase, &enhanced, &voice);
         assert!(voiced_smooth.smooth_eligible);
 
-        let mut samples_smooth = [0.0f32; SAMPLES_PER_FRAME];
-        for n in 0..SAMPLES_PER_FRAME {
-            samples_smooth[n] = voiced_smooth.get(n);
-        }
+        let samples_smooth: [f32; SAMPLES_PER_FRAME] =
+            std::array::from_fn(|n| voiced_smooth.get(n));
 
         // For comparison, build a scenario with distant w0 so smooth is NOT
         // eligible. Uses the same current-frame params but a distant prev.
@@ -549,10 +555,8 @@ mod tests {
         let voiced_overlap = Voiced::new(&params, &prev_distant, &phase, &enhanced, &voice);
         assert!(!voiced_overlap.smooth_eligible);
 
-        let mut samples_overlap = [0.0f32; SAMPLES_PER_FRAME];
-        for n in 0..SAMPLES_PER_FRAME {
-            samples_overlap[n] = voiced_overlap.get(n);
-        }
+        let samples_overlap: [f32; SAMPLES_PER_FRAME] =
+            std::array::from_fn(|n| voiced_overlap.get(n));
 
         // The two paths should produce different outputs.
         let differs = samples_smooth
@@ -688,11 +692,64 @@ mod tests {
         prev.enhanced = enhanced.clone();
 
         let voiced = Voiced::new(&params, &prev, &phase, &enhanced, &voice);
-        assert!(voiced.smooth_eligible, "should be smooth-eligible (same w0)");
+        assert!(
+            voiced.smooth_eligible,
+            "should be smooth-eligible (same w0)"
+        );
 
         for n in 0..SAMPLES_PER_FRAME {
             let s = voiced.get(n);
-            assert!(s.is_finite(), "sample {n} not finite with phase near boundary: {s}");
+            assert!(
+                s.is_finite(),
+                "sample {n} not finite with phase near boundary: {s}"
+            );
         }
+    }
+
+    /// Phase perturbations Phi_l - Psi_l over `frames` frames, drawing
+    /// all noise from `rng`.
+    fn phase_perturbations<R: Rng>(frames: usize, mut rng: R) -> Vec<f32> {
+        let params = BaseParams::new(42);
+        let voice = VoiceDecisions::new(0, &params);
+        let prev = PrevFrame::default();
+        let base = PhaseBase::default();
+        let stop = max(params.harmonic_count, prev.params.harmonic_count) as usize;
+        let start = params.harmonic_count as usize / 4 + 1;
+
+        let mut perturbations = Vec::with_capacity(frames * stop);
+        for _ in 0..frames {
+            let phase = Phase::new(&base, &params, &prev, &voice, &mut rng);
+            perturbations.extend((start..=stop).map(|l| phase.get(l) - base.get(l)));
+        }
+        perturbations
+    }
+
+    /// Mean and RMS of `values`.
+    fn mean_and_rms(values: &[f32]) -> (f64, f64) {
+        let count = values.len() as f64;
+        let mean = values.iter().map(|&v| f64::from(v)).sum::<f64>() / count;
+        let power = values.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / count;
+        (mean, power.sqrt())
+    }
+
+    #[test]
+    fn seeded_phase_noise_matches_uniform_statistics() {
+        // All harmonics unvoiced, so the perturbation is uniform on
+        // [-pi, pi): mean 0, RMS pi / sqrt(3). The decoder's seeded stream
+        // must match both.
+        const FRAMES: usize = 2000;
+        let (seeded_mean, seeded_rms) = mean_and_rms(&phase_perturbations(
+            FRAMES,
+            crate::vocoder::decode::noise_rng(),
+        ));
+        let expected_rms = std::f64::consts::PI / 3.0f64.sqrt();
+
+        // 52,000 draws: the standard error of the mean is about 0.008 and
+        // of the RMS about 0.2 %, so these bounds are roughly 6 sigma.
+        assert!(seeded_mean.abs() < 0.05, "seeded mean {seeded_mean}");
+        assert!(
+            (seeded_rms - expected_rms).abs() / expected_rms < 0.01,
+            "seeded RMS {seeded_rms}, expected {expected_rms}"
+        );
     }
 }

@@ -1,0 +1,1545 @@
+//! Call stream: turns grants and voice channel events into call lifecycle
+//! events (start, audio, update, end) for downstream consumers.
+//!
+//! A call is announced with [`CallEvent::Started`] only when it carries
+//! voice. Grants that never produce voice (late grant updates after a
+//! terminator, out-of-range calls) stay silent, so consumers see exactly
+//! one start and one end for every call that carried audio.
+//!
+//! Call boundaries follow these rules, per channel:
+//!
+//! - A grant or grant update with no call on the channel creates a pending
+//!   call. A pending call is silently replaced by any grant for another
+//!   talkgroup, and its first voice frame announces it.
+//! - Grant updates may be up to a second stale, so they never change an
+//!   active call. Only an explicit grant can displace one: for another
+//!   talkgroup, or for the same talkgroup with a known source that is
+//!   neither the call's granted source nor its current source (a missed
+//!   terminator followed by a new key-up).
+//! - A terminator ends an active call. A terminator seen while the call is
+//!   pending belongs to the transmission it displaced and is ignored.
+//! - Voice on a channel with no call (hang time after a terminator) starts
+//!   a call for the talkgroup most recently assigned to that channel.
+//! - Voice link control (GRP_V_CH_USR, TIA-102.AABF-D §7.3.1) is
+//!   authoritative for an active call: it fills in or corrects the source
+//!   with [`CallEvent::Updated`], and a talkgroup mismatch displaces the
+//!   call. A call keeps one talkgroup for its whole life.
+//! - Only assignable unit addresses ($000001-$FFFFFB) are sources. "No
+//!   unit" and the special addresses such as ALL unit ($FFFFFF) are
+//!   treated as unknown, so they never become or displace a talker.
+//!
+//! Inputs must be applied in sample order: every voice event earlier than
+//! a grant must be handled before that grant.
+
+use std::collections::HashMap;
+use std::time::SystemTime;
+
+use crate::call_tracker::{Call, CallId, CallState, CallTracker, EndReason};
+use crate::channel_manager::VoiceChannelEvent;
+use crate::p25::ident::IdentTable;
+use crate::p25::nid::DataUnit;
+use crate::p25::receiver::ReceiverEvent;
+use crate::p25::tsbk::{Tsbk, TsbkPayload};
+use crate::p25::types::{ChannelNumber, Frequency, SourceId, TalkgroupId};
+use crate::p25::voice::control::GroupVoiceTraffic;
+
+/// How a grant relates to the transmission on its channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantKind {
+    /// A channel grant sent when a unit keys up (GRP_V_CH_GRANT 0x00, or
+    /// Motorola MOT_GRG_CN_GRANT 0x02/$90 for a supergroup).
+    Explicit,
+    /// A periodic reminder of a channel in use (GRP_V_CH_GRANT_UPDT 0x02,
+    /// GRP_V_CH_GRANT_UPDT_EXP 0x03, or Motorola MOT_GRG_CN_GRANT_UPDT
+    /// 0x03/$90). May arrive up to about 1 s late.
+    Update,
+}
+
+/// A voice grant resolved to a receive frequency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceGrant {
+    /// Voice channel receive frequency.
+    pub frequency: Frequency,
+    /// Talkgroup the channel was granted to.
+    pub talkgroup: TalkgroupId,
+    /// Requesting unit; `None` when the grant type does not carry one or
+    /// it is not an assignable unit address.
+    pub source: Option<SourceId>,
+    /// Whether this is an explicit grant or a grant update.
+    pub kind: GrantKind,
+}
+
+/// A call began carrying voice.
+#[derive(Debug, Clone)]
+pub struct CallStart {
+    /// Identifier shared by this call's audio, update and end events.
+    pub id: CallId,
+    /// Talkgroup of the call.
+    pub talkgroup: TalkgroupId,
+    /// Transmitting unit, if known yet.
+    pub source: Option<SourceId>,
+    /// Voice channel receive frequency.
+    pub frequency: Frequency,
+    /// Wall-clock time of the first voice frame.
+    pub timestamp: SystemTime,
+}
+
+/// One 20 ms block of decoded call audio.
+#[derive(Debug, Clone)]
+pub struct CallAudio {
+    /// Call this audio belongs to.
+    pub id: CallId,
+    /// Index of this audio block within the call, starting at 0.
+    ///
+    /// Counts only voice frames that carried audio, so sequences are
+    /// gapless. Frames decoded before carrier acquisition have no audio
+    /// and are not numbered.
+    pub sequence: u32,
+    /// PCM samples: 8 kHz mono, raw vocoder scale (typical peak ~1000).
+    pub samples: Vec<f32>,
+}
+
+/// The transmitting unit of an announced call became known or changed.
+///
+/// A call keeps one talkgroup for its whole life, so only the source can
+/// change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallUpdate {
+    /// The call that changed.
+    pub id: CallId,
+    /// Transmitting unit; always an assignable unit address.
+    pub source: SourceId,
+}
+
+/// A call that carried voice has ended.
+#[derive(Debug, Clone)]
+pub struct CallEnd {
+    /// The call that ended.
+    pub id: CallId,
+    /// Why it ended.
+    pub reason: EndReason,
+    /// Number of voice frames the call carried (including any that
+    /// carried no audio).
+    pub frame_count: u32,
+    /// Wall-clock time the end was detected.
+    pub timestamp: SystemTime,
+}
+
+/// A call lifecycle event.
+#[derive(Debug, Clone)]
+pub enum CallEvent {
+    /// A call was announced; its audio follows.
+    Started(CallStart),
+    /// Decoded audio for an announced call.
+    Audio(CallAudio),
+    /// New information about an announced call.
+    Updated(CallUpdate),
+    /// End of an announced call.
+    Ended(CallEnd),
+}
+
+/// Tracks calls and emits [`CallEvent`]s.
+#[derive(Default)]
+pub struct CallStream {
+    tracker: CallTracker,
+    /// Talkgroup most recently assigned to each channel. Kept when a
+    /// terminator ends a call, so voice during hang time can be attributed.
+    last_talkgroup: HashMap<Frequency, TalkgroupId>,
+    /// Voice frames dropped because their channel had no call and no
+    /// known talkgroup.
+    unattributed_frames: u64,
+}
+
+impl CallStream {
+    /// Create a call stream with no active calls.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Handle an in-band voice grant.
+    ///
+    /// A grant for a pending call's talkgroup refreshes it; a grant for any
+    /// other talkgroup silently replaces it. An active call ignores grant
+    /// updates and is displaced only by an explicit grant for another
+    /// talkgroup, or for its own talkgroup with a different known source.
+    pub fn handle_grant(&mut self, grant: VoiceGrant, out: &mut Vec<CallEvent>) {
+        let current = self
+            .tracker
+            .get_call(&grant.frequency)
+            .map(|call| (call.state, call.talkgroup));
+        match current {
+            Some((CallState::Active, talkgroup)) => match grant.kind {
+                GrantKind::Update => {}
+                GrantKind::Explicit if talkgroup == grant.talkgroup => {
+                    self.explicit_grant_for_active_call(grant, out);
+                }
+                GrantKind::Explicit => self.replace_call(grant, out),
+            },
+            Some((_, talkgroup)) if talkgroup == grant.talkgroup => {
+                self.fill_in_source(grant);
+            }
+            _ => self.replace_call(grant, out),
+        }
+    }
+
+    /// Handle an event from a voice channel pipeline.
+    pub fn handle_voice_event(&mut self, event: &VoiceChannelEvent, out: &mut Vec<CallEvent>) {
+        match &event.event {
+            ReceiverEvent::VoiceFrame(_) => {
+                self.handle_voice_frame(event.frequency, event.audio.as_ref(), out);
+            }
+            ReceiverEvent::Nid(nid) => {
+                if let Some(reason) = terminator_reason(nid.data_unit) {
+                    self.handle_terminator(event.frequency, reason, out);
+                }
+            }
+            ReceiverEvent::LinkControl(lc) => {
+                if let Some(user) = GroupVoiceTraffic::from_link_control(*lc) {
+                    self.handle_link_control(event.frequency, user, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Handle a voice channel torn down for inactivity.
+    ///
+    /// An announced call ends with [`EndReason::Timeout`]; a pending call
+    /// ends silently. The channel's last talkgroup is forgotten.
+    pub fn handle_channel_expired(&mut self, frequency: Frequency, out: &mut Vec<CallEvent>) {
+        self.end_call(frequency, EndReason::Timeout, out);
+        self.last_talkgroup.remove(&frequency);
+    }
+
+    /// End every open call, for when the decoder stops.
+    ///
+    /// Announced calls end with [`EndReason::Timeout`] in the order they
+    /// were created, so every [`CallEvent::Started`] is matched by a
+    /// [`CallEvent::Ended`]. Pending calls end silently.
+    ///
+    /// There is deliberately no separate shutdown reason: to a consumer, a
+    /// call cut off by shutdown is indistinguishable from one whose
+    /// terminator was never received.
+    pub fn finish(&mut self, out: &mut Vec<CallEvent>) {
+        let mut open: Vec<(CallId, Frequency)> = self
+            .tracker
+            .calls()
+            .map(|call| (call.id, call.frequency))
+            .collect();
+        open.sort_by_key(|(id, _)| id.value());
+        for (_, frequency) in open {
+            self.end_call(frequency, EndReason::Timeout, out);
+        }
+        self.last_talkgroup.clear();
+    }
+
+    /// Number of calls currently tracked (pending or active).
+    pub fn active_call_count(&self) -> usize {
+        self.tracker.active_call_count()
+    }
+
+    /// Voice frames dropped because their channel had no call and no
+    /// talkgroup had ever been assigned to it.
+    pub fn unattributed_frames(&self) -> u64 {
+        self.unattributed_frames
+    }
+
+    /// An explicit grant for an active call's own talkgroup.
+    ///
+    /// Motorola repeats the initial grant two or three times with the same
+    /// source; those are refreshes, and fill in the source if the call had
+    /// none. The repeats keep the grant's source even after link control
+    /// has corrected the call's source, so a grant matching either one is
+    /// a refresh. Any other known source means the terminator was missed
+    /// and a new unit keyed up, so the call is displaced.
+    fn explicit_grant_for_active_call(&mut self, grant: VoiceGrant, out: &mut Vec<CallEvent>) {
+        let (Some(source), Some(call)) = (grant.source, self.tracker.get_call(&grant.frequency))
+        else {
+            return;
+        };
+        match call.source.assignable() {
+            None => {
+                self.set_source(grant.frequency, source, out);
+                self.set_granted_source(grant.frequency, source);
+            }
+            Some(current) if current != source && call.granted_source != Some(source) => {
+                self.replace_call(grant, out);
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Apply a Group Voice Channel User link control to an active call.
+    ///
+    /// Link control is Reed-Solomon protected and names the talkgroup and
+    /// unit actually on the channel, so it is authoritative:
+    /// - another talkgroup displaces the call;
+    /// - an unknown or grant-only source is replaced and confirmed, with
+    ///   [`CallEvent::Updated`] if it changed;
+    /// - a different source after a confirmed one means the terminator was
+    ///   missed and a new unit keyed up during hang time, so the call is
+    ///   displaced.
+    ///
+    /// Pending calls and idle channels ignore link control: a TDULC's LC
+    /// arrives after its terminator has already ended the call.
+    fn handle_link_control(
+        &mut self,
+        frequency: Frequency,
+        user: GroupVoiceTraffic,
+        out: &mut Vec<CallEvent>,
+    ) {
+        let Some(call) = self
+            .tracker
+            .get_call(&frequency)
+            .filter(|call| call.state == CallState::Active)
+        else {
+            return;
+        };
+        let (current, confirmed) = (call.source.assignable(), call.source_confirmed);
+        if call.talkgroup != user.talkgroup() {
+            self.restart_from_link_control(frequency, user, out);
+            return;
+        }
+        let Some(source) = user.source() else {
+            return;
+        };
+        match current {
+            Some(current) if current == source => self.confirm_source(frequency),
+            Some(_) if confirmed => self.restart_from_link_control(frequency, user, out),
+            _ => {
+                self.set_source(frequency, source, out);
+                self.confirm_source(frequency);
+            }
+        }
+    }
+
+    /// Displace the call on a channel with an announced call for the link
+    /// control's talkgroup and source.
+    fn restart_from_link_control(
+        &mut self,
+        frequency: Frequency,
+        user: GroupVoiceTraffic,
+        out: &mut Vec<CallEvent>,
+    ) {
+        self.end_call(frequency, EndReason::Displaced, out);
+        self.start_call(frequency, user.talkgroup(), user.source());
+        if user.source().is_some() {
+            self.confirm_source(frequency);
+        }
+        self.announce(frequency, out);
+    }
+
+    /// Record that link control has confirmed the channel's call source.
+    fn confirm_source(&mut self, frequency: Frequency) {
+        if let Some(call) = self.tracker.get_call_mut(&frequency) {
+            call.source_confirmed = true;
+        }
+    }
+
+    /// Record the source an explicit grant named for the channel's call.
+    fn set_granted_source(&mut self, frequency: Frequency, source: SourceId) {
+        if let Some(call) = self.tracker.get_call_mut(&frequency) {
+            call.granted_source = Some(source);
+        }
+    }
+
+    /// Set an announced call's source and emit [`CallEvent::Updated`].
+    fn set_source(&mut self, frequency: Frequency, source: SourceId, out: &mut Vec<CallEvent>) {
+        if let Some(call) = self.tracker.get_call_mut(&frequency) {
+            call.source = source;
+            out.push(CallEvent::Updated(CallUpdate {
+                id: call.id,
+                source,
+            }));
+        }
+    }
+
+    /// Give a pending call the grant's source if it has none yet.
+    fn fill_in_source(&mut self, grant: VoiceGrant) {
+        if let Some(source) = grant.source
+            && let Some(call) = self.tracker.get_call_mut(&grant.frequency)
+            && call.source.assignable().is_none()
+        {
+            call.source = source;
+            call.granted_source = Some(source);
+        }
+    }
+
+    /// End whatever is on the grant's channel and start a pending call
+    /// for the grant.
+    fn replace_call(&mut self, grant: VoiceGrant, out: &mut Vec<CallEvent>) {
+        self.end_call(grant.frequency, EndReason::Displaced, out);
+        self.start_call(grant.frequency, grant.talkgroup, grant.source);
+        if let Some(source) = grant.source {
+            self.set_granted_source(grant.frequency, source);
+        }
+    }
+
+    /// Start a pending call and remember its talkgroup for the channel.
+    fn start_call(
+        &mut self,
+        frequency: Frequency,
+        talkgroup: TalkgroupId,
+        source: Option<SourceId>,
+    ) {
+        let source = source.unwrap_or(SourceId::UNKNOWN);
+        self.tracker.start_call(frequency, talkgroup, source);
+        self.last_talkgroup.insert(frequency, talkgroup);
+    }
+
+    /// Count a voice frame against the channel's call, announcing the
+    /// call on its first frame and emitting the frame's audio.
+    ///
+    /// With no call on the channel, a call is started for the channel's
+    /// last talkgroup, with the source unknown (it may be a new talker).
+    fn handle_voice_frame(
+        &mut self,
+        frequency: Frequency,
+        audio: Option<&Vec<f32>>,
+        out: &mut Vec<CallEvent>,
+    ) {
+        let state = match self.tracker.get_call(&frequency) {
+            Some(call) => call.state,
+            None => {
+                let Some(&talkgroup) = self.last_talkgroup.get(&frequency) else {
+                    self.unattributed_frames += 1;
+                    return;
+                };
+                self.start_call(frequency, talkgroup, None);
+                CallState::Pending
+            }
+        };
+        if state == CallState::Pending {
+            self.announce(frequency, out);
+        }
+        self.tracker.count_frame(frequency);
+        if let Some(samples) = audio
+            && let Some((id, sequence)) = self.tracker.next_audio_sequence(frequency)
+        {
+            out.push(CallEvent::Audio(CallAudio {
+                id,
+                sequence,
+                samples: samples.clone(),
+            }));
+        }
+    }
+
+    /// End an active call on a terminator.
+    ///
+    /// A pending call has carried no voice, so a terminator seen while it
+    /// is pending is late and belongs to the transmission it displaced.
+    fn handle_terminator(
+        &mut self,
+        frequency: Frequency,
+        reason: EndReason,
+        out: &mut Vec<CallEvent>,
+    ) {
+        if self.is_active(frequency) {
+            self.end_call(frequency, reason, out);
+        }
+    }
+
+    /// Mark the call on a channel active and emit its start event.
+    fn announce(&mut self, frequency: Frequency, out: &mut Vec<CallEvent>) {
+        if let Some(call) = self.tracker.get_call_mut(&frequency) {
+            call.state = CallState::Active;
+            out.push(CallEvent::Started(call_start(call)));
+        }
+    }
+
+    /// End the call on a channel, emitting an end event if it was
+    /// announced. Does nothing when the channel has no call.
+    fn end_call(&mut self, frequency: Frequency, reason: EndReason, out: &mut Vec<CallEvent>) {
+        let announced = self.is_active(frequency);
+        if let Some(call) = self.tracker.remove_call(frequency)
+            && announced
+        {
+            out.push(CallEvent::Ended(CallEnd {
+                id: call.id,
+                reason,
+                frame_count: call.frame_count,
+                timestamp: SystemTime::now(),
+            }));
+        }
+    }
+
+    /// Whether the channel carries an announced call.
+    fn is_active(&self, frequency: Frequency) -> bool {
+        self.tracker
+            .get_call(&frequency)
+            .is_some_and(|call| call.state == CallState::Active)
+    }
+}
+
+/// Resolve every voice grant carried by a TSBK to a frequency.
+///
+/// Explicit grants carry the requesting unit; grant updates carry no
+/// source. A Motorola supergroup grant uses the supergroup as its
+/// talkgroup. Channels missing from the identifier table are skipped.
+pub fn voice_grants(tsbk: &Tsbk, ident_table: &IdentTable) -> Vec<VoiceGrant> {
+    grant_assignments(&tsbk.payload)
+        .into_iter()
+        .filter_map(|(channel, talkgroup, source, kind)| {
+            let frequency = ident_table.resolve_frequency(channel)?;
+            Some(VoiceGrant {
+                frequency,
+                talkgroup,
+                source,
+                kind,
+            })
+        })
+        .collect()
+}
+
+/// A channel assignment carried by a grant, before frequency resolution.
+type GrantAssignment = (ChannelNumber, TalkgroupId, Option<SourceId>, GrantKind);
+
+/// The channel assignments a TSBK payload carries; empty for non-grants.
+fn grant_assignments(payload: &TsbkPayload) -> Vec<GrantAssignment> {
+    match payload {
+        TsbkPayload::GroupVoiceChannelGrant {
+            channel,
+            talkgroup,
+            source,
+        }
+        | TsbkPayload::MotorolaGroupRegroupChannelGrant {
+            channel,
+            supergroup: talkgroup,
+            source,
+            ..
+        } => vec![(
+            *channel,
+            *talkgroup,
+            source.assignable(),
+            GrantKind::Explicit,
+        )],
+        TsbkPayload::GroupVoiceChannelGrantUpdate {
+            channel_a,
+            talkgroup_a,
+            channel_b,
+            talkgroup_b,
+        }
+        | TsbkPayload::MotorolaGroupRegroupChannelGrantUpdate {
+            channel_a,
+            supergroup_a: talkgroup_a,
+            channel_b,
+            supergroup_b: talkgroup_b,
+        } => vec![
+            (*channel_a, *talkgroup_a, None, GrantKind::Update),
+            (*channel_b, *talkgroup_b, None, GrantKind::Update),
+        ],
+        TsbkPayload::GroupVoiceChannelGrantUpdateExplicit {
+            receive_channel,
+            talkgroup,
+            ..
+        } => vec![(*receive_channel, *talkgroup, None, GrantKind::Update)],
+        _ => Vec::new(),
+    }
+}
+
+/// The end reason for a terminator data unit, or `None` for any other.
+fn terminator_reason(data_unit: DataUnit) -> Option<EndReason> {
+    match data_unit {
+        DataUnit::VoiceSimpleTerminator => Some(EndReason::SimpleTerminator),
+        DataUnit::VoiceLcTerminator => Some(EndReason::LcTerminator),
+        _ => None,
+    }
+}
+
+/// Build the start event for a call that just became active.
+fn call_start(call: &Call) -> CallStart {
+    CallStart {
+        id: call.id,
+        talkgroup: call.talkgroup,
+        source: call.source.assignable(),
+        frequency: call.frequency,
+        timestamp: SystemTime::now(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::p25::nid::NetworkId;
+    use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
+    use crate::p25::types::Nac;
+    use crate::p25::voice::control::LinkControlFields;
+    use crate::p25::voice::frame::VoiceFrame;
+
+    const FREQUENCY_HZ: u64 = 851_062_500;
+
+    fn frequency() -> Frequency {
+        Frequency::from_hz(FREQUENCY_HZ)
+    }
+
+    /// An explicit grant on the test frequency; source 0 means none.
+    fn grant(talkgroup: u16, source: u32) -> VoiceGrant {
+        VoiceGrant {
+            frequency: frequency(),
+            talkgroup: TalkgroupId::new(talkgroup),
+            source: SourceId::new(source).assignable(),
+            kind: GrantKind::Explicit,
+        }
+    }
+
+    /// A grant update on the test frequency.
+    fn update(talkgroup: u16) -> VoiceGrant {
+        VoiceGrant {
+            kind: GrantKind::Update,
+            ..grant(talkgroup, 0)
+        }
+    }
+
+    fn voice_event(event: ReceiverEvent, audio: Option<Vec<f32>>) -> VoiceChannelEvent {
+        VoiceChannelEvent {
+            frequency: frequency(),
+            // Stale spawn-time values the call stream must not use.
+            talkgroup: TalkgroupId::new(999),
+            source: SourceId::new(999),
+            nac: Nac::new(0x5FC),
+            event,
+            audio,
+        }
+    }
+
+    fn voice_frame(audio: Option<Vec<f32>>) -> VoiceChannelEvent {
+        let frame = VoiceFrame {
+            chunks: [0; 8],
+            errors: [0; 7],
+        };
+        voice_event(ReceiverEvent::VoiceFrame(frame), audio)
+    }
+
+    fn frame_with_audio() -> VoiceChannelEvent {
+        voice_frame(Some(vec![0.5; 160]))
+    }
+
+    fn nid(data_unit: DataUnit) -> VoiceChannelEvent {
+        voice_event(
+            ReceiverEvent::Nid(NetworkId {
+                access_code: Nac::new(0x5FC),
+                data_unit,
+                parity_ok: true,
+            }),
+            None,
+        )
+    }
+
+    fn terminator() -> VoiceChannelEvent {
+        nid(DataUnit::VoiceSimpleTerminator)
+    }
+
+    /// A link control word with the given octet 0 and MFID.
+    fn raw_link_control(
+        octet_0: u8,
+        manufacturer: u8,
+        talkgroup: u16,
+        source: u32,
+    ) -> VoiceChannelEvent {
+        let [_, s2, s1, s0] = source.to_be_bytes();
+        let [t1, t0] = talkgroup.to_be_bytes();
+        let bytes = [octet_0, manufacturer, 0, 0, t1, t0, s2, s1, s0];
+        voice_event(
+            ReceiverEvent::LinkControl(LinkControlFields::new(bytes)),
+            None,
+        )
+    }
+
+    /// A standard Group Voice Channel User link control.
+    fn link_control(talkgroup: u16, source: u32) -> VoiceChannelEvent {
+        raw_link_control(0x00, 0x00, talkgroup, source)
+    }
+
+    /// Start a call on the test frequency and feed it `frames` voice frames.
+    fn active_call(stream: &mut CallStream, frames: usize) -> Vec<CallEvent> {
+        let mut out = Vec::new();
+        stream.handle_grant(grant(100, 4242), &mut out);
+        for _ in 0..frames {
+            stream.handle_voice_event(&frame_with_audio(), &mut out);
+        }
+        out
+    }
+
+    /// One compact line per event, for whole-sequence assertions.
+    fn describe(events: &[CallEvent]) -> Vec<String> {
+        events
+            .iter()
+            .map(|event| match event {
+                CallEvent::Started(start) => format!(
+                    "start {} tg{} src{}",
+                    start.id.value(),
+                    start.talkgroup.value(),
+                    start.source.map_or("-".into(), |s| s.value().to_string())
+                ),
+                CallEvent::Audio(audio) => {
+                    format!("audio {} #{}", audio.id.value(), audio.sequence)
+                }
+                CallEvent::Updated(update) => {
+                    format!("update {} src{}", update.id.value(), update.source.value())
+                }
+                CallEvent::Ended(end) => format!(
+                    "end {} {:?} frames{}",
+                    end.id.value(),
+                    end.reason,
+                    end.frame_count
+                ),
+            })
+            .collect()
+    }
+
+    /// Check the call event contract: per id, one Started before any Audio
+    /// or Updated, exactly one Ended, nothing after Ended, ids increasing.
+    fn assert_call_invariants(events: &[CallEvent]) {
+        let mut state: HashMap<CallId, &str> = HashMap::new();
+        let mut last_started: Option<u64> = None;
+        for event in events {
+            match event {
+                CallEvent::Started(start) => {
+                    assert!(state.insert(start.id, "started").is_none(), "{event:?}");
+                    let id = start.id.value();
+                    assert!(last_started.is_none_or(|last| id > last), "{event:?}");
+                    last_started = Some(id);
+                }
+                CallEvent::Audio(CallAudio { id, .. })
+                | CallEvent::Updated(CallUpdate { id, .. }) => {
+                    assert_eq!(state.get(id), Some(&"started"), "{event:?}");
+                }
+                CallEvent::Ended(end) => {
+                    assert_eq!(state.insert(end.id, "ended"), Some("started"), "{event:?}");
+                }
+            }
+        }
+        assert!(
+            state.values().all(|s| *s == "ended"),
+            "every announced call must end: {state:?}"
+        );
+    }
+
+    // -- Row a: no call + grant or update creates a pending call --
+
+    #[test]
+    fn grant_alone_emits_nothing() {
+        let mut stream = CallStream::new();
+        assert!(active_call(&mut stream, 0).is_empty());
+        assert_eq!(stream.active_call_count(), 1);
+    }
+
+    #[test]
+    fn update_creates_pending_call_with_unknown_source() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(update(100), &mut out);
+        assert!(out.is_empty());
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(describe(&out), ["start 1 tg100 src-", "audio 1 #0"]);
+    }
+
+    // -- Row b: pending + grant for its talkgroup refreshes --
+
+    #[test]
+    fn pending_refresh_fills_in_missing_source() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(update(100), &mut out);
+        stream.handle_grant(grant(100, 4242), &mut out);
+        stream.handle_grant(grant(100, 7), &mut out); // source already known
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(describe(&out), ["start 1 tg100 src4242", "audio 1 #0"]);
+    }
+
+    // -- Row c: pending + grant for another talkgroup replaces silently --
+
+    #[test]
+    fn pending_call_is_silently_replaced() {
+        for replacement in [grant(200, 7), update(200)] {
+            let mut stream = CallStream::new();
+            let mut out = Vec::new();
+            stream.handle_grant(grant(100, 4242), &mut out);
+            stream.handle_grant(replacement, &mut out);
+            stream.handle_voice_event(&frame_with_audio(), &mut out);
+            let source = if replacement.kind == GrantKind::Explicit {
+                "7"
+            } else {
+                "-"
+            };
+            assert_eq!(
+                describe(&out),
+                [format!("start 2 tg200 src{source}"), "audio 2 #0".into()]
+            );
+        }
+    }
+
+    // -- Row d: active + update for its talkgroup refreshes --
+
+    #[test]
+    fn update_for_active_talkgroup_is_a_refresh() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_grant(update(100), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(describe(&out), ["audio 1 #1"]);
+    }
+
+    // -- Row e: active + update for another talkgroup is stale --
+
+    #[test]
+    fn stale_update_does_not_displace_active_call() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_grant(update(200), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            ["audio 1 #1"],
+            "audio stays on talkgroup 100"
+        );
+
+        // The stale update did not relabel the channel either.
+        stream.handle_voice_event(&terminator(), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out)[1..],
+            [
+                "end 1 SimpleTerminator frames2",
+                "start 2 tg100 src-",
+                "audio 2 #0"
+            ]
+        );
+    }
+
+    // -- Row f: active + explicit grant for its talkgroup, same source --
+
+    #[test]
+    fn repeat_explicit_grant_is_a_refresh() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_grant(grant(100, 4242), &mut out);
+        stream.handle_grant(grant(100, 0), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(describe(&out), ["audio 1 #1"], "no restart, no update");
+    }
+
+    #[test]
+    fn explicit_grant_fills_in_unknown_source_with_update() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(update(100), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_grant(grant(100, 4242), &mut out);
+        stream.handle_grant(grant(100, 4242), &mut out); // no change, no update
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg100 src-",
+                "audio 1 #0",
+                "update 1 src4242",
+                "audio 1 #1"
+            ]
+        );
+    }
+
+    // -- Row g: active + explicit grant, same talkgroup, new source --
+
+    #[test]
+    fn explicit_grant_with_new_source_starts_new_call() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 2);
+        out.clear();
+        stream.handle_grant(grant(100, 7), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "end 1 Displaced frames2",
+                "start 2 tg100 src7",
+                "audio 2 #0"
+            ]
+        );
+    }
+
+    #[test]
+    fn repeat_grant_after_link_control_correction_is_a_refresh() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        stream.handle_voice_event(&link_control(100, 55), &mut out); // corrects
+        out.clear();
+        stream.handle_grant(grant(100, 4242), &mut out); // repeat of initial grant
+        stream.handle_grant(grant(100, 55), &mut out); // names the LC source
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(describe(&out), ["audio 1 #1"], "one transmission, one call");
+    }
+
+    #[test]
+    fn grant_with_new_source_displaces_link_control_confirmed_call() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 2);
+        stream.handle_voice_event(&link_control(100, 55), &mut out); // confirms 55
+        out.clear();
+        stream.handle_grant(grant(100, 77), &mut out); // neither 4242 nor 55
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "end 1 Displaced frames2",
+                "start 2 tg100 src77",
+                "audio 2 #0"
+            ],
+            "missed terminator, new key-up"
+        );
+    }
+
+    #[test]
+    fn granted_source_filled_in_later_is_remembered() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(update(100), &mut out);
+        stream.handle_grant(grant(100, 4242), &mut out); // fills in pending call
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&link_control(100, 55), &mut out);
+        stream.handle_grant(grant(100, 4242), &mut out); // repeat
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg100 src4242",
+                "audio 1 #0",
+                "update 1 src55",
+                "audio 1 #1"
+            ]
+        );
+    }
+
+    // -- Row h: active + explicit grant for another talkgroup --
+
+    #[test]
+    fn grant_for_new_talkgroup_displaces_call() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_grant(grant(200, 7), &mut out);
+        assert_eq!(describe(&out), ["end 1 Displaced frames1"], "ends at grant");
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(describe(&out)[1..], ["start 2 tg200 src7", "audio 2 #0"]);
+    }
+
+    // -- Rows i and j: voice frames --
+
+    #[test]
+    fn first_frame_emits_start_then_audio() {
+        let mut stream = CallStream::new();
+        let events = active_call(&mut stream, 1);
+
+        let [CallEvent::Started(start), CallEvent::Audio(audio)] = events.as_slice() else {
+            panic!("expected Started, Audio: {events:?}");
+        };
+        assert_eq!(start.talkgroup, TalkgroupId::new(100));
+        assert_eq!(start.source, Some(SourceId::new(4242)));
+        assert_eq!(start.frequency, frequency());
+        assert_eq!(audio.id, start.id);
+        assert_eq!(audio.sequence, 0);
+        assert_eq!(audio.samples.len(), 160);
+    }
+
+    #[test]
+    fn audio_sequence_increments_and_start_is_sent_once() {
+        let mut stream = CallStream::new();
+        let events = active_call(&mut stream, 3);
+        assert_eq!(
+            describe(&events),
+            [
+                "start 1 tg100 src4242",
+                "audio 1 #0",
+                "audio 1 #1",
+                "audio 1 #2"
+            ]
+        );
+    }
+
+    #[test]
+    fn frame_without_audio_still_announces_call() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant(100, 4242), &mut out);
+        stream.handle_voice_event(&voice_frame(None), &mut out);
+        assert_eq!(describe(&out), ["start 1 tg100 src4242"]);
+    }
+
+    #[test]
+    fn audio_sequence_contiguous_when_early_frames_lack_audio() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant(100, 4242), &mut out);
+        stream.handle_voice_event(&voice_frame(None), &mut out);
+        stream.handle_voice_event(&voice_frame(None), &mut out);
+        for _ in 0..3 {
+            stream.handle_voice_event(&frame_with_audio(), &mut out);
+        }
+        stream.handle_voice_event(&terminator(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg100 src4242",
+                "audio 1 #0",
+                "audio 1 #1",
+                "audio 1 #2",
+                "end 1 SimpleTerminator frames5"
+            ],
+            "sequence counts audio frames, frame_count counts every frame"
+        );
+    }
+
+    // -- Row k: voice with no call starts one for the last talkgroup --
+
+    #[test]
+    fn voice_after_terminator_starts_hang_time_call() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        stream.handle_voice_event(&terminator(), &mut out);
+        out.clear();
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            ["start 2 tg100 src-", "audio 2 #0", "audio 2 #1"],
+            "new id, source unknown (may be a new talker)"
+        );
+        assert_eq!(stream.unattributed_frames(), 0);
+    }
+
+    // -- Row k2: voice on a channel never assigned a talkgroup --
+
+    #[test]
+    fn voice_with_no_known_talkgroup_is_dropped_and_counted() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&voice_frame(None), &mut out);
+        assert!(out.is_empty());
+        assert_eq!(stream.unattributed_frames(), 2);
+        assert_eq!(stream.active_call_count(), 0);
+    }
+
+    // -- Row l: active + terminator --
+
+    #[test]
+    fn terminators_end_announced_call() {
+        let cases = [
+            (DataUnit::VoiceSimpleTerminator, EndReason::SimpleTerminator),
+            (DataUnit::VoiceLcTerminator, EndReason::LcTerminator),
+        ];
+        for (data_unit, reason) in cases {
+            let mut stream = CallStream::new();
+            let mut out = active_call(&mut stream, 2);
+            out.clear();
+            stream.handle_voice_event(&nid(data_unit), &mut out);
+            stream.handle_voice_event(&nid(data_unit), &mut out); // repeat: no-op
+            assert_eq!(describe(&out), [format!("end 1 {reason:?} frames2")]);
+        }
+    }
+
+    #[test]
+    fn non_terminator_nid_does_not_end_call() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_voice_event(&nid(DataUnit::VoiceLcFrameGroup), &mut out);
+        assert!(out.is_empty());
+        assert_eq!(stream.active_call_count(), 1);
+    }
+
+    // -- Row m: pending + terminator is a late terminator --
+
+    #[test]
+    fn late_terminator_does_not_end_pending_call() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        stream.handle_grant(grant(200, 7), &mut out); // displaces 100
+        stream.handle_voice_event(&terminator(), &mut out); // from 100, queued
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg100 src4242",
+                "audio 1 #0",
+                "end 1 Displaced frames1",
+                "start 2 tg200 src7",
+                "audio 2 #0"
+            ]
+        );
+        stream.finish(&mut out);
+        assert_call_invariants(&out);
+    }
+
+    #[test]
+    fn terminator_for_silent_call_emits_nothing() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 0);
+        stream.handle_voice_event(&terminator(), &mut out);
+        assert!(out.is_empty());
+        assert_eq!(stream.active_call_count(), 1, "pending call survives");
+    }
+
+    // -- Row n: no call + terminator --
+
+    #[test]
+    fn terminator_on_idle_channel_is_a_no_op() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_voice_event(&terminator(), &mut out);
+        assert!(out.is_empty());
+        assert_eq!(stream.active_call_count(), 0);
+    }
+
+    // -- Row o: active + link control for its talkgroup --
+
+    #[test]
+    fn link_control_fills_in_unknown_source() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(update(100), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&link_control(100, 55), &mut out);
+        stream.handle_voice_event(&link_control(100, 55), &mut out); // repeat
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg100 src-",
+                "audio 1 #0",
+                "update 1 src55",
+                "audio 1 #1"
+            ]
+        );
+    }
+
+    #[test]
+    fn link_control_corrects_grant_source() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_voice_event(&link_control(100, 55), &mut out);
+        assert_eq!(describe(&out), ["update 1 src55"]);
+    }
+
+    #[test]
+    fn link_control_confirming_grant_source_emits_nothing() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_voice_event(&link_control(100, 4242), &mut out);
+        stream.handle_voice_event(&link_control(100, 0), &mut out); // unassigned
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn new_source_after_confirmed_source_starts_new_call() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 2);
+        stream.handle_voice_event(&link_control(100, 4242), &mut out); // confirms
+        out.clear();
+        stream.handle_voice_event(&link_control(100, 77), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "end 1 Displaced frames2",
+                "start 2 tg100 src77",
+                "audio 2 #0"
+            ],
+            "missed terminator, new talker during hang time"
+        );
+    }
+
+    #[test]
+    fn special_unit_address_in_link_control_is_not_a_source() {
+        // SRRCS 851.800 MHz: a group regroup call whose LC names ALL unit
+        // ($FFFFFF), then the real talker, within one transmission.
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(update(3705), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&raw_link_control(0x00, 0x90, 3705, 0xFF_FFFF), &mut out);
+        stream.handle_voice_event(&raw_link_control(0x00, 0x90, 3705, 9_030_523), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg3705 src-",
+                "audio 1 #0",
+                "update 1 src9030523",
+                "audio 1 #1"
+            ],
+            "no Displaced split, no ALL-unit talker"
+        );
+    }
+
+    #[test]
+    fn special_unit_addresses_never_become_sources() {
+        for special in [0xFF_FFFC, 0xFF_FFFD, 0xFF_FFFE, 0xFF_FFFF] {
+            let mut stream = CallStream::new();
+            let mut out = Vec::new();
+            stream.handle_grant(grant(100, special), &mut out);
+            stream.handle_voice_event(&frame_with_audio(), &mut out);
+            stream.handle_voice_event(&link_control(100, special), &mut out);
+            stream.handle_voice_event(&link_control(100, 77), &mut out);
+            assert_eq!(
+                describe(&out),
+                ["start 1 tg100 src-", "audio 1 #0", "update 1 src77"],
+                "{special:#X}"
+            );
+        }
+    }
+
+    // -- Row p: active + link control for another talkgroup --
+
+    #[test]
+    fn link_control_talkgroup_mismatch_displaces_call() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_voice_event(&link_control(200, 9), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_grant(update(100), &mut out); // stale, ignored
+        stream.handle_voice_event(&link_control(200, 9), &mut out); // confirms
+        stream.handle_voice_event(&terminator(), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out); // hang time
+        assert_eq!(
+            describe(&out),
+            [
+                "end 1 Displaced frames1",
+                "start 2 tg200 src9",
+                "audio 2 #0",
+                "end 2 SimpleTerminator frames1",
+                "start 3 tg200 src-",
+                "audio 3 #0"
+            ],
+            "the link control talkgroup becomes the channel's talkgroup"
+        );
+    }
+
+    #[test]
+    fn call_started_by_link_control_ends_even_without_frames() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        stream.handle_voice_event(&link_control(200, 0), &mut out);
+        stream.handle_channel_expired(frequency(), &mut out);
+        assert_eq!(
+            describe(&out)[2..],
+            [
+                "end 1 Displaced frames1",
+                "start 2 tg200 src-",
+                "end 2 Timeout frames0"
+            ]
+        );
+        assert_call_invariants(&out);
+    }
+
+    #[test]
+    fn motorola_supergroup_link_control_is_authoritative() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_voice_event(&raw_link_control(0x00, 0x90, 0x2D01, 9), &mut out);
+        assert_eq!(
+            describe(&out),
+            ["end 1 Displaced frames1", "start 2 tg11521 src9"]
+        );
+    }
+
+    #[test]
+    fn rejected_link_control_changes_nothing() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        for (octet_0, manufacturer) in [(0x80, 0x00), (0x42, 0x00), (0x00, 0xA4)] {
+            stream.handle_voice_event(&raw_link_control(octet_0, manufacturer, 200, 9), &mut out);
+        }
+        stream.handle_voice_event(&link_control(0, 9), &mut out); // talkgroup 0
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    // -- Row q: pending or idle + link control --
+
+    #[test]
+    fn link_control_ignored_without_active_call() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_voice_event(&link_control(200, 9), &mut out); // idle
+        assert_eq!(stream.active_call_count(), 0);
+        stream.handle_grant(grant(100, 4242), &mut out);
+        stream.handle_voice_event(&link_control(200, 9), &mut out); // pending
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(describe(&out), ["start 1 tg100 src4242", "audio 1 #0"]);
+    }
+
+    #[test]
+    fn link_control_after_lc_terminator_is_ignored() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_voice_event(&nid(DataUnit::VoiceLcTerminator), &mut out);
+        stream.handle_voice_event(&link_control(100, 55), &mut out); // TDULC's LC
+        assert_eq!(describe(&out), ["end 1 LcTerminator frames1"]);
+    }
+
+    // -- Row r: channel expired --
+
+    #[test]
+    fn channel_expiry_ends_call_with_timeout() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_channel_expired(frequency(), &mut out);
+        assert_eq!(describe(&out), ["end 1 Timeout frames1"]);
+    }
+
+    #[test]
+    fn channel_expiry_forgets_last_talkgroup() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        stream.handle_voice_event(&terminator(), &mut out);
+        out.clear();
+        stream.handle_channel_expired(frequency(), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert!(out.is_empty(), "no hang-time call after expiry: {out:?}");
+        assert_eq!(stream.unattributed_frames(), 1);
+    }
+
+    #[test]
+    fn expiry_of_pending_or_unknown_channel_emits_nothing() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_channel_expired(frequency(), &mut out);
+        active_call(&mut stream, 0);
+        stream.handle_channel_expired(frequency(), &mut out);
+        assert!(out.is_empty());
+        assert_eq!(stream.active_call_count(), 0);
+    }
+
+    // -- Row s: finish --
+
+    #[test]
+    fn shutdown_ends_open_calls() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 2);
+        let second = VoiceGrant {
+            frequency: Frequency::from_hz(FREQUENCY_HZ + 12_500),
+            ..grant(300, 0)
+        };
+        // A pending call that never carried voice ends silently.
+        stream.handle_grant(second, &mut out);
+        out.clear();
+
+        stream.finish(&mut out);
+
+        assert_eq!(describe(&out), ["end 1 Timeout frames2"]);
+        assert_eq!(stream.active_call_count(), 0);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(out.len(), 1, "finish forgets last talkgroups");
+    }
+
+    #[test]
+    fn call_event_invariants_hold_across_lifecycle() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 2);
+        stream.handle_grant(update(500), &mut out); // stale, ignored
+        stream.handle_grant(grant(200, 7), &mut out); // displaces
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&terminator(), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out); // hang time
+        stream.handle_grant(grant(200, 8), &mut out); // fills in source
+        stream.handle_grant(grant(200, 9), &mut out); // new talker
+        stream.handle_voice_event(&terminator(), &mut out); // late, pending
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_grant(update(300), &mut out); // stale, ignored
+        stream.finish(&mut out);
+
+        assert_call_invariants(&out);
+        let starts: Vec<String> = describe(&out)
+            .into_iter()
+            .filter(|line| line.starts_with("start"))
+            .collect();
+        assert_eq!(
+            starts,
+            [
+                "start 1 tg100 src4242",
+                "start 2 tg200 src7",
+                "start 3 tg200 src-",
+                "start 4 tg200 src9"
+            ]
+        );
+        assert!(describe(&out).contains(&"update 3 src8".to_string()));
+    }
+
+    // -- voice_grants --
+
+    /// Channel 9 on identifier 6 resolves to `FREQUENCY_HZ`.
+    const KNOWN_CHANNEL: u16 = 0x6009;
+    /// Identifier 7 is absent from the test table.
+    const UNKNOWN_CHANNEL: u16 = 0x7009;
+
+    fn ident_table() -> IdentTable {
+        let mut table = IdentTable::new();
+        table.update(&tsbk(TsbkPayload::IdentifierUpdate {
+            identifier: 6,
+            bandwidth: 12_500,
+            transmit_offset: -45_000_000,
+            channel_spacing: 6_250,
+            base_frequency: 851_006_250,
+        }));
+        table
+    }
+
+    fn tsbk(payload: TsbkPayload) -> Tsbk {
+        Tsbk {
+            header: TsbkHeader {
+                last_block: true,
+                protected: false,
+                // voice_grants reads only the payload.
+                opcode: TsbkOpcode::Unknown(0),
+                manufacturer_id: 0,
+            },
+            payload,
+        }
+    }
+
+    fn explicit_grant_payload(source: u32) -> TsbkPayload {
+        TsbkPayload::GroupVoiceChannelGrant {
+            channel: ChannelNumber::new(KNOWN_CHANNEL),
+            talkgroup: TalkgroupId::new(100),
+            source: SourceId::new(source),
+        }
+    }
+
+    #[test]
+    fn voice_grants_keeps_grant_source() {
+        let grants = voice_grants(&tsbk(explicit_grant_payload(4242)), &ident_table());
+        assert_eq!(grants, [grant(100, 4242)]);
+    }
+
+    #[test]
+    fn voice_grants_unassigned_or_special_source_is_none() {
+        for source in [0, 0xFF_FFFC, 0xFF_FFFF] {
+            let grants = voice_grants(&tsbk(explicit_grant_payload(source)), &ident_table());
+            assert_eq!(grants[0].source, None, "{source:#X}");
+            assert_eq!(grants[0].kind, GrantKind::Explicit);
+        }
+    }
+
+    #[test]
+    fn voice_grants_update_skips_unresolvable_half() {
+        let grants = voice_grants(
+            &tsbk(TsbkPayload::GroupVoiceChannelGrantUpdate {
+                channel_a: ChannelNumber::new(UNKNOWN_CHANNEL),
+                talkgroup_a: TalkgroupId::new(100),
+                channel_b: ChannelNumber::new(KNOWN_CHANNEL),
+                talkgroup_b: TalkgroupId::new(200),
+            }),
+            &ident_table(),
+        );
+        assert_eq!(grants, [update(200)], "updates carry no source");
+    }
+
+    #[test]
+    fn voice_grants_explicit_update_uses_receive_channel() {
+        let grants = voice_grants(
+            &tsbk(TsbkPayload::GroupVoiceChannelGrantUpdateExplicit {
+                service_options: 0,
+                transmit_channel: ChannelNumber::new(UNKNOWN_CHANNEL),
+                receive_channel: ChannelNumber::new(KNOWN_CHANNEL),
+                talkgroup: TalkgroupId::new(300),
+            }),
+            &ident_table(),
+        );
+        assert_eq!(grants, [update(300)]);
+    }
+
+    #[test]
+    fn voice_grants_ignores_non_grant_payloads() {
+        let grants = voice_grants(&tsbk(TsbkPayload::Unknown { data: [0; 8] }), &ident_table());
+        assert!(grants.is_empty());
+    }
+
+    #[test]
+    fn voice_grants_motorola_grant_is_explicit_for_supergroup() {
+        let grants = voice_grants(
+            &tsbk(TsbkPayload::MotorolaGroupRegroupChannelGrant {
+                service_options: 0,
+                channel: ChannelNumber::new(KNOWN_CHANNEL),
+                supergroup: TalkgroupId::new(100),
+                source: SourceId::new(4242),
+            }),
+            &ident_table(),
+        );
+        assert_eq!(grants, [grant(100, 4242)]);
+    }
+
+    #[test]
+    fn voice_grants_motorola_grant_special_source_is_none() {
+        let grants = voice_grants(
+            &tsbk(TsbkPayload::MotorolaGroupRegroupChannelGrant {
+                service_options: 0,
+                channel: ChannelNumber::new(KNOWN_CHANNEL),
+                supergroup: TalkgroupId::new(100),
+                source: SourceId::new(0xFF_FFFF),
+            }),
+            &ident_table(),
+        );
+        assert_eq!(grants, [grant(100, 0)]);
+    }
+
+    #[test]
+    fn voice_grants_motorola_grant_unresolvable_channel_is_skipped() {
+        let grants = voice_grants(
+            &tsbk(TsbkPayload::MotorolaGroupRegroupChannelGrant {
+                service_options: 0,
+                channel: ChannelNumber::new(UNKNOWN_CHANNEL),
+                supergroup: TalkgroupId::new(100),
+                source: SourceId::new(4242),
+            }),
+            &ident_table(),
+        );
+        assert!(grants.is_empty());
+    }
+
+    #[test]
+    fn voice_grants_motorola_update_gives_both_halves() {
+        let grants = voice_grants(
+            &tsbk(TsbkPayload::MotorolaGroupRegroupChannelGrantUpdate {
+                channel_a: ChannelNumber::new(KNOWN_CHANNEL),
+                supergroup_a: TalkgroupId::new(3705),
+                channel_b: ChannelNumber::new(UNKNOWN_CHANNEL),
+                supergroup_b: TalkgroupId::new(3706),
+            }),
+            &ident_table(),
+        );
+        assert_eq!(grants, [update(3705)], "unresolvable half skipped");
+
+        let both = voice_grants(
+            &tsbk(TsbkPayload::MotorolaGroupRegroupChannelGrantUpdate {
+                channel_a: ChannelNumber::new(KNOWN_CHANNEL),
+                supergroup_a: TalkgroupId::new(3705),
+                channel_b: ChannelNumber::new(KNOWN_CHANNEL),
+                supergroup_b: TalkgroupId::new(3705),
+            }),
+            &ident_table(),
+        );
+        assert_eq!(both, [update(3705), update(3705)]);
+    }
+
+    #[test]
+    fn voice_grants_motorola_regroup_add_carries_no_grant() {
+        let grants = voice_grants(
+            &tsbk(TsbkPayload::MotorolaGroupRegroupAdd {
+                supergroup: TalkgroupId::new(3705),
+                talkgroups: [TalkgroupId::new(3707); 3],
+            }),
+            &ident_table(),
+        );
+        assert!(grants.is_empty());
+    }
+}

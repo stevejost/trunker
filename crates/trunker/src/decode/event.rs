@@ -6,7 +6,7 @@
 
 use std::time::SystemTime;
 
-use crate::output::call_recorder::CompletedRecording;
+use crate::call_stream::CallEvent;
 use crate::p25::error::P25Error;
 use crate::p25::nid::NetworkId;
 use crate::p25::tsbk::Tsbk;
@@ -63,8 +63,8 @@ pub enum DecoderEvent {
     /// A NID decoded on a voice channel pipeline.
     VoiceChannelNid(NetworkId),
 
-    /// A call recording has been finalized.
-    RecordingCompleted(CompletedRecording),
+    /// A call lifecycle event (start, audio, end) from the trunked decoder.
+    Call(CallEvent),
 
     /// A periodic heartbeat for health monitoring.
     Heartbeat {

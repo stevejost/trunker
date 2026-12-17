@@ -591,6 +591,7 @@ async fn main() -> Result<()> {
             json_output: false,
             heartbeat_seconds: 10,
             control_channels,
+            realtime: false,
         };
         trunker::decode::trunked::decode_trunked(
             &mut source,

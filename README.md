@@ -87,6 +87,61 @@ Lists all SoapySDR-compatible devices detected on the system.
 p25 devices
 ```
 
+### `p25 trunk --serve` + `p25 listen` — Live Call Streaming
+
+`--serve` streams every call as its own Opus stream over TCP. Each listener
+subscribes to the talkgroups it wants and mixes them locally; the server
+never mixes. A served recording plays at real speed, as live SDR input
+would; `--no-realtime` reads it as fast as possible instead, which is only
+useful for tests and benchmarks because listeners cannot keep up.
+
+```bash
+# Server: decode a recording (or --device for live SDR) and serve calls
+p25 trunk --input samples/iq/srrcs_wideband_852350000_2400k_cf32.iq \
+  -f 852350000 --modulation cqpsk --serve 127.0.0.1:7355 --system srrcs
+
+# Listener: talkgroup 3769 in the left ear, 3773 in the right
+# (omit --talkgroup to hear every call centred)
+p25 listen 127.0.0.1:7355 --system srrcs --talkgroup 3769:L --talkgroup 3773:R \
+  | ffplay -nodisp -f s16le -ar 8000 -ch_layout stereo -i -
+```
+
+`p25 listen` writes 8 kHz stereo s16le PCM to stdout and one JSON line per
+call event to stderr. Any player that reads raw PCM works
+(`aplay -f S16_LE -r 8000 -c 2` on Linux).
+
+---
+
+## Building
+
+```bash
+cargo build --release -p p25      # binary at target/release/p25
+cargo test
+```
+
+Linux needs `libopus-dev` and, for live SDR hardware, SoapySDR with the
+module for your radio (`libsoapysdr-dev`, `soapysdr-module-rtlsdr`, ...).
+
+### Windows (file playback and listening)
+
+SDR hardware support needs SoapySDR, which is awkward on Windows, so build
+without it. Recorded IQ files, `--serve`, and `p25 listen` all work:
+
+1. Install Rust via [rustup](https://rustup.rs) (default MSVC toolchain, Rust 1.85+).
+2. Install Visual Studio Build Tools with the **Desktop development with C++** workload.
+3. Install [CMake](https://cmake.org) (the Opus codec is built from source) and
+   ffmpeg for `ffplay` (`winget install Kitware.CMake Gyan.FFmpeg`).
+4. Build: `cargo build --release -p p25 --no-default-features`
+
+   CMake 4 (the version bundled with Visual Studio 2026) rejects the bundled
+   Opus build script by default; the repo's `.cargo/config.toml` sets
+   `CMAKE_POLICY_VERSION_MINIMUM=3.5` to allow it.
+
+Run the server and listener as above with `target\release\p25.exe`. Pipe the
+listener into `ffplay` from **cmd.exe** or **PowerShell 7.4+**: Windows
+PowerShell 5.1 re-encodes bytes passed between programs and corrupts the
+audio.
+
 ---
 
 ## Filtering JSON Output
@@ -295,7 +350,16 @@ cargo test tsbk::tests
 
 # Run integration tests with IQ fixtures
 cargo test --test decode_pipeline
+
+# Run the sample-file regression tests (needs the git-ignored captures in samples/iq/)
+cargo test --release -p trunker -- --ignored --skip rtlsdr_reads_nonzero_samples
 ```
+
+An ignored test whose sample file is missing fails, and the message names the
+path and the environment variable that overrides it (for example
+`TRUNKER_WIDEBAND_IQ`). To skip missing samples instead, set
+`TRUNKER_ALLOW_MISSING_SAMPLES=1`; each skipped test prints
+`SKIPPED: <test>: missing <path>` to stderr.
 
 ### Recording IQ Files for Development
 

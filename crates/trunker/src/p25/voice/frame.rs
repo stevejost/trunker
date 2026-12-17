@@ -208,11 +208,10 @@ mod tests {
         let dibits = build_test_frame(&data);
         let frame = VoiceFrame::decode(&dibits).unwrap();
 
-        for i in 0..8 {
+        for (i, (&got, &want)) in frame.chunks.iter().zip(&data).enumerate() {
             assert_eq!(
-                frame.chunks[i], data[i],
-                "chunk u_{i} mismatch: got {:#X}, expected {:#X}",
-                frame.chunks[i], data[i]
+                got, want,
+                "chunk u_{i} mismatch: got {got:#X}, expected {want:#X}"
             );
         }
         assert_eq!(frame.total_errors(), 0);
@@ -231,11 +230,8 @@ mod tests {
         let frame = VoiceFrame::decode(&dibits).unwrap();
 
         // Even with bit errors, the data should decode correctly.
-        for i in 0..8 {
-            assert_eq!(
-                frame.chunks[i], data[i],
-                "chunk u_{i} mismatch after error correction"
-            );
+        for (i, (&got, &want)) in frame.chunks.iter().zip(&data).enumerate() {
+            assert_eq!(got, want, "chunk u_{i} mismatch after error correction");
         }
         // Should have some corrected errors
         assert!(frame.total_errors() > 0);

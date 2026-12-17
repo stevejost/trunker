@@ -339,8 +339,8 @@ mod tests {
     #[test]
     fn field_all_elements_distinct() {
         let mut seen = [false; 64];
-        for i in 0..FIELD_ORDER {
-            let val = EXP[i] as usize;
+        for (i, &val) in EXP.iter().enumerate().take(FIELD_ORDER) {
+            let val = val as usize;
             assert!(!seen[val], "duplicate element at power {i}: {val}");
             assert!(val > 0 && val < 64, "out of range at power {i}: {val}");
             seen[val] = true;
@@ -349,8 +349,7 @@ mod tests {
 
     #[test]
     fn field_log_exp_roundtrip() {
-        for i in 0..FIELD_ORDER {
-            let val = EXP[i];
+        for (i, &val) in EXP.iter().enumerate().take(FIELD_ORDER) {
             assert_eq!(LOG[val as usize], i as u8, "log/exp mismatch at power {i}");
         }
     }

@@ -77,7 +77,7 @@ fn make_nid_word(nac: u16, duid: u8) -> u64 {
     let data = ((nac & 0x0FFF) << 4) | u16::from(duid & 0x0F);
     let bch_word = trunker::p25::bch::encode(data);
     let shifted = bch_word << 1;
-    if shifted.count_ones() % 2 != 0 {
+    if !shifted.count_ones().is_multiple_of(2) {
         shifted | 1
     } else {
         shifted
@@ -266,10 +266,10 @@ fn decode_grant_with_frequency_resolution() {
     // Second TSBK: group voice grant (last_block=1, opcode=0x00 -> 0x80)
     // Channel 0x6009 (id=6, index=9), talkgroup=100, source=12345
     let grant_payload: [u8; 8] = [
+        0x00, // service options
         0x60, 0x09, // channel 0x6009
         0x00, 0x64, // talkgroup 100
         0x00, 0x30, 0x39, // source 12345
-        0x00,
     ];
     let coded_grant = make_coded_tsbk(0x80, &grant_payload);
 

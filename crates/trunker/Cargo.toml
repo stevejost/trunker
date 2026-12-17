@@ -10,7 +10,6 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5"
 crossterm = "0.28"
-libc = "0.2"
 num-complex = "0.4"
 ogg = "0.9"
 opus = "0.3"
@@ -19,9 +18,18 @@ rand_distr = "0.5"
 ratatui = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-soapysdr = "0.4"
+soapysdr = { version = "0.4", optional = true }
 thiserror = "2"
 tracing = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+default = ["soapy"]
+# Live SDR hardware via SoapySDR. Needs the SoapySDR C++ library at build
+# time. Disable (--no-default-features) to build file-only, e.g. on Windows.
+soapy = ["dep:soapysdr"]
 
 [dev-dependencies]
 tempfile = "3"

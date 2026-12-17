@@ -47,6 +47,13 @@ pub enum SdrError {
     /// Error reading samples from a SoapySDR RX stream.
     #[error("SoapySDR stream read error: {0}")]
     StreamRead(String),
+
+    /// SDR hardware was requested from a build without SoapySDR support.
+    #[error(
+        "this p25 build has no SDR hardware support; use --input with an IQ file, \
+         or rebuild with the `soapy` feature (requires the SoapySDR library)"
+    )]
+    SdrSupportNotBuilt,
 }
 
 #[cfg(test)]

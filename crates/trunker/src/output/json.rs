@@ -21,7 +21,7 @@ pub struct TsbkJson {
     pub nac: String,
     /// Opcode as hex string.
     pub opcode: String,
-    /// Human-readable opcode name.
+    /// Human-readable message name, from the (MFID, opcode) pair.
     pub name: &'static str,
     /// Whether this is the last block in a TSDU.
     pub last_block: bool,
@@ -216,7 +216,42 @@ pub enum TsbkFields {
         /// Raw payload bytes as hex string.
         raw_data: String,
     },
-    /// Unknown opcode with raw hex payload.
+    /// Motorola group regroup add command (MOT_GRG_ADD_CMD).
+    MotorolaGroupRegroupAdd {
+        /// Supergroup ID.
+        supergroup: u16,
+        /// Patched talkgroup IDs, exactly as transmitted.
+        talkgroups: [u16; 3],
+    },
+    /// Motorola group regroup channel grant (MOT_GRG_CN_GRANT).
+    MotorolaGroupRegroupChannelGrant {
+        /// Service options byte.
+        service_options: u8,
+        /// Channel number (raw 16-bit value).
+        channel: u16,
+        /// Receive frequency in MHz, or null if unresolvable.
+        frequency: Option<f64>,
+        /// Supergroup ID.
+        supergroup: u16,
+        /// Source unit ID.
+        source: u32,
+    },
+    /// Motorola group regroup channel grant update (MOT_GRG_CN_GRANT_UPDT).
+    MotorolaGroupRegroupChannelGrantUpdate {
+        /// First channel number.
+        channel_a: u16,
+        /// First receive frequency in MHz, or null.
+        frequency_a: Option<f64>,
+        /// First supergroup ID.
+        supergroup_a: u16,
+        /// Second channel number.
+        channel_b: u16,
+        /// Second receive frequency in MHz, or null.
+        frequency_b: Option<f64>,
+        /// Second supergroup ID.
+        supergroup_b: u16,
+    },
+    /// Unknown (MFID, opcode) pair with raw hex payload.
     Unknown {
         /// Raw payload bytes as hex string.
         data: String,
@@ -422,6 +457,41 @@ pub fn to_json_value(nac: Nac, tsbk: &Tsbk, ident_table: &IdentTable) -> TsbkJso
                 .collect::<String>(),
         },
 
+        TsbkPayload::MotorolaGroupRegroupAdd {
+            supergroup,
+            talkgroups,
+        } => TsbkFields::MotorolaGroupRegroupAdd {
+            supergroup: supergroup.value(),
+            talkgroups: talkgroups.map(TalkgroupId::value),
+        },
+
+        TsbkPayload::MotorolaGroupRegroupChannelGrant {
+            service_options,
+            channel,
+            supergroup,
+            source,
+        } => TsbkFields::MotorolaGroupRegroupChannelGrant {
+            service_options: *service_options,
+            channel: channel.value(),
+            frequency: resolve_mhz(ident_table, *channel),
+            supergroup: supergroup.value(),
+            source: source.value(),
+        },
+
+        TsbkPayload::MotorolaGroupRegroupChannelGrantUpdate {
+            channel_a,
+            supergroup_a,
+            channel_b,
+            supergroup_b,
+        } => TsbkFields::MotorolaGroupRegroupChannelGrantUpdate {
+            channel_a: channel_a.value(),
+            frequency_a: resolve_mhz(ident_table, *channel_a),
+            supergroup_a: supergroup_a.value(),
+            channel_b: channel_b.value(),
+            frequency_b: resolve_mhz(ident_table, *channel_b),
+            supergroup_b: supergroup_b.value(),
+        },
+
         TsbkPayload::Unknown { data } => TsbkFields::Unknown {
             data: data.iter().map(|b| format!("{b:02X}")).collect::<String>(),
         },
@@ -430,7 +500,7 @@ pub fn to_json_value(nac: Nac, tsbk: &Tsbk, ident_table: &IdentTable) -> TsbkJso
     TsbkJson {
         nac: format!("0x{:03X}", nac.value()),
         opcode: format!("0x{:02X}", tsbk.header.opcode.raw()),
-        name: tsbk.header.opcode.name(),
+        name: tsbk.header.message_name(),
         last_block: tsbk.header.last_block,
         manufacturer_id: tsbk.header.manufacturer_id,
         fields,
@@ -827,7 +897,7 @@ mod tests {
 
     #[test]
     fn json_group_voice_grant_without_ident_table() {
-        let data: [u8; 10] = [0x80, 0x00, 0x61, 0x23, 0x00, 0x42, 0x01, 0x02, 0x03, 0x00];
+        let data: [u8; 10] = [0x80, 0x00, 0x00, 0x61, 0x23, 0x00, 0x42, 0x01, 0x02, 0x03];
         let tsbk_bytes = make_tsbk_with_crc(&data);
         let parsed = tsbk::parse(&tsbk_bytes).unwrap();
         let nac = Nac::new(0x293);
@@ -847,7 +917,7 @@ mod tests {
 
     #[test]
     fn json_group_voice_grant_with_resolved_frequency() {
-        let data: [u8; 10] = [0x80, 0x00, 0x60, 0x09, 0x00, 0x42, 0x01, 0x02, 0x03, 0x00];
+        let data: [u8; 10] = [0x80, 0x00, 0x00, 0x60, 0x09, 0x00, 0x42, 0x01, 0x02, 0x03];
         let tsbk_bytes = make_tsbk_with_crc(&data);
         let parsed = tsbk::parse(&tsbk_bytes).unwrap();
         let nac = Nac::new(0x293);
@@ -946,9 +1016,89 @@ mod tests {
         assert_eq!(v["data"], "1122334455667788");
     }
 
+    /// An identifier table with SRRCS identifier 0: base 851.00625 MHz,
+    /// 6.25 kHz spacing.
+    fn srrcs_ident_table() -> IdentTable {
+        let mut table = IdentTable::new();
+        table.update(&tsbk::Tsbk {
+            header: tsbk::TsbkHeader {
+                last_block: true,
+                protected: false,
+                opcode: tsbk::TsbkOpcode::IdentifierUpdate,
+                manufacturer_id: 0,
+            },
+            payload: TsbkPayload::IdentifierUpdate {
+                identifier: 0,
+                bandwidth: 12_500,
+                transmit_offset: -45_000_000,
+                channel_spacing: 6_250,
+                base_frequency: 851_006_250,
+            },
+        });
+        table
+    }
+
+    /// JSON for a CRC-valid TSBK built from bytes 0-9.
+    fn json_value(data: &[u8; 10], table: &IdentTable) -> serde_json::Value {
+        let parsed = tsbk::parse(&make_tsbk_with_crc(data)).unwrap();
+        let json = to_json_line(Nac::new(0x5FC), &parsed, table);
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[test]
+    fn json_motorola_group_regroup_add() {
+        let data = [0x80, 0x90, 0x0E, 0x79, 0x0E, 0x7B, 0x0E, 0x7B, 0x0E, 0x79];
+        let v = json_value(&data, &IdentTable::new());
+
+        assert_eq!(v["name"], "MOT_GRG_ADD_CMD");
+        assert_eq!(v["opcode"], "0x00");
+        assert_eq!(v["manufacturer_id"], 0x90);
+        assert_eq!(v["supergroup"], 3705);
+        assert_eq!(v["talkgroups"], serde_json::json!([3707, 3707, 3705]));
+        assert!(v.get("channel").is_none(), "not a grant: {v}");
+    }
+
+    #[test]
+    fn json_motorola_group_regroup_channel_grant() {
+        let data = [0x82, 0x90, 0x00, 0x00, 0xCF, 0x0E, 0x79, 0x89, 0xCB, 0x7B];
+        let v = json_value(&data, &srrcs_ident_table());
+
+        assert_eq!(v["name"], "MOT_GRG_CN_GRANT");
+        assert_eq!(v["opcode"], "0x02");
+        assert_eq!(v["service_options"], 0);
+        assert_eq!(v["channel"], 207);
+        assert_eq!(v["frequency"], 852.3);
+        assert_eq!(v["supergroup"], 3705);
+        assert_eq!(v["source"], 9_030_523);
+    }
+
+    #[test]
+    fn json_motorola_group_regroup_channel_grant_update() {
+        let data = [0x83, 0x90, 0x01, 0xB1, 0x0E, 0x79, 0x01, 0xB1, 0x0E, 0x79];
+        let v = json_value(&data, &srrcs_ident_table());
+
+        assert_eq!(v["name"], "MOT_GRG_CN_GRANT_UPDT");
+        for half in ["a", "b"] {
+            assert_eq!(v[format!("channel_{half}")], 433);
+            assert_eq!(v[format!("frequency_{half}")], 853.7125);
+            assert_eq!(v[format!("supergroup_{half}")], 3705);
+        }
+    }
+
+    #[test]
+    fn json_unparsed_motorola_message_is_unknown() {
+        // 0x09/$90 is not an emergency alarm.
+        let data = [0x89, 0x90, 0xC0, 0x80, 0xC0, 0x00, 0x00, 0x00, 0x08, 0x00];
+        let v = json_value(&data, &IdentTable::new());
+
+        assert_eq!(v["name"], "UNKNOWN");
+        assert_eq!(v["opcode"], "0x09");
+        assert_eq!(v["data"], "C080C00000000800");
+    }
+
     #[test]
     fn json_is_single_line() {
-        let data: [u8; 10] = [0x80, 0x00, 0x61, 0x23, 0x00, 0x42, 0x01, 0x02, 0x03, 0x00];
+        let data: [u8; 10] = [0x80, 0x00, 0x00, 0x61, 0x23, 0x00, 0x42, 0x01, 0x02, 0x03];
         let tsbk_bytes = make_tsbk_with_crc(&data);
         let parsed = tsbk::parse(&tsbk_bytes).unwrap();
         let nac = Nac::new(0x293);
@@ -960,7 +1110,7 @@ mod tests {
 
     #[test]
     fn json_is_valid_json() {
-        let data: [u8; 10] = [0x80, 0x00, 0x61, 0x23, 0x00, 0x42, 0x01, 0x02, 0x03, 0x00];
+        let data: [u8; 10] = [0x80, 0x00, 0x00, 0x61, 0x23, 0x00, 0x42, 0x01, 0x02, 0x03];
         let tsbk_bytes = make_tsbk_with_crc(&data);
         let parsed = tsbk::parse(&tsbk_bytes).unwrap();
         let nac = Nac::new(0x293);

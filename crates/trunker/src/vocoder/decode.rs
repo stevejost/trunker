@@ -4,7 +4,8 @@
 //! The decoder maintains inter-frame state for spectral prediction,
 //! phase continuity, and error rate tracking.
 
-use rand::Rng;
+use rand::rngs::SmallRng;
+use rand::{Rng, SeedableRng};
 
 use super::coefs::Coefficients;
 use super::descramble::{Bootstrap, descramble};
@@ -17,15 +18,50 @@ use super::spectral::Spectrals;
 use super::unvoiced::{Unvoiced, UnvoicedDft};
 use super::voiced::{Phase, PhaseBase, Voiced};
 
+/// Seed for the decoder's noise generator.
+///
+/// The unvoiced spectrum, the phase perturbation (Eq 140) and comfort
+/// noise all need random numbers. Seeding with a fixed value makes the
+/// output a pure function of the input frames: the same frames always
+/// give the same PCM. The value itself has no meaning.
+const NOISE_SEED: u64 = 0x1D3B_0025_5EED_0001;
+
+/// Peak amplitude of the uniform comfort noise output for muted frames
+/// (TIA-102.BABA Section 7.8, p47).
+const COMFORT_NOISE_PEAK: f32 = 5.0;
+
+/// Create the noise generator a fresh decoder starts with.
+///
+/// `SmallRng` is fast and seedable. Its algorithm is not guaranteed to
+/// stay the same across `rand` releases, so PCM is reproducible for a
+/// given `Cargo.lock`, not across dependency upgrades.
+pub(crate) fn noise_rng() -> SmallRng {
+    SmallRng::seed_from_u64(NOISE_SEED)
+}
+
 /// Decodes a stream of IMBE frames into PCM audio.
 ///
 /// Call [`decode`](ImbeDecoder::decode) once per received voice frame.
 /// The decoder tracks inter-frame state (spectral prediction, phase
-/// accumulation, error rate) internally.
-#[derive(Default)]
+/// accumulation, error rate) internally. Its noise generator is seeded
+/// with a fixed value, so two fresh decoders given the same frames
+/// produce bit-identical PCM.
 pub struct ImbeDecoder {
     /// Saved parameters from the previous frame.
     prev: PrevFrame,
+    /// Source of randomness for unvoiced noise, phase and comfort noise.
+    rng: SmallRng,
+}
+
+impl Default for ImbeDecoder {
+    /// Create a decoder with first-frame state [p64] and a freshly
+    /// seeded noise generator.
+    fn default() -> Self {
+        Self {
+            prev: PrevFrame::default(),
+            rng: noise_rng(),
+        }
+    }
 }
 
 impl ImbeDecoder {
@@ -87,9 +123,9 @@ impl ImbeDecoder {
         let threshold = enhance::amplitude_threshold(&errors, self.prev.amplitude_threshold);
         enhance::smooth(&mut enhanced, &mut voice, &errors, &energy, threshold);
 
-        let unvoiced_dft = UnvoicedDft::new(&params, &voice, &enhanced, rand::rng());
+        let unvoiced_dft = UnvoicedDft::new(&params, &voice, &enhanced, &mut self.rng);
         let phase_base = PhaseBase::new(&params, &self.prev);
-        let phase = Phase::new(&phase_base, &params, &self.prev, &voice, rand::rng());
+        let phase = Phase::new(&phase_base, &params, &self.prev, &voice, &mut self.rng);
 
         // Synthesize audio samples (Eq 142): s(n) = s_v(n) + s_uv(n).
         let unvoiced = Unvoiced::new(&unvoiced_dft, &self.prev.unvoiced);
@@ -121,16 +157,17 @@ impl ImbeDecoder {
     /// TIA-102.BABA Section 7.8 (p47).
     fn silence(&mut self, buffer: &mut AudioBuffer) {
         self.repeat(buffer);
-        let mut rng = rand::rng();
         for sample in buffer.iter_mut() {
-            *sample = rng.random_range(-5.0f32..=5.0f32);
+            *sample = self
+                .rng
+                .random_range(-COMFORT_NOISE_PEAK..=COMFORT_NOISE_PEAK);
         }
     }
 
     /// Repeat the previous frame into the given audio buffer.
     ///
     /// Reuses the previous frame's parameters, voice decisions, and enhanced
-    /// spectrals, but generates fresh randomness for the unvoiced DFT and
+    /// spectrals, but draws fresh randomness for the unvoiced DFT and
     /// phase terms (Eqs 99-104). Updates phase base, phase, and unvoiced DFT
     /// state so that phase accumulation (Eq 139) remains continuous.
     fn repeat(&mut self, buffer: &mut AudioBuffer) {
@@ -138,7 +175,7 @@ impl ImbeDecoder {
             &self.prev.params,
             &self.prev.voice,
             &self.prev.enhanced,
-            rand::rng(),
+            &mut self.rng,
         );
         let phase_base = PhaseBase::new(&self.prev.params, &self.prev);
         let phase = Phase::new(
@@ -146,7 +183,7 @@ impl ImbeDecoder {
             &self.prev.params,
             &self.prev,
             &self.prev.voice,
-            rand::rng(),
+            &mut self.rng,
         );
 
         let unvoiced = Unvoiced::new(&unvoiced_dft, &self.prev.unvoiced);
@@ -309,8 +346,7 @@ mod tests {
         decoder.decode(test_frame(), &mut buf_valid);
 
         // Two consecutive invalid frames trigger two repeats.
-        let invalid =
-            ReceivedFrame::new([0b110100000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
+        let invalid = ReceivedFrame::new([0b110100000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
         decoder.decode(invalid.clone(), &mut buf_repeat1);
         decoder.decode(invalid, &mut buf_repeat2);
 
@@ -341,8 +377,7 @@ mod tests {
         let mut buf = [0.0f32; SAMPLES_PER_FRAME];
         decoder_a.decode(test_frame(), &mut buf);
 
-        let invalid =
-            ReceivedFrame::new([0b110100000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
+        let invalid = ReceivedFrame::new([0b110100000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
         decoder_a.decode(invalid, &mut buf);
         let mut buf_a_final = [0.0f32; SAMPLES_PER_FRAME];
         decoder_a.decode(test_frame(), &mut buf_a_final);
@@ -384,8 +419,7 @@ mod tests {
         decoder.decode(test_frame(), &mut buf_valid);
 
         // Two consecutive silence/mute frames.
-        let silence =
-            ReceivedFrame::new([0b110110000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
+        let silence = ReceivedFrame::new([0b110110000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
         decoder.decode(silence.clone(), &mut buf_mute1);
         decoder.decode(silence, &mut buf_mute2);
 
@@ -423,8 +457,7 @@ mod tests {
         let mut buf = [0.0f32; SAMPLES_PER_FRAME];
         decoder_a.decode(test_frame(), &mut buf);
 
-        let silence =
-            ReceivedFrame::new([0b110110000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
+        let silence = ReceivedFrame::new([0b110110000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
         decoder_a.decode(silence, &mut buf);
         let mut buf_a_final = [0.0f32; SAMPLES_PER_FRAME];
         decoder_a.decode(test_frame(), &mut buf_a_final);
@@ -452,6 +485,78 @@ mod tests {
         assert!(
             differs,
             "mute frame should advance state, affecting next frame"
+        );
+    }
+
+    /// Silence frame (b_0 = 216), decoded as comfort noise.
+    fn silence_frame() -> ReceivedFrame {
+        ReceivedFrame::new([0b110110000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7])
+    }
+
+    /// Invalid-period frame (b_0 = 208), decoded as a repeat.
+    fn invalid_frame() -> ReceivedFrame {
+        ReceivedFrame::new([0b110100000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7])
+    }
+
+    /// Decode `frames` with a fresh decoder and return all PCM samples.
+    fn decode_all(frames: &[ReceivedFrame]) -> Vec<f32> {
+        let mut decoder = ImbeDecoder::new();
+        let mut pcm = Vec::with_capacity(frames.len() * SAMPLES_PER_FRAME);
+        for frame in frames {
+            let mut buffer = [0.0f32; SAMPLES_PER_FRAME];
+            decoder.decode(frame.clone(), &mut buffer);
+            pcm.extend_from_slice(&buffer);
+        }
+        pcm
+    }
+
+    /// A sequence that exercises every random path: voice synthesis,
+    /// repeat and comfort noise.
+    fn mixed_frames() -> Vec<ReceivedFrame> {
+        let pattern = [test_frame(), invalid_frame(), silence_frame(), test_frame()];
+        pattern.iter().cycle().take(40).cloned().collect()
+    }
+
+    #[test]
+    fn fresh_decoders_give_bit_identical_pcm() {
+        let first = decode_all(&mixed_frames());
+        let second = decode_all(&mixed_frames());
+
+        assert_eq!(first.len(), 40 * SAMPLES_PER_FRAME);
+        for (n, (a, b)) in first.iter().zip(&second).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "sample {n} differs: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn different_history_gives_different_noise() {
+        // The RNG is seeded once per decoder, not once per frame: a
+        // decoder that has already produced noise must not replay it.
+        let silence_only = decode_all(&[silence_frame()]);
+        let after_noise = decode_all(&[silence_frame(), silence_frame()]);
+
+        assert_ne!(
+            silence_only[..],
+            after_noise[SAMPLES_PER_FRAME..],
+            "second comfort noise frame repeated the first"
+        );
+    }
+
+    #[test]
+    fn comfort_noise_statistics_match_uniform_distribution() {
+        // Uniform noise on [-A, A] has mean 0 and RMS A / sqrt(3).
+        let frames = vec![silence_frame(); 1000];
+        let pcm = decode_all(&frames);
+
+        let count = pcm.len() as f64;
+        let mean = pcm.iter().map(|&s| f64::from(s)).sum::<f64>() / count;
+        let rms = (pcm.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / count).sqrt();
+        let expected_rms = f64::from(COMFORT_NOISE_PEAK) / 3.0f64.sqrt();
+
+        assert!(mean.abs() < 0.05, "comfort noise mean {mean} not near 0");
+        assert!(
+            (rms - expected_rms).abs() / expected_rms < 0.01,
+            "comfort noise RMS {rms}, expected {expected_rms}"
         );
     }
 }
