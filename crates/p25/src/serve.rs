@@ -74,16 +74,20 @@ fn serve(listener: TcpListener, system: String) -> Result<WireSink> {
         accept,
         local_addr,
         calls: HashMap::new(),
-        starts: HashMap::new(),
         pcm: Vec::with_capacity(FRAME_SAMPLES),
         packet: vec![0; MAX_PACKET_BYTES],
     })
 }
 
-/// Per-call encoder state.
-struct CallEncoder {
-    encoder: opus::Encoder,
+/// State of one open call.
+struct OpenCall {
+    /// The call's Opus encoder; `None` if it could not be created, in
+    /// which case the call is announced but carries no audio.
+    encoder: Option<opus::Encoder>,
     talkgroup: u32,
+    /// The call's start event, kept current by call updates so late
+    /// joiners are replayed the latest source.
+    start: Event,
 }
 
 /// Event sink that publishes call events and audio to wire clients.
@@ -95,10 +99,7 @@ pub struct WireSink {
     /// Address the listener is bound to, used to wake the accept thread.
     local_addr: SocketAddr,
     /// Open calls by call id; each has its own encoder.
-    calls: HashMap<CallId, CallEncoder>,
-    /// Start event of each open call, kept current by call updates so
-    /// late joiners are replayed the latest source.
-    starts: HashMap<CallId, Event>,
+    calls: HashMap<CallId, OpenCall>,
     /// Reused buffer for leveled i16 samples.
     pcm: Vec<i16>,
     /// Reused buffer for one encoded Opus packet.
@@ -122,15 +123,11 @@ impl WireSink {
     fn call_started(&mut self, start: CallStart) {
         let call_id = wire_call_id(start.id);
         let talkgroup = u32::from(start.talkgroup.value());
-        match create_call_encoder() {
-            Ok(encoder) => {
-                self.calls
-                    .insert(call_id, CallEncoder { encoder, talkgroup });
-            }
-            Err(error) => {
+        let encoder = create_call_encoder()
+            .inspect_err(|error| {
                 tracing::warn!(?call_id, %error, "cannot create Opus encoder; call has no audio");
-            }
-        }
+            })
+            .ok();
         let event = Event::CallStart {
             call_id,
             system: self.system.clone(),
@@ -143,24 +140,29 @@ impl WireSink {
         if let Some(frame) = json_frame(FrameKind::Event, &event) {
             lock(&self.hub).call_started(call_id, frame);
         }
-        self.starts.insert(call_id, event);
+        let call = OpenCall {
+            encoder,
+            talkgroup,
+            start: event,
+        };
+        self.calls.insert(call_id, call);
     }
 
     fn call_updated(&mut self, update: &CallUpdate) {
         let call_id = wire_call_id(update.id);
         let source = update.source.value();
-        let Some(start) = self.starts.get_mut(&call_id) else {
+        let Some(call) = self.calls.get_mut(&call_id) else {
             return;
         };
         if let Event::CallStart {
             source: current, ..
-        } = start
+        } = &mut call.start
         {
             *current = Some(source);
         }
         let event = Event::CallUpdate { call_id, source };
         if let (Some(start), Some(frame)) = (
-            json_frame(FrameKind::Event, start),
+            json_frame(FrameKind::Event, &call.start),
             json_frame(FrameKind::Event, &event),
         ) {
             lock(&self.hub).call_updated(call_id, start, frame);
@@ -172,6 +174,9 @@ impl WireSink {
         let Some(call) = self.calls.get_mut(&call_id) else {
             return;
         };
+        let Some(encoder) = call.encoder.as_mut() else {
+            return;
+        };
         if audio.samples.len() != FRAME_SAMPLES {
             tracing::warn!(
                 ?call_id,
@@ -181,7 +186,7 @@ impl WireSink {
             return;
         }
         level_vocoder_block(&audio.samples, &mut self.pcm);
-        let length = match call.encoder.encode(&self.pcm, &mut self.packet) {
+        let length = match encoder.encode(&self.pcm, &mut self.packet) {
             Ok(length) => length,
             Err(error) => {
                 tracing::warn!(?call_id, sequence = audio.sequence, %error, "Opus encode failed");
@@ -201,7 +206,6 @@ impl WireSink {
     fn call_ended(&mut self, end: &CallEnd) {
         let call_id = wire_call_id(end.id);
         self.calls.remove(&call_id);
-        self.starts.remove(&call_id);
         let event = Event::CallEnd {
             call_id,
             reason: end_reason(end.reason),
@@ -637,7 +641,7 @@ mod tests {
         sink.handle(ended(1, EndReason::SimpleTerminator));
         expect_end(&mut early, 1, CallEndReason::Terminator);
         expect_end(&mut late, 1, CallEndReason::Terminator);
-        assert!(sink.starts.is_empty(), "start forgotten when the call ends");
+        assert!(sink.calls.is_empty(), "start forgotten when the call ends");
         sink.shutdown();
     }
 

@@ -34,11 +34,8 @@ pub const MOTOROLA_MANUFACTURER_ID: u8 = 0x90;
 /// Octet 0 of an accepted Group Voice Channel User LC: P = 0, SF = 0,
 /// LCO = 0 (TIA-102.AABF-D §7.3.1 defines it only with SF = 0).
 const GROUP_VOICE_CHANNEL_USER_OCTET_0: u8 = 0x00;
-/// Octet 3 bit S: an explicit source ID is required and the next LC is
-/// the Source ID Extension (TIA-102.AABF-D §7.3.1).
-const EXPLICIT_SOURCE_FLAG: u8 = 0x01;
-/// Talkgroup and source address meaning "unassigned".
-const UNASSIGNED_ADDRESS: u32 = 0;
+/// Talkgroup address meaning "unassigned".
+const UNASSIGNED_TALKGROUP: u16 = 0;
 
 // ---------------------------------------------------------------------------
 // Link Control opcode
@@ -268,7 +265,7 @@ impl GroupVoiceTraffic {
             STANDARD_MANUFACTURER_IDS.contains(&user.manufacturer_id()) || user.is_group_regroup();
         let usable = lc.raw()[0] == GROUP_VOICE_CHANNEL_USER_OCTET_0
             && accepted_manufacturer
-            && u32::from(user.talkgroup().value()) != UNASSIGNED_ADDRESS;
+            && user.talkgroup().value() != UNASSIGNED_TALKGROUP;
         usable.then_some(user)
     }
 
@@ -278,20 +275,16 @@ impl GroupVoiceTraffic {
         self.manufacturer_id() == MOTOROLA_MANUFACTURER_ID
     }
 
-    /// Whether the next LC carries the Source ID Extension (S flag).
-    pub fn explicit_source_required(&self) -> bool {
-        self.0.0[3] & EXPLICIT_SOURCE_FLAG != 0
-    }
-
-    /// Source address of the talker, or `None` when unassigned (0).
+    /// Source address of the talker, or `None` when it names no
+    /// individual unit: unassigned ($000000) or a special address such as
+    /// ALL unit ($FFFFFF).
     pub fn source(&self) -> Option<SourceId> {
-        let source = self.source_unit();
-        (source.value() != UNASSIGNED_ADDRESS).then_some(source)
+        self.source_unit().assignable()
     }
 
-    /// Manufacturer ID.
+    /// Manufacturer ID; see [`LinkControlFields::manufacturer_id`].
     pub fn manufacturer_id(&self) -> u8 {
-        self.0.0[1]
+        self.0.manufacturer_id()
     }
 
     /// Service options byte.
@@ -598,19 +591,23 @@ mod tests {
     }
 
     #[test]
-    fn explicit_source_flag_is_octet_3_bit_0() {
+    fn octet_3_is_not_part_of_talkgroup() {
         let mut bytes = group_voice_user(0x00, 0x00, 3769, 1234);
-        assert!(!accepted(bytes).unwrap().explicit_source_required());
-        bytes[3] = 0xFE; // reserved bits only
-        assert!(!accepted(bytes).unwrap().explicit_source_required());
-        bytes[3] = 0x01;
+        bytes[3] = 0xFF; // reserved bits and the S flag
         let user = accepted(bytes).unwrap();
-        assert!(user.explicit_source_required());
-        assert_eq!(
-            user.talkgroup(),
-            TalkgroupId::new(3769),
-            "octet 3 is not talkgroup"
-        );
+        assert_eq!(user.talkgroup(), TalkgroupId::new(3769));
+        assert_eq!(user.source(), Some(SourceId::new(1234)));
+    }
+
+    #[test]
+    fn special_unit_addresses_are_not_sources() {
+        for special in [0xFF_FFFC, 0xFF_FFFD, 0xFF_FFFE, 0xFF_FFFF] {
+            let user = accepted(group_voice_user(0x00, 0x90, 3705, special)).unwrap();
+            assert_eq!(user.source(), None, "{special:#X}");
+            assert_eq!(user.source_unit(), SourceId::new(special), "raw value kept");
+        }
+        let last = accepted(group_voice_user(0x00, 0x00, 3705, 0xFF_FFFB)).unwrap();
+        assert_eq!(last.source(), Some(SourceId::new(0xFF_FFFB)));
     }
 
     #[test]

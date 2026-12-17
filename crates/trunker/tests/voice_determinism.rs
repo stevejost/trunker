@@ -25,6 +25,7 @@ use std::sync::atomic::AtomicBool;
 
 use num_complex::Complex;
 
+use trunker::call_stream::CallEvent;
 use trunker::channel_manager::{
     ChannelManager, ChannelManagerConfig, IqDelivery, VoiceChannelEvent,
 };
@@ -274,7 +275,33 @@ struct VoiceFrameSink {
     frames: Vec<(u64, [u32; 8])>,
     /// Codewords of the voice frame whose audio comes next.
     last_codewords: Option<[u32; 8]>,
+    /// One timestamp-free line per call event (see [`describe_call`]).
+    calls: Vec<String>,
     heartbeats: u32,
+}
+
+/// A call event without its wall-clock timestamp or PCM, for comparing
+/// the call stream of two runs.
+fn describe_call(event: &CallEvent) -> String {
+    match event {
+        CallEvent::Started(start) => format!(
+            "start {} tg{} src{:?} {}",
+            start.id.value(),
+            start.talkgroup.value(),
+            start.source.map(|source| source.value()),
+            start.frequency.hz()
+        ),
+        CallEvent::Audio(audio) => format!("audio {} #{}", audio.id.value(), audio.sequence),
+        CallEvent::Updated(update) => {
+            format!("update {} src{}", update.id.value(), update.source.value())
+        }
+        CallEvent::Ended(end) => format!(
+            "end {} {:?} frames{}",
+            end.id.value(),
+            end.reason,
+            end.frame_count
+        ),
+    }
 }
 
 impl EventSink for VoiceFrameSink {
@@ -286,6 +313,7 @@ impl EventSink for VoiceFrameSink {
                     self.frames.push((frequency, codewords));
                 }
             }
+            DecoderEvent::Call(call) => self.calls.push(describe_call(&call)),
             DecoderEvent::Heartbeat { .. } => self.heartbeats += 1,
             _ => {}
         }
@@ -376,5 +404,15 @@ fn wideband_first_minute_is_deterministic() {
     assert!(
         first.frames == second.frames,
         "voice frame streams differ between runs"
+    );
+    assert!(
+        first.calls.iter().any(|line| line.starts_with("start")),
+        "no calls announced in 60 s"
+    );
+    assert!(
+        first.calls == second.calls,
+        "call event streams differ between runs ({} / {} events)",
+        first.calls.len(),
+        second.calls.len()
     );
 }
