@@ -1,8 +1,15 @@
 //! Trunking Signaling Block (TSBK) packet parser.
 //!
 //! Parses decoded TSBK payloads (12 bytes) into structured fields based
-//! on the opcode. Handles CRC-16 verification and opcode dispatch.
+//! on the manufacturer ID (MFID) and opcode. Handles CRC-16 verification
+//! and dispatch.
+//!
+//! The opcode only names a standard message when the MFID is standard
+//! ($00 or $01). Under another MFID the same opcode is a vendor message:
+//! the Motorola ($90) group regroup messages are parsed, and every other
+//! vendor message is kept as raw bytes.
 
+use crate::p25::consts::{MFID_MOTOROLA, MFID_STANDARD, MFID_STANDARD_ALT};
 use crate::p25::crc;
 use crate::p25::error::P25Error;
 use crate::p25::types::{
@@ -108,7 +115,7 @@ impl TsbkOpcode {
             Self::NetworkStatusBroadcastAlt => "NET2_STS_BCST",
             Self::AdjacentStatusBroadcast => "ADJ_STS_BCST",
             Self::ChannelParametersUpdate => "CH_PARAMS_UPDT",
-            Self::Unknown(_) => "UNKNOWN",
+            Self::Unknown(_) => UNKNOWN_MESSAGE_NAME,
         }
     }
 
@@ -139,6 +146,45 @@ impl TsbkOpcode {
     }
 }
 
+/// Message name for a TSBK whose (MFID, opcode) pair is not recognised.
+const UNKNOWN_MESSAGE_NAME: &str = "UNKNOWN";
+
+/// Motorola (MFID $90) group regroup messages, the only vendor messages
+/// parsed into typed payloads.
+///
+/// Layouts follow OP25 `tk_p25.py`, checked against SRRCS traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MotorolaGroupRegroupOpcode {
+    /// Group regroup add command, MOT_GRG_ADD_CMD (0x00).
+    Add,
+    /// Group regroup channel grant, MOT_GRG_CN_GRANT (0x02).
+    ChannelGrant,
+    /// Group regroup channel grant update, MOT_GRG_CN_GRANT_UPDT (0x03).
+    ChannelGrantUpdate,
+}
+
+impl MotorolaGroupRegroupOpcode {
+    /// The Motorola message for a 6-bit opcode, or `None` when it is not
+    /// one that is parsed.
+    fn from_raw(opcode: u8) -> Option<Self> {
+        match opcode {
+            0x00 => Some(Self::Add),
+            0x02 => Some(Self::ChannelGrant),
+            0x03 => Some(Self::ChannelGrantUpdate),
+            _ => None,
+        }
+    }
+
+    /// The message name for JSON output.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Add => "MOT_GRG_ADD_CMD",
+            Self::ChannelGrant => "MOT_GRG_CN_GRANT",
+            Self::ChannelGrantUpdate => "MOT_GRG_CN_GRANT_UPDT",
+        }
+    }
+}
+
 /// Common TSBK header fields extracted from the first two bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct TsbkHeader {
@@ -146,10 +192,39 @@ pub struct TsbkHeader {
     pub last_block: bool,
     /// Whether the payload is encrypted.
     pub protected: bool,
-    /// Message type.
+    /// Opcode bits. Names a standard message only when
+    /// [`manufacturer_id`](Self::manufacturer_id) is standard; see
+    /// [`message_name`](Self::message_name).
     pub opcode: TsbkOpcode,
-    /// Manufacturer ID (0x00 = standard).
+    /// Manufacturer ID ($00 and $01 = standard, $90 = Motorola).
     pub manufacturer_id: u8,
+}
+
+impl TsbkHeader {
+    /// Whether the MFID selects the standard TIA-102 message layouts.
+    fn is_standard(&self) -> bool {
+        matches!(self.manufacturer_id, MFID_STANDARD | MFID_STANDARD_ALT)
+    }
+
+    /// The parsed Motorola group regroup message this header names, if any.
+    fn motorola_opcode(&self) -> Option<MotorolaGroupRegroupOpcode> {
+        if self.manufacturer_id != MFID_MOTOROLA {
+            return None;
+        }
+        MotorolaGroupRegroupOpcode::from_raw(self.opcode.raw())
+    }
+
+    /// The message name for JSON output, from the (MFID, opcode) pair.
+    ///
+    /// Standard MFIDs give the standard opcode name, the parsed Motorola
+    /// messages give their `MOT_` name, and anything else is "UNKNOWN".
+    pub fn message_name(&self) -> &'static str {
+        if self.is_standard() {
+            return self.opcode.name();
+        }
+        self.motorola_opcode()
+            .map_or(UNKNOWN_MESSAGE_NAME, MotorolaGroupRegroupOpcode::name)
+    }
 }
 
 /// Parsed TSBK message with opcode-specific payload.
@@ -164,7 +239,7 @@ pub struct Tsbk {
 /// Opcode-specific TSBK payload data.
 #[derive(Debug, Clone)]
 pub enum TsbkPayload {
-    /// Group voice channel grant.
+    /// Group voice channel grant (GRP_V_CH_GRANT, 0x00).
     GroupVoiceChannelGrant {
         /// Channel to tune to.
         channel: ChannelNumber,
@@ -329,7 +404,40 @@ pub enum TsbkPayload {
         /// Raw payload bytes for provenance.
         raw_data: [u8; 8],
     },
-    /// Unknown or unhandled opcode (raw payload bytes).
+    /// Motorola group regroup add command (MOT_GRG_ADD_CMD, 0x00/$90):
+    /// patches talkgroups into a supergroup. Carries no channel.
+    MotorolaGroupRegroupAdd {
+        /// Supergroup the talkgroups are patched into.
+        supergroup: TalkgroupId,
+        /// Patched talkgroups exactly as transmitted. Slots may repeat a
+        /// talkgroup or hold the supergroup itself.
+        talkgroups: [TalkgroupId; 3],
+    },
+    /// Motorola group regroup channel grant (MOT_GRG_CN_GRANT, 0x02/$90):
+    /// a supergroup call keyed up on a channel.
+    MotorolaGroupRegroupChannelGrant {
+        /// Service options.
+        service_options: u8,
+        /// Channel to tune to.
+        channel: ChannelNumber,
+        /// Supergroup for the conversation, used as its talkgroup.
+        supergroup: TalkgroupId,
+        /// Unit that initiated the conversation.
+        source: SourceId,
+    },
+    /// Motorola group regroup channel grant update (MOT_GRG_CN_GRANT_UPDT,
+    /// 0x03/$90): two channel/supergroup pairs in use.
+    MotorolaGroupRegroupChannelGrantUpdate {
+        /// First channel.
+        channel_a: ChannelNumber,
+        /// First supergroup.
+        supergroup_a: TalkgroupId,
+        /// Second channel.
+        channel_b: ChannelNumber,
+        /// Second supergroup.
+        supergroup_b: TalkgroupId,
+    },
+    /// Unknown or unhandled (MFID, opcode) pair (raw payload bytes).
     Unknown {
         /// Raw payload bytes (2..10).
         data: [u8; 8],
@@ -373,9 +481,26 @@ fn parse_header(data: &[u8; 12]) -> TsbkHeader {
     }
 }
 
-/// Parse opcode-specific payload fields.
+/// Parse payload fields for the header's (MFID, opcode) pair.
 fn parse_payload(header: &TsbkHeader, data: &[u8; 12]) -> TsbkPayload {
-    match header.opcode {
+    if header.is_standard() {
+        return parse_standard_payload(header.opcode, data);
+    }
+    match header.motorola_opcode() {
+        Some(MotorolaGroupRegroupOpcode::Add) => parse_motorola_group_regroup_add(data),
+        Some(MotorolaGroupRegroupOpcode::ChannelGrant) => {
+            parse_motorola_group_regroup_channel_grant(data)
+        }
+        Some(MotorolaGroupRegroupOpcode::ChannelGrantUpdate) => {
+            parse_motorola_group_regroup_channel_grant_update(data)
+        }
+        None => parse_unknown(data),
+    }
+}
+
+/// Parse payload fields of a standard-MFID message by opcode.
+fn parse_standard_payload(opcode: TsbkOpcode, data: &[u8; 12]) -> TsbkPayload {
+    match opcode {
         TsbkOpcode::GroupVoiceChannelGrant => parse_group_voice_grant(data),
         TsbkOpcode::GroupVoiceChannelGrantUpdate => parse_group_voice_grant_update(data),
         TsbkOpcode::GroupVoiceChannelGrantUpdateExplicit => {
@@ -405,12 +530,13 @@ fn parse_payload(header: &TsbkHeader, data: &[u8; 12]) -> TsbkPayload {
 
 /// Parse group voice channel grant (opcode 0x00).
 ///
-/// Layout: [opts(1), ch(2), tg(2), src(3)]
+/// Layout bytes 2-9: [opts(1), ch(2), tg(2), src(3)]. The service
+/// options byte is not kept.
 fn parse_group_voice_grant(data: &[u8; 12]) -> TsbkPayload {
     TsbkPayload::GroupVoiceChannelGrant {
-        channel: ChannelNumber::new(u16::from_be_bytes([data[2], data[3]])),
-        talkgroup: TalkgroupId::new(u16::from_be_bytes([data[4], data[5]])),
-        source: SourceId::new(u32::from_be_bytes([0, data[6], data[7], data[8]])),
+        channel: ChannelNumber::new(u16::from_be_bytes([data[3], data[4]])),
+        talkgroup: TalkgroupId::new(u16::from_be_bytes([data[5], data[6]])),
+        source: SourceId::new(u32::from_be_bytes([0, data[7], data[8], data[9]])),
     }
 }
 
@@ -723,7 +849,45 @@ fn parse_ident_candidate(data: &[u8; 12]) -> TsbkPayload {
     }
 }
 
-/// Parse unknown or unhandled opcode.
+/// Parse Motorola group regroup add command (0x00/$90).
+///
+/// Layout bytes 2-9: [supergroup(2), tg_1(2), tg_2(2), tg_3(2)]
+fn parse_motorola_group_regroup_add(data: &[u8; 12]) -> TsbkPayload {
+    TsbkPayload::MotorolaGroupRegroupAdd {
+        supergroup: TalkgroupId::new(u16::from_be_bytes([data[2], data[3]])),
+        talkgroups: [
+            TalkgroupId::new(u16::from_be_bytes([data[4], data[5]])),
+            TalkgroupId::new(u16::from_be_bytes([data[6], data[7]])),
+            TalkgroupId::new(u16::from_be_bytes([data[8], data[9]])),
+        ],
+    }
+}
+
+/// Parse Motorola group regroup channel grant (0x02/$90).
+///
+/// Layout bytes 2-9: [opts(1), ch(2), supergroup(2), src(3)]
+fn parse_motorola_group_regroup_channel_grant(data: &[u8; 12]) -> TsbkPayload {
+    TsbkPayload::MotorolaGroupRegroupChannelGrant {
+        service_options: data[2],
+        channel: ChannelNumber::new(u16::from_be_bytes([data[3], data[4]])),
+        supergroup: TalkgroupId::new(u16::from_be_bytes([data[5], data[6]])),
+        source: SourceId::new(u32::from_be_bytes([0, data[7], data[8], data[9]])),
+    }
+}
+
+/// Parse Motorola group regroup channel grant update (0x03/$90).
+///
+/// Layout bytes 2-9: [ch_a(2), supergroup_a(2), ch_b(2), supergroup_b(2)]
+fn parse_motorola_group_regroup_channel_grant_update(data: &[u8; 12]) -> TsbkPayload {
+    TsbkPayload::MotorolaGroupRegroupChannelGrantUpdate {
+        channel_a: ChannelNumber::new(u16::from_be_bytes([data[2], data[3]])),
+        supergroup_a: TalkgroupId::new(u16::from_be_bytes([data[4], data[5]])),
+        channel_b: ChannelNumber::new(u16::from_be_bytes([data[6], data[7]])),
+        supergroup_b: TalkgroupId::new(u16::from_be_bytes([data[8], data[9]])),
+    }
+}
+
+/// Parse an unknown or unhandled (MFID, opcode) pair.
 fn parse_unknown(data: &[u8; 12]) -> TsbkPayload {
     let mut payload_data = [0u8; 8];
     payload_data.copy_from_slice(&data[2..10]);
@@ -876,28 +1040,54 @@ mod tests {
         }
     }
 
+    /// A CRC-valid TSBK with the given opcode byte, MFID and bytes 2-9.
+    fn make_tsbk(opcode_byte: u8, mfid: u8, body: [u8; 8]) -> [u8; 12] {
+        let mut data = [0u8; 10];
+        data[0] = opcode_byte;
+        data[1] = mfid;
+        data[2..].copy_from_slice(&body);
+        make_tsbk_with_crc(&data)
+    }
+
+    /// Bytes 2-9 of a real SRRCS GRP_V_CH_GRANT: options 0x04, channel
+    /// 345, talkgroup 3605, source 9090037.
+    const SRRCS_GRANT_BODY: [u8; 8] = [0x04, 0x01, 0x59, 0x0E, 0x15, 0x8A, 0xB3, 0xF5];
+
+    fn assert_srrcs_grant(payload: &TsbkPayload) {
+        match payload {
+            TsbkPayload::GroupVoiceChannelGrant {
+                channel,
+                talkgroup,
+                source,
+            } => {
+                assert_eq!(channel.value(), 345);
+                assert_eq!(talkgroup.value(), 3605);
+                assert_eq!(source.value(), 9_090_037);
+            }
+            other => panic!("expected GroupVoiceChannelGrant, got {other:?}"),
+        }
+    }
+
     #[test]
     fn parse_group_voice_channel_grant() {
-        // opcode 0x00, mfid 0x00
-        let data: [u8; 10] = [
-            0x80, // last_block=1, protected=0, opcode=0x00
-            0x00, // mfid
-            0x61, 0x23, // channel 0x6123
-            0x00, 0x42, // talkgroup 66
-            0x01, 0x02, 0x03, // source 0x010203
-            0x00, // padding (will be overwritten by CRC)
-        ];
-        let tsbk = make_tsbk_with_crc(&data);
+        let tsbk = make_tsbk(0x80, MFID_STANDARD, SRRCS_GRANT_BODY);
         let parsed = parse(&tsbk).unwrap();
 
         assert_eq!(parsed.header.opcode, TsbkOpcode::GroupVoiceChannelGrant);
+        assert_eq!(parsed.header.message_name(), "GRP_V_CH_GRANT");
+        assert_srrcs_grant(&parsed.payload);
+    }
+
+    #[test]
+    fn grant_channel_splits_into_identifier_and_index() {
+        let body = [0x00, 0x61, 0x23, 0x00, 0x42, 0x01, 0x02, 0x03];
+        let parsed = parse(&make_tsbk(0x80, MFID_STANDARD, body)).unwrap();
         match parsed.payload {
             TsbkPayload::GroupVoiceChannelGrant {
                 channel,
                 talkgroup,
                 source,
             } => {
-                assert_eq!(channel.value(), 0x6123);
                 assert_eq!(channel.identifier(), 6);
                 assert_eq!(channel.index(), 0x123);
                 assert_eq!(talkgroup.value(), 66);
@@ -905,6 +1095,124 @@ mod tests {
             }
             other => panic!("expected GroupVoiceChannelGrant, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn alternate_standard_mfid_parses_as_standard() {
+        let parsed = parse(&make_tsbk(0x80, MFID_STANDARD_ALT, SRRCS_GRANT_BODY)).unwrap();
+        assert_eq!(parsed.header.message_name(), "GRP_V_CH_GRANT");
+        assert_srrcs_grant(&parsed.payload);
+    }
+
+    #[test]
+    fn other_vendor_mfid_parses_as_unknown() {
+        let parsed = parse(&make_tsbk(0x80, 0xA4, SRRCS_GRANT_BODY)).unwrap();
+        assert_eq!(parsed.header.opcode, TsbkOpcode::GroupVoiceChannelGrant);
+        assert_eq!(parsed.header.message_name(), "UNKNOWN");
+        match parsed.payload {
+            TsbkPayload::Unknown { data } => assert_eq!(data, SRRCS_GRANT_BODY),
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_motorola_group_regroup_add() {
+        let body = [0x0E, 0x79, 0x0E, 0x7B, 0x0E, 0x7B, 0x0E, 0x79];
+        let parsed = parse(&make_tsbk(0x80, MFID_MOTOROLA, body)).unwrap();
+        assert_eq!(parsed.header.message_name(), "MOT_GRG_ADD_CMD");
+        match parsed.payload {
+            TsbkPayload::MotorolaGroupRegroupAdd {
+                supergroup,
+                talkgroups,
+            } => {
+                assert_eq!(supergroup.value(), 3705);
+                assert_eq!(talkgroups.map(TalkgroupId::value), [3707, 3707, 3705]);
+            }
+            other => panic!("expected MotorolaGroupRegroupAdd, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_motorola_group_regroup_channel_grant() {
+        let body = [0x00, 0x00, 0xCF, 0x0E, 0x79, 0x89, 0xCB, 0x7B];
+        let parsed = parse(&make_tsbk(0x82, MFID_MOTOROLA, body)).unwrap();
+        assert_eq!(parsed.header.message_name(), "MOT_GRG_CN_GRANT");
+        match parsed.payload {
+            TsbkPayload::MotorolaGroupRegroupChannelGrant {
+                service_options,
+                channel,
+                supergroup,
+                source,
+            } => {
+                assert_eq!(service_options, 0);
+                assert_eq!(channel.value(), 207);
+                assert_eq!(supergroup.value(), 3705);
+                assert_eq!(source.value(), 9_030_523);
+            }
+            other => panic!("expected MotorolaGroupRegroupChannelGrant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_motorola_group_regroup_channel_grant_update() {
+        let body = [0x01, 0xB1, 0x0E, 0x79, 0x01, 0xB2, 0x0E, 0x7A];
+        let parsed = parse(&make_tsbk(0x83, MFID_MOTOROLA, body)).unwrap();
+        assert_eq!(parsed.header.message_name(), "MOT_GRG_CN_GRANT_UPDT");
+        match parsed.payload {
+            TsbkPayload::MotorolaGroupRegroupChannelGrantUpdate {
+                channel_a,
+                supergroup_a,
+                channel_b,
+                supergroup_b,
+            } => {
+                assert_eq!(channel_a.value(), 433);
+                assert_eq!(supergroup_a.value(), 3705);
+                assert_eq!(channel_b.value(), 434);
+                assert_eq!(supergroup_b.value(), 3706);
+            }
+            other => panic!("expected MotorolaGroupRegroupChannelGrantUpdate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn srrcs_motorola_grant_update_vector() {
+        let body = [0x01, 0xB1, 0x0E, 0x79, 0x01, 0xB1, 0x0E, 0x79];
+        let parsed = parse(&make_tsbk(0x83, MFID_MOTOROLA, body)).unwrap();
+        match parsed.payload {
+            TsbkPayload::MotorolaGroupRegroupChannelGrantUpdate {
+                channel_a,
+                supergroup_a,
+                channel_b,
+                supergroup_b,
+            } => {
+                assert_eq!((channel_a.value(), supergroup_a.value()), (433, 3705));
+                assert_eq!((channel_b.value(), supergroup_b.value()), (433, 3705));
+            }
+            other => panic!("expected MotorolaGroupRegroupChannelGrantUpdate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unparsed_motorola_opcodes_are_unknown() {
+        let body = [0xC0, 0x80, 0xC0, 0x00, 0x00, 0x00, 0x08, 0x00];
+        // 0x05 and 0x09 would be UNT_TO_UNT_ANS_REQ and EMERGENCY_ALRM
+        // under a standard MFID; 0x0B (MOT_BSI) is not parsed either.
+        for opcode_byte in [0x85, 0x89, 0x8B] {
+            let parsed = parse(&make_tsbk(opcode_byte, MFID_MOTOROLA, body)).unwrap();
+            assert_eq!(parsed.header.message_name(), "UNKNOWN");
+            match parsed.payload {
+                TsbkPayload::Unknown { data } => assert_eq!(data, body),
+                other => panic!("expected Unknown for {opcode_byte:#04X}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn standard_mfid_keeps_standard_message_names() {
+        let body = [0; 8];
+        let parsed = parse(&make_tsbk(0x89, MFID_STANDARD, body)).unwrap();
+        assert_eq!(parsed.header.message_name(), "EMERGENCY_ALRM");
+        assert!(matches!(parsed.payload, TsbkPayload::EmergencyAlarm { .. }));
     }
 
     #[test]
