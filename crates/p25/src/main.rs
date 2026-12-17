@@ -275,9 +275,10 @@ enum Command {
 
         /// Output directory for per-call audio recordings.
         ///
-        /// When set, each voice call is recorded to a separate file
-        /// under `{output_dir}/{date}/{talkgroup}_{timestamp}.{ext}`.
-        /// Implies --decode-audio.
+        /// When set, each voice call is recorded to a separate file,
+        /// `{output_dir}/{talkgroup}_{call_id}.{ext}`, with the same
+        /// boundaries as the calls --serve streams. Files from earlier
+        /// runs are never overwritten. Implies --decode-audio.
         #[arg(long)]
         output_dir: Option<String>,
 
