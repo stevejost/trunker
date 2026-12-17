@@ -22,7 +22,7 @@ use crate::p25::ident::IdentTable;
 use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::tsbk::{Tsbk, TsbkPayload};
-use crate::p25::types::Frequency;
+use crate::p25::types::{Frequency, SourceId};
 use crate::pipeline::{self, ChannelPipeline, PipelineConfig};
 use crate::sdr::pacer::Pacer;
 use crate::sdr::sample_source::{SampleSource, SdrStatsHandles};
@@ -277,6 +277,7 @@ pub fn decode_trunked(
         samples = cc_pipeline.sample_count(),
         tsbks = tsbk_count,
         active_voice_channels = voice.channel_manager.active_channel_count(),
+        unattributed_voice_frames = voice.call_stream.unattributed_frames(),
         "trunked decode complete"
     );
     Ok(())
@@ -641,8 +642,11 @@ fn start_recordings(
     for grant in grants {
         if channel_manager.is_in_band(grant.frequency)
             && !recorder.has_active_recording(&grant.frequency)
-            && let Some(displaced) =
-                recorder.start_call(grant.frequency, grant.talkgroup, grant.source)
+            && let Some(displaced) = recorder.start_call(
+                grant.frequency,
+                grant.talkgroup,
+                grant.source.unwrap_or(SourceId::new(0)),
+            )
         {
             log_completed_recording(&displaced);
         }
@@ -818,7 +822,7 @@ mod tests {
     use crate::call_tracker::EndReason;
     use crate::p25::nid::{DataUnit, NetworkId};
     use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
-    use crate::p25::types::{ChannelNumber, Nac, SourceId, TalkgroupId};
+    use crate::p25::types::{ChannelNumber, Nac, TalkgroupId};
     use crate::p25::voice::frame::VoiceFrame;
     use num_complex::Complex;
 
