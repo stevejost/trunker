@@ -310,12 +310,16 @@ enum Command {
         #[arg(long, default_value_t = 500)]
         buffer_ms: u32,
 
-        /// Maximum simultaneous voice channel pipelines.
+        /// Maximum simultaneous voice channel pipelines (0 = unlimited).
         ///
-        /// Limits CPU load by capping how many voice channels are decoded
-        /// in parallel. Grants beyond this limit are silently dropped.
-        /// Set to 0 to disable the limit.
-        #[arg(long, default_value_t = 10)]
+        /// Each voice channel runs on its own thread at a fixed CPU cost
+        /// (about a quarter of a core at 6 MS/s), whether or not anyone
+        /// is talking. Calls granted beyond the cap are not decoded: they
+        /// are counted in the stats line and shutdown summary, warned
+        /// about, and reported as `voice_dropped` lines with
+        /// --json-output. The default, 0, decodes every call; set a cap
+        /// only on a machine that cannot keep up.
+        #[arg(long, default_value_t = 0)]
         max_voices: usize,
 
         /// Emit full JSON lines for every decoded event (TSBK, voice frame,
@@ -1227,6 +1231,44 @@ mod tests {
             }
             _ => panic!("expected Trunk command"),
         }
+    }
+
+    #[test]
+    fn cli_trunk_max_voices_defaults_to_unlimited() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--input",
+            "wideband.iq",
+            "--center-freq",
+            "852350000",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Trunk { max_voices, .. } => assert_eq!(max_voices, 0),
+            _ => panic!("expected Trunk command"),
+        }
+    }
+
+    #[test]
+    fn cli_trunk_max_voices_parses_a_cap_and_rejects_a_negative() {
+        let args = |value| {
+            [
+                "p25",
+                "trunk",
+                "--input",
+                "wideband.iq",
+                "--center-freq",
+                "852350000",
+                "--max-voices",
+                value,
+            ]
+        };
+        match Cli::try_parse_from(args("12")).unwrap().command {
+            Command::Trunk { max_voices, .. } => assert_eq!(max_voices, 12),
+            _ => panic!("expected Trunk command"),
+        }
+        assert!(Cli::try_parse_from(args("-1")).is_err());
     }
 
     // -- output-dir CLI tests --
