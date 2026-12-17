@@ -541,10 +541,8 @@ mod tests {
         let voiced_smooth = Voiced::new(&params, &prev, &phase, &enhanced, &voice);
         assert!(voiced_smooth.smooth_eligible);
 
-        let mut samples_smooth = [0.0f32; SAMPLES_PER_FRAME];
-        for n in 0..SAMPLES_PER_FRAME {
-            samples_smooth[n] = voiced_smooth.get(n);
-        }
+        let samples_smooth: [f32; SAMPLES_PER_FRAME] =
+            std::array::from_fn(|n| voiced_smooth.get(n));
 
         // For comparison, build a scenario with distant w0 so smooth is NOT
         // eligible. Uses the same current-frame params but a distant prev.
@@ -557,10 +555,8 @@ mod tests {
         let voiced_overlap = Voiced::new(&params, &prev_distant, &phase, &enhanced, &voice);
         assert!(!voiced_overlap.smooth_eligible);
 
-        let mut samples_overlap = [0.0f32; SAMPLES_PER_FRAME];
-        for n in 0..SAMPLES_PER_FRAME {
-            samples_overlap[n] = voiced_overlap.get(n);
-        }
+        let samples_overlap: [f32; SAMPLES_PER_FRAME] =
+            std::array::from_fn(|n| voiced_overlap.get(n));
 
         // The two paths should produce different outputs.
         let differs = samples_smooth
