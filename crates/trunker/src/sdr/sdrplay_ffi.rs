@@ -13,6 +13,10 @@
 
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ushort, c_void};
 
+// The layout asserts below pin 64-bit sizes (pointer fields).
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("the sdrplay bindings support 64-bit targets only");
+
 /// `HANDLE`: an opaque device handle.
 pub type Handle = *mut c_void;
 
@@ -25,18 +29,9 @@ pub const SERVICE_NOT_RESPONDING: ErrT = 14;
 
 /// `sdrplay_api_TunerSelectT`.
 pub type TunerSelectT = c_int;
-/// `sdrplay_api_Tuner_A`. For retune and gain updates; no CLI yet.
-#[allow(dead_code)]
-pub const TUNER_A: TunerSelectT = 1;
 
 /// `sdrplay_api_ReasonForUpdateT` (holds 0x80000000, so unsigned).
 pub type ReasonForUpdateT = c_uint;
-/// `sdrplay_api_Update_Tuner_Gr`. Bound for gain changes; no CLI yet.
-#[allow(dead_code)]
-pub const UPDATE_TUNER_GR: ReasonForUpdateT = 0x0000_8000;
-/// `sdrplay_api_Update_Tuner_Frf`. Bound for retuning; no CLI yet.
-#[allow(dead_code)]
-pub const UPDATE_TUNER_FRF: ReasonForUpdateT = 0x0002_0000;
 /// `sdrplay_api_Update_Ctrl_OverloadMsgAck`.
 pub const UPDATE_CTRL_OVERLOAD_MSG_ACK: ReasonForUpdateT = 0x0400_0000;
 

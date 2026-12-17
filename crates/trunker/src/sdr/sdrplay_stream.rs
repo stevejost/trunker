@@ -189,10 +189,12 @@ pub enum DeviceEvent {
     Other(i32),
 }
 
-/// Handle one API event. Overload events are acknowledged through `ack`
-/// (which calls `sdrplay_api_Update` with `OverloadMsgAck`); with no
-/// device handle, pass `None` and the ack is skipped.
-pub fn handle_event(shared: &SharedState, event: DeviceEvent, ack: Option<&dyn Fn()>) {
+/// Handle one API event.
+///
+/// Returns whether the event must be acknowledged: overload events need
+/// a `sdrplay_api_Update` with `OverloadMsgAck`, which the caller sends.
+#[must_use]
+pub fn handle_event(shared: &SharedState, event: DeviceEvent) -> bool {
     match event {
         DeviceEvent::GainChange {
             gain_reduction_db,
@@ -204,23 +206,26 @@ pub fn handle_event(shared: &SharedState, event: DeviceEvent, ack: Option<&dyn F
             shared
                 .lna_gain_reduction_db
                 .store(lna_gain_reduction_db, Ordering::Relaxed);
+            false
         }
         DeviceEvent::OverloadDetected => {
             shared.overload_count.fetch_add(1, Ordering::Relaxed);
             shared.overload_active.store(true, Ordering::Relaxed);
-            if let Some(ack) = ack {
-                ack();
-            }
+            true
         }
         DeviceEvent::OverloadCorrected => {
             shared.overload_active.store(false, Ordering::Relaxed);
-            if let Some(ack) = ack {
-                ack();
-            }
+            true
         }
-        DeviceEvent::DeviceRemoved => shared.device_removed.store(true, Ordering::Relaxed),
-        DeviceEvent::DeviceFailure => shared.device_failure.store(true, Ordering::Relaxed),
-        DeviceEvent::Other(_) => {}
+        DeviceEvent::DeviceRemoved => {
+            shared.device_removed.store(true, Ordering::Relaxed);
+            false
+        }
+        DeviceEvent::DeviceFailure => {
+            shared.device_failure.store(true, Ordering::Relaxed);
+            false
+        }
+        DeviceEvent::Other(_) => false,
     }
 }
 
@@ -550,7 +555,7 @@ mod tests {
             (DeviceEvent::DeviceFailure, "failure"),
         ] {
             let (_writer, consumer, shared) = setup(16);
-            handle_event(&shared, event, None);
+            assert!(!handle_event(&shared, event), "no ack");
             let mut source = consumer_for(consumer, &shared, true, 0);
             assert_eq!(source.next(), None);
             let message = source.device_error().unwrap().to_string();
@@ -562,7 +567,7 @@ mod tests {
     fn buffered_samples_drain_before_device_error() {
         let (writer, consumer, shared) = setup(16);
         StreamWriter::on_stream(&writer, &shared, &[7], &[7], Some(0), false);
-        handle_event(&shared, DeviceEvent::DeviceRemoved, None);
+        assert!(!handle_event(&shared, DeviceEvent::DeviceRemoved));
         let mut source = consumer_for(consumer, &shared, true, 0);
         assert!(source.next().is_some());
         assert_eq!(source.next(), None);
@@ -573,41 +578,25 @@ mod tests {
     }
 
     #[test]
-    fn overload_detected_and_corrected() {
+    fn overload_events_update_state_and_need_an_ack() {
         let shared = SharedState::default();
-        let acks = AtomicU64::new(0);
-        let ack = || {
-            acks.fetch_add(1, Ordering::Relaxed);
-        };
-        handle_event(&shared, DeviceEvent::OverloadDetected, Some(&ack));
+        assert!(handle_event(&shared, DeviceEvent::OverloadDetected));
         assert!(shared.overload_active.load(Ordering::Relaxed));
         assert_eq!(load(&shared.overload_count), 1);
-        handle_event(&shared, DeviceEvent::OverloadCorrected, Some(&ack));
+        assert!(handle_event(&shared, DeviceEvent::OverloadCorrected));
         assert!(!shared.overload_active.load(Ordering::Relaxed));
-        assert_eq!(load(&acks), 2);
-    }
-
-    #[test]
-    fn overload_without_handle_skips_ack() {
-        let shared = SharedState::default();
-        handle_event(&shared, DeviceEvent::OverloadDetected, None);
-        handle_event(&shared, DeviceEvent::OverloadCorrected, None);
         assert_eq!(load(&shared.overload_count), 1);
-        assert!(!shared.overload_active.load(Ordering::Relaxed));
     }
 
     #[test]
     fn gain_change_and_other_events() {
         let shared = SharedState::default();
-        handle_event(
-            &shared,
-            DeviceEvent::GainChange {
-                gain_reduction_db: 40,
-                lna_gain_reduction_db: 19,
-            },
-            None,
-        );
-        handle_event(&shared, DeviceEvent::Other(3), None);
+        let gain = DeviceEvent::GainChange {
+            gain_reduction_db: 40,
+            lna_gain_reduction_db: 19,
+        };
+        assert!(!handle_event(&shared, gain), "no ack");
+        assert!(!handle_event(&shared, DeviceEvent::Other(3)), "no ack");
         assert_eq!(shared.gain_reduction_db.load(Ordering::Relaxed), 40);
         assert_eq!(shared.lna_gain_reduction_db.load(Ordering::Relaxed), 19);
         assert!(!shared.device_removed.load(Ordering::Relaxed));
