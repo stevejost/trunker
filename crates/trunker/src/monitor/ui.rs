@@ -307,10 +307,10 @@ mod tests {
     fn render_does_not_panic_with_data() {
         let mut state = default_state();
         state.process_message(
-            r#"{"name":"NET_STS_BCST","wacn":"0x0C018","system_id":"0x704","channel":459,"frequency":null}"#,
+            r#"{"name":"NET_STS_BCST","wacn":"0xBEE00","system_id":"0x5F2","channel":215,"frequency":null,"service_class":"0x70"}"#,
         );
         state.process_message(
-            r#"{"name":"RFSS_STS_BCST","system_id":"0x704","rfss_id":1,"site_id":12,"channel":459,"frequency":null}"#,
+            r#"{"name":"RFSS_STS_BCST","system_id":"0x5F2","rfss_id":1,"site_id":12,"channel":215,"frequency":null}"#,
         );
         state.process_message(
             r#"{"name":"GRP_V_CH_GRANT","channel":100,"frequency":851.0625,"talkgroup":1234,"source":56789}"#,

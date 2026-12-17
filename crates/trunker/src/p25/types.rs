@@ -262,6 +262,40 @@ impl fmt::Display for SiteId {
     }
 }
 
+/// A System Service Class (8-bit bitmap): the services a control channel
+/// offers.
+///
+/// Bits: $01 composite control channel, $02 update channel only, $04
+/// backup control channel only, $10 data, $20 voice, $40 registration,
+/// $80 authentication. $00 offers nothing; in an SCCB slot it marks the
+/// slot unused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct SystemServiceClass(u8);
+
+impl SystemServiceClass {
+    /// Create a service class from its bitmap.
+    pub fn new(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    /// Return the raw bitmap.
+    pub fn value(self) -> u8 {
+        self.0
+    }
+
+    /// Whether no service bit is set.
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl fmt::Display for SystemServiceClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "0x{:02X}", self.0)
+    }
+}
+
 /// A 16-bit channel number used in TSBK channel grants and identifier tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
@@ -419,6 +453,16 @@ mod tests {
         let site = SiteId::new(42);
         assert_eq!(site.value(), 42);
         assert_eq!(format!("{}", site), "42");
+    }
+
+    #[test]
+    fn system_service_class_bitmap() {
+        let backup_only = SystemServiceClass::new(0x04);
+        assert_eq!(backup_only.value(), 0x04);
+        assert!(!backup_only.is_empty());
+        assert_eq!(format!("{backup_only}"), "0x04");
+        assert!(SystemServiceClass::new(0x00).is_empty());
+        assert_eq!(format!("{}", SystemServiceClass::new(0x70)), "0x70");
     }
 
     #[test]

@@ -12,7 +12,7 @@ use num_complex::Complex;
 
 use crate::call_stream::{CallEvent, CallStream, voice_grants};
 use crate::channel_manager::{ChannelManager, ChannelManagerConfig, IqDelivery, VoiceChannelEvent};
-use crate::decode::cc_hunter;
+use crate::decode::cc_follow::{CcFollower, FollowEvent, FollowTimings};
 use crate::decode::control_channel::emit_heartbeat_event;
 use crate::decode::event::{DecoderEvent, EventSink};
 use crate::decode::heartbeat::HeartbeatState;
@@ -35,7 +35,8 @@ pub struct TrunkedDecoderConfig {
     pub sample_rate: u32,
     /// Center frequency of the capture in Hz.
     pub center_frequency: u64,
-    /// NCO offset to shift CC to baseband (Hz).
+    /// Offset of the control channel from `center_frequency` in hertz,
+    /// used only when `control_channels` is empty.
     pub cc_offset_hz: f64,
     /// Modulation type (C4FM or CQPSK).
     pub modulation: pipeline::Modulation,
@@ -55,11 +56,12 @@ pub struct TrunkedDecoderConfig {
     pub json_output: bool,
     /// Heartbeat interval in seconds (0 = disabled).
     pub heartbeat_seconds: u64,
-    /// Candidate control channel frequencies for CC hunting (Hz).
+    /// Control channel frequencies to follow, in probe order (Hz).
     ///
-    /// If non-empty, the decoder uses [`CcHunter`](super::cc_hunter::CcHunter)
-    /// to find the active CC before starting normal trunked decode.
-    /// If empty, uses `cc_offset_hz` directly (legacy behavior).
+    /// The decoder probes them in turn, locks the first that sends TSBKs,
+    /// and moves on when it goes quiet; see [`CcFollower`]. Channels the
+    /// site announces are added as it runs. If empty, the only candidate is
+    /// `center_frequency + cc_offset_hz`.
     pub control_channels: Vec<u64>,
     /// Pace sample processing at the sample rate (wall-clock real time).
     ///
@@ -67,14 +69,6 @@ pub struct TrunkedDecoderConfig {
     /// already real time and should leave this off.
     pub realtime: bool,
 }
-
-/// Seconds without a TSBK after which the control channel is reported
-/// degraded (CC hunting only).
-const CC_DEGRADED_SECONDS: u64 = 3;
-
-/// Seconds without a TSBK after which the control channel is lost and the
-/// decoder stops with an error (CC hunting only).
-const CC_LOST_SECONDS: u64 = 10;
 
 /// Seconds of signal between stats lines in stats mode.
 const STATS_INTERVAL_SECONDS: u64 = 10;
@@ -85,35 +79,20 @@ const STATS_INTERVAL_SECONDS: u64 = 10;
 /// CC sync, voice events) are forwarded to it in addition to the
 /// normal JSON/stats output.
 ///
-/// However decoding stops (samples exhausted, `running` cleared, the sink
-/// asking to stop, or the control channel lost), every announced call is
-/// ended with [`CallEvent::Ended`] and its recording finalized before this
-/// returns.
+/// The control channel follows the site between the configured and
+/// announced candidates (see [`CcFollower`]); losing it is not an error.
+///
+/// However decoding stops (samples exhausted, `running` cleared or the
+/// sink asking to stop), every announced call is ended with
+/// [`CallEvent::Ended`] and its recording finalized before this returns.
 pub fn decode_trunked(
     source: &mut SampleSource,
     config: &TrunkedDecoderConfig,
     running: &Arc<AtomicBool>,
     event_sink: Option<&mut dyn EventSink>,
 ) -> anyhow::Result<()> {
-    // Determine CC pipeline: hunt from candidates or direct offset.
-    let (cc_pipeline, cc_nco, collected_tsbks) = if !config.control_channels.is_empty() {
-        hunt_for_cc(source, config, running)?
-    } else {
-        let pipeline_config = PipelineConfig {
-            sample_rate: config.sample_rate,
-            modulation: config.modulation,
-            nid_integrity: config.nid_integrity,
-            sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
-        };
-        let cc_pipeline = ChannelPipeline::new(pipeline_config)?;
-        let cc_nco = (config.cc_offset_hz.abs() > 0.1)
-            .then(|| Nco::new(config.cc_offset_hz, f64::from(config.sample_rate)));
-        (cc_pipeline, cc_nco, Vec::new())
-    };
     let decoder = TrunkedDecoder::new(
         config,
-        (cc_pipeline, cc_nco),
-        &collected_tsbks,
         iq_delivery_for(source),
         source.sdr_stats_handles(),
         std::io::LineWriter::new(std::io::stdout().lock()),
@@ -121,16 +100,52 @@ pub fn decode_trunked(
     decoder.run(source, running, event_sink)
 }
 
-/// State of one trunked decode, from CC lock to shutdown.
+/// The control channel candidates of a decode, in hertz order of probing:
+/// `control_channels`, or the one channel `cc_offset_hz` from the center.
+fn control_channel_candidates(config: &TrunkedDecoderConfig) -> Vec<Frequency> {
+    if config.control_channels.is_empty() {
+        let hz = config.center_frequency as f64 + config.cc_offset_hz;
+        return vec![Frequency::from_hz(hz.round() as u64)];
+    }
+    config
+        .control_channels
+        .iter()
+        .map(|&hz| Frequency::from_hz(hz))
+        .collect()
+}
+
+/// A fresh control channel pipeline for `frequency`, with the NCO that
+/// shifts it to baseband when it is off center (more than 0.1 Hz).
+fn control_channel_receiver(
+    config: &TrunkedDecoderConfig,
+    frequency: Frequency,
+) -> anyhow::Result<(ChannelPipeline, Option<Nco>)> {
+    let pipeline = ChannelPipeline::new(PipelineConfig {
+        sample_rate: config.sample_rate,
+        modulation: config.modulation,
+        nid_integrity: config.nid_integrity,
+        sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
+    })?;
+    let offset_hz = frequency.hz() as f64 - config.center_frequency as f64;
+    let nco = (offset_hz.abs() > 0.1).then(|| Nco::new(offset_hz, f64::from(config.sample_rate)));
+    Ok((pipeline, nco))
+}
+
+/// State of one trunked decode, from start-up to shutdown.
 struct TrunkedDecoder<'a, W: Write> {
     config: &'a TrunkedDecoderConfig,
-    /// Control channel pipeline.
+    /// Control channel pipeline, on the follower's frequency.
     cc_pipeline: ChannelPipeline,
     /// Shifts the control channel to baseband, if it is off center.
     cc_nco: Option<Nco>,
-    /// Channel identifiers learned from the control channel.
+    /// Chooses and watches the control channel frequency.
+    cc_follower: CcFollower,
+    /// Follower events of the current step (reused buffer).
+    follow_events: Vec<FollowEvent>,
+    /// Channel identifiers learned from the control channel, kept across
+    /// control channel switches.
     ident_table: IdentTable,
-    /// TSBKs decoded so far, including any collected while hunting.
+    /// TSBKs decoded so far.
     tsbk_count: u64,
     /// Voice channels, calls and their consumers.
     voice: VoiceCalls,
@@ -152,34 +167,32 @@ struct TrunkedDecoder<'a, W: Write> {
     samples_since_report: u64,
     /// Seconds of signal reported in stats mode so far.
     total_elapsed_seconds: u64,
-    /// Control channel loss detection (present only with CC hunting).
-    cc_watchdog: Option<CcWatchdog>,
 }
 
 impl<'a, W: Write> TrunkedDecoder<'a, W> {
-    /// Set up a decode around a locked control channel pipeline and its
-    /// NCO, seeding the identifier table from TSBKs collected while hunting.
+    /// Set up a decode probing the first control channel candidate.
     fn new(
         config: &'a TrunkedDecoderConfig,
-        (cc_pipeline, cc_nco): (ChannelPipeline, Option<Nco>),
-        collected_tsbks: &[Tsbk],
         iq_delivery: IqDelivery,
         sdr_handles: Option<SdrStatsHandles>,
         out: W,
     ) -> anyhow::Result<Self> {
-        let mut ident_table = IdentTable::new();
-        for tsbk in collected_tsbks {
-            if matches!(tsbk.payload, TsbkPayload::IdentifierUpdate { .. }) {
-                ident_table.update(tsbk);
-            }
-        }
+        let cc_follower = CcFollower::new(
+            Frequency::from_hz(config.center_frequency),
+            config.sample_rate,
+            &control_channel_candidates(config),
+            FollowTimings::at_sample_rate(config.sample_rate),
+        )?;
+        let (cc_pipeline, cc_nco) = control_channel_receiver(config, cc_follower.frequency())?;
         let sample_rate = u64::from(config.sample_rate);
         Ok(Self {
             config,
             cc_pipeline,
             cc_nco,
-            ident_table,
-            tsbk_count: collected_tsbks.len() as u64,
+            cc_follower,
+            follow_events: Vec::new(),
+            ident_table: IdentTable::new(),
+            tsbk_count: 0,
             voice: VoiceCalls::new(config, iq_delivery),
             voice_events: Vec::new(),
             pacer: config
@@ -194,13 +207,11 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             stats_interval_samples: sample_rate * STATS_INTERVAL_SECONDS,
             samples_since_report: 0,
             total_elapsed_seconds: 0,
-            cc_watchdog: (!config.control_channels.is_empty())
-                .then(|| CcWatchdog::new(config.sample_rate)),
         })
     }
 
-    /// Decode samples until they run out, `running` is cleared, the sink
-    /// asks to stop or the control channel is lost.
+    /// Decode samples until they run out, `running` is cleared or the sink
+    /// asks to stop.
     ///
     /// Every exit takes the same cleanup path, [`finish`](Self::finish),
     /// so every announced call ends before this returns, error or not.
@@ -236,10 +247,11 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
     }
 
     /// Decode one wideband sample on the control channel and every voice
-    /// channel, then emit any heartbeat or stats line that is due.
+    /// channel, emit any heartbeat or stats line that is due, then let the
+    /// control channel follower act on its timeouts.
     ///
     /// Returns `Ok(false)` if the sink requested shutdown, and an error if
-    /// the control channel was lost.
+    /// a control channel pipeline could not be built.
     fn process_sample<S: EventSink + ?Sized>(
         &mut self,
         iq_sample: Complex<f32>,
@@ -252,68 +264,137 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         self.stats.iq_power_sum += f64::from(iq_sample.norm_sqr());
         self.stats.iq_power_count += 1;
 
-        if !self.process_cc_sample(iq_sample, sink.as_deref_mut()) {
+        if !self.process_cc_sample(iq_sample, sink.as_deref_mut())? {
             return Ok(false);
         }
         self.voice_events.clear();
         self.voice
             .channel_manager
             .process_sample(iq_sample, &mut self.voice_events);
-        if !self.dispatch_voice_events(sink.as_deref_mut()) || !self.emit_heartbeat(sink) {
+        if !self.dispatch_voice_events(sink.as_deref_mut())
+            || !self.emit_heartbeat(sink.as_deref_mut())
+        {
             return Ok(false);
         }
         self.report_stats_if_due();
-        if let Some(watchdog) = &mut self.cc_watchdog {
-            watchdog.tick()?;
-        }
-        Ok(true)
+        self.cc_follower.tick(&mut self.follow_events);
+        self.handle_follow_events(sink)
     }
 
     /// Feed a sample to the control channel and handle the event it
-    /// completes, if any. Returns `false` if the sink requested shutdown.
+    /// completes, if any. Returns `Ok(false)` if the sink requested
+    /// shutdown.
     fn process_cc_sample<S: EventSink + ?Sized>(
         &mut self,
         iq_sample: Complex<f32>,
         mut sink: Option<&mut S>,
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         let cc_sample = match &mut self.cc_nco {
             Some(nco) => nco.shift(iq_sample),
             None => iq_sample,
         };
         let Some(event) = self.cc_pipeline.process_sample(cc_sample) else {
-            return true;
+            return Ok(true);
         };
-        if let ReceiverEvent::Tsbk(_) = event {
-            // A TSBK may carry a grant: handle every voice event from
-            // earlier samples first, so calls see inputs in sample order.
-            self.voice_events.clear();
-            self.voice.channel_manager.sync(&mut self.voice_events);
-            if !self.dispatch_voice_events(sink.as_deref_mut()) {
-                return false;
-            }
-        }
         let nac = self.cc_pipeline.current_nac();
-        // Keep voice channel Costas seed in sync with CC's locked state.
-        self.voice
-            .channel_manager
-            .update_costas_seed(&self.cc_pipeline);
-        if let ReceiverEvent::Nid(_) = event {
-            self.stats.cc_syncs += 1;
-            self.heartbeat.record_cc_sync();
-            if !send(sink.as_deref_mut(), DecoderEvent::CcSync) {
-                return false;
+        if let ReceiverEvent::Tsbk(ref tsbk) = event {
+            if !self.follow_tsbk(nac, tsbk) {
+                return Ok(true);
+            }
+            if !self.prepare_for_tsbk(sink.as_deref_mut())? {
+                return Ok(false);
             }
         }
-        if let ReceiverEvent::Tsbk(ref tsbk) = event {
-            if !send(sink, DecoderEvent::Tsbk(tsbk.clone())) {
-                return false;
-            }
-            if let Some(watchdog) = &mut self.cc_watchdog {
-                watchdog.tsbk_seen();
-            }
+        // Keep voice channel Costas seed in sync with CC's locked state;
+        // a probing pipeline has no lock to seed from.
+        if self.cc_follower.is_locked() {
+            self.voice
+                .channel_manager
+                .update_costas_seed(&self.cc_pipeline);
+        }
+        if matches!(event, ReceiverEvent::Nid(_)) && !self.record_cc_sync(sink.as_deref_mut()) {
+            return Ok(false);
+        }
+        if let ReceiverEvent::Tsbk(ref tsbk) = event
+            && !send(sink, DecoderEvent::Tsbk(tsbk.clone()))
+        {
+            return Ok(false);
         }
         self.handle_cc_event(nac, event);
-        true
+        Ok(true)
+    }
+
+    /// Before a used TSBK, which may carry a grant: handle every voice
+    /// event from earlier samples, so calls see inputs in sample order,
+    /// then report an acquisition the TSBK completed. Returns `Ok(false)`
+    /// if the sink requested shutdown.
+    fn prepare_for_tsbk<S: EventSink + ?Sized>(
+        &mut self,
+        mut sink: Option<&mut S>,
+    ) -> anyhow::Result<bool> {
+        self.voice_events.clear();
+        self.voice.channel_manager.sync(&mut self.voice_events);
+        if !self.dispatch_voice_events(sink.as_deref_mut()) {
+            return Ok(false);
+        }
+        self.handle_follow_events(sink)
+    }
+
+    /// Count a control channel frame sync and report it to the sink.
+    /// Returns `false` if the sink requested shutdown.
+    fn record_cc_sync<S: EventSink + ?Sized>(&mut self, sink: Option<&mut S>) -> bool {
+        self.stats.cc_syncs += 1;
+        self.heartbeat.record_cc_sync();
+        send(sink, DecoderEvent::CcSync)
+    }
+
+    /// Show a control channel TSBK to the follower. Returns whether the
+    /// decoder should use it: only TSBKs of a locked channel are used.
+    fn follow_tsbk(&mut self, nac: Nac, tsbk: &Tsbk) -> bool {
+        let used = self
+            .cc_follower
+            .on_tsbk(nac, tsbk, &self.ident_table, &mut self.follow_events);
+        if !used {
+            tracing::debug!(
+                frequency = %self.cc_follower.frequency(),
+                nac = %nac,
+                opcode = tsbk.header.opcode.name(),
+                "TSBK held back: control channel not locked"
+            );
+        }
+        used
+    }
+
+    /// Act on the follower's events: report acquisitions and losses (JSON
+    /// line, sink) and move the control channel pipeline to a new
+    /// frequency. Returns `Ok(false)` if the sink requested shutdown.
+    fn handle_follow_events<S: EventSink + ?Sized>(
+        &mut self,
+        mut sink: Option<&mut S>,
+    ) -> anyhow::Result<bool> {
+        let mut accepting = true;
+        for event in self.follow_events.drain(..) {
+            match event {
+                FollowEvent::Tune(frequency) => {
+                    (self.cc_pipeline, self.cc_nco) =
+                        control_channel_receiver(self.config, frequency)?;
+                }
+                FollowEvent::Acquired(acquired) => {
+                    if self.config.json_output {
+                        let _ = writeln!(self.out, "{}", json::cc_acquired_line(&acquired));
+                    }
+                    accepting =
+                        accepting && send(sink.as_deref_mut(), DecoderEvent::CcAcquired(acquired));
+                }
+                FollowEvent::Lost(lost) => {
+                    if self.config.json_output {
+                        let _ = writeln!(self.out, "{}", json::cc_lost_line(&lost));
+                    }
+                    accepting = accepting && send(sink.as_deref_mut(), DecoderEvent::CcLost(lost));
+                }
+            }
+        }
+        Ok(accepting)
     }
 
     /// Handle a CC pipeline event: update the ident table, hand grants to
@@ -423,118 +504,6 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
 /// requested shutdown.
 fn send<S: EventSink + ?Sized>(sink: Option<&mut S>, event: DecoderEvent) -> bool {
     sink.is_none_or(|sink| sink.handle(event))
-}
-
-/// Detects a lost control channel by counting samples since the last TSBK.
-///
-/// Warns once when the control channel is degraded, and fails when it is
-/// lost, so the caller can hunt for another.
-struct CcWatchdog {
-    samples_since_tsbk: u64,
-    /// Samples without a TSBK before the degraded warning.
-    degraded_after: u64,
-    /// Samples without a TSBK before the control channel counts as lost.
-    lost_after: u64,
-    /// Whether the degraded warning was given since the last TSBK.
-    warned: bool,
-}
-
-impl CcWatchdog {
-    /// A watchdog using [`CC_DEGRADED_SECONDS`] and [`CC_LOST_SECONDS`] at
-    /// the given sample rate (samples per second).
-    fn new(sample_rate: u32) -> Self {
-        let sample_rate = u64::from(sample_rate);
-        Self {
-            samples_since_tsbk: 0,
-            degraded_after: sample_rate * CC_DEGRADED_SECONDS,
-            lost_after: sample_rate * CC_LOST_SECONDS,
-            warned: false,
-        }
-    }
-
-    /// Record a decoded TSBK.
-    fn tsbk_seen(&mut self) {
-        self.samples_since_tsbk = 0;
-        self.warned = false;
-    }
-
-    /// Count one sample. Fails once the control channel is lost.
-    fn tick(&mut self) -> anyhow::Result<()> {
-        self.samples_since_tsbk += 1;
-        if self.samples_since_tsbk >= self.lost_after {
-            tracing::warn!("control channel lost (no TSBKs for {CC_LOST_SECONDS}s)");
-            anyhow::bail!(
-                "control channel lost after {CC_LOST_SECONDS} seconds without TSBKs \
-                 ({} samples)",
-                self.samples_since_tsbk
-            );
-        }
-        if !self.warned && self.samples_since_tsbk >= self.degraded_after {
-            tracing::warn!("control channel degraded (no TSBKs for {CC_DEGRADED_SECONDS}s)");
-            self.warned = true;
-        }
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// CC hunting
-// ---------------------------------------------------------------------------
-
-/// Run the CC hunting loop, retrying on timeout until a CC is found.
-///
-/// Returns the locked pipeline, its NCO (if offset), and any TSBKs
-/// collected during hunting for ident table seeding.
-fn hunt_for_cc(
-    source: &mut SampleSource,
-    config: &TrunkedDecoderConfig,
-    running: &Arc<AtomicBool>,
-) -> anyhow::Result<(ChannelPipeline, Option<Nco>, Vec<Tsbk>)> {
-    let make_hunter_config = || cc_hunter::CcHunterConfig {
-        sample_rate: config.sample_rate,
-        center_frequency: config.center_frequency,
-        control_channels: config.control_channels.clone(),
-        modulation: config.modulation,
-        nid_integrity: config.nid_integrity,
-        lock_threshold: 2,
-        expected_nac: None,
-        hunt_timeout_samples: u64::from(config.sample_rate) * 5,
-    };
-    let mut hunter = cc_hunter::CcHunter::new(make_hunter_config())?;
-
-    loop {
-        if !running.load(Ordering::Relaxed) {
-            anyhow::bail!("interrupted during CC hunting");
-        }
-        let sample = match source.next() {
-            Some(s) => s,
-            None => anyhow::bail!("sample source exhausted during CC hunting"),
-        };
-        match hunter.process_sample(sample) {
-            cc_hunter::HuntResult::Scanning => continue,
-            cc_hunter::HuntResult::Locked {
-                frequency,
-                offset_hz,
-                pipeline,
-                collected_tsbks,
-            } => {
-                let nco = if offset_hz.abs() > 0.1 {
-                    Some(Nco::new(offset_hz, f64::from(config.sample_rate)))
-                } else {
-                    None
-                };
-                tracing::info!(
-                    frequency = %frequency,
-                    "CC hunting complete, starting trunked decode"
-                );
-                return Ok((*pipeline, nco, collected_tsbks));
-            }
-            cc_hunter::HuntResult::Timeout => {
-                tracing::warn!("CC hunt timed out, retrying...");
-                hunter = cc_hunter::CcHunter::new(make_hunter_config())?;
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1086,6 +1055,8 @@ mod tests {
     struct CollectingSink {
         calls: Vec<CallEvent>,
         accept_limit: usize,
+        /// Control channel events, as "acquired <Hz>" or "lost <Hz>".
+        control_channel: Vec<String>,
     }
 
     impl CollectingSink {
@@ -1093,14 +1064,22 @@ mod tests {
             Self {
                 calls: Vec::new(),
                 accept_limit: usize::MAX,
+                control_channel: Vec::new(),
             }
         }
     }
 
     impl EventSink for CollectingSink {
         fn handle(&mut self, event: DecoderEvent) -> bool {
-            if let DecoderEvent::Call(call) = event {
-                self.calls.push(call);
+            match event {
+                DecoderEvent::Call(call) => self.calls.push(call),
+                DecoderEvent::CcAcquired(acquired) => self
+                    .control_channel
+                    .push(format!("acquired {}", acquired.frequency.hz())),
+                DecoderEvent::CcLost(lost) => self
+                    .control_channel
+                    .push(format!("lost {}", lost.frequency.hz())),
+                _ => {}
             }
             self.calls.len() < self.accept_limit
         }
@@ -1370,22 +1349,8 @@ mod tests {
     /// A decoder writing to a buffer, with one call announced on the
     /// in-band channel and its first audio pending delivery.
     fn decoder_with_call(config: &TrunkedDecoderConfig) -> TrunkedDecoder<'_, Vec<u8>> {
-        let pipeline = ChannelPipeline::new(PipelineConfig {
-            sample_rate: config.sample_rate,
-            modulation: config.modulation,
-            nid_integrity: config.nid_integrity,
-            sync_timeout_samples: None,
-        })
-        .unwrap();
-        let mut decoder = TrunkedDecoder::new(
-            config,
-            (pipeline, None),
-            &[],
-            IqDelivery::Lossless,
-            None,
-            Vec::new(),
-        )
-        .unwrap();
+        let mut decoder =
+            TrunkedDecoder::new(config, IqDelivery::Lossless, None, Vec::new()).unwrap();
         decoder
             .voice
             .handle_grants(&grant(0x6009, 100, 4242), &ident_table());
@@ -1410,31 +1375,152 @@ mod tests {
             .collect()
     }
 
+    /// A second control channel candidate, 100 kHz above the center.
+    const ALTERNATE_CC_HZ: u64 = 852_100_000;
+
+    /// Follower timings short enough for a unit test, in samples.
+    const SHORT_TIMINGS: FollowTimings = FollowTimings {
+        probe_samples: 50,
+        loss_samples: 100,
+        confirm_samples: 100,
+    };
+
+    /// A control channel TSBK of `nac`'s site: any CRC-valid TSBK locks.
+    fn lock_control_channel(decoder: &mut TrunkedDecoder<'_, Vec<u8>>, nac: Nac) {
+        let tsbk = grant(0x6009, 100, 4242);
+        assert!(decoder.follow_tsbk(nac, &tsbk), "first TSBK locks");
+        assert!(decoder.cc_follower.is_locked());
+    }
+
     #[test]
-    fn control_channel_loss_still_ends_announced_calls() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = decoder_config(Some(dir.path()));
+    fn control_channel_loss_is_reported_and_decoding_continues() {
+        let mut config = decoder_config(None);
+        config.json_output = true;
+        config.control_channels = vec![config.center_frequency, ALTERNATE_CC_HZ];
         let mut decoder = decoder_with_call(&config);
-        decoder.cc_watchdog = Some(CcWatchdog {
-            degraded_after: 50,
-            lost_after: 100,
-            ..CcWatchdog::new(config.sample_rate)
-        });
+        decoder.cc_follower = CcFollower::new(
+            Frequency::from_hz(config.center_frequency),
+            config.sample_rate,
+            &control_channel_candidates(&config),
+            SHORT_TIMINGS,
+        )
+        .unwrap();
+        lock_control_channel(&mut decoder, Nac::new(0x5FC));
         let mut sink = CollectingSink::new();
 
-        let result = decoder.run(silence(10_000), &AtomicBool::new(true), Some(&mut sink));
+        let result =
+            decoder.decode_samples(silence(1_000), &AtomicBool::new(true), Some(&mut sink));
+        decoder.finish(Some(&mut sink));
 
-        let error = result.expect_err("silence must lose the control channel");
-        assert!(
-            error.to_string().contains("control channel lost"),
-            "{error}"
+        assert!(result.is_ok(), "losing the control channel is not an error");
+        assert_eq!(
+            sink.control_channel,
+            ["acquired 852000000", "lost 852000000"]
         );
+        assert_eq!(decoder.cc_follower.frequency().hz(), ALTERNATE_CC_HZ);
+        assert!(decoder.cc_nco.is_some(), "retuned off center");
+        let out = String::from_utf8(decoder.out.clone()).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(lines[0].starts_with(r#"{"type":"cc_acquired","frequency":852.0,"#));
+        let lost: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(lost["type"], "cc_lost");
+        assert_eq!(lost["frequency"], 852.0);
+        let seconds = SHORT_TIMINGS.loss_samples as f64 / f64::from(config.sample_rate);
+        assert_eq!(lost["seconds_since_tsbk"], seconds);
         assert_eq!(call_kinds(&sink), ["start 1", "audio 1", "end 1 Timeout"]);
-        assert_eq!(recording_names(dir.path()), ["100_1.wav"]);
-        let bytes = std::fs::metadata(dir.path().join("100_1.wav"))
-            .unwrap()
-            .len();
-        assert_eq!(bytes, 44 + 320, "finalized WAV with one audio block");
+    }
+
+    #[test]
+    fn tsbks_of_another_nac_are_held_back() {
+        let config = decoder_config(None);
+        let mut decoder = decoder_with_call(&config);
+        lock_control_channel(&mut decoder, Nac::new(0x5FC));
+
+        assert!(!decoder.follow_tsbk(Nac::new(0x293), &grant(0x6009, 100, 1)));
+        assert!(decoder.follow_tsbk(Nac::new(0x5FC), &grant(0x6009, 100, 1)));
+    }
+
+    #[test]
+    fn tune_event_moves_the_control_channel_pipeline() {
+        let config = decoder_config(None);
+        let mut decoder = decoder_with_call(&config);
+        assert!(decoder.cc_nco.is_none(), "the center needs no NCO");
+
+        decoder
+            .follow_events
+            .push(FollowEvent::Tune(Frequency::from_hz(ALTERNATE_CC_HZ)));
+        assert!(
+            decoder
+                .handle_follow_events::<CollectingSink>(None)
+                .unwrap()
+        );
+        assert!(decoder.cc_nco.is_some());
+
+        decoder
+            .follow_events
+            .push(FollowEvent::Tune(Frequency::from_hz(
+                config.center_frequency,
+            )));
+        assert!(
+            decoder
+                .handle_follow_events::<CollectingSink>(None)
+                .unwrap()
+        );
+        assert!(decoder.cc_nco.is_none());
+        assert!(decoder.follow_events.is_empty());
+    }
+
+    #[test]
+    fn follow_events_stop_when_sink_shuts_down() {
+        let config = decoder_config(None);
+        let mut decoder = decoder_with_call(&config);
+        struct RefusingSink;
+        impl EventSink for RefusingSink {
+            fn handle(&mut self, _event: DecoderEvent) -> bool {
+                false
+            }
+        }
+        lock_control_channel(&mut decoder, Nac::new(0x5FC));
+
+        assert!(
+            !decoder
+                .handle_follow_events(Some(&mut RefusingSink))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn candidates_default_to_the_offset_control_channel() {
+        let mut config = decoder_config(None);
+        config.cc_offset_hz = -250_000.0;
+        assert_eq!(
+            control_channel_candidates(&config),
+            [Frequency::from_hz(851_750_000)]
+        );
+
+        config.control_channels = vec![ALTERNATE_CC_HZ, config.center_frequency];
+        assert_eq!(
+            control_channel_candidates(&config),
+            [
+                Frequency::from_hz(ALTERNATE_CC_HZ),
+                Frequency::from_hz(config.center_frequency)
+            ],
+            "configured channels win, in order"
+        );
+    }
+
+    #[test]
+    fn decoder_needs_a_control_channel_in_the_window() {
+        let mut config = decoder_config(None);
+        config.control_channels = vec![860_000_000];
+
+        let error = TrunkedDecoder::new(&config, IqDelivery::Lossless, None, Vec::new())
+            .err()
+            .expect("an out-of-window control channel is an error");
+
+        assert!(error.to_string().contains("usable window"), "{error}");
+        assert!(error.to_string().contains("860000000"), "{error}");
     }
 
     #[test]
@@ -1477,47 +1563,6 @@ mod tests {
             .unwrap()
             .len();
         assert_eq!(bytes, 44 + 320, "recorder saw the end the sink refused");
-    }
-
-    #[test]
-    fn cc_watchdog_warns_then_fails() {
-        let mut watchdog = CcWatchdog {
-            degraded_after: 2,
-            lost_after: 4,
-            ..CcWatchdog::new(2_400_000)
-        };
-        watchdog.tick().unwrap();
-        assert!(!watchdog.warned);
-        watchdog.tick().unwrap();
-        assert!(watchdog.warned, "degraded after 2 samples");
-        watchdog.tick().unwrap();
-
-        let error = watchdog.tick().unwrap_err();
-
-        assert!(error.to_string().contains("10 seconds"), "{error}");
-        assert!(error.to_string().contains("4 samples"), "{error}");
-    }
-
-    #[test]
-    fn cc_watchdog_resets_on_tsbk() {
-        let mut watchdog = CcWatchdog {
-            degraded_after: 2,
-            lost_after: 3,
-            ..CcWatchdog::new(2_400_000)
-        };
-        for _ in 0..10 {
-            watchdog.tick().unwrap();
-            watchdog.tick().unwrap();
-            watchdog.tsbk_seen();
-            assert!(!watchdog.warned);
-        }
-    }
-
-    #[test]
-    fn cc_watchdog_thresholds_follow_sample_rate() {
-        let watchdog = CcWatchdog::new(2_400_000);
-        assert_eq!(watchdog.degraded_after, 2_400_000 * CC_DEGRADED_SECONDS);
-        assert_eq!(watchdog.lost_after, 2_400_000 * CC_LOST_SECONDS);
     }
 
     #[test]
