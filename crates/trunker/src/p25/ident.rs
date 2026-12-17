@@ -1,6 +1,6 @@
 //! Identifier table for resolving channel numbers to frequencies.
 //!
-//! P25 systems broadcast identifier updates (IDENT_UP, IDEN_UP_VU, etc.)
+//! P25 systems broadcast identifier updates (IDEN_UP, IDEN_UP_VU, etc.)
 //! that map 4-bit identifier IDs to frequency band parameters. Channel
 //! numbers in grant messages combine an identifier (upper 4 bits) with
 //! a channel index (lower 12 bits) to compute the actual frequency.
@@ -36,8 +36,8 @@ impl IdentEntry {
 
 /// Table mapping 4-bit identifier IDs to frequency band parameters.
 ///
-/// Populated by IDENT_UP (0x20), IDEN_UP_TDMA (0x33), IDEN_UP_VU (0x34),
-/// and channel parameters update (0x3D) messages.
+/// Populated by IDEN_UP_TDMA (0x33), IDEN_UP_VU (0x34) and IDEN_UP (0x3D)
+/// messages.
 #[derive(Debug, Clone, Default)]
 pub struct IdentTable {
     entries: [Option<IdentEntry>; 16],
@@ -169,6 +169,7 @@ mod tests {
                 wacn: crate::p25::types::Wacn::new(0),
                 system_id: crate::p25::types::SystemId::new(0),
                 channel: ChannelNumber::new(0),
+                service_class: crate::p25::types::SystemServiceClass::new(0),
             },
         };
         assert!(!table.update(&tsbk));

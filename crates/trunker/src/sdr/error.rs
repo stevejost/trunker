@@ -18,6 +18,15 @@ pub enum SdrError {
     #[error("read error on IQ file: {0}")]
     Read(#[from] std::io::Error),
 
+    /// A WAV IQ file has a header trunker cannot read.
+    #[error("WAV IQ file {path}: {source}")]
+    Wav {
+        /// Path to the WAV file.
+        path: PathBuf,
+        /// What is wrong with the header.
+        source: WavError,
+    },
+
     /// Failed to open a SoapySDR device.
     #[error("failed to open SoapySDR device with args '{args}': {detail}")]
     DeviceOpen {
@@ -54,11 +63,184 @@ pub enum SdrError {
          or rebuild with the `soapy` feature (requires the SoapySDR library)"
     )]
     SdrSupportNotBuilt,
+
+    /// Native SDRplay support was requested from a build without it.
+    #[error(
+        "this p25 build has no native SDRplay support; rebuild with `--features sdrplay` \
+         (requires the SDRplay API 3.15)"
+    )]
+    SdrplaySupportNotBuilt,
+
+    /// The SDRplay API service did not answer `sdrplay_api_Open`.
+    #[error(
+        "SDRplay API service not running: start the SDRplay API service \
+         (Windows: services.msc, Linux: sdrplay_apiService) and try again"
+    )]
+    SdrplayServiceNotRunning,
+
+    /// An SDRplay API call returned an error code.
+    #[error("SDRplay API call {call} failed with code {code} ({name}): {detail}")]
+    SdrplayApi {
+        /// Name of the API function, e.g. `sdrplay_api_Init`.
+        call: &'static str,
+        /// Raw `sdrplay_api_ErrT` code.
+        code: i32,
+        /// Text from `sdrplay_api_GetErrorString`.
+        name: String,
+        /// Message from `sdrplay_api_GetLastError`, plus any hint.
+        detail: String,
+    },
+
+    /// The installed SDRplay API library has the wrong version.
+    #[error(
+        "SDRplay API version mismatch: library reports {found:.2}, trunker needs {expected:.2}"
+    )]
+    SdrplayVersionMismatch {
+        /// Version reported by `sdrplay_api_ApiVersion`.
+        found: f32,
+        /// Version these bindings were written for.
+        expected: f32,
+    },
+
+    /// No SDRplay device matched the request.
+    #[error(
+        "no SDRplay device found{wanted}; available: [{available}]. Check the USB cable, \
+         and close SDRconnect or any other SDRplay app (the device is exclusive)"
+    )]
+    SdrplayDeviceNotFound {
+        /// `" with serial X"`, or empty when any device would do.
+        wanted: String,
+        /// Serial numbers of the devices that were found, comma-separated.
+        available: String,
+    },
+
+    /// The chosen SDRplay device is a model trunker does not drive yet.
+    #[error(
+        "SDRplay device {serial} has hwVer {hardware_version}; only the RSPdx (4) \
+         and RSPdx-R2 (7) are supported"
+    )]
+    SdrplayUnsupportedModel {
+        /// Device serial number.
+        serial: String,
+        /// `hwVer` reported by `sdrplay_api_GetDevices`.
+        hardware_version: u8,
+    },
+
+    /// An SDRplay setting is out of range or used with the wrong input.
+    #[error("invalid SDRplay setting {setting}: {detail}")]
+    SdrplaySetting {
+        /// The CLI flag or parameter, e.g. `--lna-state`.
+        setting: &'static str,
+        /// What was wrong and what is allowed.
+        detail: String,
+    },
+
+    /// The SDR reported that the device was unplugged.
+    #[error("SDR device removed (USB disconnected?)")]
+    DeviceRemoved,
+
+    /// The SDR reported a hardware failure.
+    #[error("SDR device failure reported by the driver")]
+    DeviceFailure,
+
+    /// No samples arrived from the SDR for too long.
+    #[error("SDR stream stalled: no samples for {milliseconds} ms")]
+    StreamStalled {
+        /// How long the stream had been silent, in milliseconds.
+        milliseconds: u128,
+    },
+}
+
+/// Errors in the header of a WAV IQ file.
+#[derive(Debug, thiserror::Error)]
+pub enum WavError {
+    /// The file does not start with `RIFF`/`RF64`/`BW64` .. `WAVE`.
+    #[error(
+        "not a WAV file: header is \"{found}\", expected RIFF, RF64 or BW64 then WAVE; \
+         use --format cf32 or u8 for raw IQ"
+    )]
+    BadMagic {
+        /// The first 12 bytes of the file, escaped.
+        found: String,
+    },
+
+    /// The file ends inside the header, before a complete `data` chunk header.
+    #[error("WAV header truncated at byte {offset}: the file ends before the data chunk")]
+    Truncated {
+        /// Byte offset of the read that ran past the end of the file.
+        offset: u64,
+    },
+
+    /// A chunk is shorter than its format requires.
+    #[error("WAV chunk \"{id}\" is {size} bytes; at least {min} are required")]
+    ChunkTooShort {
+        /// Chunk id, escaped.
+        id: String,
+        /// Size the chunk header declares, in bytes.
+        size: u32,
+        /// Minimum size, in bytes.
+        min: u32,
+    },
+
+    /// The `data` chunk comes before any `fmt ` chunk.
+    #[error("WAV data chunk at byte {offset} comes before the fmt chunk; the format is unknown")]
+    DataBeforeFormat {
+        /// Byte offset of the `data` chunk header.
+        offset: u64,
+    },
+
+    /// An RF64/BW64 data size of `0xFFFFFFFF` with no `ds64` chunk.
+    #[error("RF64 data size is 0xFFFFFFFF but the file has no ds64 chunk with the real size")]
+    MissingDs64,
+
+    /// The samples are not 16-bit stereo integer PCM.
+    #[error(
+        "unsupported WAV format: tag {tag:#06x}, {channels} channels, {bits} bits, \
+         {sample_rate} Hz; only 16-bit stereo PCM IQ is supported"
+    )]
+    UnsupportedFormat {
+        /// `wFormatTag` (1 = PCM, 3 = float, 0xFFFE = extensible).
+        tag: u16,
+        /// Number of channels.
+        channels: u16,
+        /// Bits per sample.
+        bits: u16,
+        /// Sample rate, in hertz.
+        sample_rate: u32,
+    },
+
+    /// An I/O error other than end of file while reading the header.
+    #[error("read error in WAV header: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wav_error_display_names_path_and_values() {
+        let err = SdrError::Wav {
+            path: PathBuf::from("/tmp/rush.wav"),
+            source: WavError::UnsupportedFormat {
+                tag: 3,
+                channels: 2,
+                bits: 32,
+                sample_rate: 6_000_000,
+            },
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("/tmp/rush.wav") && msg.contains("0x0003"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("32 bits") && msg.contains("16-bit stereo PCM"),
+            "{msg}"
+        );
+        let msg = WavError::Truncated { offset: 44 }.to_string();
+        assert!(msg.contains("byte 44"), "{msg}");
+    }
 
     #[test]
     fn open_file_error_display() {
@@ -107,6 +289,47 @@ mod tests {
         let msg = format!("{err}");
         assert!(msg.contains("activate"));
         assert!(msg.contains("device busy"));
+    }
+
+    #[test]
+    fn sdrplay_api_error_display() {
+        let err = SdrError::SdrplayApi {
+            call: "sdrplay_api_SelectDevice",
+            code: 1,
+            name: "sdrplay_api_Fail".to_string(),
+            detail: "device busy".to_string(),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("sdrplay_api_SelectDevice") && msg.contains("code 1"));
+        assert!(msg.contains("sdrplay_api_Fail") && msg.contains("device busy"));
+    }
+
+    #[test]
+    fn sdrplay_service_and_version_display() {
+        assert!(
+            SdrError::SdrplayServiceNotRunning
+                .to_string()
+                .contains("service not running")
+        );
+        let msg = SdrError::SdrplayVersionMismatch {
+            found: 3.08,
+            expected: 3.15,
+        }
+        .to_string();
+        assert!(msg.contains("3.08") && msg.contains("3.15"));
+    }
+
+    #[test]
+    fn sdr_stream_end_errors_display() {
+        assert!(SdrError::DeviceRemoved.to_string().contains("removed"));
+        assert!(SdrError::DeviceFailure.to_string().contains("failure"));
+        let msg = SdrError::StreamStalled { milliseconds: 2000 }.to_string();
+        assert!(msg.contains("2000 ms"));
+        assert!(
+            SdrError::SdrplaySupportNotBuilt
+                .to_string()
+                .contains("--features sdrplay")
+        );
     }
 
     #[test]

@@ -10,12 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use num_complex::Complex;
 
-use crate::call_stream::{CallEvent, CallStream, voice_grants};
+use crate::call_stream::{CallEvent, CallInput, CallStream, voice_grants};
 use crate::channel_manager::{ChannelManager, ChannelManagerConfig, IqDelivery, VoiceChannelEvent};
-use crate::decode::cc_hunter;
+use crate::decode::cc_follow::{CcFollower, FollowEvent, FollowTimings};
 use crate::decode::control_channel::emit_heartbeat_event;
 use crate::decode::event::{DecoderEvent, EventSink};
 use crate::decode::heartbeat::HeartbeatState;
+use crate::decode::quality::QualityTally;
 use crate::dsp::nco::Nco;
 use crate::output::call_recorder::{CallRecorder, CompletedRecording};
 use crate::output::call_writer::AudioFormat;
@@ -35,7 +36,8 @@ pub struct TrunkedDecoderConfig {
     pub sample_rate: u32,
     /// Center frequency of the capture in Hz.
     pub center_frequency: u64,
-    /// NCO offset to shift CC to baseband (Hz).
+    /// Offset of the control channel from `center_frequency` in hertz,
+    /// used only when `control_channels` is empty.
     pub cc_offset_hz: f64,
     /// Modulation type (C4FM or CQPSK).
     pub modulation: pipeline::Modulation,
@@ -55,11 +57,12 @@ pub struct TrunkedDecoderConfig {
     pub json_output: bool,
     /// Heartbeat interval in seconds (0 = disabled).
     pub heartbeat_seconds: u64,
-    /// Candidate control channel frequencies for CC hunting (Hz).
+    /// Control channel frequencies to follow, in probe order (Hz).
     ///
-    /// If non-empty, the decoder uses [`CcHunter`](super::cc_hunter::CcHunter)
-    /// to find the active CC before starting normal trunked decode.
-    /// If empty, uses `cc_offset_hz` directly (legacy behavior).
+    /// The decoder probes them in turn, locks the first that sends TSBKs,
+    /// and moves on when it goes quiet; see [`CcFollower`]. Channels the
+    /// site announces are added as it runs. If empty, the only candidate is
+    /// `center_frequency + cc_offset_hz`.
     pub control_channels: Vec<u64>,
     /// Pace sample processing at the sample rate (wall-clock real time).
     ///
@@ -67,14 +70,6 @@ pub struct TrunkedDecoderConfig {
     /// already real time and should leave this off.
     pub realtime: bool,
 }
-
-/// Seconds without a TSBK after which the control channel is reported
-/// degraded (CC hunting only).
-const CC_DEGRADED_SECONDS: u64 = 3;
-
-/// Seconds without a TSBK after which the control channel is lost and the
-/// decoder stops with an error (CC hunting only).
-const CC_LOST_SECONDS: u64 = 10;
 
 /// Seconds of signal between stats lines in stats mode.
 const STATS_INTERVAL_SECONDS: u64 = 10;
@@ -85,57 +80,107 @@ const STATS_INTERVAL_SECONDS: u64 = 10;
 /// CC sync, voice events) are forwarded to it in addition to the
 /// normal JSON/stats output.
 ///
-/// However decoding stops (samples exhausted, `running` cleared, the sink
-/// asking to stop, or the control channel lost), every announced call is
-/// ended with [`CallEvent::Ended`] and its recording finalized before this
-/// returns.
+/// The control channel follows the site between the configured and
+/// announced candidates (see [`CcFollower`]); losing it is not an error.
+///
+/// However decoding stops (samples exhausted, `running` cleared or the
+/// sink asking to stop), every announced call is ended with
+/// [`CallEvent::Ended`] and its recording finalized before this returns.
 pub fn decode_trunked(
     source: &mut SampleSource,
     config: &TrunkedDecoderConfig,
     running: &Arc<AtomicBool>,
     event_sink: Option<&mut dyn EventSink>,
 ) -> anyhow::Result<()> {
-    // Determine CC pipeline: hunt from candidates or direct offset.
-    let (cc_pipeline, cc_nco, collected_tsbks) = if !config.control_channels.is_empty() {
-        hunt_for_cc(source, config, running)?
-    } else {
-        let pipeline_config = PipelineConfig {
-            sample_rate: config.sample_rate,
-            modulation: config.modulation,
-            nid_integrity: config.nid_integrity,
-            sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
-        };
-        let cc_pipeline = ChannelPipeline::new(pipeline_config)?;
-        let cc_nco = (config.cc_offset_hz.abs() > 0.1)
-            .then(|| Nco::new(config.cc_offset_hz, f64::from(config.sample_rate)));
-        (cc_pipeline, cc_nco, Vec::new())
-    };
-    let decoder = TrunkedDecoder::new(
+    let mut stdout = std::io::LineWriter::new(std::io::stdout().lock());
+    decode_trunked_to(source, config, false, running, event_sink, &mut stdout)
+}
+
+/// [`decode_trunked`], writing JSON lines to `out` instead of stdout, and
+/// with `quality` (`--quality`) reporting voice quality (#135).
+///
+/// With `quality`, `--json-output` adds a `call_quality` line as each
+/// call ends and a `channel_quality` line per channel at the end of the
+/// run; stats mode appends a `quality:` part to each stats line and
+/// prints a per-channel table on stderr at the end. Without it, the
+/// output is exactly that of [`decode_trunked`].
+///
+/// `out` is a trait object, not a generic, so the decoder (and the DSP
+/// it inlines) is compiled in this crate: a generic instantiated in the
+/// binary crate cannot inline this crate's sample loop, which made the
+/// whole decode about 35% slower.
+pub fn decode_trunked_to(
+    source: &mut SampleSource,
+    config: &TrunkedDecoderConfig,
+    quality: bool,
+    running: &Arc<AtomicBool>,
+    event_sink: Option<&mut dyn EventSink>,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    let mut decoder = TrunkedDecoder::new(
         config,
-        (cc_pipeline, cc_nco),
-        &collected_tsbks,
         iq_delivery_for(source),
         source.sdr_stats_handles(),
-        std::io::LineWriter::new(std::io::stdout().lock()),
+        out,
     )?;
+    decoder.quality = quality.then(|| QualityTally::new(config.modulation));
     decoder.run(source, running, event_sink)
 }
 
-/// State of one trunked decode, from CC lock to shutdown.
+/// The control channel candidates of a decode, in hertz order of probing:
+/// `control_channels`, or the one channel `cc_offset_hz` from the center.
+fn control_channel_candidates(config: &TrunkedDecoderConfig) -> Vec<Frequency> {
+    if config.control_channels.is_empty() {
+        let hz = config.center_frequency as f64 + config.cc_offset_hz;
+        return vec![Frequency::from_hz(hz.round() as u64)];
+    }
+    config
+        .control_channels
+        .iter()
+        .map(|&hz| Frequency::from_hz(hz))
+        .collect()
+}
+
+/// A fresh control channel pipeline for `frequency`, with the NCO that
+/// shifts it to baseband when it is off center (more than 0.1 Hz).
+fn control_channel_receiver(
+    config: &TrunkedDecoderConfig,
+    frequency: Frequency,
+) -> anyhow::Result<(ChannelPipeline, Option<Nco>)> {
+    let pipeline = ChannelPipeline::new(PipelineConfig {
+        sample_rate: config.sample_rate,
+        modulation: config.modulation,
+        nid_integrity: config.nid_integrity,
+        sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
+    })?;
+    let offset_hz = frequency.hz() as f64 - config.center_frequency as f64;
+    let nco = (offset_hz.abs() > 0.1).then(|| Nco::new(offset_hz, f64::from(config.sample_rate)));
+    Ok((pipeline, nco))
+}
+
+/// State of one trunked decode, from start-up to shutdown.
 struct TrunkedDecoder<'a, W: Write> {
     config: &'a TrunkedDecoderConfig,
-    /// Control channel pipeline.
+    /// Control channel pipeline, on the follower's frequency.
     cc_pipeline: ChannelPipeline,
+    /// Frequency `cc_pipeline` is tuned to.
+    cc_frequency: Frequency,
     /// Shifts the control channel to baseband, if it is off center.
     cc_nco: Option<Nco>,
-    /// Channel identifiers learned from the control channel.
+    /// Chooses and watches the control channel frequency.
+    cc_follower: CcFollower,
+    /// Follower events of the current step (reused buffer).
+    follow_events: Vec<FollowEvent>,
+    /// Channel identifiers learned from the control channel, kept across
+    /// control channel switches.
     ident_table: IdentTable,
-    /// TSBKs decoded so far, including any collected while hunting.
+    /// TSBKs decoded so far.
     tsbk_count: u64,
     /// Voice channels, calls and their consumers.
     voice: VoiceCalls,
-    /// Voice channel events of the current step (reused buffer).
-    voice_events: Vec<VoiceChannelEvent>,
+    /// Call stream inputs of the current step: voice events, channel
+    /// expiries and held grants, in sample order (reused buffer).
+    voice_events: Vec<CallInput>,
     /// Paces decoding at the sample rate (`--realtime`).
     pacer: Option<Pacer>,
     /// JSON lines and heartbeats.
@@ -152,34 +197,36 @@ struct TrunkedDecoder<'a, W: Write> {
     samples_since_report: u64,
     /// Seconds of signal reported in stats mode so far.
     total_elapsed_seconds: u64,
-    /// Control channel loss detection (present only with CC hunting).
-    cc_watchdog: Option<CcWatchdog>,
+    /// Voice quality figures, with `--quality`.
+    quality: Option<QualityTally>,
 }
 
 impl<'a, W: Write> TrunkedDecoder<'a, W> {
-    /// Set up a decode around a locked control channel pipeline and its
-    /// NCO, seeding the identifier table from TSBKs collected while hunting.
+    /// Set up a decode probing the first control channel candidate.
     fn new(
         config: &'a TrunkedDecoderConfig,
-        (cc_pipeline, cc_nco): (ChannelPipeline, Option<Nco>),
-        collected_tsbks: &[Tsbk],
         iq_delivery: IqDelivery,
         sdr_handles: Option<SdrStatsHandles>,
         out: W,
     ) -> anyhow::Result<Self> {
-        let mut ident_table = IdentTable::new();
-        for tsbk in collected_tsbks {
-            if matches!(tsbk.payload, TsbkPayload::IdentifierUpdate { .. }) {
-                ident_table.update(tsbk);
-            }
-        }
+        let cc_follower = CcFollower::new(
+            Frequency::from_hz(config.center_frequency),
+            config.sample_rate,
+            &control_channel_candidates(config),
+            FollowTimings::at_sample_rate(config.sample_rate),
+        )?;
+        let cc_frequency = cc_follower.frequency();
+        let (cc_pipeline, cc_nco) = control_channel_receiver(config, cc_frequency)?;
         let sample_rate = u64::from(config.sample_rate);
         Ok(Self {
             config,
             cc_pipeline,
+            cc_frequency,
             cc_nco,
-            ident_table,
-            tsbk_count: collected_tsbks.len() as u64,
+            cc_follower,
+            follow_events: Vec::new(),
+            ident_table: IdentTable::new(),
+            tsbk_count: 0,
             voice: VoiceCalls::new(config, iq_delivery),
             voice_events: Vec::new(),
             pacer: config
@@ -194,13 +241,12 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             stats_interval_samples: sample_rate * STATS_INTERVAL_SECONDS,
             samples_since_report: 0,
             total_elapsed_seconds: 0,
-            cc_watchdog: (!config.control_channels.is_empty())
-                .then(|| CcWatchdog::new(config.sample_rate)),
+            quality: None,
         })
     }
 
-    /// Decode samples until they run out, `running` is cleared, the sink
-    /// asks to stop or the control channel is lost.
+    /// Decode samples until they run out, `running` is cleared or the sink
+    /// asks to stop.
     ///
     /// Every exit takes the same cleanup path, [`finish`](Self::finish),
     /// so every announced call ends before this returns, error or not.
@@ -236,10 +282,11 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
     }
 
     /// Decode one wideband sample on the control channel and every voice
-    /// channel, then emit any heartbeat or stats line that is due.
+    /// channel, emit any heartbeat or stats line that is due, then let the
+    /// control channel follower act on its timeouts.
     ///
     /// Returns `Ok(false)` if the sink requested shutdown, and an error if
-    /// the control channel was lost.
+    /// a control channel pipeline could not be built.
     fn process_sample<S: EventSink + ?Sized>(
         &mut self,
         iq_sample: Complex<f32>,
@@ -252,68 +299,143 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         self.stats.iq_power_sum += f64::from(iq_sample.norm_sqr());
         self.stats.iq_power_count += 1;
 
-        if !self.process_cc_sample(iq_sample, sink.as_deref_mut()) {
+        if !self.process_cc_sample(iq_sample, sink.as_deref_mut())? {
             return Ok(false);
         }
         self.voice_events.clear();
         self.voice
             .channel_manager
             .process_sample(iq_sample, &mut self.voice_events);
-        if !self.dispatch_voice_events(sink.as_deref_mut()) || !self.emit_heartbeat(sink) {
+        if !self.dispatch_voice_events(sink.as_deref_mut())
+            || !self.emit_heartbeat(sink.as_deref_mut())
+        {
             return Ok(false);
         }
         self.report_stats_if_due();
-        if let Some(watchdog) = &mut self.cc_watchdog {
-            watchdog.tick()?;
-        }
-        Ok(true)
+        self.cc_follower.tick(&mut self.follow_events);
+        self.handle_follow_events(sink)
     }
 
     /// Feed a sample to the control channel and handle the event it
-    /// completes, if any. Returns `false` if the sink requested shutdown.
+    /// completes, if any. Returns `Ok(false)` if the sink requested
+    /// shutdown.
     fn process_cc_sample<S: EventSink + ?Sized>(
         &mut self,
         iq_sample: Complex<f32>,
         mut sink: Option<&mut S>,
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         let cc_sample = match &mut self.cc_nco {
             Some(nco) => nco.shift(iq_sample),
             None => iq_sample,
         };
         let Some(event) = self.cc_pipeline.process_sample(cc_sample) else {
-            return true;
+            return Ok(true);
         };
-        if let ReceiverEvent::Tsbk(_) = event {
-            // A TSBK may carry a grant: handle every voice event from
-            // earlier samples first, so calls see inputs in sample order.
-            self.voice_events.clear();
-            self.voice.channel_manager.sync(&mut self.voice_events);
-            if !self.dispatch_voice_events(sink.as_deref_mut()) {
-                return false;
-            }
-        }
         let nac = self.cc_pipeline.current_nac();
-        // Keep voice channel Costas seed in sync with CC's locked state.
-        self.voice
-            .channel_manager
-            .update_costas_seed(&self.cc_pipeline);
-        if let ReceiverEvent::Nid(_) = event {
-            self.stats.cc_syncs += 1;
-            self.heartbeat.record_cc_sync();
-            if !send(sink.as_deref_mut(), DecoderEvent::CcSync) {
-                return false;
+        if let ReceiverEvent::Tsbk(ref tsbk) = event {
+            if !self.follow_tsbk(nac, tsbk) {
+                return Ok(true);
+            }
+            if !self.prepare_for_tsbk(sink.as_deref_mut())? {
+                return Ok(false);
             }
         }
-        if let ReceiverEvent::Tsbk(ref tsbk) = event {
-            if !send(sink, DecoderEvent::Tsbk(tsbk.clone())) {
-                return false;
-            }
-            if let Some(watchdog) = &mut self.cc_watchdog {
-                watchdog.tsbk_seen();
-            }
+        // Keep voice channel Costas seed in sync with CC's locked state;
+        // a probing pipeline has no lock to seed from.
+        if self.cc_follower.is_locked() {
+            self.voice
+                .channel_manager
+                .update_costas_seed(&self.cc_pipeline);
+        }
+        if matches!(event, ReceiverEvent::Nid(_)) && !self.record_cc_sync(sink.as_deref_mut()) {
+            return Ok(false);
+        }
+        if let ReceiverEvent::Tsbk(ref tsbk) = event
+            && !send(sink, DecoderEvent::Tsbk(tsbk.clone()))
+        {
+            return Ok(false);
         }
         self.handle_cc_event(nac, event);
-        true
+        Ok(true)
+    }
+
+    /// Before a used TSBK, which may carry a grant: handle every voice
+    /// event from earlier samples, so calls see inputs in sample order,
+    /// then report an acquisition the TSBK completed. Returns `Ok(false)`
+    /// if the sink requested shutdown.
+    fn prepare_for_tsbk<S: EventSink + ?Sized>(
+        &mut self,
+        mut sink: Option<&mut S>,
+    ) -> anyhow::Result<bool> {
+        self.voice_events.clear();
+        self.voice.channel_manager.sync(&mut self.voice_events);
+        if !self.dispatch_voice_events(sink.as_deref_mut()) {
+            return Ok(false);
+        }
+        self.handle_follow_events(sink)
+    }
+
+    /// Count a control channel frame sync and report it to the sink.
+    /// Returns `false` if the sink requested shutdown.
+    fn record_cc_sync<S: EventSink + ?Sized>(&mut self, sink: Option<&mut S>) -> bool {
+        self.stats.cc_syncs += 1;
+        self.heartbeat.record_cc_sync();
+        send(sink, DecoderEvent::CcSync)
+    }
+
+    /// Show a control channel TSBK to the follower. Returns whether the
+    /// decoder should use it: only TSBKs of a locked channel are used.
+    fn follow_tsbk(&mut self, nac: Nac, tsbk: &Tsbk) -> bool {
+        let used = self
+            .cc_follower
+            .on_tsbk(nac, tsbk, &self.ident_table, &mut self.follow_events);
+        if !used {
+            tracing::debug!(
+                frequency = %self.cc_follower.frequency(),
+                nac = %nac,
+                opcode = tsbk.header.opcode.name(),
+                "TSBK held back: control channel not locked"
+            );
+        }
+        used
+    }
+
+    /// Act on the follower's events: report acquisitions and losses (JSON
+    /// line, sink) and move the control channel pipeline to a new
+    /// frequency. Returns `Ok(false)` if the sink requested shutdown.
+    fn handle_follow_events<S: EventSink + ?Sized>(
+        &mut self,
+        mut sink: Option<&mut S>,
+    ) -> anyhow::Result<bool> {
+        let mut accepting = true;
+        for event in self.follow_events.drain(..) {
+            match event {
+                FollowEvent::Tune(frequency) => {
+                    note_control_quality(
+                        &mut self.cc_pipeline,
+                        self.cc_frequency,
+                        self.quality.as_mut(),
+                    );
+                    (self.cc_pipeline, self.cc_nco) =
+                        control_channel_receiver(self.config, frequency)?;
+                    self.cc_frequency = frequency;
+                }
+                FollowEvent::Acquired(acquired) => {
+                    if self.config.json_output {
+                        let _ = writeln!(self.out, "{}", json::cc_acquired_line(&acquired));
+                    }
+                    accepting =
+                        accepting && send(sink.as_deref_mut(), DecoderEvent::CcAcquired(acquired));
+                }
+                FollowEvent::Lost(lost) => {
+                    if self.config.json_output {
+                        let _ = writeln!(self.out, "{}", json::cc_lost_line(&lost));
+                    }
+                    accepting = accepting && send(sink.as_deref_mut(), DecoderEvent::CcLost(lost));
+                }
+            }
+        }
+        Ok(accepting)
     }
 
     /// Handle a CC pipeline event: update the ident table, hand grants to
@@ -339,12 +461,23 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
                     let line = json::to_json_line(nac, &tsbk, &self.ident_table);
                     let _ = writeln!(self.out, "{line}");
                 }
+                self.report_dropped_calls();
             }
             ReceiverEvent::Error(err) => {
                 tracing::debug!(error = %err, "CC decode error");
             }
             // CC shouldn't produce voice events, but handle gracefully.
             _ => {}
+        }
+    }
+
+    /// Print a `voice_dropped` line in JSON mode for each call the voice
+    /// channel cap refused since the last TSBK.
+    fn report_dropped_calls(&mut self) {
+        for dropped in self.voice.channel_manager.drain_dropped_calls() {
+            if self.config.json_output {
+                let _ = writeln!(self.out, "{}", json::voice_dropped_line(&dropped));
+            }
         }
     }
 
@@ -357,6 +490,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             &mut self.stats,
             self.config.json_output,
             &mut self.out,
+            self.quality.as_mut(),
             sink,
         )
     }
@@ -387,6 +521,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             return;
         }
         self.total_elapsed_seconds += STATS_INTERVAL_SECONDS;
+        let quality = self.quality.as_mut().map(QualityTally::stats_suffix);
         report_stats(
             &mut self.stats,
             self.total_elapsed_seconds,
@@ -394,6 +529,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             &self.voice.channel_manager,
             &self.cc_pipeline,
             self.sdr_handles.as_ref(),
+            quality,
         );
         self.samples_since_report = 0;
     }
@@ -406,135 +542,90 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         self.voice.channel_manager.finish(&mut self.voice_events);
         self.dispatch_voice_events(sink.as_deref_mut());
         self.voice.finish();
+        report_call_quality(
+            &mut self.voice.call_stream,
+            self.quality.as_mut(),
+            self.config.json_output,
+            &mut self.out,
+        );
         self.voice.deliver_call_events(sink);
+        self.report_channel_quality();
 
         tracing::info!(
             samples = self.cc_pipeline.sample_count(),
             tsbks = self.tsbk_count,
             active_voice_channels,
             dropped_iq_batches = self.voice.channel_manager.dropped_iq_batches(),
+            late_voice_events = self.voice.channel_manager.late_voice_events(),
             unattributed_voice_frames = self.voice.call_stream.unattributed_frames(),
+            dropped_calls = self.voice.channel_manager.dropped_calls(),
+            dropped_grants = self.voice.channel_manager.dropped_grants(),
+            peak_demand = self.voice.channel_manager.peak_demand(),
             "trunked decode complete"
         );
+        if let Some(warning) = dropped_calls_summary(
+            &self.voice.channel_manager,
+            self.config.max_voices.unwrap_or_default(),
+        ) {
+            tracing::warn!("{warning}");
+        }
     }
+
+    /// With `--quality`, report every channel's quality at the end of the
+    /// run: `channel_quality` lines with `--json-output`, else a table on
+    /// stderr.
+    fn report_channel_quality(&mut self) {
+        note_control_quality(
+            &mut self.cc_pipeline,
+            self.cc_frequency,
+            self.quality.as_mut(),
+        );
+        let Some(tally) = self.quality.as_ref() else {
+            return;
+        };
+        let idle_power = self.voice.channel_manager.idle_power();
+        if !self.config.json_output {
+            eprint!("{}", tally.summary_table(idle_power));
+            return;
+        }
+        for channel in tally.channels(idle_power) {
+            let line = json::channel_quality_line(&channel, tally.modulation());
+            let _ = writeln!(self.out, "{line}");
+        }
+    }
+}
+
+/// Take a control channel pipeline's symbol quality and, with
+/// `--quality`, add it to the tally for the channel at `frequency`.
+fn note_control_quality(
+    pipeline: &mut ChannelPipeline,
+    frequency: Frequency,
+    quality: Option<&mut QualityTally>,
+) {
+    let symbols = pipeline.take_symbol_quality();
+    if let Some(tally) = quality {
+        tally.note_control_symbols(frequency, &symbols);
+    }
+}
+
+/// The end-of-run warning about calls dropped at the voice channel cap,
+/// or `None` if none were.
+fn dropped_calls_summary(channel_manager: &ChannelManager, max_voices: usize) -> Option<String> {
+    let dropped_calls = channel_manager.dropped_calls();
+    (dropped_calls > 0).then(|| {
+        format!(
+            "{dropped_calls} calls ({} grants) not decoded: --max-voices {max_voices} reached; \
+             peak demand {} channels; raise it or use 0",
+            channel_manager.dropped_grants(),
+            channel_manager.peak_demand(),
+        )
+    })
 }
 
 /// Send an event to the sink, if there is one. Returns `false` if the sink
 /// requested shutdown.
 fn send<S: EventSink + ?Sized>(sink: Option<&mut S>, event: DecoderEvent) -> bool {
     sink.is_none_or(|sink| sink.handle(event))
-}
-
-/// Detects a lost control channel by counting samples since the last TSBK.
-///
-/// Warns once when the control channel is degraded, and fails when it is
-/// lost, so the caller can hunt for another.
-struct CcWatchdog {
-    samples_since_tsbk: u64,
-    /// Samples without a TSBK before the degraded warning.
-    degraded_after: u64,
-    /// Samples without a TSBK before the control channel counts as lost.
-    lost_after: u64,
-    /// Whether the degraded warning was given since the last TSBK.
-    warned: bool,
-}
-
-impl CcWatchdog {
-    /// A watchdog using [`CC_DEGRADED_SECONDS`] and [`CC_LOST_SECONDS`] at
-    /// the given sample rate (samples per second).
-    fn new(sample_rate: u32) -> Self {
-        let sample_rate = u64::from(sample_rate);
-        Self {
-            samples_since_tsbk: 0,
-            degraded_after: sample_rate * CC_DEGRADED_SECONDS,
-            lost_after: sample_rate * CC_LOST_SECONDS,
-            warned: false,
-        }
-    }
-
-    /// Record a decoded TSBK.
-    fn tsbk_seen(&mut self) {
-        self.samples_since_tsbk = 0;
-        self.warned = false;
-    }
-
-    /// Count one sample. Fails once the control channel is lost.
-    fn tick(&mut self) -> anyhow::Result<()> {
-        self.samples_since_tsbk += 1;
-        if self.samples_since_tsbk >= self.lost_after {
-            tracing::warn!("control channel lost (no TSBKs for {CC_LOST_SECONDS}s)");
-            anyhow::bail!(
-                "control channel lost after {CC_LOST_SECONDS} seconds without TSBKs \
-                 ({} samples)",
-                self.samples_since_tsbk
-            );
-        }
-        if !self.warned && self.samples_since_tsbk >= self.degraded_after {
-            tracing::warn!("control channel degraded (no TSBKs for {CC_DEGRADED_SECONDS}s)");
-            self.warned = true;
-        }
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// CC hunting
-// ---------------------------------------------------------------------------
-
-/// Run the CC hunting loop, retrying on timeout until a CC is found.
-///
-/// Returns the locked pipeline, its NCO (if offset), and any TSBKs
-/// collected during hunting for ident table seeding.
-fn hunt_for_cc(
-    source: &mut SampleSource,
-    config: &TrunkedDecoderConfig,
-    running: &Arc<AtomicBool>,
-) -> anyhow::Result<(ChannelPipeline, Option<Nco>, Vec<Tsbk>)> {
-    let make_hunter_config = || cc_hunter::CcHunterConfig {
-        sample_rate: config.sample_rate,
-        center_frequency: config.center_frequency,
-        control_channels: config.control_channels.clone(),
-        modulation: config.modulation,
-        nid_integrity: config.nid_integrity,
-        lock_threshold: 2,
-        expected_nac: None,
-        hunt_timeout_samples: u64::from(config.sample_rate) * 5,
-    };
-    let mut hunter = cc_hunter::CcHunter::new(make_hunter_config())?;
-
-    loop {
-        if !running.load(Ordering::Relaxed) {
-            anyhow::bail!("interrupted during CC hunting");
-        }
-        let sample = match source.next() {
-            Some(s) => s,
-            None => anyhow::bail!("sample source exhausted during CC hunting"),
-        };
-        match hunter.process_sample(sample) {
-            cc_hunter::HuntResult::Scanning => continue,
-            cc_hunter::HuntResult::Locked {
-                frequency,
-                offset_hz,
-                pipeline,
-                collected_tsbks,
-            } => {
-                let nco = if offset_hz.abs() > 0.1 {
-                    Some(Nco::new(offset_hz, f64::from(config.sample_rate)))
-                } else {
-                    None
-                };
-                tracing::info!(
-                    frequency = %frequency,
-                    "CC hunting complete, starting trunked decode"
-                );
-                return Ok((*pipeline, nco, collected_tsbks));
-            }
-            cc_hunter::HuntResult::Timeout => {
-                tracing::warn!("CC hunt timed out, retrying...");
-                hunter = cc_hunter::CcHunter::new(make_hunter_config())?;
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,27 +637,36 @@ fn hunt_for_cc(
 /// Files are decoded losslessly, so the output is deterministic. A live
 /// SDR drops IQ for a lagging voice thread rather than stall the radio.
 fn iq_delivery_for(source: &SampleSource) -> IqDelivery {
-    match source {
-        SampleSource::Cf32(_) | SampleSource::U8(_) => IqDelivery::Lossless,
-        SampleSource::Soapy(_) => IqDelivery::DropWhenLagging,
+    if source.is_live() {
+        IqDelivery::DropWhenLagging
+    } else {
+        IqDelivery::Lossless
     }
 }
 
-/// Hand released voice events to every consumer: stats, JSON output, call
-/// stream, expiry handling, then the recorder and the event sink.
+/// Hand released call stream inputs to every consumer: voice events to
+/// stats and JSON output, every input to the call stream, then voice
+/// events and call events to the recorder and the event sink.
 ///
 /// Returns `false` if the sink requested shutdown.
 fn dispatch_voice_events<S: EventSink + ?Sized>(
     voice: &mut VoiceCalls,
-    voice_events: &[VoiceChannelEvent],
+    voice_events: &[CallInput],
     stats: &mut TrunkStats,
     json_output: bool,
     out: &mut impl Write,
+    mut quality: Option<&mut QualityTally>,
     mut sink: Option<&mut S>,
 ) -> bool {
     process_voice_events(voice_events, stats, json_output, out);
-    voice.track_voice_events(voice_events);
-    voice.handle_expired_channels();
+    if !json_output && let Some(tally) = quality.as_deref_mut() {
+        note_interval_quality(voice_events, tally);
+    }
+    voice.handle_call_inputs(voice_events);
+    // This runs on every wideband sample: check before draining.
+    if voice.call_stream.has_ended_call_quality() {
+        report_call_quality(&mut voice.call_stream, quality, json_output, out);
+    }
 
     // Forward voice frames, decoded audio and call events to the sink.
     forward_voice_events(voice_events, sink.as_deref_mut()) && voice.deliver_call_events(sink)
@@ -574,12 +674,12 @@ fn dispatch_voice_events<S: EventSink + ?Sized>(
 
 /// Process voice channel events: count frames and emit JSON.
 fn process_voice_events(
-    voice_events: &[VoiceChannelEvent],
+    voice_events: &[CallInput],
     stats: &mut TrunkStats,
     json_output: bool,
     out: &mut impl Write,
 ) {
-    for voice_event in voice_events {
+    for voice_event in voice_events.iter().filter_map(CallInput::voice_event) {
         if matches!(voice_event.event, ReceiverEvent::VoiceFrame(_)) {
             stats.voice_frames += 1;
         }
@@ -589,17 +689,47 @@ fn process_voice_events(
     }
 }
 
+/// Count the quality of voice events in the stats interval.
+fn note_interval_quality(voice_events: &[CallInput], tally: &mut QualityTally) {
+    for voice_event in voice_events.iter().filter_map(CallInput::voice_event) {
+        if let Some(quality) = &voice_event.quality {
+            tally.note_voice_event(voice_event.frequency, quality);
+        }
+    }
+}
+
+/// Take the quality of the calls ended so far from the call stream and,
+/// with `--quality`, add it to the tally and print a `call_quality` line
+/// per call in JSON mode.
+fn report_call_quality(
+    call_stream: &mut CallStream,
+    mut quality: Option<&mut QualityTally>,
+    json_output: bool,
+    out: &mut impl Write,
+) {
+    for ended in call_stream.drain_call_quality() {
+        let Some(tally) = quality.as_deref_mut() else {
+            continue;
+        };
+        tally.note_ended_call(&ended);
+        if json_output {
+            let line = json::call_quality_line(&ended, tally.modulation());
+            let _ = writeln!(out, "{line}");
+        }
+    }
+}
+
 /// Forward voice frames and their decoded audio to the event sink.
 ///
 /// Returns `false` if the sink requested shutdown.
 fn forward_voice_events<S: EventSink + ?Sized>(
-    voice_events: &[VoiceChannelEvent],
+    voice_events: &[CallInput],
     sink: Option<&mut S>,
 ) -> bool {
     let Some(sink) = sink else {
         return true;
     };
-    for voice_event in voice_events {
+    for voice_event in voice_events.iter().filter_map(CallInput::voice_event) {
         let ReceiverEvent::VoiceFrame(ref vf) = voice_event.event else {
             continue;
         };
@@ -671,33 +801,21 @@ impl VoiceCalls {
     }
 
     /// Spawn or refresh voice channels for a TSBK's grants, then start
-    /// the matching calls. Non-grant TSBKs are ignored.
+    /// the matching calls, now or once the channel manager releases them
+    /// after earlier voice (see [`ChannelManager::handle_grants`]).
+    /// Non-grant TSBKs are ignored.
     fn handle_grants(&mut self, tsbk: &Tsbk, ident_table: &IdentTable) {
         let grants = voice_grants(tsbk, ident_table);
-        self.channel_manager.handle_grants(&grants);
-        for grant in &grants {
-            // Only a running pipeline can produce voice or expire; a call
-            // for any other grant (out of band, over the cap) would leak.
-            if self.channel_manager.is_channel_active(grant.frequency) {
-                self.call_stream.handle_grant(*grant, &mut self.call_events);
-            }
+        for grant in self.channel_manager.handle_grants(&grants) {
+            self.call_stream.handle_grant(grant, &mut self.call_events);
         }
     }
 
-    /// Feed voice channel events to the call stream.
-    fn track_voice_events(&mut self, voice_events: &[VoiceChannelEvent]) {
-        for voice_event in voice_events {
-            self.call_stream
-                .handle_voice_event(voice_event, &mut self.call_events);
-        }
-    }
-
-    /// End the calls of voice channels torn down by the channel manager
-    /// since the last check.
-    fn handle_expired_channels(&mut self) {
-        for frequency in self.channel_manager.take_expired() {
-            self.call_stream
-                .handle_channel_expired(frequency, &mut self.call_events);
+    /// Feed call stream inputs released by the channel manager to the call
+    /// stream.
+    fn handle_call_inputs(&mut self, inputs: &[CallInput]) {
+        for input in inputs {
+            self.call_stream.handle_input(input, &mut self.call_events);
         }
     }
 
@@ -741,6 +859,7 @@ fn report_stats(
     channel_manager: &ChannelManager,
     cc_pipeline: &ChannelPipeline,
     sdr_handles: Option<&SdrStatsHandles>,
+    quality: Option<String>,
 ) {
     let avg_power = if stats.iq_power_count > 0 {
         (stats.iq_power_sum / stats.iq_power_count as f64) as f32
@@ -759,8 +878,10 @@ fn report_stats(
         costas_freq: cc_pipeline.costas_frequency(),
         expired_timeout: channel_manager.expired_timeout(),
         expired_no_carrier: channel_manager.expired_no_carrier(),
+        dropped_calls: channel_manager.dropped_calls(),
         sdr_stats: sdr_handles.map(|h| h.snapshot()),
         iq_power_db,
+        quality,
     };
     stats.iq_power_sum = 0.0;
     stats.iq_power_count = 0;
@@ -869,6 +990,8 @@ struct TrunkStats {
     prev_expired_timeout: u64,
     /// Total expired-no-carrier at last report.
     prev_expired_no_carrier: u64,
+    /// Total calls dropped at the voice channel cap at last report.
+    prev_dropped_calls: u64,
     /// Total SDR chunks at last report (for computing delta).
     prev_sdr_chunks: u64,
     /// Accumulated raw IQ power (|sample|^2) over interval.
@@ -885,10 +1008,14 @@ struct StatsSnapshot {
     costas_freq: f32,
     expired_timeout: u64,
     expired_no_carrier: u64,
+    /// Calls dropped at the voice channel cap so far.
+    dropped_calls: u64,
     /// `(chunk_count, overflow_count)` from the SDR reader thread, if live.
     sdr_stats: Option<(u64, u64)>,
     /// Average raw IQ power (|sample|^2) over this interval.
     iq_power_db: f32,
+    /// The interval's voice quality suffix, with `--quality`.
+    quality: Option<String>,
 }
 
 impl TrunkStats {
@@ -899,6 +1026,7 @@ impl TrunkStats {
             prev_tsbk_count: 0,
             prev_expired_timeout: 0,
             prev_expired_no_carrier: 0,
+            prev_dropped_calls: 0,
             prev_sdr_chunks: 0,
             iq_power_sum: 0.0,
             iq_power_count: 0,
@@ -939,7 +1067,8 @@ impl TrunkStats {
             self.prev_sdr_chunks = chunks;
         }
 
-        let _ = writeln!(out);
+        self.write_dropped_calls(snap.dropped_calls, out);
+        let _ = writeln!(out, "{}", snap.quality.as_deref().unwrap_or_default());
 
         // Reset interval counters.
         self.cc_syncs = 0;
@@ -948,17 +1077,29 @@ impl TrunkStats {
         self.prev_expired_timeout = snap.expired_timeout;
         self.prev_expired_no_carrier = snap.expired_no_carrier;
     }
+
+    /// Append the calls dropped at the voice channel cap, only once there
+    /// are any, so a run without drops prints the same line as before.
+    fn write_dropped_calls(&mut self, dropped_calls: u64, out: &mut impl Write) {
+        if dropped_calls > 0 {
+            let delta = dropped_calls - self.prev_dropped_calls;
+            let _ = write!(out, " dropped_calls={dropped_calls} (+{delta})");
+        }
+        self.prev_dropped_calls = dropped_calls;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::call_tracker::EndReason;
+    use crate::decode::quality::{EventQuality, FrameQuality};
     use crate::p25::nid::{DataUnit, NetworkId};
     use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
     use crate::p25::types::{ChannelNumber, Nac, SourceId, TalkgroupId};
     use crate::p25::voice::control::LinkControlFields;
     use crate::p25::voice::frame::VoiceFrame;
+    use crate::vocoder::FrameClass;
     use num_complex::Complex;
 
     /// Channel 0x6009 resolves to this in-band frequency.
@@ -1045,18 +1186,19 @@ mod tests {
         )
     }
 
-    fn voice_event(event: ReceiverEvent, audio: Option<Vec<f32>>) -> VoiceChannelEvent {
-        VoiceChannelEvent {
+    fn voice_event(event: ReceiverEvent, audio: Option<Vec<f32>>) -> CallInput {
+        CallInput::Voice(VoiceChannelEvent {
             frequency: Frequency::from_hz(IN_BAND_HZ),
             talkgroup: TalkgroupId::new(100),
             source: SourceId::new(0),
             nac: Nac::new(0x5FC),
             event,
             audio,
-        }
+            quality: None,
+        })
     }
 
-    fn frame_with_audio() -> VoiceChannelEvent {
+    fn frame_with_audio() -> CallInput {
         let frame = VoiceFrame {
             chunks: [0; 8],
             errors: [0; 7],
@@ -1064,7 +1206,7 @@ mod tests {
         voice_event(ReceiverEvent::VoiceFrame(frame), Some(vec![0.5; 160]))
     }
 
-    fn terminator() -> VoiceChannelEvent {
+    fn terminator() -> CallInput {
         let nid = NetworkId {
             access_code: Nac::new(0x5FC),
             data_unit: DataUnit::VoiceSimpleTerminator,
@@ -1074,7 +1216,7 @@ mod tests {
     }
 
     /// A standard Group Voice Channel User link control.
-    fn link_control(talkgroup: u16, source: u32) -> VoiceChannelEvent {
+    fn link_control(talkgroup: u16, source: u32) -> CallInput {
         let [_, s2, s1, s0] = source.to_be_bytes();
         let [t1, t0] = talkgroup.to_be_bytes();
         let lc = LinkControlFields::new([0x00, 0x00, 0, 0, t1, t0, s2, s1, s0]);
@@ -1085,6 +1227,8 @@ mod tests {
     struct CollectingSink {
         calls: Vec<CallEvent>,
         accept_limit: usize,
+        /// Control channel events, as "acquired <Hz>" or "lost <Hz>".
+        control_channel: Vec<String>,
     }
 
     impl CollectingSink {
@@ -1092,14 +1236,22 @@ mod tests {
             Self {
                 calls: Vec::new(),
                 accept_limit: usize::MAX,
+                control_channel: Vec::new(),
             }
         }
     }
 
     impl EventSink for CollectingSink {
         fn handle(&mut self, event: DecoderEvent) -> bool {
-            if let DecoderEvent::Call(call) = event {
-                self.calls.push(call);
+            match event {
+                DecoderEvent::Call(call) => self.calls.push(call),
+                DecoderEvent::CcAcquired(acquired) => self
+                    .control_channel
+                    .push(format!("acquired {}", acquired.frequency.hz())),
+                DecoderEvent::CcLost(lost) => self
+                    .control_channel
+                    .push(format!("lost {}", lost.frequency.hz())),
+                _ => {}
             }
             self.calls.len() < self.accept_limit
         }
@@ -1146,7 +1298,7 @@ mod tests {
         let table = ident_table();
         let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio(), frame_with_audio(), terminator()]);
+        voice.handle_call_inputs(&[frame_with_audio(), frame_with_audio(), terminator()]);
 
         let mut sink = CollectingSink::new();
         assert!(voice.deliver_call_events(Some(&mut sink)));
@@ -1171,7 +1323,7 @@ mod tests {
         let table = ident_table();
         let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
         voice.handle_grants(&grant_update_explicit(0x6009, 100), &table);
-        voice.track_voice_events(&[frame_with_audio(), link_control(100, 55)]);
+        voice.handle_call_inputs(&[frame_with_audio(), link_control(100, 55)]);
 
         let mut sink = CollectingSink::new();
         assert!(voice.deliver_call_events(Some(&mut sink)));
@@ -1194,7 +1346,7 @@ mod tests {
         let table = ident_table();
         let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio(), frame_with_audio()]);
+        voice.handle_call_inputs(&[frame_with_audio(), frame_with_audio()]);
 
         let mut sink = CollectingSink::new();
         sink.accept_limit = 1;
@@ -1208,7 +1360,7 @@ mod tests {
         let table = ident_table();
         let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio()]);
+        voice.handle_call_inputs(&[frame_with_audio()]);
 
         assert!(voice.deliver_call_events::<CollectingSink>(None));
         assert!(voice.call_events.is_empty());
@@ -1219,7 +1371,7 @@ mod tests {
         let table = ident_table();
         let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio()]);
+        voice.handle_call_inputs(&[frame_with_audio()]);
         voice.finish();
 
         let ended = voice
@@ -1252,9 +1404,9 @@ mod tests {
         let table = ident_table();
         let mut voice = recording_voice(dir.path(), manager_config());
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio(), frame_with_audio(), terminator()]);
+        voice.handle_call_inputs(&[frame_with_audio(), frame_with_audio(), terminator()]);
         // Hang-time voice on the same talkgroup is a second call.
-        voice.track_voice_events(&[frame_with_audio(), terminator()]);
+        voice.handle_call_inputs(&[frame_with_audio(), terminator()]);
 
         let mut sink = CollectingSink::new();
         assert!(voice.deliver_call_events(Some(&mut sink)));
@@ -1278,9 +1430,9 @@ mod tests {
         let table = ident_table();
         let mut voice = recording_voice(dir.path(), manager_config());
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio()]);
+        voice.handle_call_inputs(&[frame_with_audio()]);
         voice.handle_grants(&grant(0x6009, 200, 7), &table);
-        voice.track_voice_events(&[frame_with_audio()]);
+        voice.handle_call_inputs(&[frame_with_audio()]);
 
         assert!(voice.deliver_call_events::<CollectingSink>(None));
 
@@ -1296,17 +1448,18 @@ mod tests {
         config.call_timeout_seconds = 0.02; // 48000 samples, under one sync interval
         let mut voice = recording_voice(dir.path(), config);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio()]);
+        voice.handle_call_inputs(&[frame_with_audio()]);
         assert!(voice.deliver_call_events::<CollectingSink>(None));
         assert_eq!(recorder_of(&voice).active_recording_count(), 1);
 
         let mut sink = CollectingSink::new();
-        let mut events = Vec::new();
+        let mut inputs = Vec::new();
         for _ in 0..crate::channel_manager::SYNC_INTERVAL_SAMPLES {
+            inputs.clear();
             voice
                 .channel_manager
-                .process_sample(Complex::new(0.0, 0.0), &mut events);
-            voice.handle_expired_channels();
+                .process_sample(Complex::new(0.0, 0.0), &mut inputs);
+            voice.handle_call_inputs(&inputs);
             assert!(voice.deliver_call_events(Some(&mut sink)));
         }
 
@@ -1329,7 +1482,7 @@ mod tests {
         let table = ident_table();
         let mut voice = recording_voice(dir.path(), manager_config());
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio(), terminator()]);
+        voice.handle_call_inputs(&[frame_with_audio(), terminator()]);
 
         let mut sink = CollectingSink::new();
         sink.accept_limit = 1;
@@ -1369,26 +1522,12 @@ mod tests {
     /// A decoder writing to a buffer, with one call announced on the
     /// in-band channel and its first audio pending delivery.
     fn decoder_with_call(config: &TrunkedDecoderConfig) -> TrunkedDecoder<'_, Vec<u8>> {
-        let pipeline = ChannelPipeline::new(PipelineConfig {
-            sample_rate: config.sample_rate,
-            modulation: config.modulation,
-            nid_integrity: config.nid_integrity,
-            sync_timeout_samples: None,
-        })
-        .unwrap();
-        let mut decoder = TrunkedDecoder::new(
-            config,
-            (pipeline, None),
-            &[],
-            IqDelivery::Lossless,
-            None,
-            Vec::new(),
-        )
-        .unwrap();
+        let mut decoder =
+            TrunkedDecoder::new(config, IqDelivery::Lossless, None, Vec::new()).unwrap();
         decoder
             .voice
             .handle_grants(&grant(0x6009, 100, 4242), &ident_table());
-        decoder.voice.track_voice_events(&[frame_with_audio()]);
+        decoder.voice.handle_call_inputs(&[frame_with_audio()]);
         decoder
     }
 
@@ -1409,31 +1548,152 @@ mod tests {
             .collect()
     }
 
+    /// A second control channel candidate, 100 kHz above the center.
+    const ALTERNATE_CC_HZ: u64 = 852_100_000;
+
+    /// Follower timings short enough for a unit test, in samples.
+    const SHORT_TIMINGS: FollowTimings = FollowTimings {
+        probe_samples: 50,
+        loss_samples: 100,
+        confirm_samples: 100,
+    };
+
+    /// A control channel TSBK of `nac`'s site: any CRC-valid TSBK locks.
+    fn lock_control_channel(decoder: &mut TrunkedDecoder<'_, Vec<u8>>, nac: Nac) {
+        let tsbk = grant(0x6009, 100, 4242);
+        assert!(decoder.follow_tsbk(nac, &tsbk), "first TSBK locks");
+        assert!(decoder.cc_follower.is_locked());
+    }
+
     #[test]
-    fn control_channel_loss_still_ends_announced_calls() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = decoder_config(Some(dir.path()));
+    fn control_channel_loss_is_reported_and_decoding_continues() {
+        let mut config = decoder_config(None);
+        config.json_output = true;
+        config.control_channels = vec![config.center_frequency, ALTERNATE_CC_HZ];
         let mut decoder = decoder_with_call(&config);
-        decoder.cc_watchdog = Some(CcWatchdog {
-            degraded_after: 50,
-            lost_after: 100,
-            ..CcWatchdog::new(config.sample_rate)
-        });
+        decoder.cc_follower = CcFollower::new(
+            Frequency::from_hz(config.center_frequency),
+            config.sample_rate,
+            &control_channel_candidates(&config),
+            SHORT_TIMINGS,
+        )
+        .unwrap();
+        lock_control_channel(&mut decoder, Nac::new(0x5FC));
         let mut sink = CollectingSink::new();
 
-        let result = decoder.run(silence(10_000), &AtomicBool::new(true), Some(&mut sink));
+        let result =
+            decoder.decode_samples(silence(1_000), &AtomicBool::new(true), Some(&mut sink));
+        decoder.finish(Some(&mut sink));
 
-        let error = result.expect_err("silence must lose the control channel");
-        assert!(
-            error.to_string().contains("control channel lost"),
-            "{error}"
+        assert!(result.is_ok(), "losing the control channel is not an error");
+        assert_eq!(
+            sink.control_channel,
+            ["acquired 852000000", "lost 852000000"]
         );
+        assert_eq!(decoder.cc_follower.frequency().hz(), ALTERNATE_CC_HZ);
+        assert!(decoder.cc_nco.is_some(), "retuned off center");
+        let out = String::from_utf8(decoder.out.clone()).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(lines[0].starts_with(r#"{"type":"cc_acquired","frequency":852.0,"#));
+        let lost: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(lost["type"], "cc_lost");
+        assert_eq!(lost["frequency"], 852.0);
+        let seconds = SHORT_TIMINGS.loss_samples as f64 / f64::from(config.sample_rate);
+        assert_eq!(lost["seconds_since_tsbk"], seconds);
         assert_eq!(call_kinds(&sink), ["start 1", "audio 1", "end 1 Timeout"]);
-        assert_eq!(recording_names(dir.path()), ["100_1.wav"]);
-        let bytes = std::fs::metadata(dir.path().join("100_1.wav"))
-            .unwrap()
-            .len();
-        assert_eq!(bytes, 44 + 320, "finalized WAV with one audio block");
+    }
+
+    #[test]
+    fn tsbks_of_another_nac_are_held_back() {
+        let config = decoder_config(None);
+        let mut decoder = decoder_with_call(&config);
+        lock_control_channel(&mut decoder, Nac::new(0x5FC));
+
+        assert!(!decoder.follow_tsbk(Nac::new(0x293), &grant(0x6009, 100, 1)));
+        assert!(decoder.follow_tsbk(Nac::new(0x5FC), &grant(0x6009, 100, 1)));
+    }
+
+    #[test]
+    fn tune_event_moves_the_control_channel_pipeline() {
+        let config = decoder_config(None);
+        let mut decoder = decoder_with_call(&config);
+        assert!(decoder.cc_nco.is_none(), "the center needs no NCO");
+
+        decoder
+            .follow_events
+            .push(FollowEvent::Tune(Frequency::from_hz(ALTERNATE_CC_HZ)));
+        assert!(
+            decoder
+                .handle_follow_events::<CollectingSink>(None)
+                .unwrap()
+        );
+        assert!(decoder.cc_nco.is_some());
+
+        decoder
+            .follow_events
+            .push(FollowEvent::Tune(Frequency::from_hz(
+                config.center_frequency,
+            )));
+        assert!(
+            decoder
+                .handle_follow_events::<CollectingSink>(None)
+                .unwrap()
+        );
+        assert!(decoder.cc_nco.is_none());
+        assert!(decoder.follow_events.is_empty());
+    }
+
+    #[test]
+    fn follow_events_stop_when_sink_shuts_down() {
+        let config = decoder_config(None);
+        let mut decoder = decoder_with_call(&config);
+        struct RefusingSink;
+        impl EventSink for RefusingSink {
+            fn handle(&mut self, _event: DecoderEvent) -> bool {
+                false
+            }
+        }
+        lock_control_channel(&mut decoder, Nac::new(0x5FC));
+
+        assert!(
+            !decoder
+                .handle_follow_events(Some(&mut RefusingSink))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn candidates_default_to_the_offset_control_channel() {
+        let mut config = decoder_config(None);
+        config.cc_offset_hz = -250_000.0;
+        assert_eq!(
+            control_channel_candidates(&config),
+            [Frequency::from_hz(851_750_000)]
+        );
+
+        config.control_channels = vec![ALTERNATE_CC_HZ, config.center_frequency];
+        assert_eq!(
+            control_channel_candidates(&config),
+            [
+                Frequency::from_hz(ALTERNATE_CC_HZ),
+                Frequency::from_hz(config.center_frequency)
+            ],
+            "configured channels win, in order"
+        );
+    }
+
+    #[test]
+    fn decoder_needs_a_control_channel_in_the_window() {
+        let mut config = decoder_config(None);
+        config.control_channels = vec![860_000_000];
+
+        let error = TrunkedDecoder::new(&config, IqDelivery::Lossless, None, Vec::new())
+            .err()
+            .expect("an out-of-window control channel is an error");
+
+        assert!(error.to_string().contains("usable window"), "{error}");
+        assert!(error.to_string().contains("860000000"), "{error}");
     }
 
     #[test]
@@ -1479,47 +1739,6 @@ mod tests {
     }
 
     #[test]
-    fn cc_watchdog_warns_then_fails() {
-        let mut watchdog = CcWatchdog {
-            degraded_after: 2,
-            lost_after: 4,
-            ..CcWatchdog::new(2_400_000)
-        };
-        watchdog.tick().unwrap();
-        assert!(!watchdog.warned);
-        watchdog.tick().unwrap();
-        assert!(watchdog.warned, "degraded after 2 samples");
-        watchdog.tick().unwrap();
-
-        let error = watchdog.tick().unwrap_err();
-
-        assert!(error.to_string().contains("10 seconds"), "{error}");
-        assert!(error.to_string().contains("4 samples"), "{error}");
-    }
-
-    #[test]
-    fn cc_watchdog_resets_on_tsbk() {
-        let mut watchdog = CcWatchdog {
-            degraded_after: 2,
-            lost_after: 3,
-            ..CcWatchdog::new(2_400_000)
-        };
-        for _ in 0..10 {
-            watchdog.tick().unwrap();
-            watchdog.tick().unwrap();
-            watchdog.tsbk_seen();
-            assert!(!watchdog.warned);
-        }
-    }
-
-    #[test]
-    fn cc_watchdog_thresholds_follow_sample_rate() {
-        let watchdog = CcWatchdog::new(2_400_000);
-        assert_eq!(watchdog.degraded_after, 2_400_000 * CC_DEGRADED_SECONDS);
-        assert_eq!(watchdog.lost_after, 2_400_000 * CC_LOST_SECONDS);
-    }
-
-    #[test]
     fn config_defaults_are_sensible() {
         let config = TrunkedDecoderConfig {
             sample_rate: 2_400_000,
@@ -1553,8 +1772,10 @@ mod tests {
             costas_freq: 0.001,
             expired_timeout: 1,
             expired_no_carrier: 0,
+            dropped_calls: 0,
             sdr_stats: None,
             iq_power_db: -30.0,
+            quality: None,
         };
         let mut buf = Vec::new();
         stats.report(&snap, &mut buf);
@@ -1576,8 +1797,10 @@ mod tests {
             costas_freq: 0.0,
             expired_timeout: 0,
             expired_no_carrier: 0,
+            dropped_calls: 0,
             sdr_stats: None,
             iq_power_db: -100.0,
+            quality: None,
         };
         let mut buf = Vec::new();
         stats.report(&snap, &mut buf);
@@ -1596,13 +1819,268 @@ mod tests {
             costas_freq: 0.0,
             expired_timeout: 0,
             expired_no_carrier: 0,
+            dropped_calls: 0,
             sdr_stats: Some((100, 2)),
             iq_power_db: -30.0,
+            quality: None,
         };
         let mut buf = Vec::new();
         stats.report(&snap, &mut buf);
         let line = String::from_utf8(buf).unwrap();
         assert!(line.contains("sdr_chunks=100"));
         assert!(line.contains("overflows=2"));
+    }
+
+    fn stats_line_with_dropped_calls(stats: &mut TrunkStats, dropped_calls: u64) -> String {
+        let snap = StatsSnapshot {
+            elapsed_seconds: 10,
+            tsbk_count: 0,
+            active_voices: 0,
+            costas_freq: 0.0,
+            expired_timeout: 0,
+            expired_no_carrier: 0,
+            dropped_calls,
+            sdr_stats: None,
+            iq_power_db: -30.0,
+            quality: None,
+        };
+        let mut buf = Vec::new();
+        stats.report(&snap, &mut buf);
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn trunk_stats_report_appends_the_quality_suffix_last() {
+        let mut stats = TrunkStats::new();
+        let snap = StatsSnapshot {
+            elapsed_seconds: 10,
+            tsbk_count: 0,
+            active_voices: 0,
+            costas_freq: 0.0,
+            expired_timeout: 0,
+            expired_no_carrier: 0,
+            dropped_calls: 2,
+            sdr_stats: None,
+            iq_power_db: -30.0,
+            quality: Some(" quality: vf=0 impaired=- snr=- worst=-".to_string()),
+        };
+        let mut buf = Vec::new();
+        stats.report(&snap, &mut buf);
+        let line = String::from_utf8(buf).unwrap();
+        assert!(
+            line.ends_with(" dropped_calls=2 (+2) quality: vf=0 impaired=- snr=- worst=-\n"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn trunk_stats_report_shows_dropped_calls_only_once_there_are_any() {
+        let mut stats = TrunkStats::new();
+        let line = stats_line_with_dropped_calls(&mut stats, 0);
+        assert!(!line.contains("dropped_calls"), "{line}");
+        assert!(line.ends_with("(no_carrier=0)\n"), "{line}");
+
+        let line = stats_line_with_dropped_calls(&mut stats, 3);
+        assert!(line.ends_with(" dropped_calls=3 (+3)\n"), "{line}");
+        let line = stats_line_with_dropped_calls(&mut stats, 5);
+        assert!(line.ends_with(" dropped_calls=5 (+2)\n"), "{line}");
+        let line = stats_line_with_dropped_calls(&mut stats, 5);
+        assert!(line.ends_with(" dropped_calls=5 (+0)\n"), "{line}");
+    }
+
+    /// A JSON-mode decoder capped at one voice channel, which knows the
+    /// test channels.
+    fn capped_decoder(config: &TrunkedDecoderConfig) -> TrunkedDecoder<'_, Vec<u8>> {
+        let mut decoder =
+            TrunkedDecoder::new(config, IqDelivery::Lossless, None, Vec::new()).unwrap();
+        decoder.ident_table = ident_table();
+        decoder
+    }
+
+    #[test]
+    fn calls_over_the_cap_are_reported_once_each_in_json() {
+        let mut config = decoder_config(None);
+        config.json_output = true;
+        config.max_voices = Some(1);
+        let mut decoder = capped_decoder(&config);
+        let nac = Nac::new(0x5FC);
+
+        decoder.handle_cc_event(nac, ReceiverEvent::Tsbk(grant(0x6009, 100, 4242)));
+        // The second call is refused, and its repeated grant is no new call.
+        decoder.handle_cc_event(nac, ReceiverEvent::Tsbk(grant(0x600A, 200, 4343)));
+        decoder.handle_cc_event(nac, ReceiverEvent::Tsbk(grant(0x600A, 200, 4343)));
+
+        let out = String::from_utf8(decoder.out.clone()).unwrap();
+        let lines: Vec<serde_json::Value> = out
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let types: Vec<&str> = lines
+            .iter()
+            .map(|line| line["type"].as_str().unwrap_or("tsbk"))
+            .collect();
+        // The dropped call follows its grant; its refresh adds no line.
+        assert_eq!(types, ["tsbk", "tsbk", "voice_dropped", "tsbk"], "{out}");
+        assert_eq!(lines[2]["frequency"], 851.06875);
+        assert_eq!(lines[2]["talkgroup"], 200);
+        assert_eq!(lines[2]["active_channels"], 1);
+        let manager = &decoder.voice.channel_manager;
+        assert_eq!((manager.dropped_calls(), manager.dropped_grants()), (1, 2));
+    }
+
+    /// A clean voice frame on the in-band channel, carrying its quality.
+    fn frame_with_quality() -> CallInput {
+        let CallInput::Voice(mut event) = frame_with_audio() else {
+            unreachable!("frame_with_audio is a voice input")
+        };
+        event.quality = Some(EventQuality {
+            frame: Some(FrameQuality {
+                class: FrameClass::Clean,
+                corrected_bits: 0,
+                encrypted: false,
+            }),
+            ..EventQuality::default()
+        });
+        CallInput::Voice(event)
+    }
+
+    /// The `type` of each JSON line `decoder` printed that reports quality.
+    fn quality_lines(decoder: &TrunkedDecoder<'_, Vec<u8>>) -> Vec<serde_json::Value> {
+        String::from_utf8(decoder.out.clone())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| {
+                line["type"]
+                    .as_str()
+                    .is_some_and(|t| t.ends_with("_quality"))
+            })
+            .collect()
+    }
+
+    /// Run one call (a grant, two clean frames, a terminator) through a
+    /// JSON-mode decoder, with or without `--quality`, then shut down.
+    fn decode_one_call(
+        config: &TrunkedDecoderConfig,
+        quality: bool,
+    ) -> TrunkedDecoder<'_, Vec<u8>> {
+        let mut decoder = capped_decoder(config);
+        decoder.quality = quality.then(|| QualityTally::new(config.modulation));
+        decoder
+            .voice
+            .handle_grants(&grant(0x6009, 100, 4242), &ident_table());
+        decoder.voice_events = vec![frame_with_quality(), frame_with_quality(), terminator()];
+        decoder.dispatch_voice_events(None::<&mut CollectingSink>);
+        decoder.finish(None::<&mut CollectingSink>);
+        decoder
+    }
+
+    #[test]
+    fn quality_lines_report_each_call_and_each_channel_in_json() {
+        let mut config = decoder_config(None);
+        config.json_output = true;
+        let decoder = decode_one_call(&config, true);
+
+        let lines = quality_lines(&decoder);
+        let types: Vec<&str> = lines.iter().map(|l| l["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            types,
+            ["call_quality", "channel_quality", "channel_quality"]
+        );
+        let call = &lines[0];
+        assert_eq!(call["frequency"], 851.0625);
+        assert_eq!(call["talkgroup"], 100);
+        assert_eq!(call["source"], 4242);
+        assert_eq!(call["clean"], 2);
+        assert_eq!(call["frames_expected"], 2);
+        assert_eq!(call["impaired_pct"], 0.0);
+        // Voice channel first (851.0625 MHz), then the control channel at
+        // the center (852 MHz).
+        assert_eq!(
+            (lines[1]["role"].as_str(), lines[1]["calls"].as_u64()),
+            (Some("voice"), Some(1))
+        );
+        assert_eq!(lines[2]["role"], "control");
+        assert_eq!(lines[2]["frequency"], 852.0);
+    }
+
+    #[test]
+    fn without_quality_nothing_new_is_printed() {
+        let mut config = decoder_config(None);
+        config.json_output = true;
+        let with = decode_one_call(&config, true);
+        let without = decode_one_call(&config, false);
+
+        assert!(quality_lines(&without).is_empty());
+        let with_out = String::from_utf8(with.out.clone()).unwrap();
+        let decode_lines: Vec<&str> = with_out
+            .lines()
+            .filter(|line| !line.contains("_quality\""))
+            .collect();
+        let without_out = String::from_utf8(without.out.clone()).unwrap();
+        assert_eq!(decode_lines, without_out.lines().collect::<Vec<_>>());
+        assert!(!without_out.is_empty());
+    }
+
+    #[test]
+    fn quality_lines_are_not_printed_in_stats_mode() {
+        let config = decoder_config(None);
+        let decoder = decode_one_call(&config, true);
+        assert!(decoder.out.is_empty());
+        let tally = decoder.quality.as_ref().unwrap();
+        let channels = tally.channels(decoder.voice.channel_manager.idle_power());
+        assert_eq!(channels[0].quality.clean, 2, "still tallied for the table");
+    }
+
+    #[test]
+    fn dropped_calls_are_not_printed_in_stats_mode() {
+        let mut config = decoder_config(None);
+        config.max_voices = Some(1);
+        let mut decoder = capped_decoder(&config);
+        let nac = Nac::new(0x5FC);
+
+        decoder.handle_cc_event(nac, ReceiverEvent::Tsbk(grant(0x6009, 100, 4242)));
+        decoder.handle_cc_event(nac, ReceiverEvent::Tsbk(grant(0x600A, 200, 4343)));
+
+        assert!(decoder.out.is_empty());
+        assert_eq!(decoder.voice.channel_manager.dropped_calls(), 1);
+        assert_eq!(
+            decoder.voice.channel_manager.drain_dropped_calls().count(),
+            0,
+            "reported calls are not kept"
+        );
+    }
+
+    #[test]
+    fn dropped_calls_summary_is_only_given_for_drops() {
+        let unlimited = decoder_config(None);
+        let decoder = capped_decoder(&unlimited);
+        assert_eq!(
+            dropped_calls_summary(&decoder.voice.channel_manager, 0),
+            None
+        );
+
+        let mut config = decoder_config(None);
+        config.max_voices = Some(1);
+        let mut decoder = capped_decoder(&config);
+        let nac = Nac::new(0x5FC);
+        decoder.handle_cc_event(nac, ReceiverEvent::Tsbk(grant(0x6009, 100, 4242)));
+        decoder.handle_cc_event(nac, ReceiverEvent::Tsbk(grant(0x600A, 200, 4343)));
+        decoder.handle_cc_event(nac, ReceiverEvent::Tsbk(grant(0x600A, 200, 4343)));
+        assert_eq!(
+            dropped_calls_summary(&decoder.voice.channel_manager, 1).as_deref(),
+            Some(
+                "1 calls (2 grants) not decoded: --max-voices 1 reached; \
+                 peak demand 2 channels; raise it or use 0"
+            )
+        );
+    }
+
+    #[test]
+    fn file_input_is_decoded_losslessly() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let reader = crate::sdr::cf32_reader::Cf32Reader::open(file.path(), 2_400_000).unwrap();
+        let source = SampleSource::Cf32(reader);
+        assert_eq!(iq_delivery_for(&source), IqDelivery::Lossless);
     }
 }

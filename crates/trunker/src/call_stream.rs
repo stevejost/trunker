@@ -28,14 +28,19 @@
 //!   unit" and the special addresses such as ALL unit ($FFFFFF) are
 //!   treated as unknown, so they never become or displace a talker.
 //!
+//! Each call also sums the quality its voice events carry (#135); see
+//! [`CallStream::drain_call_quality`].
+//!
 //! Inputs must be applied in sample order: every voice event earlier than
-//! a grant must be handled before that grant.
+//! a grant must be handled before that grant. The channel manager releases
+//! [`CallInput`]s in that order.
 
 use std::collections::HashMap;
 use std::time::SystemTime;
 
 use crate::call_tracker::{Call, CallId, CallState, CallTracker, EndReason};
 use crate::channel_manager::VoiceChannelEvent;
+use crate::decode::quality::CallQuality;
 use crate::p25::ident::IdentTable;
 use crate::p25::nid::DataUnit;
 use crate::p25::receiver::ReceiverEvent;
@@ -67,6 +72,37 @@ pub struct VoiceGrant {
     pub source: Option<SourceId>,
     /// Whether this is an explicit grant or a grant update.
     pub kind: GrantKind,
+}
+
+/// One input to the [`CallStream`], as released by the channel manager in
+/// sample order.
+#[derive(Debug)]
+pub enum CallInput {
+    /// An event decoded on a voice channel.
+    Voice(VoiceChannelEvent),
+    /// A voice channel was torn down for inactivity.
+    Expired(Frequency),
+    /// An in-band grant for a channel with a running pipeline.
+    Grant(VoiceGrant),
+}
+
+impl CallInput {
+    /// The voice channel event, if this input is one.
+    pub fn voice_event(&self) -> Option<&VoiceChannelEvent> {
+        match self {
+            Self::Voice(event) => Some(event),
+            Self::Expired(_) | Self::Grant(_) => None,
+        }
+    }
+
+    /// The voice channel frequency this input concerns.
+    pub fn frequency(&self) -> Frequency {
+        match self {
+            Self::Voice(event) => event.frequency,
+            Self::Expired(frequency) => *frequency,
+            Self::Grant(grant) => grant.frequency,
+        }
+    }
 }
 
 /// A call began carrying voice.
@@ -125,6 +161,21 @@ pub struct CallEnd {
     pub timestamp: SystemTime,
 }
 
+/// The quality of an announced call, reported when it ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndedCallQuality {
+    /// The call that ended.
+    pub id: CallId,
+    /// Voice channel receive frequency.
+    pub frequency: Frequency,
+    /// Talkgroup of the call.
+    pub talkgroup: TalkgroupId,
+    /// Transmitting unit, if known.
+    pub source: Option<SourceId>,
+    /// Quality sums over the call's voice events.
+    pub quality: CallQuality,
+}
+
 /// A call lifecycle event.
 #[derive(Debug, Clone)]
 pub enum CallEvent {
@@ -148,12 +199,25 @@ pub struct CallStream {
     /// Voice frames dropped because their channel had no call and no
     /// known talkgroup.
     unattributed_frames: u64,
+    /// Quality of each channel's current call (pending or active).
+    call_quality: HashMap<Frequency, CallQuality>,
+    /// Quality of the announced calls ended since the last drain.
+    ended_quality: Vec<EndedCallQuality>,
 }
 
 impl CallStream {
     /// Create a call stream with no active calls.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Apply one input: a voice event, a channel expiry or a grant.
+    pub fn handle_input(&mut self, input: &CallInput, out: &mut Vec<CallEvent>) {
+        match input {
+            CallInput::Voice(event) => self.handle_voice_event(event, out),
+            CallInput::Expired(frequency) => self.handle_channel_expired(*frequency, out),
+            CallInput::Grant(grant) => self.handle_grant(*grant, out),
+        }
     }
 
     /// Handle an in-band voice grant.
@@ -183,7 +247,33 @@ impl CallStream {
     }
 
     /// Handle an event from a voice channel pipeline.
+    ///
+    /// The event's quality counts against the call on its channel before
+    /// the event is applied, so a terminator's quality belongs to the call
+    /// it ends; voice that starts a call counts against the new call.
     pub fn handle_voice_event(&mut self, event: &VoiceChannelEvent, out: &mut Vec<CallEvent>) {
+        let had_call = self.call_quality.contains_key(&event.frequency);
+        if had_call {
+            self.count_quality(event);
+        }
+        self.apply_voice_event(event, out);
+        if !had_call {
+            self.count_quality(event);
+        }
+    }
+
+    /// Add a voice event's quality, if it carries any, to the call on its
+    /// channel, if there is one.
+    fn count_quality(&mut self, event: &VoiceChannelEvent) {
+        if let (Some(quality), Some(call)) =
+            (event.quality, self.call_quality.get_mut(&event.frequency))
+        {
+            call.add(&quality);
+        }
+    }
+
+    /// Apply a voice event to the call lifecycle.
+    fn apply_voice_event(&mut self, event: &VoiceChannelEvent, out: &mut Vec<CallEvent>) {
         match &event.event {
             ReceiverEvent::VoiceFrame(_) => {
                 self.handle_voice_frame(event.frequency, event.audio.as_ref(), out);
@@ -242,6 +332,18 @@ impl CallStream {
     /// talkgroup had ever been assigned to it.
     pub fn unattributed_frames(&self) -> u64 {
         self.unattributed_frames
+    }
+
+    /// Hand over the quality of the announced calls ended since the last
+    /// drain, in the order their [`CallEvent::Ended`] events were made.
+    pub fn drain_call_quality(&mut self) -> std::vec::Drain<'_, EndedCallQuality> {
+        self.ended_quality.drain(..)
+    }
+
+    /// Whether any ended call's quality waits to be drained. Cheap: the
+    /// decoder asks on every wideband sample.
+    pub fn has_ended_call_quality(&self) -> bool {
+        !self.ended_quality.is_empty()
     }
 
     /// An explicit grant for an active call's own talkgroup.
@@ -385,6 +487,7 @@ impl CallStream {
         let source = source.unwrap_or(SourceId::UNKNOWN);
         self.tracker.start_call(frequency, talkgroup, source);
         self.last_talkgroup.insert(frequency, talkgroup);
+        self.call_quality.insert(frequency, CallQuality::default());
     }
 
     /// Count a voice frame against the channel's call, announcing the
@@ -451,9 +554,17 @@ impl CallStream {
     /// announced. Does nothing when the channel has no call.
     fn end_call(&mut self, frequency: Frequency, reason: EndReason, out: &mut Vec<CallEvent>) {
         let announced = self.is_active(frequency);
+        let quality = self.call_quality.remove(&frequency).unwrap_or_default();
         if let Some(call) = self.tracker.remove_call(frequency)
             && announced
         {
+            self.ended_quality.push(EndedCallQuality {
+                id: call.id,
+                frequency,
+                talkgroup: call.talkgroup,
+                source: call.source.assignable(),
+                quality,
+            });
             out.push(CallEvent::Ended(CallEnd {
                 id: call.id,
                 reason,
@@ -560,11 +671,13 @@ fn call_start(call: &Call) -> CallStart {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::quality::{EventQuality, FrameQuality};
     use crate::p25::nid::NetworkId;
     use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
     use crate::p25::types::Nac;
     use crate::p25::voice::control::LinkControlFields;
     use crate::p25::voice::frame::VoiceFrame;
+    use crate::vocoder::FrameClass;
 
     const FREQUENCY_HZ: u64 = 851_062_500;
 
@@ -599,6 +712,7 @@ mod tests {
             nac: Nac::new(0x5FC),
             event,
             audio,
+            quality: None,
         }
     }
 
@@ -712,6 +826,50 @@ mod tests {
         assert!(
             state.values().all(|s| *s == "ended"),
             "every announced call must end: {state:?}"
+        );
+    }
+
+    // -- Inputs released by the channel manager --
+
+    #[test]
+    fn handle_input_routes_grant_voice_and_expiry() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        let inputs = [
+            CallInput::Grant(grant(100, 4242)),
+            CallInput::Voice(frame_with_audio()),
+            CallInput::Expired(frequency()),
+            // The expiry forgot the talkgroup, so this frame has no call.
+            CallInput::Voice(frame_with_audio()),
+        ];
+        for input in &inputs {
+            stream.handle_input(input, &mut out);
+        }
+
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg100 src4242",
+                "audio 1 #0",
+                "end 1 Timeout frames1"
+            ]
+        );
+        assert_eq!(stream.unattributed_frames(), 1);
+    }
+
+    #[test]
+    fn call_input_exposes_voice_event_and_frequency() {
+        let other = Frequency::from_hz(FREQUENCY_HZ + 12_500);
+        let voice = CallInput::Voice(terminator());
+        let expired = CallInput::Expired(other);
+        let granted = CallInput::Grant(update(200));
+
+        assert!(voice.voice_event().is_some());
+        assert!(expired.voice_event().is_none());
+        assert!(granted.voice_event().is_none());
+        assert_eq!(
+            [voice.frequency(), expired.frequency(), granted.frequency()],
+            [frequency(), other, frequency()]
         );
     }
 
@@ -1340,6 +1498,89 @@ mod tests {
         assert_eq!(stream.active_call_count(), 0);
         stream.handle_voice_event(&frame_with_audio(), &mut out);
         assert_eq!(out.len(), 1, "finish forgets last talkgroups");
+    }
+
+    // -- Voice quality (#135) --
+
+    /// `event` carrying the quality of one frame of class `class` (or of
+    /// no frame), with `lost` frames lost.
+    fn with_quality(
+        mut event: VoiceChannelEvent,
+        class: Option<FrameClass>,
+        lost: u16,
+    ) -> VoiceChannelEvent {
+        event.quality = Some(EventQuality {
+            frame: class.map(|class| FrameQuality {
+                class,
+                corrected_bits: 0,
+                encrypted: false,
+            }),
+            lost_frames: lost,
+            ..EventQuality::default()
+        });
+        event
+    }
+
+    fn clean_frame() -> VoiceChannelEvent {
+        with_quality(frame_with_audio(), Some(FrameClass::Clean), 0)
+    }
+
+    #[test]
+    fn ended_call_quality_includes_the_terminator_losses() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant(100, 4242), &mut out);
+        stream.handle_voice_event(&clean_frame(), &mut out);
+        stream.handle_voice_event(&clean_frame(), &mut out);
+        assert!(!stream.has_ended_call_quality(), "the call is still on");
+        stream.handle_voice_event(&with_quality(terminator(), None, 7), &mut out);
+        assert!(stream.has_ended_call_quality());
+
+        let ended: Vec<_> = stream.drain_call_quality().collect();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].id, CallId::new(1));
+        assert_eq!(ended[0].talkgroup, TalkgroupId::new(100));
+        assert_eq!(ended[0].source, Some(SourceId::new(4242)));
+        assert_eq!((ended[0].quality.clean, ended[0].quality.lost), (2, 7));
+        assert!(!stream.has_ended_call_quality());
+        assert_eq!(stream.drain_call_quality().count(), 0, "drained once");
+    }
+
+    #[test]
+    fn hang_time_call_counts_its_first_frame() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        stream.handle_voice_event(&terminator(), &mut out);
+        stream.drain_call_quality().for_each(drop);
+        stream.handle_voice_event(&clean_frame(), &mut out);
+        stream.finish(&mut out);
+
+        let ended: Vec<_> = stream.drain_call_quality().collect();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].id, CallId::new(2));
+        assert_eq!(ended[0].quality.clean, 1, "the frame that started the call");
+    }
+
+    #[test]
+    fn silent_or_unattributed_calls_report_no_quality() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_voice_event(&clean_frame(), &mut out); // no talkgroup
+        stream.handle_grant(grant(100, 4242), &mut out);
+        stream.handle_grant(grant(200, 7), &mut out); // displaces a silent call
+        stream.finish(&mut out);
+        assert_eq!(stream.drain_call_quality().count(), 0);
+    }
+
+    #[test]
+    fn ended_call_quality_is_in_end_order() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        stream.handle_grant(grant(200, 7), &mut out);
+        stream.handle_voice_event(&clean_frame(), &mut out);
+        stream.finish(&mut out);
+        let ids: Vec<CallId> = stream.drain_call_quality().map(|c| c.id).collect();
+        assert_eq!(ids, [CallId::new(1), CallId::new(2)]);
     }
 
     #[test]

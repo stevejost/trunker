@@ -41,7 +41,7 @@ p25 cc --device "driver=rtlsdr" -f 852350000 --gain 40 \
 ```jsonl
 {"nac":"0x5FC","opcode":"0x00","name":"GRP_V_CH_GRANT","last_block":true,"manufacturer_id":0,"channel":24841,"frequency":851.0625,"talkgroup":3769,"source":12345}
 {"nac":"0x5FC","opcode":"0x3A","name":"RFSS_STS_BCST","last_block":true,"manufacturer_id":0,"system_id":"0x5F2","rfss_id":1,"site_id":1,"channel":56691,"frequency":852.35}
-{"nac":"0x5FC","opcode":"0x3D","name":"CH_PARAMS_UPDT","last_block":true,"manufacturer_id":0,"identifier":6,"bandwidth":12500,"transmit_offset":-45000000,"channel_spacing":6250,"base_frequency":851006250}
+{"nac":"0x5FC","opcode":"0x3D","name":"IDEN_UP","last_block":true,"manufacturer_id":0,"identifier":6,"bandwidth":12500,"transmit_offset":-45000000,"channel_spacing":6250,"base_frequency":851006250}
 ```
 
 ### `p25 trunk` — Wideband Trunked Decoder
@@ -58,13 +58,68 @@ p25 trunk --input wideband.cf32 --center-freq 852350000
 
 # With custom call timeout (default 3 seconds)
 p25 trunk --input wideband.cf32 --center-freq 852350000 --call-timeout 5.0
+
+# From an SDRconnect IQ recording (16-bit stereo WAV or RF64)
+p25 trunk --input SDRconnect_IQ_20261217_101353_852453125HZ.wav --frequency 853450000
 ```
+
+**WAV IQ input.** A 16-bit stereo IQ WAV (RIFF, RF64 or BW64, I in the left
+channel) is detected by its header; no `--format` is needed. The sample rate
+comes from the header (`-s` may only repeat it), and when `--center-freq` is
+not given it is taken from a `_<digits>HZ` suffix of the file name, as
+SDRconnect writes it. Raw files without a WAV header are still read as CF32
+unless `--format u8` is given, at `-s` or 2400000 by default.
+
+**Following a moving control channel.** Some sites rotate their control
+channel (SRRCS uses 852.350, 853.1875, 853.450 and 853.875 MHz). Repeat
+`--frequency` to list the candidates; the decoder probes each for 1 s in
+order, locks the first that sends TSBKs, and after 2 s without one probes
+the others (the lost one last). It also learns the alternates the site
+announces (RFSS_STS_BCST, SCCB). After a switch it holds TSBKs back until an
+RFSS_STS_BCST shows the same system, RFSS and site. There is no retuning, so
+every candidate must be inside the usable 80% of the capture; others are
+skipped with a warning. With no `--frequency`, the control channel is
+`--center-freq`. In `--json-output` mode each lock and loss is a line:
+
+```bash
+p25 trunk --device sdrplay -s 6000000 -f 852453125 --modulation cqpsk --json-output \
+  --frequency 853450000 --frequency 852350000 --frequency 853187500 --frequency 853875000
+```
+
+```jsonl
+{"type":"cc_acquired","frequency":852.35,"nac":"0x5FC","system_id":null,"rfss_id":null,"site_id":null}
+{"type":"cc_lost","frequency":852.35,"seconds_since_tsbk":2.0}
+{"type":"cc_acquired","frequency":853.45,"nac":"0x5FC","system_id":"0x5F2","rfss_id":1,"site_id":12}
+```
+
+The first `cc_acquired` comes before the first TSBK, so its site fields are
+null. To compare with older output, drop these lines:
+`jq -c 'select(.type // "" | startswith("cc_") | not)'`.
 
 Voice events include call context (frequency, talkgroup, source) from the CC grant:
 
 ```jsonl
 {"nac":"0x5FC","type":"voice_frame","frequency":851.0625,"talkgroup":3769,"source":12345,"imbe":"1234567890ABCDEF123456","errors":2}
 {"nac":"0x5FC","type":"voice_frame","frequency":851.0625,"talkgroup":3769,"source":12345,"imbe":"1234567890ABCDEF123456","errors":0}
+```
+
+**Measuring voice quality.** Add `--quality` to see how each call sounded
+and why. With `--json-output` it adds a `call_quality` line as each call
+ends, and a `channel_quality` line per channel at the end. The lines show
+what the listener hears (frames clean, corrected, repeated, muted or lost)
+and what caused it (EVM, phase error, SNR estimate, received power, and the
+idle power between calls). In stats mode it adds a `quality:` part to each
+stats line and prints a per-channel table on stderr. `p25 cc --quality`
+prints the control channel's figures. Without the flag the output is
+unchanged. See [docs/QUALITY.md](docs/QUALITY.md) for every field.
+
+```bash
+# The ten worst channels of a run, by impaired frames
+p25 trunk --input wideband.cf32 --center-freq 852350000 --modulation cqpsk \
+  --json-output --quality \
+  | jq -s -c 'map(select(.type == "channel_quality" and .role == "voice"))
+      | sort_by(-.impaired_pct) | .[:10][]
+      | {frequency, impaired_pct, snr_est_db, idle_power_dbfs}'
 ```
 
 ### `p25 monitor` — Terminal Monitor
@@ -142,6 +197,48 @@ listener into `ffplay` from **cmd.exe** or **PowerShell 7.4+**: Windows
 PowerShell 5.1 re-encodes bytes passed between programs and corrupts the
 audio.
 
+### SDRplay (native API, no SoapySDR)
+
+The `sdrplay` feature talks to an RSPdx or RSPdx-R2 through the SDRplay API
+3.15 directly. Install the API from sdrplay.com first; its service must be
+running, and SDRconnect (or any other SDRplay app) must be closed, because
+the device is exclusive.
+
+- **Windows:** `cargo build --release -p p25 --no-default-features --features sdrplay`.
+  The build links `sdrplay_api.lib` from `SDRPLAY_API_DIR\x64` (default
+  `C:\Program Files\SDRplay\API`). At run time `sdrplay_api.dll` must be next
+  to `p25.exe` or on `PATH`, otherwise the exe does not start at all (error
+  0xC0000135), not even for file decodes:
+  `copy "C:\Program Files\SDRplay\API\x64\sdrplay_api.dll" target\release\`
+- **Linux:** `cargo build --release -p p25 --features sdrplay` links
+  `libsdrplay_api.so` from `/usr/local/lib` (or `$SDRPLAY_API_DIR/lib`).
+
+`p25 devices` lists each SDRplay device with the `--device` value to use.
+`--device sdrplay` opens the first one; `--device driver=sdrplay,serial=X`
+picks one by serial. In a build without the feature, these go to SoapySDR.
+
+```bash
+p25 trunk --device sdrplay -s 6000000 -f 852453125 --frequency 852350000 \
+  --modulation cqpsk --antenna A --lna-state 5 --if-gain-reduction 40 \
+  --decode-audio --json-output
+```
+
+- Tune a little off the control channel (here 103 kHz): the radio runs
+  zero-IF, and its DC spike would land on a channel tuned exactly.
+- `-s` is 2 to 10 MS/s and a multiple of 24 kHz. At 6 MS/s the default
+  5 MHz filter covers 850.05 to 854.85 MHz. At 2.4 MS/s the 1.536 MHz filter
+  attenuates channels near the band edges.
+- Gain: `--lna-state` (0 is the most gain, 0-20 at 852 MHz, default 5) and
+  `--if-gain-reduction` (20-59 dB, default 40). Hardware AGC is off unless
+  `--auto-gain` is given. `--gain` and `--setting` are SoapySDR-only.
+- Also: `--bandwidth KHZ`, `--ppm F`, `--antenna A|B|C`, `--buffer-ms`.
+- Exit code 2 means the device was removed or failed, or the stream stalled.
+- Hardware tests (run on the machine with the radio; H7 asks you to unplug
+  the radio and H8 needs SDRconnect open, so run those two on their own).
+  On Windows, first put the DLL on `PATH` for the test binary
+  (`set PATH=%PATH%;C:\Program Files\SDRplay\API\x64`):
+  `cargo test -p trunker --release --no-default-features --features sdrplay --lib -- --ignored --nocapture --test-threads=1 hardware_h1 hardware_h2 hardware_h3 hardware_h9`
+
 ---
 
 ## Filtering JSON Output
@@ -162,11 +259,13 @@ All messages include fields suitable for filtering with `jq` or any JSON-aware t
 
 | Field | Opcodes |
 |---|---|
-| `system_id` | `NET_STS_BCST`, `RFSS_STS_BCST`, `ADJ_STS_BCST`, `U_REG_RSP`, `U_DE_REG_ACK` |
-| `wacn` | `NET_STS_BCST`, `U_DE_REG_ACK` |
-| `rfss_id`, `site_id` | `RFSS_STS_BCST`, `ADJ_STS_BCST` |
+| `system_id` | `NET_STS_BCST`, `RFSS_STS_BCST`, `ADJ_STS_BCST`, `U_REG_RSP`, `U_DE_REG_ACK`, `ACK_RSP_FNE` |
+| `wacn` | `NET_STS_BCST`, `U_DE_REG_ACK`, `ACK_RSP_FNE` |
+| `rfss_id`, `site_id` | `RFSS_STS_BCST`, `ADJ_STS_BCST`, `SCCB` |
 | `talkgroup` | `GRP_V_CH_GRANT`, `GRP_V_CH_GRANT_UPDT_EXP` |
-| `source` | `GRP_V_CH_GRANT`, `UNT_TO_UNT_ANS_REQ`, `EMERGENCY_ALRM`, `U_DE_REG_ACK` |
+| `source` | `GRP_V_CH_GRANT`, `UNT_TO_UNT_ANS_REQ`, `U_DE_REG_ACK`, `ACK_RSP_FNE` |
+| `frequency_1`, `frequency_2` | `SCCB` (the site's alternate control channels, MHz) |
+| `system_time` | `SYNC_BCST` (UTC, e.g. `"2026-02-17T04:17:53.700Z"`) |
 
 **Fields present on every voice event:**
 
@@ -192,6 +291,9 @@ p25 cc ... | jq 'select(.name == "GRP_V_CH_GRANT" and .talkgroup == 3769)'
 
 # System identity messages only
 p25 cc ... | jq 'select(.name == "NET_STS_BCST" or .name == "RFSS_STS_BCST")'
+
+# The site's alternate control channels
+p25 cc ... | jq 'select(.name == "SCCB") | [.frequency_1, .frequency_2]'
 
 # Voice frames from trunk mode
 p25 trunk ... | jq 'select(.type == "voice_frame")'
@@ -308,6 +410,7 @@ The control channel transmits **Trunking Signaling Blocks (TSBKs)** — short da
 - **Identifier Updates** (`IDEN_UP`) — maps logical channel numbers to actual RF frequencies.
 - **Adjacent Site** (`ADJ_STS_BCST`) — information about neighboring sites in a multi-site system.
 - **System Info** (`RFSS_STS_BCST`, `NET_STS_BCST`) — system identity and configuration.
+- **Alternate Control Channels** (`SCCB`) — the other frequencies this site's control channel can move to.
 
 ### C4FM Modulation
 
@@ -399,6 +502,7 @@ trunker/
 │   │   ├── soapy_source.rs      # Live SDR via SoapySDR
 │   │   ├── cf32_reader.rs       # IQ file replay (CF32 format)
 │   │   ├── u8_reader.rs         # IQ file replay (U8 / RTL-SDR native format)
+│   │   ├── wav_reader.rs        # IQ file replay (16-bit stereo WAV / RF64, e.g. SDRconnect)
 │   │   └── error.rs
 │   │
 │   ├── dsp/
@@ -416,6 +520,7 @@ trunker/
 │   │   ├── dc_block.rs          # DC offset removal
 │   │   ├── agc.rs               # Automatic gain control
 │   │   ├── nco.rs               # Numerically controlled oscillator
+│   │   ├── quality.rs           # Symbol quality: EVM, phase error, SNR estimate
 │   │   ├── interpolator.rs      # Polynomial interpolator
 │   │   ├── diff_decoder.rs      # Differential decoder (CQPSK)
 │   │   └── sync.rs              # 48-bit frame sync word detection
@@ -472,6 +577,7 @@ trunker/
 │   │   ├── allocs.rs            # Band allocation tables
 │   │   ├── scan.rs              # Bit scanning utilities
 │   │   ├── descramble.rs        # Frame descrambling
+│   │   ├── quality.rs           # Frame classes by the repeat/mute rules
 │   │   └── error.rs             # Vocoder error types
 │   │
 │   ├── debug/                   # p25 debug subcommand (diagnostic tools)

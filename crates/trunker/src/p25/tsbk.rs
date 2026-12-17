@@ -9,59 +9,69 @@
 //! the Motorola ($90) group regroup messages are parsed, and every other
 //! vendor message is kept as raw bytes.
 
+use std::fmt;
+use std::time::Duration;
+
 use crate::p25::consts::{MFID_MOTOROLA, MFID_STANDARD, MFID_STANDARD_ALT};
 use crate::p25::crc;
 use crate::p25::error::P25Error;
+use crate::p25::ident::IdentTable;
 use crate::p25::types::{
-    ChannelNumber, Dibit, RfssId, SiteId, SourceId, SystemId, TalkgroupId, Wacn,
+    ChannelNumber, Dibit, Frequency, RfssId, SiteId, SourceId, SystemId, SystemServiceClass,
+    TalkgroupId, Wacn,
 };
 
 /// TSBK opcode identifying the message type.
+///
+/// Names follow TIA-102.AABC (layouts checked against OP25 `tk_p25.py`
+/// and SRRCS traffic). An opcode names a standard message only under a
+/// standard MFID; see [`TsbkHeader::message_name`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TsbkOpcode {
-    /// Group voice channel grant (0x00).
+    /// Group voice channel grant, GRP_V_CH_GRANT (0x00).
     GroupVoiceChannelGrant,
-    /// Group voice channel grant update (0x02).
+    /// Group voice channel grant update, GRP_V_CH_GRANT_UPDT (0x02).
     GroupVoiceChannelGrantUpdate,
-    /// Group voice channel grant update - explicit (0x03).
+    /// Group voice channel grant update - explicit, GRP_V_CH_GRANT_UPDT_EXP (0x03).
     GroupVoiceChannelGrantUpdateExplicit,
-    /// Unit-to-unit answer request (0x05).
+    /// Unit-to-unit answer request, UU_ANS_REQ (0x05).
     UnitToUnitAnswerRequest,
-    /// Emergency alarm (0x09).
-    EmergencyAlarm,
-    /// SNDCP data channel grant (0x14).
+    /// Telephone interconnect voice channel grant update,
+    /// TELE_INT_CH_GRANT_UPDT (0x09).
+    TelephoneInterconnectChannelGrantUpdate,
+    /// SNDCP data channel grant, SN-DATA_CHN_GNT (0x14).
     SndcpDataChannelGrant,
-    /// Deny response (0x16).
+    /// SNDCP data channel announcement - explicit, SN-DATA_CHN_ANN_EXP (0x16).
+    SndcpDataChannelAnnouncementExplicit,
+    /// Acknowledge response from the FNE, ACK_RSP_FNE (0x20).
+    AcknowledgeResponseFne,
+    /// Deny response, DENY_RSP (0x27).
     DenyResponse,
-    /// Identifier update (0x20).
-    ///
-    /// Note: On Motorola ASTRO 25 systems, 0x20 often carries vendor-specific
-    /// data that does not match the standard IDENT_UP bit layout. OP25 does
-    /// not parse this opcode. We route it to Unknown and rely on 0x33/0x3D
-    /// for identifier table updates.
-    IdentifierUpdate,
-    /// Group affiliation response (0x28).
+    /// Group affiliation response, GRP_AFF_RSP (0x28).
     GroupAffiliationResponse,
-    /// Unit registration response (0x2C).
+    /// Unit registration response, U_REG_RSP (0x2C).
     UnitRegistrationResponse,
-    /// Unit deregistration acknowledgement (0x2F).
+    /// Unit deregistration acknowledgement, U_DE_REG_ACK (0x2F).
     UnitDeregistrationAck,
-    /// Power control broadcast (0x30).
-    PowerControlBroadcast,
-    /// Identifier update TDMA (0x33).
+    /// Synchronization broadcast (system time), SYNC_BCST (0x30).
+    SynchronizationBroadcast,
+    /// Identifier update for TDMA, IDEN_UP_TDMA (0x33).
     IdentifierUpdateTdma,
-    /// Identifier update VHF/UHF (0x34).
+    /// Identifier update for VHF/UHF bands, IDEN_UP_VU (0x34).
     IdentifierUpdateVu,
-    /// Network status broadcast (0x39).
-    NetworkStatusBroadcast,
-    /// RFSS status broadcast (0x3A).
+    /// Secondary control channel broadcast, SCCB (0x39): the site's
+    /// alternate control channels.
+    SecondaryControlChannelBroadcast,
+    /// RFSS status broadcast, RFSS_STS_BCST (0x3A): the current control
+    /// channel and site identity.
     RfssStatusBroadcast,
-    /// Network status broadcast (alternate) (0x3B).
-    NetworkStatusBroadcastAlt,
-    /// Adjacent site status broadcast (0x3C).
+    /// Network status broadcast, NET_STS_BCST (0x3B): WACN and system ID.
+    NetworkStatusBroadcast,
+    /// Adjacent site status broadcast, ADJ_STS_BCST (0x3C).
     AdjacentStatusBroadcast,
-    /// Channel parameters update (0x3D).
-    ChannelParametersUpdate,
+    /// Identifier update, IDEN_UP (0x3D): maps channel identifiers to
+    /// frequencies.
+    IdentifierUpdate,
     /// Unknown opcode.
     Unknown(u8),
 }
@@ -74,21 +84,22 @@ impl TsbkOpcode {
             0x02 => Self::GroupVoiceChannelGrantUpdate,
             0x03 => Self::GroupVoiceChannelGrantUpdateExplicit,
             0x05 => Self::UnitToUnitAnswerRequest,
-            0x09 => Self::EmergencyAlarm,
+            0x09 => Self::TelephoneInterconnectChannelGrantUpdate,
             0x14 => Self::SndcpDataChannelGrant,
-            0x16 => Self::DenyResponse,
-            0x20 => Self::IdentifierUpdate,
+            0x16 => Self::SndcpDataChannelAnnouncementExplicit,
+            0x20 => Self::AcknowledgeResponseFne,
+            0x27 => Self::DenyResponse,
             0x28 => Self::GroupAffiliationResponse,
             0x2C => Self::UnitRegistrationResponse,
             0x2F => Self::UnitDeregistrationAck,
-            0x30 => Self::PowerControlBroadcast,
+            0x30 => Self::SynchronizationBroadcast,
             0x33 => Self::IdentifierUpdateTdma,
             0x34 => Self::IdentifierUpdateVu,
-            0x39 => Self::NetworkStatusBroadcast,
+            0x39 => Self::SecondaryControlChannelBroadcast,
             0x3A => Self::RfssStatusBroadcast,
-            0x3B => Self::NetworkStatusBroadcastAlt,
+            0x3B => Self::NetworkStatusBroadcast,
             0x3C => Self::AdjacentStatusBroadcast,
-            0x3D => Self::ChannelParametersUpdate,
+            0x3D => Self::IdentifierUpdate,
             other => Self::Unknown(other),
         }
     }
@@ -100,21 +111,22 @@ impl TsbkOpcode {
             Self::GroupVoiceChannelGrantUpdate => "GRP_V_CH_GRANT_UPDT",
             Self::GroupVoiceChannelGrantUpdateExplicit => "GRP_V_CH_GRANT_UPDT_EXP",
             Self::UnitToUnitAnswerRequest => "UNT_TO_UNT_ANS_REQ",
-            Self::EmergencyAlarm => "EMERGENCY_ALRM",
+            Self::TelephoneInterconnectChannelGrantUpdate => "TELE_INT_CH_GRANT_UPDT",
             Self::SndcpDataChannelGrant => "SNDCP_DATA_CH_GRANT",
+            Self::SndcpDataChannelAnnouncementExplicit => "SNDCP_DATA_CH_ANN_EXP",
+            Self::AcknowledgeResponseFne => "ACK_RSP_FNE",
             Self::DenyResponse => "DENY_RSP",
-            Self::IdentifierUpdate => "IDENT_UP",
             Self::GroupAffiliationResponse => "GRP_AFF_RSP",
             Self::UnitRegistrationResponse => "U_REG_RSP",
             Self::UnitDeregistrationAck => "U_DE_REG_ACK",
-            Self::PowerControlBroadcast => "PWR_CTRL_BCST",
+            Self::SynchronizationBroadcast => "SYNC_BCST",
             Self::IdentifierUpdateTdma => "IDEN_UP_TDMA",
             Self::IdentifierUpdateVu => "IDEN_UP_VU",
-            Self::NetworkStatusBroadcast => "NET_STS_BCST",
+            Self::SecondaryControlChannelBroadcast => "SCCB",
             Self::RfssStatusBroadcast => "RFSS_STS_BCST",
-            Self::NetworkStatusBroadcastAlt => "NET2_STS_BCST",
+            Self::NetworkStatusBroadcast => "NET_STS_BCST",
             Self::AdjacentStatusBroadcast => "ADJ_STS_BCST",
-            Self::ChannelParametersUpdate => "CH_PARAMS_UPDT",
+            Self::IdentifierUpdate => "IDEN_UP",
             Self::Unknown(_) => UNKNOWN_MESSAGE_NAME,
         }
     }
@@ -126,21 +138,22 @@ impl TsbkOpcode {
             Self::GroupVoiceChannelGrantUpdate => 0x02,
             Self::GroupVoiceChannelGrantUpdateExplicit => 0x03,
             Self::UnitToUnitAnswerRequest => 0x05,
-            Self::EmergencyAlarm => 0x09,
+            Self::TelephoneInterconnectChannelGrantUpdate => 0x09,
             Self::SndcpDataChannelGrant => 0x14,
-            Self::DenyResponse => 0x16,
-            Self::IdentifierUpdate => 0x20,
+            Self::SndcpDataChannelAnnouncementExplicit => 0x16,
+            Self::AcknowledgeResponseFne => 0x20,
+            Self::DenyResponse => 0x27,
             Self::GroupAffiliationResponse => 0x28,
             Self::UnitRegistrationResponse => 0x2C,
             Self::UnitDeregistrationAck => 0x2F,
-            Self::PowerControlBroadcast => 0x30,
+            Self::SynchronizationBroadcast => 0x30,
             Self::IdentifierUpdateTdma => 0x33,
             Self::IdentifierUpdateVu => 0x34,
-            Self::NetworkStatusBroadcast => 0x39,
+            Self::SecondaryControlChannelBroadcast => 0x39,
             Self::RfssStatusBroadcast => 0x3A,
-            Self::NetworkStatusBroadcastAlt => 0x3B,
+            Self::NetworkStatusBroadcast => 0x3B,
             Self::AdjacentStatusBroadcast => 0x3C,
-            Self::ChannelParametersUpdate => 0x3D,
+            Self::IdentifierUpdate => 0x3D,
             Self::Unknown(v) => *v,
         }
     }
@@ -279,27 +292,63 @@ pub enum TsbkPayload {
         /// Source unit.
         source: SourceId,
     },
-    /// Emergency alarm from a unit.
-    EmergencyAlarm {
-        /// Target unit or talkgroup.
+    /// Telephone interconnect voice channel grant update
+    /// (TELE_INT_CH_GRANT_UPDT, 0x09).
+    TelephoneInterconnectChannelGrantUpdate {
+        /// Service options.
+        service_options: u8,
+        /// Channel in use.
+        channel: ChannelNumber,
+        /// Call timer: the call's time limit (sent in 100 ms units).
+        call_timer: Duration,
+        /// Unit on the call.
         target: SourceId,
-        /// Source unit that triggered the alarm.
-        source: SourceId,
     },
-    /// SNDCP data channel grant.
+    /// SNDCP data channel grant (SN-DATA_CHN_GNT, 0x14).
     SndcpDataChannelGrant {
-        /// Data channel.
-        data_channel: ChannelNumber,
+        /// Service options.
+        service_options: u8,
+        /// Transmit (outbound) data channel.
+        transmit_channel: ChannelNumber,
+        /// Receive (inbound) data channel.
+        receive_channel: ChannelNumber,
         /// Target unit.
         target: SourceId,
     },
-    /// Deny response.
+    /// SNDCP data channel announcement - explicit (SN-DATA_CHN_ANN_EXP,
+    /// 0x16): the site's packet data channel.
+    SndcpDataChannelAnnouncementExplicit {
+        /// Autonomous access (AA): units may send data without a grant.
+        autonomous_access: bool,
+        /// Requested access (RA): units may request access to the channel.
+        requested_access: bool,
+        /// Transmit (outbound) data channel.
+        transmit_channel: ChannelNumber,
+        /// Receive (inbound) data channel.
+        receive_channel: ChannelNumber,
+        /// Data access control value.
+        data_access_control: u16,
+    },
+    /// Acknowledge response from the FNE (ACK_RSP_FNE, 0x20).
+    AcknowledgeResponseFne {
+        /// Additional information valid (AIV): `address` carries data.
+        additional_info_valid: bool,
+        /// Service type (inbound opcode) being acknowledged.
+        service_type: u8,
+        /// The unit or system the acknowledgement is from.
+        address: AcknowledgedAddress,
+        /// Target unit.
+        target: SourceId,
+    },
+    /// Deny response (DENY_RSP, 0x27).
     DenyResponse {
-        /// Service type being denied.
+        /// Additional information valid (AIV): `additional` carries data.
+        additional_info_valid: bool,
+        /// Service type (inbound opcode) being denied.
         service_type: u8,
         /// Deny reason.
         reason: u8,
-        /// Additional information.
+        /// Additional information, such as the requested talkgroup.
         additional: SourceId,
         /// Target unit.
         target: SourceId,
@@ -350,12 +399,27 @@ pub enum TsbkPayload {
         /// Source unit.
         source: SourceId,
     },
-    /// Power control broadcast.
-    PowerControlBroadcast {
-        /// Raw payload bytes (manufacturer-specific).
-        data: [u8; 8],
+    /// Synchronization broadcast (SYNC_BCST, 0x30): the system time.
+    SynchronizationBroadcast {
+        /// The 24 flag bits (US, IST, MM, MC, VL, LTO) as transmitted.
+        flags: u32,
+        /// The system date and time, or `None` when a field is out of range.
+        system_time: Option<SystemDateTime>,
+        /// Microslot within the minute (7.5 ms units).
+        microslot: u16,
     },
-    /// Network status broadcast.
+    /// Secondary control channel broadcast (SCCB, 0x39): two of the
+    /// site's alternate control channels.
+    SecondaryControlChannelBroadcast {
+        /// RF subsystem identifier.
+        rfss_id: RfssId,
+        /// Site identifier.
+        site_id: SiteId,
+        /// The two announced channels. A slot whose service class is
+        /// empty or whose channel is 0 is unused.
+        channels: [SecondaryControlChannel; 2],
+    },
+    /// Network status broadcast (NET_STS_BCST, 0x3B).
     NetworkStatusBroadcast {
         /// Wide Area Communication Network identifier.
         wacn: Wacn,
@@ -363,6 +427,8 @@ pub enum TsbkPayload {
         system_id: SystemId,
         /// Control channel.
         channel: ChannelNumber,
+        /// Services the control channel offers.
+        service_class: SystemServiceClass,
     },
     /// RFSS status broadcast.
     RfssStatusBroadcast {
@@ -385,24 +451,6 @@ pub enum TsbkPayload {
         site_id: SiteId,
         /// Control channel.
         channel: ChannelNumber,
-    },
-    /// Identifier update candidate from opcode 0x20.
-    ///
-    /// Parsed with sanity checks but NOT automatically applied to the
-    /// identifier table. Downstream consumers decide whether to use it.
-    IdentCandidate {
-        /// 4-bit identifier.
-        identifier: u8,
-        /// Channel bandwidth in hertz.
-        bandwidth: u32,
-        /// Transmit offset in hertz (signed).
-        transmit_offset: i64,
-        /// Channel spacing in hertz.
-        channel_spacing: u32,
-        /// Base frequency in hertz.
-        base_frequency: u64,
-        /// Raw payload bytes for provenance.
-        raw_data: [u8; 8],
     },
     /// Motorola group regroup add command (MOT_GRG_ADD_CMD, 0x00/$90):
     /// patches talkgroups into a supergroup. Carries no channel.
@@ -442,6 +490,135 @@ pub enum TsbkPayload {
         /// Raw payload bytes (2..10).
         data: [u8; 8],
     },
+}
+
+/// The address in an ACK_RSP_FNE, chosen by its extended address (EX) flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcknowledgedAddress {
+    /// EX=0: a unit address.
+    Unit(SourceId),
+    /// EX=1: a WACN and system ID.
+    System {
+        /// Wide Area Communication Network identifier.
+        wacn: Wacn,
+        /// System identifier.
+        system_id: SystemId,
+    },
+}
+
+/// One of the two channel slots in an SCCB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecondaryControlChannel {
+    /// The alternate control channel.
+    pub channel: ChannelNumber,
+    /// Services the channel offers.
+    pub service_class: SystemServiceClass,
+}
+
+impl SecondaryControlChannel {
+    /// Whether the slot names a channel. A slot with channel 0 or an
+    /// empty service class only fills the message.
+    pub fn is_used(self) -> bool {
+        self.channel.value() != 0 && !self.service_class.is_empty()
+    }
+}
+
+/// Year that the 7-bit SYNC_BCST year counts from.
+const SYNC_YEAR_BASE: u16 = 2000;
+
+/// Microslots in one minute of SYNC_BCST time: 60 s / 7.5 ms.
+const MICROSLOTS_PER_MINUTE: u16 = 8_000;
+
+/// Length of one microslot, in microseconds.
+const MICROSLOT_MICROSECONDS: u32 = 7_500;
+
+/// A UTC date and time from a SYNC_BCST, to the microslot (7.5 ms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemDateTime {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    microslot: u16,
+}
+
+impl SystemDateTime {
+    /// A date and time from its SYNC_BCST fields, or `None` when a field
+    /// is out of range (month 1-12, day 1-31, hour 0-23, minute 0-59,
+    /// microslot 0-7999). The day is not checked against the month.
+    pub fn new(
+        year: u16,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        microslot: u16,
+    ) -> Option<Self> {
+        let valid = (1..=12).contains(&month)
+            && (1..=31).contains(&day)
+            && hour < 24
+            && minute < 60
+            && microslot < MICROSLOTS_PER_MINUTE;
+        valid.then_some(Self {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            microslot,
+        })
+    }
+
+    /// Milliseconds since the start of the minute, rounded down.
+    fn millisecond_of_minute(self) -> u32 {
+        self.microslot as u32 * MICROSLOT_MICROSECONDS / 1_000
+    }
+}
+
+impl fmt::Display for SystemDateTime {
+    /// ISO 8601 in UTC, to the millisecond: "2026-02-17T04:17:53.700Z".
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let millisecond = self.millisecond_of_minute();
+        write!(
+            f,
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            self.year,
+            self.month,
+            self.day,
+            self.hour,
+            self.minute,
+            millisecond / 1_000,
+            millisecond % 1_000
+        )
+    }
+}
+
+/// Control channel frequencies a TSBK announces for the site sending it.
+///
+/// RFSS_STS_BCST gives the current control channel and SCCB gives up to
+/// two alternates (unused slots skipped, a repeated slot given once).
+/// Channels whose identifier is not yet in `ident_table` are left out,
+/// and every other message gives none.
+///
+/// This does not check the site: compare the SCCB's `rfss_id` and
+/// `site_id` with the site being followed before using its channels.
+pub fn alternate_control_channels(tsbk: &Tsbk, ident_table: &IdentTable) -> Vec<Frequency> {
+    let channels = match &tsbk.payload {
+        TsbkPayload::RfssStatusBroadcast { channel, .. } => vec![*channel],
+        TsbkPayload::SecondaryControlChannelBroadcast { channels, .. } => channels
+            .iter()
+            .filter(|slot| slot.is_used())
+            .map(|slot| slot.channel)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut frequencies: Vec<Frequency> = channels
+        .into_iter()
+        .filter_map(|channel| ident_table.resolve_frequency(channel))
+        .collect();
+    frequencies.dedup();
+    frequencies
 }
 
 /// Parse a 12-byte TSBK, verifying CRC and extracting fields.
@@ -507,23 +684,29 @@ fn parse_standard_payload(opcode: TsbkOpcode, data: &[u8; 12]) -> TsbkPayload {
             parse_group_voice_grant_update_explicit(data)
         }
         TsbkOpcode::UnitToUnitAnswerRequest => parse_unit_to_unit_answer_request(data),
-        TsbkOpcode::EmergencyAlarm => parse_emergency_alarm(data),
+        TsbkOpcode::TelephoneInterconnectChannelGrantUpdate => {
+            parse_telephone_interconnect_grant_update(data)
+        }
         TsbkOpcode::SndcpDataChannelGrant => parse_sndcp_data_channel_grant(data),
+        TsbkOpcode::SndcpDataChannelAnnouncementExplicit => {
+            parse_sndcp_data_channel_announcement(data)
+        }
+        TsbkOpcode::AcknowledgeResponseFne => parse_acknowledge_response_fne(data),
         TsbkOpcode::DenyResponse => parse_deny_response(data),
-        TsbkOpcode::ChannelParametersUpdate => parse_identifier_update(data),
-        TsbkOpcode::IdentifierUpdate => parse_ident_candidate(data),
         TsbkOpcode::GroupAffiliationResponse => parse_group_affiliation_response(data),
         TsbkOpcode::UnitRegistrationResponse => parse_unit_registration_response(data),
         TsbkOpcode::UnitDeregistrationAck => parse_unit_deregistration_ack(data),
-        TsbkOpcode::PowerControlBroadcast => parse_power_control_broadcast(data),
+        TsbkOpcode::SynchronizationBroadcast => parse_synchronization_broadcast(data),
         TsbkOpcode::IdentifierUpdateTdma | TsbkOpcode::IdentifierUpdateVu => {
             parse_identifier_update_vu(data)
         }
-        TsbkOpcode::NetworkStatusBroadcast | TsbkOpcode::NetworkStatusBroadcastAlt => {
-            parse_network_status_broadcast(data)
+        TsbkOpcode::SecondaryControlChannelBroadcast => {
+            parse_secondary_control_channel_broadcast(data)
         }
         TsbkOpcode::RfssStatusBroadcast => parse_rfss_status_broadcast(data),
+        TsbkOpcode::NetworkStatusBroadcast => parse_network_status_broadcast(data),
         TsbkOpcode::AdjacentStatusBroadcast => parse_adjacent_status_broadcast(data),
+        TsbkOpcode::IdentifierUpdate => parse_identifier_update(data),
         TsbkOpcode::Unknown(_) => parse_unknown(data),
     }
 }
@@ -552,17 +735,7 @@ fn parse_group_voice_grant_update(data: &[u8; 12]) -> TsbkPayload {
     }
 }
 
-/// Shared identifier fields extracted from the 4+9+9+10+32 bit layout
-/// used by opcodes 0x20 and 0x3D.
-struct IdentFields {
-    identifier: u8,
-    bandwidth: u32,
-    transmit_offset: i64,
-    channel_spacing: u32,
-    base_frequency: u64,
-}
-
-/// Extract identifier fields from the standard 4+9+9+10+32 bit layout.
+/// Parse identifier update, IDEN_UP (opcode 0x3D).
 ///
 /// Layout (bytes 2-9, 64 bits total):
 ///   Identifier: 4 bits
@@ -570,64 +743,64 @@ struct IdentFields {
 ///   Transmit Offset: 9 bits (x 250 kHz, MSB=sign)
 ///   Channel Spacing: 10 bits (x 125 Hz)
 ///   Base Frequency: 32 bits (x 5 Hz)
-fn parse_ident_fields(data: &[u8; 12]) -> IdentFields {
+fn parse_identifier_update(data: &[u8; 12]) -> TsbkPayload {
     let word = u64::from_be_bytes([
         data[2], data[3], data[4], data[5], data[6], data[7], data[8], data[9],
     ]);
 
-    let identifier = ((word >> 60) & 0x0F) as u8;
-    let bandwidth = ((word >> 51) & 0x1FF) as u32 * 125;
-
     // Offset: 9 bits, MSB is sign bit, lower 8 bits are magnitude.
     // MSB=0 means negative offset, MSB=1 means positive (per p25.rs).
-    let off_raw = ((word >> 42) & 0x1FF) as u16;
-    let magnitude = (off_raw & 0xFF) as i64 * 250_000;
-    let transmit_offset = if off_raw >> 8 == 0 {
+    let offset_raw = ((word >> 42) & 0x1FF) as u16;
+    let magnitude = (offset_raw & 0xFF) as i64 * 250_000;
+    let transmit_offset = if offset_raw >> 8 == 0 {
         -magnitude
     } else {
         magnitude
     };
 
-    let channel_spacing = ((word >> 32) & 0x3FF) as u32 * 125;
-    let base_frequency = (word & 0xFFFF_FFFF) * 5;
-
-    IdentFields {
-        identifier,
-        bandwidth,
-        transmit_offset,
-        channel_spacing,
-        base_frequency,
-    }
-}
-
-/// Parse identifier update (opcode 0x3D).
-fn parse_identifier_update(data: &[u8; 12]) -> TsbkPayload {
-    let f = parse_ident_fields(data);
     TsbkPayload::IdentifierUpdate {
-        identifier: f.identifier,
-        bandwidth: f.bandwidth,
-        transmit_offset: f.transmit_offset,
-        channel_spacing: f.channel_spacing,
-        base_frequency: f.base_frequency,
+        identifier: ((word >> 60) & 0x0F) as u8,
+        bandwidth: ((word >> 51) & 0x1FF) as u32 * 125,
+        transmit_offset,
+        channel_spacing: ((word >> 32) & 0x3FF) as u32 * 125,
+        base_frequency: (word & 0xFFFF_FFFF) * 5,
     }
 }
 
-/// Parse network status broadcast (opcodes 0x39, 0x3B).
+/// Extract the WACN (20 bits) and system ID (12 bits) packed into
+/// bytes 3-6, the position used by U_DE_REG_ACK, NET_STS_BCST and an
+/// extended ACK_RSP_FNE.
+fn parse_wacn_system_id(data: &[u8; 12]) -> (Wacn, SystemId) {
+    let wacn = ((data[3] as u32) << 12) | ((data[4] as u32) << 4) | ((data[5] >> 4) as u32);
+    let system_id = (((data[5] & 0x0F) as u16) << 8) | data[6] as u16;
+    (Wacn::new(wacn), SystemId::new(system_id))
+}
+
+/// Parse network status broadcast, NET_STS_BCST (opcode 0x3B).
 ///
-/// Layout bytes 2-9: [area(1), wacn_hi(1), wacn_lo_sys_hi(1), sys_lo(1), ch(2), svc(2)]
+/// Layout bytes 2-9: [lra(1), wacn(2.5), sys(1.5), ch(2), ssc(1)]
 fn parse_network_status_broadcast(data: &[u8; 12]) -> TsbkPayload {
-    // WACN is 20 bits: bytes 3-4 and top 4 of byte 5
-    let wacn_raw = ((data[3] as u32) << 12) | ((data[4] as u32) << 4) | ((data[5] >> 4) as u32);
-
-    // System ID is 12 bits: bottom 4 of byte 5 and byte 6
-    let system_id_raw = (((data[5] & 0x0F) as u16) << 8) | data[6] as u16;
-
-    let channel = u16::from_be_bytes([data[7], data[8]]);
-
+    let (wacn, system_id) = parse_wacn_system_id(data);
     TsbkPayload::NetworkStatusBroadcast {
-        wacn: Wacn::new(wacn_raw),
-        system_id: SystemId::new(system_id_raw),
-        channel: ChannelNumber::new(channel),
+        wacn,
+        system_id,
+        channel: ChannelNumber::new(u16::from_be_bytes([data[7], data[8]])),
+        service_class: SystemServiceClass::new(data[9]),
+    }
+}
+
+/// Parse secondary control channel broadcast, SCCB (opcode 0x39).
+///
+/// Layout bytes 2-9: [rfss(1), site(1), ch_1(2), ssc_1(1), ch_2(2), ssc_2(1)]
+fn parse_secondary_control_channel_broadcast(data: &[u8; 12]) -> TsbkPayload {
+    let slot = |offset: usize| SecondaryControlChannel {
+        channel: ChannelNumber::new(u16::from_be_bytes([data[offset], data[offset + 1]])),
+        service_class: SystemServiceClass::new(data[offset + 2]),
+    };
+    TsbkPayload::SecondaryControlChannelBroadcast {
+        rfss_id: RfssId::new(data[2]),
+        site_id: SiteId::new(data[3]),
+        channels: [slot(4), slot(7)],
     }
 }
 
@@ -683,32 +856,95 @@ fn parse_unit_to_unit_answer_request(data: &[u8; 12]) -> TsbkPayload {
     }
 }
 
-/// Parse emergency alarm (opcode 0x09).
-///
-/// Layout: [reserved(2), target(3), source(3)]
-fn parse_emergency_alarm(data: &[u8; 12]) -> TsbkPayload {
-    TsbkPayload::EmergencyAlarm {
-        target: SourceId::new(u32::from_be_bytes([0, data[4], data[5], data[6]])),
-        source: SourceId::new(u32::from_be_bytes([0, data[7], data[8], data[9]])),
-    }
-}
+/// Unit of the TELE_INT_CH_GRANT_UPDT call timer, in milliseconds.
+const CALL_TIMER_UNIT_MS: u64 = 100;
 
-/// Parse SNDCP data channel grant (opcode 0x14).
+/// Parse telephone interconnect channel grant update,
+/// TELE_INT_CH_GRANT_UPDT (opcode 0x09).
 ///
-/// Layout: [opts(1), reserved(1), ch(2), reserved(2), target(3)]
-fn parse_sndcp_data_channel_grant(data: &[u8; 12]) -> TsbkPayload {
-    TsbkPayload::SndcpDataChannelGrant {
-        data_channel: ChannelNumber::new(u16::from_be_bytes([data[4], data[5]])),
+/// Layout: [opts(1), ch(2), call_timer(2), target(3)]
+fn parse_telephone_interconnect_grant_update(data: &[u8; 12]) -> TsbkPayload {
+    let call_timer_units = u16::from_be_bytes([data[5], data[6]]) as u64;
+    TsbkPayload::TelephoneInterconnectChannelGrantUpdate {
+        service_options: data[2],
+        channel: ChannelNumber::new(u16::from_be_bytes([data[3], data[4]])),
+        call_timer: Duration::from_millis(call_timer_units * CALL_TIMER_UNIT_MS),
         target: SourceId::new(u32::from_be_bytes([0, data[7], data[8], data[9]])),
     }
 }
 
-/// Parse deny response (opcode 0x16).
+/// Parse SNDCP data channel grant, SN-DATA_CHN_GNT (opcode 0x14).
 ///
-/// Layout: [svc_type(1), reason(1), additional(3), target(3)]
+/// Layout: [opts(1), ch_t(2), ch_r(2), target(3)]
+fn parse_sndcp_data_channel_grant(data: &[u8; 12]) -> TsbkPayload {
+    TsbkPayload::SndcpDataChannelGrant {
+        service_options: data[2],
+        transmit_channel: ChannelNumber::new(u16::from_be_bytes([data[3], data[4]])),
+        receive_channel: ChannelNumber::new(u16::from_be_bytes([data[5], data[6]])),
+        target: SourceId::new(u32::from_be_bytes([0, data[7], data[8], data[9]])),
+    }
+}
+
+/// Autonomous access (AA) flag in byte 3 of SN-DATA_CHN_ANN_EXP.
+const AUTONOMOUS_ACCESS_FLAG: u8 = 0x80;
+
+/// Requested access (RA) flag in byte 3 of SN-DATA_CHN_ANN_EXP.
+const REQUESTED_ACCESS_FLAG: u8 = 0x40;
+
+/// Parse SNDCP data channel announcement - explicit, SN-DATA_CHN_ANN_EXP
+/// (opcode 0x16).
+///
+/// Layout: [reserved(1), flags(1): AA bit 7 + RA bit 6, ch_t(2), ch_r(2), dac(2)]
+fn parse_sndcp_data_channel_announcement(data: &[u8; 12]) -> TsbkPayload {
+    TsbkPayload::SndcpDataChannelAnnouncementExplicit {
+        autonomous_access: data[3] & AUTONOMOUS_ACCESS_FLAG != 0,
+        requested_access: data[3] & REQUESTED_ACCESS_FLAG != 0,
+        transmit_channel: ChannelNumber::new(u16::from_be_bytes([data[4], data[5]])),
+        receive_channel: ChannelNumber::new(u16::from_be_bytes([data[6], data[7]])),
+        data_access_control: u16::from_be_bytes([data[8], data[9]]),
+    }
+}
+
+/// Additional information valid (AIV) flag in byte 2 of ACK_RSP_FNE and
+/// DENY_RSP.
+const ADDITIONAL_INFO_VALID_FLAG: u8 = 0x80;
+
+/// Extended address (EX) flag in byte 2 of ACK_RSP_FNE.
+const EXTENDED_ADDRESS_FLAG: u8 = 0x40;
+
+/// Service type field (the low 6 bits) of byte 2 in ACK_RSP_FNE and DENY_RSP.
+const SERVICE_TYPE_MASK: u8 = 0x3F;
+
+/// Parse acknowledge response from the FNE, ACK_RSP_FNE (opcode 0x20).
+///
+/// Layout: [aiv(1 bit) + ex(1 bit) + service_type(6 bits), address(4), target(3)].
+/// With EX=0 the address is a reserved byte and a unit (bytes 4-6); with
+/// EX=1 it is a WACN and system ID (bytes 3-6).
+fn parse_acknowledge_response_fne(data: &[u8; 12]) -> TsbkPayload {
+    let address = if data[2] & EXTENDED_ADDRESS_FLAG == 0 {
+        AcknowledgedAddress::Unit(SourceId::new(u32::from_be_bytes([
+            0, data[4], data[5], data[6],
+        ])))
+    } else {
+        let (wacn, system_id) = parse_wacn_system_id(data);
+        AcknowledgedAddress::System { wacn, system_id }
+    };
+    TsbkPayload::AcknowledgeResponseFne {
+        additional_info_valid: data[2] & ADDITIONAL_INFO_VALID_FLAG != 0,
+        service_type: data[2] & SERVICE_TYPE_MASK,
+        address,
+        target: SourceId::new(u32::from_be_bytes([0, data[7], data[8], data[9]])),
+    }
+}
+
+/// Parse deny response, DENY_RSP (opcode 0x27).
+///
+/// Layout: [aiv(1 bit) + reserved(1 bit) + service_type(6 bits), reason(1),
+/// additional(3), target(3)]
 fn parse_deny_response(data: &[u8; 12]) -> TsbkPayload {
     TsbkPayload::DenyResponse {
-        service_type: data[2],
+        additional_info_valid: data[2] & ADDITIONAL_INFO_VALID_FLAG != 0,
+        service_type: data[2] & SERVICE_TYPE_MASK,
         reason: data[3],
         additional: SourceId::new(u32::from_be_bytes([0, data[4], data[5], data[6]])),
         target: SourceId::new(u32::from_be_bytes([0, data[7], data[8], data[9]])),
@@ -717,10 +953,10 @@ fn parse_deny_response(data: &[u8; 12]) -> TsbkPayload {
 
 /// Parse group affiliation response (opcode 0x28).
 ///
-/// Layout: [lg(1 bit), gav(2 bits), reserved, aga(2), ga(2), ta(3)]
+/// Layout: [lg(1 bit) + reserved(5 bits) + gav(2 bits), aga(2), ga(2), ta(3)]
 fn parse_group_affiliation_response(data: &[u8; 12]) -> TsbkPayload {
     let lg = (data[2] >> 7) & 0x01;
-    let gav = (data[2] >> 4) & 0x03;
+    let gav = data[2] & 0x03;
 
     TsbkPayload::GroupAffiliationResponse {
         local_global: lg,
@@ -750,23 +986,35 @@ fn parse_unit_registration_response(data: &[u8; 12]) -> TsbkPayload {
 ///
 /// Layout: [reserved(1), wacn(2.5), syid(1.5), sid(3)]
 fn parse_unit_deregistration_ack(data: &[u8; 12]) -> TsbkPayload {
-    let wacn_raw = ((data[3] as u32) << 12) | ((data[4] as u32) << 4) | ((data[5] >> 4) as u32);
-    let system_id_raw = (((data[5] & 0x0F) as u16) << 8) | data[6] as u16;
-
+    let (wacn, system_id) = parse_wacn_system_id(data);
     TsbkPayload::UnitDeregistrationAck {
-        wacn: Wacn::new(wacn_raw),
-        system_id: SystemId::new(system_id_raw),
+        wacn,
+        system_id,
         source: SourceId::new(u32::from_be_bytes([0, data[7], data[8], data[9]])),
     }
 }
 
-/// Parse power control broadcast (opcode 0x30).
+/// Parse synchronization broadcast, SYNC_BCST (opcode 0x30).
 ///
-/// Manufacturer-specific; store raw payload.
-fn parse_power_control_broadcast(data: &[u8; 12]) -> TsbkPayload {
-    let mut payload_data = [0u8; 8];
-    payload_data.copy_from_slice(&data[2..10]);
-    TsbkPayload::PowerControlBroadcast { data: payload_data }
+/// Layout: TSBK bits 16-39 are flags; bits 40-79 hold year(7), month(4),
+/// day(5), hour(5), minute(6) and microslot(13).
+fn parse_synchronization_broadcast(data: &[u8; 12]) -> TsbkPayload {
+    let flags = u32::from_be_bytes([0, data[2], data[3], data[4]]);
+    let time = u64::from_be_bytes([0, 0, 0, data[5], data[6], data[7], data[8], data[9]]);
+    let microslot = (time & 0x1FFF) as u16;
+    let system_time = SystemDateTime::new(
+        SYNC_YEAR_BASE + ((time >> 33) & 0x7F) as u16,
+        ((time >> 29) & 0x0F) as u8,
+        ((time >> 24) & 0x1F) as u8,
+        ((time >> 19) & 0x1F) as u8,
+        ((time >> 13) & 0x3F) as u8,
+        microslot,
+    );
+    TsbkPayload::SynchronizationBroadcast {
+        flags,
+        system_time,
+        microslot,
+    }
 }
 
 /// Parse identifier update VHF/UHF (opcodes 0x33, 0x34).
@@ -811,41 +1059,6 @@ fn parse_identifier_update_vu(data: &[u8; 12]) -> TsbkPayload {
         transmit_offset,
         channel_spacing,
         base_frequency,
-    }
-}
-
-/// Minimum plausible P25 base frequency: 25 MHz.
-const MIN_BASE_FREQUENCY_HZ: u64 = 25_000_000;
-
-/// Maximum plausible P25 base frequency: 1.3 GHz.
-const MAX_BASE_FREQUENCY_HZ: u64 = 1_300_000_000;
-
-/// Parse opcode 0x20 (IDENT_UP) as a guarded identifier candidate.
-///
-/// Uses the same 4+9+9+10+32 bit layout as opcode 0x3D, but applies
-/// protocol-level sanity checks. Falls back to `Unknown` when any
-/// check fails.
-fn parse_ident_candidate(data: &[u8; 12]) -> TsbkPayload {
-    let f = parse_ident_fields(data);
-
-    let mut raw_data = [0u8; 8];
-    raw_data.copy_from_slice(&data[2..10]);
-
-    let sane = f.channel_spacing > 0
-        && f.bandwidth > 0
-        && (MIN_BASE_FREQUENCY_HZ..=MAX_BASE_FREQUENCY_HZ).contains(&f.base_frequency);
-
-    if sane {
-        TsbkPayload::IdentCandidate {
-            identifier: f.identifier,
-            bandwidth: f.bandwidth,
-            transmit_offset: f.transmit_offset,
-            channel_spacing: f.channel_spacing,
-            base_frequency: f.base_frequency,
-            raw_data,
-        }
-    } else {
-        TsbkPayload::Unknown { data: raw_data }
     }
 }
 
@@ -935,7 +1148,10 @@ mod tests {
         let parsed = parse(&tsbk).unwrap();
         assert!(parsed.header.last_block);
         assert!(!parsed.header.protected);
-        assert_eq!(parsed.header.opcode, TsbkOpcode::NetworkStatusBroadcast);
+        assert_eq!(
+            parsed.header.opcode,
+            TsbkOpcode::SecondaryControlChannelBroadcast
+        );
         assert_eq!(parsed.header.manufacturer_id, 0x01);
     }
 
@@ -962,68 +1178,64 @@ mod tests {
         ];
         let parsed = parse_unchecked(&tsbk);
         assert!(parsed.header.last_block);
-        assert_eq!(parsed.header.opcode, TsbkOpcode::NetworkStatusBroadcast);
+        assert_eq!(
+            parsed.header.opcode,
+            TsbkOpcode::SecondaryControlChannelBroadcast
+        );
     }
 
     #[test]
     fn opcode_from_bits_known_values() {
-        assert_eq!(
-            TsbkOpcode::from_bits(0x00),
-            TsbkOpcode::GroupVoiceChannelGrant
-        );
-        assert_eq!(
-            TsbkOpcode::from_bits(0x02),
-            TsbkOpcode::GroupVoiceChannelGrantUpdate
-        );
-        assert_eq!(
-            TsbkOpcode::from_bits(0x03),
-            TsbkOpcode::GroupVoiceChannelGrantUpdateExplicit
-        );
-        assert_eq!(
-            TsbkOpcode::from_bits(0x05),
-            TsbkOpcode::UnitToUnitAnswerRequest
-        );
-        assert_eq!(TsbkOpcode::from_bits(0x09), TsbkOpcode::EmergencyAlarm);
-        assert_eq!(
-            TsbkOpcode::from_bits(0x14),
-            TsbkOpcode::SndcpDataChannelGrant
-        );
-        assert_eq!(TsbkOpcode::from_bits(0x16), TsbkOpcode::DenyResponse);
-        assert_eq!(TsbkOpcode::from_bits(0x20), TsbkOpcode::IdentifierUpdate);
-        assert_eq!(
-            TsbkOpcode::from_bits(0x28),
-            TsbkOpcode::GroupAffiliationResponse
-        );
-        assert_eq!(
-            TsbkOpcode::from_bits(0x2C),
-            TsbkOpcode::UnitRegistrationResponse
-        );
-        assert_eq!(
-            TsbkOpcode::from_bits(0x2F),
-            TsbkOpcode::UnitDeregistrationAck
-        );
-        assert_eq!(
-            TsbkOpcode::from_bits(0x30),
-            TsbkOpcode::PowerControlBroadcast
-        );
-        assert_eq!(
-            TsbkOpcode::from_bits(0x33),
-            TsbkOpcode::IdentifierUpdateTdma
-        );
-        assert_eq!(TsbkOpcode::from_bits(0x34), TsbkOpcode::IdentifierUpdateVu);
-        assert_eq!(
-            TsbkOpcode::from_bits(0x39),
-            TsbkOpcode::NetworkStatusBroadcast
-        );
-        assert_eq!(TsbkOpcode::from_bits(0x3A), TsbkOpcode::RfssStatusBroadcast);
-        assert_eq!(
-            TsbkOpcode::from_bits(0x3C),
-            TsbkOpcode::AdjacentStatusBroadcast
-        );
-        assert_eq!(
-            TsbkOpcode::from_bits(0x3D),
-            TsbkOpcode::ChannelParametersUpdate
-        );
+        let table = [
+            (0x00, TsbkOpcode::GroupVoiceChannelGrant, "GRP_V_CH_GRANT"),
+            (
+                0x02,
+                TsbkOpcode::GroupVoiceChannelGrantUpdate,
+                "GRP_V_CH_GRANT_UPDT",
+            ),
+            (
+                0x03,
+                TsbkOpcode::GroupVoiceChannelGrantUpdateExplicit,
+                "GRP_V_CH_GRANT_UPDT_EXP",
+            ),
+            (
+                0x05,
+                TsbkOpcode::UnitToUnitAnswerRequest,
+                "UNT_TO_UNT_ANS_REQ",
+            ),
+            (
+                0x09,
+                TsbkOpcode::TelephoneInterconnectChannelGrantUpdate,
+                "TELE_INT_CH_GRANT_UPDT",
+            ),
+            (
+                0x14,
+                TsbkOpcode::SndcpDataChannelGrant,
+                "SNDCP_DATA_CH_GRANT",
+            ),
+            (
+                0x16,
+                TsbkOpcode::SndcpDataChannelAnnouncementExplicit,
+                "SNDCP_DATA_CH_ANN_EXP",
+            ),
+            (0x20, TsbkOpcode::AcknowledgeResponseFne, "ACK_RSP_FNE"),
+            (0x27, TsbkOpcode::DenyResponse, "DENY_RSP"),
+            (0x28, TsbkOpcode::GroupAffiliationResponse, "GRP_AFF_RSP"),
+            (0x2C, TsbkOpcode::UnitRegistrationResponse, "U_REG_RSP"),
+            (0x2F, TsbkOpcode::UnitDeregistrationAck, "U_DE_REG_ACK"),
+            (0x30, TsbkOpcode::SynchronizationBroadcast, "SYNC_BCST"),
+            (0x33, TsbkOpcode::IdentifierUpdateTdma, "IDEN_UP_TDMA"),
+            (0x34, TsbkOpcode::IdentifierUpdateVu, "IDEN_UP_VU"),
+            (0x39, TsbkOpcode::SecondaryControlChannelBroadcast, "SCCB"),
+            (0x3A, TsbkOpcode::RfssStatusBroadcast, "RFSS_STS_BCST"),
+            (0x3B, TsbkOpcode::NetworkStatusBroadcast, "NET_STS_BCST"),
+            (0x3C, TsbkOpcode::AdjacentStatusBroadcast, "ADJ_STS_BCST"),
+            (0x3D, TsbkOpcode::IdentifierUpdate, "IDEN_UP"),
+        ];
+        for (bits, opcode, name) in table {
+            assert_eq!(TsbkOpcode::from_bits(bits), opcode, "{bits:#04X}");
+            assert_eq!(opcode.name(), name, "{bits:#04X}");
+        }
     }
 
     #[test]
@@ -1195,8 +1407,9 @@ mod tests {
     #[test]
     fn unparsed_motorola_opcodes_are_unknown() {
         let body = [0xC0, 0x80, 0xC0, 0x00, 0x00, 0x00, 0x08, 0x00];
-        // 0x05 and 0x09 would be UNT_TO_UNT_ANS_REQ and EMERGENCY_ALRM
-        // under a standard MFID; 0x0B (MOT_BSI) is not parsed either.
+        // 0x05 and 0x09 would be UNT_TO_UNT_ANS_REQ and
+        // TELE_INT_CH_GRANT_UPDT under a standard MFID; 0x0B (MOT_BSI) is
+        // not parsed either.
         for opcode_byte in [0x85, 0x89, 0x8B] {
             let parsed = parse(&make_tsbk(opcode_byte, MFID_MOTOROLA, body)).unwrap();
             assert_eq!(parsed.header.message_name(), "UNKNOWN");
@@ -1211,8 +1424,11 @@ mod tests {
     fn standard_mfid_keeps_standard_message_names() {
         let body = [0; 8];
         let parsed = parse(&make_tsbk(0x89, MFID_STANDARD, body)).unwrap();
-        assert_eq!(parsed.header.message_name(), "EMERGENCY_ALRM");
-        assert!(matches!(parsed.payload, TsbkPayload::EmergencyAlarm { .. }));
+        assert_eq!(parsed.header.message_name(), "TELE_INT_CH_GRANT_UPDT");
+        assert!(matches!(
+            parsed.payload,
+            TsbkPayload::TelephoneInterconnectChannelGrantUpdate { .. }
+        ));
     }
 
     /// A vendor MFID that is neither standard nor Motorola.
@@ -1409,7 +1625,7 @@ mod tests {
     #[test]
     fn parse_network_status_broadcast() {
         let data: [u8; 10] = [
-            0xB9, // last_block=1, protected=0, opcode=0x39
+            0xBB, // last_block=1, protected=0, opcode=0x3B
             0x00, 0xCA, // area
             0xFC, 0x2B, // wacn hi
             0xCF, // wacn lo | sys hi
@@ -1420,15 +1636,18 @@ mod tests {
         let tsbk = make_tsbk_with_crc(&data);
         let parsed = parse(&tsbk).unwrap();
 
+        assert_eq!(parsed.header.message_name(), "NET_STS_BCST");
         match parsed.payload {
             TsbkPayload::NetworkStatusBroadcast {
                 wacn,
                 system_id,
                 channel,
+                service_class,
             } => {
                 assert_eq!(wacn.value(), 0xFC2BC);
                 assert_eq!(system_id.value(), 0xF5B);
                 assert_eq!(channel.value(), 0xDCE7);
+                assert_eq!(service_class.value(), 0x51);
             }
             other => panic!("expected NetworkStatusBroadcast, got {other:?}"),
         }
@@ -1556,58 +1775,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_emergency_alarm() {
-        let data: [u8; 10] = [
-            0x89, // last_block=1, opcode=0x09
-            0x00, // mfid
-            0x00, 0x00, // reserved
-            0x00, 0x01, 0x00, // target 0x000100
-            0x0A, 0x0B, 0x0C, // source 0x0A0B0C
-        ];
-        let tsbk = make_tsbk_with_crc(&data);
-        let parsed = parse(&tsbk).unwrap();
-
-        assert_eq!(parsed.header.opcode, TsbkOpcode::EmergencyAlarm);
-        match parsed.payload {
-            TsbkPayload::EmergencyAlarm { target, source } => {
-                assert_eq!(target.value(), 0x000100);
-                assert_eq!(source.value(), 0x0A0B0C);
-            }
-            other => panic!("expected EmergencyAlarm, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_deny_response() {
-        let data: [u8; 10] = [
-            0x96, // last_block=1, opcode=0x16
-            0x00, // mfid
-            0x20, // service type
-            0x05, // reason
-            0x00, 0x01, 0x00, // additional
-            0x0A, 0x0B, 0x0C, // target
-        ];
-        let tsbk = make_tsbk_with_crc(&data);
-        let parsed = parse(&tsbk).unwrap();
-
-        assert_eq!(parsed.header.opcode, TsbkOpcode::DenyResponse);
-        match parsed.payload {
-            TsbkPayload::DenyResponse {
-                service_type,
-                reason,
-                additional,
-                target,
-            } => {
-                assert_eq!(service_type, 0x20);
-                assert_eq!(reason, 0x05);
-                assert_eq!(additional.value(), 0x000100);
-                assert_eq!(target.value(), 0x0A0B0C);
-            }
-            other => panic!("expected DenyResponse, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn parse_unit_to_unit_answer_request() {
         let data: [u8; 10] = [
             0x85, // last_block=1, opcode=0x05
@@ -1674,7 +1841,7 @@ mod tests {
         let data: [u8; 10] = [
             0xA8, // last_block=1, opcode=0x28
             0x00, // mfid
-            0x90, // lg=1, reserved, gav=1
+            0x81, // lg=1, reserved, gav=1
             0x01, 0x00, // announcement group 0x0100
             0x02, 0x00, // group 0x0200
             0xAA, 0xBB, 0xCC, // target
@@ -1856,173 +2023,455 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parse_power_control_broadcast() {
-        let data: [u8; 10] = [
-            0xB0, // last_block=1, opcode=0x30
-            0x00, // mfid
-            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
-        ];
-        let tsbk = make_tsbk_with_crc(&data);
-        let parsed = parse(&tsbk).unwrap();
+    /// An identifier table with SRRCS identifier 0: base 851.00625 MHz,
+    /// 6.25 kHz spacing (from a real IDEN_UP).
+    fn srrcs_ident_table() -> IdentTable {
+        let iden_up = make_tsbk(
+            0xBD,
+            MFID_STANDARD,
+            [0x03, 0x22, 0xD0, 0x32, 0x0A, 0x25, 0x10, 0xA2],
+        );
+        let mut table = IdentTable::new();
+        assert!(table.update(&parse(&iden_up).unwrap()));
+        table
+    }
 
-        assert_eq!(parsed.header.opcode, TsbkOpcode::PowerControlBroadcast);
+    #[test]
+    fn iden_up_is_opcode_0x3d() {
+        let parsed = parse(&make_tsbk(
+            0xBD,
+            MFID_STANDARD,
+            [0x03, 0x22, 0xD0, 0x32, 0x0A, 0x25, 0x10, 0xA2],
+        ))
+        .unwrap();
+        assert_eq!(parsed.header.opcode, TsbkOpcode::IdentifierUpdate);
+        assert_eq!(parsed.header.message_name(), "IDEN_UP");
+        let table = srrcs_ident_table();
+        let channel_7 = ChannelNumber::new(0x0007);
+        assert_eq!(
+            table.resolve_frequency(channel_7).unwrap().hz(),
+            851_050_000
+        );
+    }
+
+    #[test]
+    fn parse_telephone_interconnect_grant_update() {
+        // options 0x80, channel 0x0115, call timer 600 (60 s), target 0x8A1F74
+        let body = [0x80, 0x01, 0x15, 0x02, 0x58, 0x8A, 0x1F, 0x74];
+        let parsed = parse(&make_tsbk(0x89, MFID_STANDARD, body)).unwrap();
+        assert_eq!(parsed.header.message_name(), "TELE_INT_CH_GRANT_UPDT");
         match parsed.payload {
-            TsbkPayload::PowerControlBroadcast { data } => {
-                assert_eq!(data, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+            TsbkPayload::TelephoneInterconnectChannelGrantUpdate {
+                service_options,
+                channel,
+                call_timer,
+                target,
+            } => {
+                assert_eq!(service_options, 0x80);
+                assert_eq!(channel.value(), 0x0115);
+                assert_eq!(call_timer, Duration::from_secs(60));
+                assert_eq!(target.value(), 0x8A1F74);
             }
-            other => panic!("expected PowerControlBroadcast, got {other:?}"),
+            other => panic!("expected TelephoneInterconnectChannelGrantUpdate, got {other:?}"),
         }
     }
 
     #[test]
     fn parse_sndcp_data_channel_grant() {
-        let data2: [u8; 10] = [
-            0x94, // last_block=1, opcode=0x14
-            0x00, // mfid
-            0x00, // opts
-            0x00, // reserved
-            0x61, 0x23, // data channel 0x6123
-            0x00, // reserved
-            0xAA, 0xBB, 0xCC, // target 0xAABBCC
-        ];
-        let tsbk = make_tsbk_with_crc(&data2);
-        let parsed = parse(&tsbk).unwrap();
-
-        assert_eq!(parsed.header.opcode, TsbkOpcode::SndcpDataChannelGrant);
+        // SRRCS: options 0, transmit channel 7, receive channel $FFFF,
+        // target 0x8A1F74.
+        let body = [0x00, 0x00, 0x07, 0xFF, 0xFF, 0x8A, 0x1F, 0x74];
+        let parsed = parse(&make_tsbk(0x94, MFID_STANDARD, body)).unwrap();
+        assert_eq!(parsed.header.message_name(), "SNDCP_DATA_CH_GRANT");
         match parsed.payload {
             TsbkPayload::SndcpDataChannelGrant {
-                data_channel,
+                service_options,
+                transmit_channel,
+                receive_channel,
                 target,
             } => {
-                assert_eq!(data_channel.value(), 0x6123);
-                assert_eq!(target.value(), 0xAABBCC);
+                assert_eq!(service_options, 0);
+                assert_eq!(transmit_channel.value(), 0x0007);
+                assert_eq!(receive_channel.value(), 0xFFFF);
+                assert_eq!(target.value(), 0x8A1F74);
+                let table = srrcs_ident_table();
+                let frequency = table.resolve_frequency(transmit_channel).unwrap();
+                assert_eq!(frequency.hz(), 851_050_000);
             }
             other => panic!("expected SndcpDataChannelGrant, got {other:?}"),
         }
     }
 
-    // -- TSBK 0x20 guarded ident candidate tests --
-
     #[test]
-    fn ident_candidate_valid_0x20_parses_as_candidate() {
-        // Use the same bit layout as the 0x3D test vector but with opcode 0x20.
-        // id=6, bw=12500, offset=-45MHz, spacing=6250, base=851006250
-        let data: [u8; 10] = [
-            0xA0, // last_block=1, opcode=0x20
-            0x00, // mfid
-            0x63, 0x22, 0xD0, 0x32, 0x0A, 0x25, 0x10, 0xA2,
-        ];
-        let tsbk = make_tsbk_with_crc(&data);
-        let parsed = parse(&tsbk).unwrap();
-
-        assert_eq!(parsed.header.opcode, TsbkOpcode::IdentifierUpdate);
+    fn parse_sndcp_data_channel_announcement() {
+        // SRRCS: AA and RA set, transmit channel 7 (851.05 MHz), receive
+        // channel $FFFF, data access control 1.
+        let body = [0x00, 0xC0, 0x00, 0x07, 0xFF, 0xFF, 0x00, 0x01];
+        let parsed = parse(&make_tsbk(0x96, MFID_STANDARD, body)).unwrap();
+        assert_eq!(parsed.header.message_name(), "SNDCP_DATA_CH_ANN_EXP");
         match parsed.payload {
-            TsbkPayload::IdentCandidate {
-                identifier,
-                bandwidth,
-                transmit_offset,
-                channel_spacing,
-                base_frequency,
-                raw_data,
+            TsbkPayload::SndcpDataChannelAnnouncementExplicit {
+                autonomous_access,
+                requested_access,
+                transmit_channel,
+                receive_channel,
+                data_access_control,
             } => {
-                assert_eq!(identifier, 6);
-                assert_eq!(bandwidth, 12_500);
-                assert_eq!(transmit_offset, -45_000_000);
-                assert_eq!(channel_spacing, 6_250);
-                assert_eq!(base_frequency, 851_006_250);
-                assert_eq!(raw_data, [0x63, 0x22, 0xD0, 0x32, 0x0A, 0x25, 0x10, 0xA2]);
+                assert!(autonomous_access);
+                assert!(requested_access);
+                assert_eq!(transmit_channel.value(), 0x0007);
+                assert_eq!(receive_channel.value(), 0xFFFF);
+                assert_eq!(data_access_control, 1);
             }
-            other => panic!("expected IdentCandidate, got {other:?}"),
+            other => panic!("expected SndcpDataChannelAnnouncementExplicit, got {other:?}"),
         }
     }
 
     #[test]
-    fn ident_candidate_zero_spacing_falls_back_to_unknown() {
-        // Zero channel spacing should fail sanity check.
-        // Word: id=6, bw=100(raw)*125=12500, off=0, spacing=0, base=851006250
-        // Construct: spacing raw bits [41:32] = 0
-        let data: [u8; 10] = [
-            0xA0, // opcode=0x20
-            0x00, 0x63, 0x20, 0x00, 0x00, 0x0A, 0x25, 0x10, 0xA2,
-        ];
-        let tsbk = make_tsbk_with_crc(&data);
-        let parsed = parse(&tsbk).unwrap();
-
-        assert!(
-            matches!(parsed.payload, TsbkPayload::Unknown { .. }),
-            "zero spacing should fall back to Unknown, got {:?}",
-            parsed.payload
-        );
-    }
-
-    #[test]
-    fn ident_candidate_zero_bandwidth_falls_back_to_unknown() {
-        // Zero bandwidth raw bits should fail sanity check.
-        // Word: id=0, bw=0, off=0, spacing=50, base=851006250
-        // Byte 2 (bits 63-56): 0000_0000 = id=0, bw_hi=0
-        // Byte 3 (bits 55-48): 0000_0000 = bw_lo=0, off_hi=0
-        // Byte 4 (bits 47-40): 0000_0000 = off=0
-        // Byte 5 (bits 39-32): 0011_0010 = spacing=50
-        // Bytes 6-9: 0x0A251082 = base raw
-        let data: [u8; 10] = [
-            0xA0, // opcode=0x20
-            0x00, 0x00, 0x00, 0x00, 0x32, 0x0A, 0x25, 0x10, 0xA2,
-        ];
-        let tsbk = make_tsbk_with_crc(&data);
-        let parsed = parse(&tsbk).unwrap();
-
-        assert!(
-            matches!(parsed.payload, TsbkPayload::Unknown { .. }),
-            "zero bandwidth should fall back to Unknown, got {:?}",
-            parsed.payload
-        );
-    }
-
-    #[test]
-    fn ident_candidate_out_of_range_frequency_falls_back_to_unknown() {
-        // Base frequency below 25 MHz should fail.
-        // base_raw = 1_000_000 (x5 = 5MHz, below 25MHz min)
-        // 1000000 = 0x000F4240
-        let data: [u8; 10] = [
-            0xA0, // opcode=0x20
-            0x00, 0x63, 0x22, 0xD0, 0x32, 0x00, 0x0F, 0x42, 0x40,
-        ];
-        let tsbk = make_tsbk_with_crc(&data);
-        let parsed = parse(&tsbk).unwrap();
-
-        assert!(
-            matches!(parsed.payload, TsbkPayload::Unknown { .. }),
-            "sub-25MHz base frequency should fall back to Unknown, got {:?}",
-            parsed.payload
-        );
-    }
-
-    #[test]
-    fn ident_candidate_preserves_raw_data() {
-        let data: [u8; 10] = [0xA0, 0x00, 0x63, 0x22, 0xD0, 0x32, 0x0A, 0x25, 0x10, 0xA2];
-        let tsbk = make_tsbk_with_crc(&data);
-        let parsed = parse(&tsbk).unwrap();
-
+    fn sndcp_announcement_requested_access_only() {
+        let body = [0x00, 0x40, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x01];
+        let parsed = parse(&make_tsbk(0x96, MFID_STANDARD, body)).unwrap();
         match parsed.payload {
-            TsbkPayload::IdentCandidate { raw_data, .. } => {
-                assert_eq!(raw_data, data[2..10]);
+            TsbkPayload::SndcpDataChannelAnnouncementExplicit {
+                autonomous_access,
+                requested_access,
+                ..
+            } => {
+                assert!(!autonomous_access);
+                assert!(requested_access);
             }
-            other => panic!("expected IdentCandidate, got {other:?}"),
+            other => panic!("expected SndcpDataChannelAnnouncementExplicit, got {other:?}"),
         }
     }
 
     #[test]
-    fn ident_candidate_not_applied_to_ident_table() {
-        let data: [u8; 10] = [0xA0, 0x00, 0x63, 0x22, 0xD0, 0x32, 0x0A, 0x25, 0x10, 0xA2];
-        let tsbk = make_tsbk_with_crc(&data);
-        let parsed = parse(&tsbk).unwrap();
+    fn parse_acknowledge_response_fne_unit_address() {
+        // SRRCS: AIV=1, EX=0, service 0x23 (CAN_SRV_REQ), source $FFFFFD,
+        // target 0x8A1F74.
+        let body = [0xA3, 0x00, 0xFF, 0xFF, 0xFD, 0x8A, 0x1F, 0x74];
+        let parsed = parse(&make_tsbk(0xA0, MFID_STANDARD, body)).unwrap();
+        assert_eq!(parsed.header.message_name(), "ACK_RSP_FNE");
+        match parsed.payload {
+            TsbkPayload::AcknowledgeResponseFne {
+                additional_info_valid,
+                service_type,
+                address,
+                target,
+            } => {
+                assert!(additional_info_valid);
+                assert_eq!(service_type, 0x23);
+                assert_eq!(address, AcknowledgedAddress::Unit(SourceId::new(0xFFFFFD)));
+                assert_eq!(target.value(), 0x8A1F74);
+            }
+            other => panic!("expected AcknowledgeResponseFne, got {other:?}"),
+        }
+    }
 
-        // IdentTable::update should return false for IdentCandidate.
-        let mut table = crate::p25::ident::IdentTable::new();
-        assert!(
-            !table.update(&parsed),
-            "IdentCandidate should NOT be auto-applied to ident table"
+    #[test]
+    fn parse_acknowledge_response_fne_system_address() {
+        // AIV=1, EX=1, service 0x29 (GRP_AFF_Q_RSP), WACN 0xBEE00,
+        // system 0x5F2, target 0x8A2951.
+        let body = [0xE9, 0xBE, 0xE0, 0x05, 0xF2, 0x8A, 0x29, 0x51];
+        let parsed = parse(&make_tsbk(0xA0, MFID_STANDARD, body)).unwrap();
+        match parsed.payload {
+            TsbkPayload::AcknowledgeResponseFne {
+                service_type,
+                address,
+                target,
+                ..
+            } => {
+                assert_eq!(service_type, 0x29);
+                assert_eq!(
+                    address,
+                    AcknowledgedAddress::System {
+                        wacn: Wacn::new(0xBEE00),
+                        system_id: SystemId::new(0x5F2),
+                    }
+                );
+                assert_eq!(target.value(), 0x8A2951);
+            }
+            other => panic!("expected AcknowledgeResponseFne, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ack_rsp_fne_does_not_update_ident_table() {
+        // The old IDENT_UP reading of 0x20 produced a 21 GHz base frequency.
+        let body = [0xA3, 0x00, 0xFF, 0xFF, 0xFD, 0x8A, 0x1F, 0x74];
+        let parsed = parse(&make_tsbk(0xA0, MFID_STANDARD, body)).unwrap();
+        let mut table = IdentTable::new();
+        assert!(!table.update(&parsed));
+    }
+
+    #[test]
+    fn parse_deny_response() {
+        // SRRCS: AIV=1, service 0x00 (GRP_V_REQ), reason 0x77, additional
+        // = talkgroup 3773, target 0x89DDD6.
+        let body = [0x80, 0x77, 0x00, 0x0E, 0xBD, 0x89, 0xDD, 0xD6];
+        let parsed = parse(&make_tsbk(0xA7, MFID_STANDARD, body)).unwrap();
+        assert_eq!(parsed.header.opcode, TsbkOpcode::DenyResponse);
+        assert_eq!(parsed.header.message_name(), "DENY_RSP");
+        match parsed.payload {
+            TsbkPayload::DenyResponse {
+                additional_info_valid,
+                service_type,
+                reason,
+                additional,
+                target,
+            } => {
+                assert!(additional_info_valid);
+                assert_eq!(service_type, 0x00);
+                assert_eq!(reason, 0x77);
+                assert_eq!(additional.value(), 3773);
+                assert_eq!(target.value(), 0x89DDD6);
+            }
+            other => panic!("expected DenyResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deny_response_without_additional_info() {
+        // AIV=0, service 0x04 (UU_V_REQ) in the low 6 bits.
+        let body = [0x04, 0x20, 0x00, 0x00, 0x00, 0x0A, 0x0B, 0x0C];
+        let parsed = parse(&make_tsbk(0xA7, MFID_STANDARD, body)).unwrap();
+        match parsed.payload {
+            TsbkPayload::DenyResponse {
+                additional_info_valid,
+                service_type,
+                reason,
+                ..
+            } => {
+                assert!(!additional_info_valid);
+                assert_eq!(service_type, 0x04);
+                assert_eq!(reason, 0x20);
+            }
+            other => panic!("expected DenyResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn group_affiliation_value_is_the_low_two_bits() {
+        // lg=0, reserved bits 4-5 set, gav=2: only bits 1-0 are the GAV.
+        let body = [0x32, 0x00, 0x00, 0x0D, 0xF9, 0x8A, 0xB8, 0x87];
+        let parsed = parse(&make_tsbk(0xA8, MFID_STANDARD, body)).unwrap();
+        match parsed.payload {
+            TsbkPayload::GroupAffiliationResponse {
+                local_global,
+                group_affiliation_value,
+                group,
+                ..
+            } => {
+                assert_eq!(local_global, 0);
+                assert_eq!(group_affiliation_value, 2);
+                assert_eq!(group.value(), 0x0DF9);
+            }
+            other => panic!("expected GroupAffiliationResponse, got {other:?}"),
+        }
+    }
+
+    /// The SYNC_BCST payload of the last one on the SRRCS wideband recording.
+    const SRRCS_SYNC_BODY: [u8; 8] = [0x00, 0x04, 0x2A, 0x34, 0x51, 0x22, 0x3B, 0xF8];
+
+    #[test]
+    fn parse_synchronization_broadcast() {
+        let parsed = parse(&make_tsbk(0xB0, MFID_STANDARD, SRRCS_SYNC_BODY)).unwrap();
+        assert_eq!(parsed.header.message_name(), "SYNC_BCST");
+        match parsed.payload {
+            TsbkPayload::SynchronizationBroadcast {
+                flags,
+                system_time,
+                microslot,
+            } => {
+                assert_eq!(flags, 0x00042A);
+                assert_eq!(microslot, 7160);
+                let time = system_time.expect("valid system time");
+                assert_eq!(time.to_string(), "2026-02-17T04:17:53.700Z");
+            }
+            other => panic!("expected SynchronizationBroadcast, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn synchronization_broadcast_first_wideband_time() {
+        let body = [0x00, 0x04, 0x2A, 0x34, 0x51, 0x21, 0xB8, 0x24];
+        let parsed = parse(&make_tsbk(0xB0, MFID_STANDARD, body)).unwrap();
+        match parsed.payload {
+            TsbkPayload::SynchronizationBroadcast { system_time, .. } => {
+                let time = system_time.expect("valid system time");
+                assert_eq!(time.to_string(), "2026-02-17T04:13:46.350Z");
+            }
+            other => panic!("expected SynchronizationBroadcast, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn synchronization_broadcast_out_of_range_time_is_none() {
+        // Month 0 and day 0: an unset clock.
+        let body = [0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00, 0x00];
+        let parsed = parse(&make_tsbk(0xB0, MFID_STANDARD, body)).unwrap();
+        match parsed.payload {
+            TsbkPayload::SynchronizationBroadcast { system_time, .. } => {
+                assert_eq!(system_time, None);
+            }
+            other => panic!("expected SynchronizationBroadcast, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn system_date_time_range_checks() {
+        assert!(SystemDateTime::new(2026, 12, 31, 23, 59, 7_999).is_some());
+        assert_eq!(SystemDateTime::new(2026, 13, 1, 0, 0, 0), None);
+        assert_eq!(SystemDateTime::new(2026, 1, 32, 0, 0, 0), None);
+        assert_eq!(SystemDateTime::new(2026, 1, 1, 24, 0, 0), None);
+        assert_eq!(SystemDateTime::new(2026, 1, 1, 0, 60, 0), None);
+        assert_eq!(SystemDateTime::new(2026, 1, 1, 0, 0, 8_000), None);
+    }
+
+    #[test]
+    fn system_date_time_rounds_half_milliseconds_down() {
+        // Microslot 1 is 7.5 ms.
+        let time = SystemDateTime::new(2026, 2, 15, 10, 7, 1).unwrap();
+        assert_eq!(time.to_string(), "2026-02-15T10:07:00.007Z");
+    }
+
+    /// SCCB bodies from the SRRCS wideband recording: RFSS 1, site 12,
+    /// two channels with service class 0x04 (backup control channel).
+    const SRRCS_SCCB_BODY: [u8; 8] = [0x01, 0x0C, 0x01, 0xCB, 0x04, 0x01, 0x5D, 0x04];
+
+    #[test]
+    fn parse_secondary_control_channel_broadcast() {
+        let parsed = parse(&make_tsbk(0xB9, MFID_STANDARD, SRRCS_SCCB_BODY)).unwrap();
+        assert_eq!(parsed.header.message_name(), "SCCB");
+        match parsed.payload {
+            TsbkPayload::SecondaryControlChannelBroadcast {
+                rfss_id,
+                site_id,
+                channels,
+            } => {
+                assert_eq!(rfss_id.value(), 1);
+                assert_eq!(site_id.value(), 12);
+                assert_eq!(channels[0].channel.value(), 0x01CB);
+                assert_eq!(channels[0].service_class.value(), 0x04);
+                assert_eq!(channels[1].channel.value(), 0x015D);
+                assert_eq!(channels[1].service_class.value(), 0x04);
+                assert!(channels.iter().all(|slot| slot.is_used()));
+            }
+            other => panic!("expected SecondaryControlChannelBroadcast, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sccb_resolves_to_the_alternate_control_channels() {
+        let table = srrcs_ident_table();
+        let rotations = [
+            (SRRCS_SCCB_BODY, [853_875_000, 853_187_500]),
+            (
+                [0x01, 0x0C, 0x01, 0x87, 0x04, 0x01, 0xCB, 0x04],
+                [853_450_000, 853_875_000],
+            ),
+            (
+                [0x01, 0x0C, 0x01, 0x5D, 0x04, 0x01, 0x87, 0x04],
+                [853_187_500, 853_450_000],
+            ),
+        ];
+        for (body, expected) in rotations {
+            let parsed = parse(&make_tsbk(0xB9, MFID_STANDARD, body)).unwrap();
+            let frequencies: Vec<u64> = alternate_control_channels(&parsed, &table)
+                .into_iter()
+                .map(Frequency::hz)
+                .collect();
+            assert_eq!(frequencies, expected, "{body:02X?}");
+        }
+    }
+
+    #[test]
+    fn alternate_control_channels_skips_unused_and_repeated_slots() {
+        let table = srrcs_ident_table();
+        // Slot 2 has service class 0: unused.
+        let empty_class = [0x01, 0x0C, 0x01, 0xCB, 0x04, 0x01, 0x5D, 0x00];
+        // Slot 2 has channel 0: unused.
+        let empty_channel = [0x01, 0x0C, 0x01, 0xCB, 0x04, 0x00, 0x00, 0x04];
+        // Slot 2 repeats slot 1 to fill the message.
+        let repeated = [0x01, 0x0C, 0x01, 0xCB, 0x04, 0x01, 0xCB, 0x04];
+        for body in [empty_class, empty_channel, repeated] {
+            let parsed = parse(&make_tsbk(0xB9, MFID_STANDARD, body)).unwrap();
+            assert_eq!(
+                alternate_control_channels(&parsed, &table),
+                vec![Frequency::from_hz(853_875_000)],
+                "{body:02X?}"
+            );
+        }
+    }
+
+    #[test]
+    fn alternate_control_channels_needs_the_identifier() {
+        let parsed = parse(&make_tsbk(0xB9, MFID_STANDARD, SRRCS_SCCB_BODY)).unwrap();
+        assert!(alternate_control_channels(&parsed, &IdentTable::new()).is_empty());
+    }
+
+    #[test]
+    fn alternate_control_channels_includes_the_current_control_channel() {
+        // SRRCS RFSS_STS_BCST: system 0x5F2, RFSS 1, site 12, channel 215
+        // (852.35 MHz).
+        let body = [0x00, 0x35, 0xF2, 0x01, 0x0C, 0x00, 0xD7, 0x70];
+        let parsed = parse(&make_tsbk(0xBA, MFID_STANDARD, body)).unwrap();
+        assert_eq!(
+            alternate_control_channels(&parsed, &srrcs_ident_table()),
+            vec![Frequency::from_hz(852_350_000)]
         );
+    }
+
+    #[test]
+    fn alternate_control_channels_ignores_other_messages() {
+        let table = srrcs_ident_table();
+        let grant = parse(&make_tsbk(0x80, MFID_STANDARD, SRRCS_GRANT_BODY)).unwrap();
+        assert!(alternate_control_channels(&grant, &table).is_empty());
+        // An adjacent site's control channel is not one of this site's.
+        let adjacent = [0x00, 0x35, 0xF2, 0x01, 0x03, 0x01, 0xC3, 0x70];
+        let parsed = parse(&make_tsbk(0xBC, MFID_STANDARD, adjacent)).unwrap();
+        assert!(alternate_control_channels(&parsed, &table).is_empty());
+    }
+
+    #[test]
+    fn srrcs_network_status_broadcast() {
+        let body = [0x00, 0xBE, 0xE0, 0x05, 0xF2, 0x00, 0xD7, 0x70];
+        let parsed = parse(&make_tsbk(0xBB, MFID_STANDARD, body)).unwrap();
+        match parsed.payload {
+            TsbkPayload::NetworkStatusBroadcast {
+                wacn,
+                system_id,
+                channel,
+                service_class,
+            } => {
+                assert_eq!(wacn.value(), 0xBEE00);
+                assert_eq!(system_id.value(), 0x5F2);
+                let frequency = srrcs_ident_table().resolve_frequency(channel).unwrap();
+                assert_eq!(frequency.hz(), 852_350_000);
+                assert_eq!(service_class.value(), 0x70);
+            }
+            other => panic!("expected NetworkStatusBroadcast, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn renamed_standard_opcodes_reject_bad_crc() {
+        for opcode_byte in [0x89, 0x94, 0x96, 0xA0, 0xA7, 0xB0, 0xB9, 0xBB, 0xBD] {
+            let mut tsbk = make_tsbk(opcode_byte, MFID_STANDARD, SRRCS_SCCB_BODY);
+            tsbk[11] ^= 0x01;
+            assert!(
+                matches!(parse(&tsbk), Err(P25Error::CrcMismatch { .. })),
+                "{opcode_byte:#04X}"
+            );
+        }
+    }
+
+    #[test]
+    fn vendor_mfid_keeps_audited_opcodes_unknown() {
+        // SRRCS sends 0x09 only under MFID $90; it must not parse as
+        // TELE_INT_CH_GRANT_UPDT.
+        let body = [0x12, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let parsed = parse(&make_tsbk(0x89, MFID_MOTOROLA, body)).unwrap();
+        assert_eq!(parsed.header.message_name(), "UNKNOWN");
+        assert!(matches!(parsed.payload, TsbkPayload::Unknown { .. }));
     }
 }
