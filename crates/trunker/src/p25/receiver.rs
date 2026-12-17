@@ -692,10 +692,10 @@ mod tests {
         // Group voice channel grant (opcode 0x00, last_block=1)
         // 0x80 = last_block(1) | opcode(0x00)
         let payload: [u8; 8] = [
+            0x00, // service options
             0x61, 0x23, // channel
             0x00, 0x42, // talkgroup 66
             0x01, 0x02, 0x03, // source
-            0x00,
         ];
         let coded_tsbk = make_coded_tsbk(0x80, &payload);
 

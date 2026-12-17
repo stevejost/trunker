@@ -276,12 +276,14 @@ const MIN_VOICE_FRAMES: usize = 1000;
 /// Records the voice frame stream of a run.
 ///
 /// The decoder forwards each voice frame's IMBE codewords, then its
-/// decoded audio, which names the frequency. The PCM itself is not
-/// compared: the vocoder's unvoiced synthesis draws from an unseeded RNG.
+/// decoded audio, which names the frequency. The vocoder's noise comes
+/// from a seeded generator, so the PCM must match bit for bit too.
 #[derive(Default)]
 struct VoiceFrameSink {
     /// (frequency in hertz, IMBE codewords) per decoded voice frame.
     frames: Vec<(u64, [u32; 8])>,
+    /// Bit patterns of every decoded PCM sample, in arrival order.
+    pcm_bits: Vec<u32>,
     /// Codewords of the voice frame whose audio comes next.
     last_codewords: Option<[u32; 8]>,
     /// One timestamp-free line per call event (see [`describe_call`]).
@@ -317,10 +319,14 @@ impl EventSink for VoiceFrameSink {
     fn handle(&mut self, event: DecoderEvent) -> bool {
         match event {
             DecoderEvent::VoiceFrame(frame) => self.last_codewords = Some(frame.chunks),
-            DecoderEvent::AudioFrame { frequency, .. } => {
+            DecoderEvent::AudioFrame {
+                frequency, samples, ..
+            } => {
                 if let Some(codewords) = self.last_codewords.take() {
                     self.frames.push((frequency, codewords));
                 }
+                self.pcm_bits
+                    .extend(samples.iter().map(|sample| sample.to_bits()));
             }
             DecoderEvent::Call(call) => self.calls.push(describe_call(&call)),
             DecoderEvent::Heartbeat { .. } => self.heartbeats += 1,
@@ -396,6 +402,13 @@ fn wideband_first_minute_is_deterministic() {
     assert!(
         first.frames == second.frames,
         "voice frame streams differ between runs"
+    );
+    assert!(!first.pcm_bits.is_empty(), "no PCM decoded in 60 s");
+    assert!(
+        first.pcm_bits == second.pcm_bits,
+        "PCM differs between runs ({} / {} samples)",
+        first.pcm_bits.len(),
+        second.pcm_bits.len()
     );
     assert!(
         first.calls.iter().any(|line| line.starts_with("start")),

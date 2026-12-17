@@ -733,29 +733,23 @@ mod tests {
     }
 
     #[test]
-    fn seeded_phase_noise_matches_unseeded_statistics() {
+    fn seeded_phase_noise_matches_uniform_statistics() {
         // All harmonics unvoiced, so the perturbation is uniform on
         // [-pi, pi): mean 0, RMS pi / sqrt(3). The decoder's seeded stream
-        // and the previous thread RNG must agree on both.
+        // must match both.
         const FRAMES: usize = 2000;
         let (seeded_mean, seeded_rms) = mean_and_rms(&phase_perturbations(
             FRAMES,
             crate::vocoder::decode::noise_rng(),
         ));
-        let (unseeded_mean, unseeded_rms) = mean_and_rms(&phase_perturbations(FRAMES, rand::rng()));
         let expected_rms = std::f64::consts::PI / 3.0f64.sqrt();
 
         // 52,000 draws: the standard error of the mean is about 0.008 and
         // of the RMS about 0.2 %, so these bounds are roughly 6 sigma.
         assert!(seeded_mean.abs() < 0.05, "seeded mean {seeded_mean}");
-        assert!(unseeded_mean.abs() < 0.05, "unseeded mean {unseeded_mean}");
         assert!(
             (seeded_rms - expected_rms).abs() / expected_rms < 0.01,
             "seeded RMS {seeded_rms}, expected {expected_rms}"
-        );
-        assert!(
-            (seeded_rms - unseeded_rms).abs() / unseeded_rms < 0.02,
-            "RMS: seeded {seeded_rms}, unseeded {unseeded_rms}"
         );
     }
 }

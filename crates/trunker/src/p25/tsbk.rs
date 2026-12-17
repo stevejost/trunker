@@ -1215,6 +1215,136 @@ mod tests {
         assert!(matches!(parsed.payload, TsbkPayload::EmergencyAlarm { .. }));
     }
 
+    /// A vendor MFID that is neither standard nor Motorola.
+    const MFID_OTHER_VENDOR: u8 = 0xA4;
+
+    /// Payload variant name, for the grant-family dispatch table below.
+    fn payload_variant(payload: &TsbkPayload) -> &'static str {
+        match payload {
+            TsbkPayload::GroupVoiceChannelGrant { .. } => "GroupVoiceChannelGrant",
+            TsbkPayload::GroupVoiceChannelGrantUpdate { .. } => "GroupVoiceChannelGrantUpdate",
+            TsbkPayload::GroupVoiceChannelGrantUpdateExplicit { .. } => {
+                "GroupVoiceChannelGrantUpdateExplicit"
+            }
+            TsbkPayload::MotorolaGroupRegroupAdd { .. } => "MotorolaGroupRegroupAdd",
+            TsbkPayload::MotorolaGroupRegroupChannelGrant { .. } => {
+                "MotorolaGroupRegroupChannelGrant"
+            }
+            TsbkPayload::MotorolaGroupRegroupChannelGrantUpdate { .. } => {
+                "MotorolaGroupRegroupChannelGrantUpdate"
+            }
+            TsbkPayload::Unknown { .. } => "Unknown",
+            _ => "other",
+        }
+    }
+
+    #[test]
+    fn grant_opcodes_dispatch_on_mfid() {
+        // (opcode, MFID, message name, payload variant)
+        let table = [
+            (
+                0x00,
+                MFID_STANDARD,
+                "GRP_V_CH_GRANT",
+                "GroupVoiceChannelGrant",
+            ),
+            (
+                0x00,
+                MFID_STANDARD_ALT,
+                "GRP_V_CH_GRANT",
+                "GroupVoiceChannelGrant",
+            ),
+            (
+                0x00,
+                MFID_MOTOROLA,
+                "MOT_GRG_ADD_CMD",
+                "MotorolaGroupRegroupAdd",
+            ),
+            (0x00, MFID_OTHER_VENDOR, "UNKNOWN", "Unknown"),
+            (
+                0x02,
+                MFID_STANDARD,
+                "GRP_V_CH_GRANT_UPDT",
+                "GroupVoiceChannelGrantUpdate",
+            ),
+            (
+                0x02,
+                MFID_STANDARD_ALT,
+                "GRP_V_CH_GRANT_UPDT",
+                "GroupVoiceChannelGrantUpdate",
+            ),
+            (
+                0x02,
+                MFID_MOTOROLA,
+                "MOT_GRG_CN_GRANT",
+                "MotorolaGroupRegroupChannelGrant",
+            ),
+            (0x02, MFID_OTHER_VENDOR, "UNKNOWN", "Unknown"),
+            (
+                0x03,
+                MFID_STANDARD,
+                "GRP_V_CH_GRANT_UPDT_EXP",
+                "GroupVoiceChannelGrantUpdateExplicit",
+            ),
+            (
+                0x03,
+                MFID_STANDARD_ALT,
+                "GRP_V_CH_GRANT_UPDT_EXP",
+                "GroupVoiceChannelGrantUpdateExplicit",
+            ),
+            (
+                0x03,
+                MFID_MOTOROLA,
+                "MOT_GRG_CN_GRANT_UPDT",
+                "MotorolaGroupRegroupChannelGrantUpdate",
+            ),
+            (0x03, MFID_OTHER_VENDOR, "UNKNOWN", "Unknown"),
+        ];
+        for (opcode, mfid, name, variant) in table {
+            let parsed = parse(&make_tsbk(0x80 | opcode, mfid, SRRCS_GRANT_BODY)).unwrap();
+            let case = format!("opcode {opcode:#04X}, MFID {mfid:#04X}");
+            assert_eq!(parsed.header.message_name(), name, "{case}");
+            assert_eq!(payload_variant(&parsed.payload), variant, "{case}");
+        }
+    }
+
+    #[test]
+    fn parse_rejects_bad_crc_for_motorola_grants() {
+        for opcode_byte in [0x82, 0x83] {
+            let mut tsbk = make_tsbk(opcode_byte, MFID_MOTOROLA, SRRCS_GRANT_BODY);
+            let stored_crc = u16::from_be_bytes([tsbk[10], tsbk[11]]) ^ 0x0001;
+            tsbk[10..].copy_from_slice(&stored_crc.to_be_bytes());
+            match parse(&tsbk) {
+                Err(P25Error::CrcMismatch { expected, actual }) => {
+                    assert_eq!(expected, stored_crc);
+                    assert_eq!(actual, crc::crc16(&tsbk[..10]));
+                }
+                other => panic!("expected CrcMismatch for {opcode_byte:#04X}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_unchecked_dispatches_on_motorola_mfid() {
+        let body = [0x00, 0x00, 0xCF, 0x0E, 0x79, 0x89, 0xCB, 0x7B];
+        let mut tsbk = make_tsbk(0x82, MFID_MOTOROLA, body);
+        tsbk[10..].copy_from_slice(&[0xD7, 0xD7]);
+        assert!(parse(&tsbk).is_err(), "the CRC must be bad for this test");
+        let parsed = parse_unchecked(&tsbk);
+        assert_eq!(parsed.header.message_name(), "MOT_GRG_CN_GRANT");
+        match parsed.payload {
+            TsbkPayload::MotorolaGroupRegroupChannelGrant {
+                channel,
+                supergroup,
+                ..
+            } => {
+                assert_eq!(channel.value(), 207);
+                assert_eq!(supergroup.value(), 3705);
+            }
+            other => panic!("expected MotorolaGroupRegroupChannelGrant, got {other:?}"),
+        }
+    }
+
     #[test]
     fn parse_group_voice_grant_update() {
         let data: [u8; 10] = [
