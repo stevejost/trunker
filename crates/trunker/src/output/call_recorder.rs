@@ -3,7 +3,8 @@
 //! Combines [`CallTracker`] with [`AudioWriter`] to automatically record
 //! each voice call to a separate audio file. Files are placed in the
 //! output directory following the `{date}/{talkgroup}_{timestamp}.{ext}`
-//! convention from [`call_audio`].
+//! convention from [`call_audio`]. Audio is written at the shared level
+//! from [`level`](crate::output::level), the same as `p25 trunk --serve`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -391,6 +392,33 @@ mod tests {
             364,
             "WAV file should be 364 bytes (header + 160 PCM samples)"
         );
+    }
+
+    #[test]
+    fn recorded_audio_uses_the_shared_vocoder_level() {
+        use crate::output::level::{LIMIT_PEAK, VOCODER_GAIN};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
+        let freq = test_frequency();
+        recorder.start_call(freq, test_talkgroup(), test_source());
+
+        // A quiet frame gets the fixed gain; a loud one is limited.
+        for raw in [500.0, 4000.0] {
+            let mut event = make_voice_event_with_audio(freq);
+            event.audio = Some(vec![raw; SAMPLES_PER_FRAME]);
+            recorder.process_event(&event);
+        }
+        let path = recorder.timeout_call(freq).unwrap().audio_file.unwrap();
+
+        let data = std::fs::read(&path).unwrap();
+        let samples: Vec<i16> = data[44..]
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let (quiet, loud) = samples.split_at(SAMPLES_PER_FRAME);
+        assert!(quiet.iter().all(|&s| f32::from(s) == 500.0 * VOCODER_GAIN));
+        assert!(loud.iter().all(|&s| f32::from(s) == LIMIT_PEAK));
     }
 
     #[test]

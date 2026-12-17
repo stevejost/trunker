@@ -12,6 +12,8 @@ use std::path::Path;
 
 use ogg::writing::{PacketWriteEndInfo, PacketWriter};
 
+use super::level::level_vocoder_block;
+
 /// Sample rate for IMBE decoded audio in hertz.
 const SAMPLE_RATE: u32 = 8000;
 /// Number of audio channels (mono).
@@ -30,14 +32,18 @@ const STREAM_SERIAL: u32 = 1;
 const OPUS_INTERNAL_RATE: u64 = 48000;
 /// Granule position increment per frame (960 at 48 kHz for 20 ms).
 const GRANULE_INCREMENT: u64 = (FRAME_SIZE as u64) * OPUS_INTERNAL_RATE / (SAMPLE_RATE as u64);
+/// OpusHead output gain in Q7.8 dB: 0, because samples are already leveled
+/// by [`level_vocoder_block`] before encoding.
+const OUTPUT_GAIN_Q7_8: i16 = 0;
 /// Vendor string for the OpusTags header.
 const VENDOR: &[u8] = b"trunker";
 
 /// OGG/Opus file writer that streams IMBE vocoder output to disk.
 ///
 /// Encodes 8 kHz mono f32 samples at 16 kbps using the Opus VOIP
-/// application mode. Samples are converted to i16 internally (matching
-/// the same clamping path used by [`WavWriter`](super::wav::WavWriter)).
+/// application mode. Samples are leveled and converted to i16 with
+/// [`level_vocoder_block`], the same path [`WavWriter`](super::wav::WavWriter)
+/// and `p25 trunk --serve` use.
 ///
 /// Call [`finalize`](OpusWriter::finalize) when done to write the
 /// end-of-stream marker and flush the OGG container.
@@ -48,7 +54,7 @@ pub struct OpusWriter {
     granule_position: u64,
     /// Reusable buffer for encoded Opus packets.
     encode_buffer: Vec<u8>,
-    /// Reusable buffer for f32-to-i16 conversion.
+    /// Reusable buffer for one leveled block of i16 samples.
     i16_buffer: Vec<i16>,
     /// Whether any audio frames have been written.
     has_audio: bool,
@@ -79,20 +85,14 @@ impl OpusWriter {
         })
     }
 
-    /// Write f32 audio samples as Opus-encoded packets.
+    /// Write one block of raw vocoder output as an Opus packet.
     ///
-    /// Samples are clamped to the i16 range and converted to i16 for the
-    /// Opus encoder. The IMBE vocoder outputs raw synthesis values (typical
-    /// peak ~1000) which fit within i16 without additional scaling.
+    /// The block is leveled with [`level_vocoder_block`] (fixed gain and a
+    /// per-block peak limiter) before encoding.
     ///
     /// Input should contain exactly 160 samples (one IMBE frame) per call.
     pub fn write_samples(&mut self, samples: &[f32]) -> std::io::Result<()> {
-        self.i16_buffer.clear();
-        self.i16_buffer.extend(
-            samples
-                .iter()
-                .map(|&s| s.clamp(i16::MIN as f32, i16::MAX as f32) as i16),
-        );
+        level_vocoder_block(samples, &mut self.i16_buffer);
 
         let encoded_len = self
             .encoder
@@ -156,7 +156,7 @@ fn write_opus_head(writer: &mut PacketWriter<'static, BufWriter<File>>) -> std::
     head.push(CHANNEL_COUNT);
     head.extend_from_slice(&PRE_SKIP.to_le_bytes());
     head.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    head.extend_from_slice(&3072_i16.to_le_bytes()); // output gain: +12 dB (Q7.8 = 12.0 * 256)
+    head.extend_from_slice(&OUTPUT_GAIN_Q7_8.to_le_bytes());
     head.push(0); // channel mapping family (mono)
 
     writer.write_packet(head, STREAM_SERIAL, PacketWriteEndInfo::EndPage, 0)?;
@@ -213,6 +213,36 @@ mod tests {
             data[head_pos + 15],
         ]);
         assert_eq!(rate, 8000, "sample rate should be 8000");
+
+        let output_gain = i16::from_le_bytes([data[head_pos + 16], data[head_pos + 17]]);
+        assert_eq!(output_gain, 0, "samples are leveled; no playback gain");
+    }
+
+    #[test]
+    fn recorded_audio_is_leveled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.opus");
+
+        // A 300 Hz tone at typical raw vocoder level (peak 1000).
+        let mut writer = OpusWriter::create(&path).unwrap();
+        for frame_idx in 0..50 {
+            let samples: Vec<f32> = (0..FRAME_SIZE)
+                .map(|i| {
+                    let t = (frame_idx * FRAME_SIZE + i) as f32 / SAMPLE_RATE as f32;
+                    (2.0 * std::f32::consts::PI * 300.0 * t).sin() * 1000.0
+                })
+                .collect();
+            writer.write_samples(&samples).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let peak = decode_file(&path)
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap();
+        // The fixed gain puts the tone near 16000; the codec adds a little.
+        assert!((12_000..=20_000).contains(&peak), "decoded peak {peak}");
     }
 
     #[test]
@@ -283,32 +313,15 @@ mod tests {
                     let t = (frame_idx * FRAME_SIZE + i) as f32 / SAMPLE_RATE as f32;
                     *sample = (2.0 * std::f32::consts::PI * 300.0 * t).sin() * 500.0;
                 }
-                all_i16.extend(
-                    samples
-                        .iter()
-                        .map(|&s| s.clamp(i16::MIN as f32, i16::MAX as f32) as i16),
-                );
+                let mut leveled = Vec::new();
+                level_vocoder_block(&samples, &mut leveled);
+                all_i16.extend(leveled);
                 writer.write_samples(&samples).unwrap();
             }
             writer.finalize().unwrap();
         }
 
-        // Decode the file.
-        let data = std::fs::read(&path).unwrap();
-        let cursor = std::io::Cursor::new(&data);
-        let mut reader = ogg::PacketReader::new(cursor);
-
-        // Skip OpusHead and OpusTags.
-        reader.read_packet().unwrap().unwrap();
-        reader.read_packet().unwrap().unwrap();
-
-        let mut decoder = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono).unwrap();
-        let mut decoded = Vec::new();
-        let mut buf = vec![0_i16; FRAME_SIZE];
-        while let Some(packet) = reader.read_packet().unwrap() {
-            let len = decoder.decode(&packet.data, &mut buf, false).unwrap();
-            decoded.extend_from_slice(&buf[..len]);
-        }
+        let decoded = decode_file(&path);
 
         // Find best alignment (Opus has algorithmic delay).
         let window = FRAME_SIZE * 30;
@@ -362,6 +375,25 @@ mod tests {
             reader.read_packet().unwrap().is_none(),
             "empty writer should produce no audio packets"
         );
+    }
+
+    /// Decode every audio packet of an OGG/Opus file to i16 samples.
+    fn decode_file(path: &Path) -> Vec<i16> {
+        let data = std::fs::read(path).unwrap();
+        let mut reader = ogg::PacketReader::new(std::io::Cursor::new(&data));
+
+        // Skip OpusHead and OpusTags.
+        reader.read_packet().unwrap().unwrap();
+        reader.read_packet().unwrap().unwrap();
+
+        let mut decoder = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono).unwrap();
+        let mut decoded = Vec::new();
+        let mut buf = vec![0_i16; FRAME_SIZE];
+        while let Some(packet) = reader.read_packet().unwrap() {
+            let len = decoder.decode(&packet.data, &mut buf, false).unwrap();
+            decoded.extend_from_slice(&buf[..len]);
+        }
+        decoded
     }
 
     /// Find the first occurrence of `needle` in `haystack`.

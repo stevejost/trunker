@@ -4,13 +4,17 @@
 //! calls in progress. The decode thread pushes pre-encoded frames into it;
 //! per-client writer threads drain the queues onto the sockets. Nothing in
 //! here blocks the decode thread: a client whose queue is full is dropped.
+//!
+//! On shutdown the hub is closed (no new clients), the accept thread is
+//! woken and joined, and writers get one shared deadline to flush before
+//! their sockets are cut.
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use trunker_wire::{CallId, Command, Frame, FrameKind, read_frame};
@@ -34,6 +38,17 @@ pub const CLIENT_QUEUE_FRAMES: usize = MAX_QUEUE_FRAMES * QUEUE_CALL_HEADROOM;
 
 /// Longest a single socket write may block before the client is dropped.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Total time all writers together get to flush their queues on shutdown
+/// before the sockets of any still writing are shut down.
+pub const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often shutdown checks whether every writer has finished.
+const JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Longest shutdown waits to connect to its own listener to wake the
+/// accept thread.
+const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Which calls' audio a client receives. Events are never filtered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,10 +107,38 @@ impl Client {
                 tracing::info!(peer = %self.peer, "client disconnected");
             }
         }
-        if let Some(socket) = &self.socket {
-            // Already-closed sockets are fine: we only want both threads gone.
-            let _ = socket.shutdown(Shutdown::Both);
-        }
+        shut_down(self.socket.as_ref());
+    }
+
+    /// The writer thread to join on shutdown, with the socket to cut it off.
+    ///
+    /// Consuming the client drops its queue sender, so the writer exits
+    /// once it has written everything already queued.
+    fn into_closing_writer(self) -> Option<ClosingWriter> {
+        let thread = self.writer?;
+        Some(ClosingWriter {
+            peer: self.peer,
+            thread,
+            socket: self.socket,
+        })
+    }
+}
+
+/// A writer thread flushing its last frames after [`Hub::close`].
+pub struct ClosingWriter {
+    /// Peer address, for logging.
+    peer: String,
+    /// The writer thread.
+    thread: JoinHandle<()>,
+    /// Socket, shut down if the writer misses the flush deadline.
+    socket: Option<TcpStream>,
+}
+
+/// Shut a client socket down in both directions, waking its threads.
+fn shut_down(socket: Option<&TcpStream>) {
+    if let Some(socket) = socket {
+        // Already-closed sockets are fine: we only want both threads gone.
+        let _ = socket.shutdown(Shutdown::Both);
     }
 }
 
@@ -105,6 +148,8 @@ pub struct Hub {
     clients: Vec<Client>,
     /// Call id to its encoded `call_start` frame, replayed to late joiners.
     open_calls: BTreeMap<CallId, SharedFrame>,
+    /// Set by [`Hub::close`]; a closed hub registers no new clients.
+    closed: bool,
 }
 
 impl Hub {
@@ -112,7 +157,15 @@ impl Hub {
     ///
     /// Runs under the hub lock, so the client sees every later event exactly
     /// once and never an event for a call before that call's start.
+    ///
+    /// After [`Hub::close`] the client is refused: its socket is shut down
+    /// and nothing is queued.
     pub fn add_client(&mut self, client: Client, hello: &SharedFrame) {
+        if self.closed {
+            tracing::info!(peer = %client.peer, "server shutting down; refusing client");
+            shut_down(client.socket.as_ref());
+            return;
+        }
         let greeting = std::iter::once(hello).chain(self.open_calls.values());
         for frame in greeting {
             if let Err(error) = client.sender.try_send(Arc::clone(frame)) {
@@ -157,15 +210,22 @@ impl Hub {
         });
     }
 
-    /// Close every client queue and return the writer threads to join.
+    /// Stop registering clients, close every client queue, and return the
+    /// writers to pass to [`join_writers`].
     ///
     /// Writers flush what is already queued before exiting.
-    pub fn close(&mut self) -> Vec<JoinHandle<()>> {
+    pub fn close(&mut self) -> Vec<ClosingWriter> {
+        self.closed = true;
         self.open_calls.clear();
         self.clients
             .drain(..)
-            .filter_map(|mut client| client.writer.take())
+            .filter_map(Client::into_closing_writer)
             .collect()
+    }
+
+    /// Whether [`Hub::close`] has been called.
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
 
     /// Every connected client's current audio filter.
@@ -200,14 +260,73 @@ fn try_send(client: &Client, frame: &SharedFrame) -> bool {
     }
 }
 
-/// Accept connections forever, registering each with the hub.
+/// Join writers, giving them `flush_timeout` in total to flush.
+///
+/// All writers flush at the same time, so N stalled clients cost one
+/// `flush_timeout`, not N write timeouts. Writers still running at the
+/// deadline have their sockets shut down, which fails their blocked write.
+pub fn join_writers(writers: Vec<ClosingWriter>, flush_timeout: Duration) {
+    let deadline = Instant::now() + flush_timeout;
+    while writers.iter().any(|writer| !writer.thread.is_finished()) && Instant::now() < deadline {
+        thread::sleep(JOIN_POLL_INTERVAL);
+    }
+    for writer in writers {
+        if !writer.thread.is_finished() {
+            tracing::warn!(
+                peer = %writer.peer,
+                ?flush_timeout,
+                "client did not take its last frames in time; disconnecting"
+            );
+            shut_down(writer.socket.as_ref());
+        }
+        if writer.thread.join().is_err() {
+            tracing::warn!(peer = %writer.peer, "wire writer thread panicked");
+        }
+    }
+}
+
+/// Accept connections until the hub is closed, registering each client.
+///
+/// The loop notices the close on its next connection; [`stop_accept_loop`]
+/// makes that connection.
 pub fn accept_loop(listener: TcpListener, hub: Arc<Mutex<Hub>>, hello: SharedFrame) {
     for stream in listener.incoming() {
+        if lock(&hub).is_closed() {
+            break;
+        }
         let result = stream.and_then(|stream| connect_client(stream, &hub, &hello));
         if let Err(error) = result {
             tracing::warn!(%error, "failed to accept wire client");
         }
     }
+    tracing::debug!("wire accept loop stopped");
+}
+
+/// Wake a closed hub's accept loop by connecting to `listen_address`,
+/// then join its thread.
+///
+/// If the connection fails the thread is left to end with the process,
+/// rather than risk blocking shutdown forever.
+pub fn stop_accept_loop(thread: JoinHandle<()>, listen_address: SocketAddr) {
+    let address = wake_address(listen_address);
+    if let Err(error) = TcpStream::connect_timeout(&address, WAKE_TIMEOUT) {
+        tracing::warn!(%address, %error, "cannot wake the wire accept thread; leaving it running");
+        return;
+    }
+    if thread.join().is_err() {
+        tracing::warn!("wire accept thread panicked");
+    }
+}
+
+/// The address to connect to for reaching a listener bound to `address`:
+/// an unspecified IP (`0.0.0.0` or `::`) becomes the loopback address.
+fn wake_address(mut address: SocketAddr) -> SocketAddr {
+    match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => address.set_ip(Ipv4Addr::LOCALHOST.into()),
+        IpAddr::V6(ip) if ip.is_unspecified() => address.set_ip(Ipv6Addr::LOCALHOST.into()),
+        _ => {}
+    }
+    address
 }
 
 /// Spawn a client's reader and writer threads and register it.
@@ -526,10 +645,113 @@ mod tests {
         hub.add_client(client, &frame(1));
         hub.call_started(CallId(1), frame(2));
 
+        assert!(!hub.is_closed());
         assert!(hub.close().is_empty(), "test client has no writer thread");
+        assert!(hub.is_closed());
         assert_eq!(hub.client_count(), 0);
+    }
+
+    #[test]
+    fn closed_hub_refuses_new_clients() {
+        let mut hub = Hub::default();
+        hub.call_started(CallId(1), frame(2));
+        let _ = hub.close();
+
         let (late, receiver, _) = test_client(AudioFilter::All);
         hub.add_client(late, &frame(1));
-        assert_eq!(received(&receiver), [1], "no replay after close");
+        assert_eq!(hub.client_count(), 0, "not registered after close");
+        assert!(
+            receiver.recv().is_err(),
+            "no hello or replay, and the queue is closed"
+        );
+    }
+
+    #[test]
+    fn wake_address_maps_unspecified_to_loopback() {
+        let v4 = SocketAddr::from(([0, 0, 0, 0], 7355));
+        assert_eq!(wake_address(v4), SocketAddr::from(([127, 0, 0, 1], 7355)));
+        let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 7355));
+        assert_eq!(
+            wake_address(v6),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 7355))
+        );
+        let specific = SocketAddr::from(([192, 168, 1, 5], 7355));
+        assert_eq!(wake_address(specific), specific);
+    }
+
+    #[test]
+    fn accept_loop_exits_after_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let hub = Arc::new(Mutex::new(Hub::default()));
+        let accept_hub = Arc::clone(&hub);
+        let thread = thread::spawn(move || accept_loop(listener, accept_hub, frame(1)));
+
+        let _ = lock(&hub).close();
+        stop_accept_loop(thread, address);
+        assert_eq!(
+            lock(&hub).client_count(),
+            0,
+            "wake connection not registered"
+        );
+    }
+
+    /// Register a client on a real socket; the returned peer reads only if
+    /// the test makes it.
+    fn socket_client(hub: &Mutex<Hub>, listener: &TcpListener) -> TcpStream {
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server_side, _) = listener.accept().unwrap();
+        connect_client(server_side, hub, &frame(1)).unwrap();
+        peer
+    }
+
+    #[test]
+    fn stalled_writers_share_one_flush_deadline() {
+        const STALLED_CLIENTS: usize = 3;
+        const FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
+        const FRAMES: u64 = 64;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub = Mutex::new(Hub::default());
+        let _peers: Vec<TcpStream> = (0..STALLED_CLIENTS)
+            .map(|_| socket_client(&hub, &listener))
+            .collect();
+        // 64 MiB per client: far more than the socket buffers hold, so every
+        // writer ends up blocked in a write.
+        let big: SharedFrame = Arc::from(vec![0_u8; 1 << 20]);
+        for id in 0..FRAMES {
+            lock(&hub).call_started(CallId(id), Arc::clone(&big));
+        }
+        assert_eq!(lock(&hub).client_count(), STALLED_CLIENTS);
+
+        let started = Instant::now();
+        let writers = lock(&hub).close();
+        assert_eq!(writers.len(), STALLED_CLIENTS);
+        join_writers(writers, FLUSH_TIMEOUT);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= FLUSH_TIMEOUT,
+            "writers were stalled: {elapsed:?}"
+        );
+        assert!(
+            elapsed < WRITE_TIMEOUT,
+            "cut off at the shared deadline, not after a write timeout: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn healthy_writers_join_without_waiting_for_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub = Mutex::new(Hub::default());
+        let mut peer = socket_client(&hub, &listener);
+        lock(&hub).call_started(CallId(1), frame(2));
+
+        let started = Instant::now();
+        let writers = lock(&hub).close();
+        join_writers(writers, WRITE_TIMEOUT);
+        assert!(started.elapsed() < WRITE_TIMEOUT, "no wait once flushed");
+
+        let mut flushed = Vec::new();
+        std::io::Read::read_to_end(&mut peer, &mut flushed).unwrap();
+        assert_eq!(flushed, [1, 2], "hello and the queued frame, then EOF");
     }
 }
