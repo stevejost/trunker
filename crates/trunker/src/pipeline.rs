@@ -301,6 +301,10 @@ pub struct ChannelPipeline {
     /// Voice channel this pipeline decodes; `None` for a control channel.
     /// Only used to label diagnostics.
     voice_frequency: Option<Frequency>,
+    /// Costas `(phase, frequency)` seed this pipeline was given, if any.
+    /// A seeded CQPSK pipeline re-applies it, and keeps its AGC, on a
+    /// sync-timeout reset. Control channel pipelines are never seeded.
+    costas_seed: Option<(f32, f32)>,
 }
 
 impl ChannelPipeline {
@@ -355,6 +359,7 @@ impl ChannelPipeline {
             sync_timeout_samples: config.sync_timeout_samples,
             sync_timeout_resets: 0,
             voice_frequency: None,
+            costas_seed: None,
         })
     }
 
@@ -451,13 +456,21 @@ impl ChannelPipeline {
         self.costas_state().map_or(0.0, |(_, freq)| freq)
     }
 
-    /// Seed the Costas loop with phase and frequency from another
-    /// locked pipeline (e.g., the control channel).
+    /// Seed the Costas loop with phase (radians) and frequency
+    /// (radians per IF sample) from another locked pipeline (e.g., the
+    /// control channel).
+    ///
+    /// The seed is remembered: after a sync-timeout reset the pipeline
+    /// re-applies it and keeps its AGC gain, instead of restarting the
+    /// loop cold. Both channels see the same LO error, so the control
+    /// channel's phase puts the loop in the right quadrant from the
+    /// start, where a cold loop at phase 0 may lock 90 degrees off.
     ///
     /// No-op for C4FM pipelines.
     pub fn seed_costas(&mut self, phase: f32, frequency: f32) {
         if let DemodPath::Cqpsk { demod } = &mut self.demod_path {
             demod.seed_costas(phase, frequency);
+            self.costas_seed = Some((phase, frequency));
         }
     }
 
@@ -476,6 +489,8 @@ impl ChannelPipeline {
     ///
     /// Clears decimation filter delay lines and all demodulator state
     /// so stale samples don't prevent the Costas loop from converging.
+    /// A seeded CQPSK pipeline keeps its AGC and restarts the Costas
+    /// loop from its seed rather than from (0, 0).
     fn reset_tracking(&mut self) {
         // Log diagnostics BEFORE reset so we can see what state the demod was in.
         self.log_sync_timeout();
@@ -484,7 +499,13 @@ impl ChannelPipeline {
             filter.reset();
         }
         match &mut self.demod_path {
-            DemodPath::Cqpsk { demod } => demod.reset_tracking(),
+            DemodPath::Cqpsk { demod } => match self.costas_seed {
+                Some((phase, frequency)) => {
+                    demod.reset_tracking_keep_agc();
+                    demod.seed_costas(phase, frequency);
+                }
+                None => demod.reset_tracking(),
+            },
             DemodPath::C4fm {
                 demod: _,
                 dc_block,
@@ -738,9 +759,15 @@ mod tests {
 
     /// CQPSK baseband: warmup idle, then frames of sync plus a TDU NID.
     fn synthetic_frames() -> Vec<Complex<f32>> {
+        synthetic_frames_after(WARMUP_SYMBOLS)
+    }
+
+    /// CQPSK baseband: `warmup_symbols` idle, then frames of sync plus a
+    /// TDU NID.
+    fn synthetic_frames_after(warmup_symbols: usize) -> Vec<Complex<f32>> {
         let codeword = crate::p25::bch::encode((TEST_NAC << 4) | TDU_DUID) << 1;
         let nid = codeword | u64::from(!codeword.count_ones().is_multiple_of(2));
-        let mut dibits: Vec<Dibit> = (0..WARMUP_SYMBOLS).map(idle).collect();
+        let mut dibits: Vec<Dibit> = (0..warmup_symbols).map(idle).collect();
         for _ in 0..FRAMES {
             let mut data = word_dibits(FRAME_SYNC, 24).chain(word_dibits(nid, 32));
             dibits.extend((0..FRAME_SYMBOLS).map(|position| {
@@ -776,6 +803,136 @@ mod tests {
             pipeline.sync_timeout_resets(),
             1,
             "frame sync restarts the unsynced count"
+        );
+    }
+
+    // -- Costas seed (#116) --
+
+    /// Differential-symbol rotation, in radians per symbol, from a
+    /// receiver LO error of about 760 Hz at 4800 baud. It is above
+    /// pi/4, so a cold loop at phase 0 lies in the basin of the wrong
+    /// quadrant's stable point (1.0 - pi/2).
+    const LO_ROTATION: f32 = 1.0;
+    /// Idle symbols before the first frame in the LO-offset tests.
+    const SHORT_WARMUP_SYMBOLS: usize = 100;
+    /// Latest symbol at which a seeded pipeline must decode its first
+    /// NID: the end of the first synthetic frame.
+    const MAX_SEEDED_NID_SYMBOL: usize = SHORT_WARMUP_SYMBOLS + FRAME_SYMBOLS;
+    /// Peak amplitude of the pseudo-random noise, against a unit signal.
+    const NOISE_AMPLITUDE: f32 = 0.2;
+    /// Costas seed frequency (radians per symbol) for the reset tests.
+    const SEED_FREQUENCY: f32 = 0.002;
+
+    /// `signal` shifted by a carrier offset that rotates each symbol's
+    /// differential phase by `rotation_per_symbol` radians.
+    fn with_lo_offset(signal: Vec<Complex<f32>>, rotation_per_symbol: f32) -> Vec<Complex<f32>> {
+        let step = rotation_per_symbol / SAMPLES_PER_SYMBOL as f32;
+        signal
+            .into_iter()
+            .enumerate()
+            .map(|(n, sample)| sample * Complex::from_polar(1.0, step * n as f32))
+            .collect()
+    }
+
+    /// The rotated test signal: a short warmup, then synthetic frames.
+    fn rotated_frames() -> Vec<Complex<f32>> {
+        with_lo_offset(synthetic_frames_after(SHORT_WARMUP_SYMBOLS), LO_ROTATION)
+    }
+
+    /// Deterministic uniform noise, `post_decimation_samples` long.
+    fn noise(post_decimation_samples: u32) -> Vec<Complex<f32>> {
+        let mut state: u32 = 0x1234_5678;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * NOISE_AMPLITUDE
+        };
+        (0..post_decimation_samples as usize * TEST_DECIMATION)
+            .map(|_| Complex::new(next(), next()))
+            .collect()
+    }
+
+    /// Symbol index of the first NID decoded with the test NAC, if any.
+    fn first_nid_symbol(pipeline: &mut ChannelPipeline, signal: &[Complex<f32>]) -> Option<usize> {
+        signal
+            .iter()
+            .position(|&sample| {
+                matches!(pipeline.process_sample(sample),
+                    Some(ReceiverEvent::Nid(nid)) if nid.access_code == Nac::new(TEST_NAC))
+            })
+            .map(|index| index / SAMPLES_PER_SYMBOL)
+    }
+
+    /// AGC gain of a CQPSK pipeline.
+    fn agc_gain(pipeline: &ChannelPipeline) -> f32 {
+        match &pipeline.demod_path {
+            DemodPath::Cqpsk { demod } => demod.diagnostics().0,
+            DemodPath::C4fm { .. } => panic!("C4FM pipeline has no AGC"),
+        }
+    }
+
+    #[test]
+    fn seeded_pipeline_acquires_lo_rotated_signal() {
+        let mut pipeline = cqpsk_pipeline(None);
+        pipeline.seed_costas(LO_ROTATION, 0.0);
+        let first = first_nid_symbol(&mut pipeline, &rotated_frames());
+        assert!(
+            first.is_some_and(|symbol| symbol <= MAX_SEEDED_NID_SYMBOL),
+            "first NID at symbol {first:?}, want <= {MAX_SEEDED_NID_SYMBOL}"
+        );
+    }
+
+    #[test]
+    fn cold_pipeline_locks_wrong_quadrant_on_lo_rotated_signal() {
+        let mut pipeline = cqpsk_pipeline(None);
+        let first = first_nid_symbol(&mut pipeline, &rotated_frames());
+        assert_eq!(first, None, "a 90 degree rotated loop never matches sync");
+    }
+
+    #[test]
+    fn seeded_reset_restores_seed_and_keeps_agc() {
+        let mut pipeline = cqpsk_pipeline(Some(SHORT_TIMEOUT));
+        pipeline.seed_costas(LO_ROTATION, SEED_FREQUENCY);
+        for sample in noise(SHORT_TIMEOUT - 1) {
+            assert!(pipeline.process_sample(sample).is_none());
+        }
+        let gain = agc_gain(&pipeline);
+        assert!(gain > 2.0, "AGC has tracked the weak noise: {gain}");
+
+        pipeline.reset_tracking();
+
+        assert_eq!(pipeline.costas_state(), Some((LO_ROTATION, SEED_FREQUENCY)));
+        assert_eq!(agc_gain(&pipeline), gain);
+    }
+
+    #[test]
+    fn unseeded_reset_restarts_cold() {
+        let mut pipeline = cqpsk_pipeline(Some(SHORT_TIMEOUT));
+        for sample in noise(SHORT_TIMEOUT - 1) {
+            assert!(pipeline.process_sample(sample).is_none());
+        }
+
+        pipeline.reset_tracking();
+
+        assert_eq!(pipeline.costas_state(), Some((0.0, 0.0)));
+        assert!((agc_gain(&pipeline) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn seeded_pipeline_acquires_after_sync_timeout_on_noise() {
+        // The channel is spawned before its carrier: noise until the
+        // sync timeout fires, then the LO-rotated signal.
+        let timeout = 12_000;
+        let mut pipeline = cqpsk_pipeline(Some(timeout));
+        pipeline.seed_costas(LO_ROTATION, 0.0);
+        for sample in noise(timeout) {
+            assert!(pipeline.process_sample(sample).is_none());
+        }
+        assert_eq!(pipeline.sync_timeout_resets(), 1);
+
+        let first = first_nid_symbol(&mut pipeline, &rotated_frames());
+        assert!(
+            first.is_some_and(|symbol| symbol <= MAX_SEEDED_NID_SYMBOL),
+            "first NID at symbol {first:?}, want <= {MAX_SEEDED_NID_SYMBOL}"
         );
     }
 
