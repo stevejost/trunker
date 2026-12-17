@@ -75,6 +75,11 @@ pub struct Call {
     pub end_time: Option<Instant>,
     /// Number of decoded voice frames in this call.
     pub frame_count: u32,
+    /// Number of voice frames that carried decoded audio.
+    ///
+    /// Can trail `frame_count` when frames arrive before carrier
+    /// acquisition or audio decoding is disabled.
+    pub audio_frame_count: u32,
     /// Current lifecycle state.
     pub state: CallState,
     /// Why the call ended (set when state transitions to Ended).
@@ -131,6 +136,7 @@ impl CallTracker {
             start_time: Instant::now(),
             end_time: None,
             frame_count: 0,
+            audio_frame_count: 0,
             state: CallState::Pending,
             end_reason: None,
         };
@@ -171,6 +177,30 @@ impl CallTracker {
     /// Called by the channel manager when a voice channel expires.
     pub fn timeout_call(&mut self, frequency: Frequency) -> Option<Call> {
         self.end_call(frequency, EndReason::Timeout)
+    }
+
+    /// Claim the next audio sequence number for the call at a frequency.
+    ///
+    /// Returns the call's identifier and a sequence that counts only
+    /// frames carrying audio, so audio sequences have no gaps.
+    pub fn next_audio_sequence(&mut self, frequency: Frequency) -> Option<(CallId, u32)> {
+        let call = self.calls.get_mut(&frequency)?;
+        let sequence = call.audio_frame_count;
+        call.audio_frame_count += 1;
+        Some((call.id, sequence))
+    }
+
+    /// End every tracked call due to timeout (for shutdown).
+    ///
+    /// Calls are returned in the order they were started.
+    pub fn timeout_all(&mut self) -> Vec<Call> {
+        let frequencies: Vec<Frequency> = self.calls.keys().copied().collect();
+        let mut ended: Vec<Call> = frequencies
+            .into_iter()
+            .filter_map(|frequency| self.timeout_call(frequency))
+            .collect();
+        ended.sort_by_key(|call| call.id.value());
+        ended
     }
 
     /// Return the number of currently tracked calls.
@@ -488,5 +518,46 @@ mod tests {
 
         assert!(ended.end_time.is_some());
         assert!(ended.duration().is_some());
+    }
+
+    #[test]
+    fn audio_sequence_counts_only_claimed_frames() {
+        let mut tracker = CallTracker::new();
+        let freq = test_frequency();
+        tracker.start_call(freq, test_talkgroup(), test_source());
+        tracker.process_event(&make_voice_frame_event(freq));
+        tracker.process_event(&make_voice_frame_event(freq));
+
+        let (id, first) = tracker.next_audio_sequence(freq).unwrap();
+        let (_, second) = tracker.next_audio_sequence(freq).unwrap();
+
+        assert_eq!(id, tracker.get_call(&freq).unwrap().id);
+        assert_eq!((first, second), (0, 1));
+        assert_eq!(tracker.get_call(&freq).unwrap().frame_count, 2);
+    }
+
+    #[test]
+    fn audio_sequence_for_untracked_frequency_is_none() {
+        let mut tracker = CallTracker::new();
+        assert!(tracker.next_audio_sequence(test_frequency()).is_none());
+    }
+
+    #[test]
+    fn timeout_all_ends_every_call_in_start_order() {
+        let mut tracker = CallTracker::new();
+        let second_freq = Frequency::from_hz(851_068_750);
+        tracker.start_call(second_freq, test_talkgroup(), test_source());
+        tracker.start_call(test_frequency(), test_talkgroup(), test_source());
+
+        let ended = tracker.timeout_all();
+
+        let ids: Vec<u64> = ended.iter().map(|call| call.id.value()).collect();
+        assert_eq!(ids, [1, 2]);
+        assert!(
+            ended
+                .iter()
+                .all(|call| call.end_reason == Some(EndReason::Timeout))
+        );
+        assert_eq!(tracker.active_call_count(), 0);
     }
 }

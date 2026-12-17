@@ -294,6 +294,12 @@ enum Command {
         /// Disable heartbeat JSON output.
         #[arg(long)]
         no_heartbeat: bool,
+
+        /// Pace file input at real time (sample rate) instead of reading
+        /// as fast as possible. For streaming a recording to live
+        /// listeners. Live SDR input is already real time.
+        #[arg(long, conflicts_with = "device")]
+        realtime: bool,
     },
 
     /// Diagnostic tools for inspecting IQ files and debugging the DSP pipeline.
@@ -423,6 +429,7 @@ fn main() -> Result<()> {
             json_output,
             heartbeat_interval,
             no_heartbeat,
+            realtime,
         } => {
             let running = setup_signal_handler()?;
             let settings = parse_settings(&device_settings.settings)?;
@@ -487,6 +494,7 @@ fn main() -> Result<()> {
                 json_output,
                 heartbeat_seconds,
                 control_channels: vec![], // p25 CLI doesn't support CC hunting yet
+                realtime,
             };
             trunked::decode_trunked(&mut sample_source, &trunk_config, &running, None)?;
             check_device_error(&sample_source);
@@ -1144,6 +1152,58 @@ mod tests {
             } => assert_eq!(heartbeat_interval, Some(5)),
             _ => panic!("expected Trunk command"),
         }
+    }
+
+    #[test]
+    fn cli_trunk_realtime_parses_for_file_input() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--input",
+            "wideband.iq",
+            "--center-freq",
+            "852350000",
+            "--realtime",
+        ]);
+        match cli.expect("--realtime with --input should parse").command {
+            Command::Trunk { realtime, .. } => assert!(realtime),
+            _ => panic!("expected Trunk command"),
+        }
+    }
+
+    #[test]
+    fn cli_trunk_realtime_defaults_off() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--input",
+            "wideband.iq",
+            "--center-freq",
+            "852350000",
+        ]);
+        match cli.unwrap().command {
+            Command::Trunk { realtime, .. } => assert!(!realtime),
+            _ => panic!("expected Trunk command"),
+        }
+    }
+
+    #[test]
+    fn cli_trunk_realtime_rejected_with_device() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--device",
+            "driver=rtlsdr",
+            "--center-freq",
+            "852350000",
+            "--gain",
+            "40",
+            "--realtime",
+        ]);
+        let err = cli
+            .err()
+            .expect("--realtime with --device should be rejected");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     // -- Audio format CLI tests --
