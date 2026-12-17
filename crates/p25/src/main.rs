@@ -631,7 +631,9 @@ fn check_device_error(source: &SampleSource) {
 ///
 /// Called when stdout is piped so that stderr noise from SoapySDR drivers,
 /// tracing output, and overflow indicators doesn't corrupt downstream displays.
+/// A no-op on non-Unix platforms.
 fn suppress_stderr() {
+    #[cfg(unix)]
     unsafe {
         let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
         if devnull >= 0 {
