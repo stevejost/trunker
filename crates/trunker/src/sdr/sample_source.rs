@@ -7,6 +7,7 @@ use num_complex::Complex;
 
 use super::cf32_reader::Cf32Reader;
 use super::error::SdrError;
+use super::sdrplay_source::SdrplaySource;
 use super::soapy_source::SoapySource;
 use super::u8_reader::U8Reader;
 
@@ -18,9 +19,16 @@ pub enum SampleSource {
     U8(U8Reader),
     /// Stream from a SoapySDR device.
     Soapy(SoapySource),
+    /// Stream from an SDRplay device through the native API.
+    Sdrplay(SdrplaySource),
 }
 
 impl SampleSource {
+    /// Whether this is live SDR hardware rather than a file.
+    pub fn is_live(&self) -> bool {
+        matches!(self, SampleSource::Soapy(_) | SampleSource::Sdrplay(_))
+    }
+
     /// Returns shared SDR reader stats handles, or `None` for file-based sources.
     ///
     /// Call this before the source is consumed by a `for` loop so that stats
@@ -28,6 +36,10 @@ impl SampleSource {
     pub fn sdr_stats_handles(&self) -> Option<SdrStatsHandles> {
         match self {
             SampleSource::Soapy(source) => Some(SdrStatsHandles {
+                chunk_count: source.chunk_count_handle(),
+                overflow_count: source.overflow_count_handle(),
+            }),
+            SampleSource::Sdrplay(source) => Some(SdrStatsHandles {
                 chunk_count: source.chunk_count_handle(),
                 overflow_count: source.overflow_count_handle(),
             }),
@@ -43,6 +55,7 @@ impl SampleSource {
     pub fn device_error(&self) -> Option<&SdrError> {
         match self {
             SampleSource::Soapy(source) => source.device_error(),
+            SampleSource::Sdrplay(source) => source.device_error(),
             _ => None,
         }
     }
@@ -74,6 +87,25 @@ impl Iterator for SampleSource {
             SampleSource::Cf32(reader) => reader.next(),
             SampleSource::U8(reader) => reader.next(),
             SampleSource::Soapy(source) => source.next(),
+            SampleSource::Sdrplay(source) => source.next(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn file_source_is_not_live_and_has_no_sdr_state() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&[0_u8; 16]).unwrap();
+        let reader = Cf32Reader::open(file.path(), 2_400_000).unwrap();
+        let source = SampleSource::Cf32(reader);
+        assert!(!source.is_live());
+        assert!(source.sdr_stats_handles().is_none());
+        assert!(source.device_error().is_none());
+        assert_eq!(source.count(), 2);
     }
 }

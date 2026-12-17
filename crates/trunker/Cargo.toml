@@ -16,6 +16,7 @@ opus = "0.3"
 rand = "0.9"
 rand_distr = "0.5"
 ratatui = "0.29"
+rtrb = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 soapysdr = { version = "0.4", optional = true }
@@ -30,6 +31,10 @@ default = ["soapy"]
 # Live SDR hardware via SoapySDR. Needs the SoapySDR C++ library at build
 # time. Disable (--no-default-features) to build file-only, e.g. on Windows.
 soapy = ["dep:soapysdr"]
+# Native SDRplay source through the SDRplay API 3.15 (RSPdx / RSPdx-R2).
+# Links sdrplay_api: on Windows from SDRPLAY_API_DIR (default
+# C:\Program Files\SDRplay\API), on Linux from /usr/local/lib. See build.rs.
+sdrplay = []
 
 [dev-dependencies]
 tempfile = "3"
