@@ -22,11 +22,10 @@ use std::time::Duration;
 use crossbeam_channel::{RecvTimeoutError, TrySendError};
 use num_complex::Complex;
 
+use crate::call_stream::VoiceGrant;
 use crate::dsp::nco::Nco;
-use crate::p25::ident::IdentTable;
 use crate::p25::nid::{DataUnit, NidIntegrityPolicy};
 use crate::p25::receiver::ReceiverEvent;
-use crate::p25::tsbk::{Tsbk, TsbkPayload};
 use crate::p25::types::{Frequency, Nac, SourceId, TalkgroupId};
 use crate::pipeline::{ChannelPipeline, Modulation, PipelineConfig};
 use crate::vocoder::{AudioBuffer, ImbeDecoder, ReceivedFrame, SAMPLES_PER_FRAME};
@@ -530,47 +529,14 @@ impl ChannelManager {
         }
     }
 
-    /// Process a grant TSBK from the control channel.
+    /// Spawn or refresh the voice channels of resolved grants (see
+    /// [`voice_grants`](crate::call_stream::voice_grants)).
     ///
-    /// If the grant frequency is within the capture bandwidth, a voice
-    /// channel pipeline is created (or an existing one is refreshed).
-    pub fn handle_grant(&mut self, tsbk: &Tsbk, ident_table: &IdentTable) {
-        match &tsbk.payload {
-            TsbkPayload::GroupVoiceChannelGrant {
-                channel,
-                talkgroup,
-                source,
-            } => {
-                if let Some(freq) = ident_table.resolve_frequency(*channel) {
-                    self.activate_channel(freq, *talkgroup, *source);
-                }
-            }
-            TsbkPayload::GroupVoiceChannelGrantUpdate {
-                channel_a,
-                talkgroup_a,
-                channel_b,
-                talkgroup_b,
-            } => {
-                // Source is not available in grant updates; use zero.
-                let zero_source = SourceId::new(0);
-                if let Some(freq) = ident_table.resolve_frequency(*channel_a) {
-                    self.activate_channel(freq, *talkgroup_a, zero_source);
-                }
-                if let Some(freq) = ident_table.resolve_frequency(*channel_b) {
-                    self.activate_channel(freq, *talkgroup_b, zero_source);
-                }
-            }
-            TsbkPayload::GroupVoiceChannelGrantUpdateExplicit {
-                receive_channel,
-                talkgroup,
-                ..
-            } => {
-                let zero_source = SourceId::new(0);
-                if let Some(freq) = ident_table.resolve_frequency(*receive_channel) {
-                    self.activate_channel(freq, *talkgroup, zero_source);
-                }
-            }
-            _ => {}
+    /// A grant whose frequency is within the capture bandwidth gets a
+    /// voice channel pipeline, or refreshes the existing one.
+    pub fn handle_grants(&mut self, grants: &[VoiceGrant]) {
+        for grant in grants {
+            self.activate_channel(grant.frequency, grant.talkgroup, grant.source);
         }
     }
 
@@ -830,7 +796,14 @@ impl ChannelManager {
     /// For new channels, spawns a dedicated voice thread with its own
     /// DSP pipeline. For existing channels, refreshes the grant timeout
     /// and metadata on the handle.
-    fn activate_channel(&mut self, frequency: Frequency, talkgroup: TalkgroupId, source: SourceId) {
+    ///
+    /// `source` refreshes an existing channel's source only when known.
+    fn activate_channel(
+        &mut self,
+        frequency: Frequency,
+        talkgroup: TalkgroupId,
+        source: Option<SourceId>,
+    ) {
         if !self.is_in_band(frequency) {
             tracing::debug!(
                 frequency = %frequency,
@@ -841,9 +814,9 @@ impl ChannelManager {
 
         if let Some(handle) = self.active_channels.get_mut(&frequency) {
             // Refresh existing channel: update talkgroup, source (if
-            // non-zero), and timeout.
+            // known), and timeout.
             handle.talkgroup = talkgroup;
-            if source.value() != 0 {
+            if let Some(source) = source {
                 handle.source = source;
             }
             handle.last_grant_sample = self.sample_count;
@@ -868,6 +841,7 @@ impl ChannelManager {
         }
 
         // New channel: compute NCO offset and create pipeline.
+        let source = source.unwrap_or(SourceId::UNKNOWN);
         let offset_hz = frequency.hz() as f64 - self.center_frequency_hz;
         let nco = Nco::new(offset_hz, self.sample_rate);
         let mut pipeline = match ChannelPipeline::new(self.pipeline_config) {
@@ -1049,7 +1023,9 @@ impl Drop for ChannelManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
+    use crate::call_stream::voice_grants;
+    use crate::p25::ident::IdentTable;
+    use crate::p25::tsbk::{Tsbk, TsbkHeader, TsbkOpcode, TsbkPayload};
     use std::sync::atomic::Ordering as AtomicOrdering;
 
     /// NAC of the test voice channels.
@@ -1159,7 +1135,7 @@ mod tests {
         // Channel 0x6009: freq = 851006250 + 6250*9 = 851062500
         // Center = 852000000, offset = -937500 Hz, within 2.4M/2 bandwidth
         let grant = make_grant_tsbk(0x6009, 100, 12345);
-        manager.handle_grant(&grant, &ident_table);
+        manager.handle_grants(&voice_grants(&grant, &ident_table));
 
         assert_eq!(manager.active_channel_count(), 1);
     }
@@ -1172,7 +1148,7 @@ mod tests {
         // Channel 0x6300: freq = 851006250 + 6250*768 = 855806250
         // Offset from center (852M) = +3806250, exceeds 2.4M*0.8/2 = 960000
         let grant = make_grant_tsbk(0x6300, 200, 99999);
-        manager.handle_grant(&grant, &ident_table);
+        manager.handle_grants(&voice_grants(&grant, &ident_table));
 
         assert_eq!(manager.active_channel_count(), 0);
     }
@@ -1183,12 +1159,12 @@ mod tests {
         let ident_table = make_ident_table();
 
         let grant = make_grant_tsbk(0x6009, 100, 12345);
-        manager.handle_grant(&grant, &ident_table);
+        manager.handle_grants(&voice_grants(&grant, &ident_table));
         assert_eq!(manager.active_channel_count(), 1);
 
         // Second grant to same channel refreshes, doesn't duplicate.
         let grant2 = make_grant_tsbk(0x6009, 100, 54321);
-        manager.handle_grant(&grant2, &ident_table);
+        manager.handle_grants(&voice_grants(&grant2, &ident_table));
         assert_eq!(manager.active_channel_count(), 1);
     }
 
@@ -1200,7 +1176,7 @@ mod tests {
         // Grant updates (0x02) must create channels — many systems
         // announce channels primarily via grant updates, not 0x00.
         let update = make_grant_update_tsbk(0x6009, 100, 0x600A, 200);
-        manager.handle_grant(&update, &ident_table);
+        manager.handle_grants(&voice_grants(&update, &ident_table));
 
         assert_eq!(
             manager.active_channel_count(),
@@ -1219,15 +1195,15 @@ mod tests {
         // Create two channels with real grants.
         let grant_a = make_grant_tsbk(0x6009, 100, 12345);
         let grant_b = make_grant_tsbk(0x600A, 200, 54321);
-        manager.handle_grant(&grant_a, &ident_table);
-        manager.handle_grant(&grant_b, &ident_table);
+        manager.handle_grants(&voice_grants(&grant_a, &ident_table));
+        manager.handle_grants(&voice_grants(&grant_b, &ident_table));
         assert_eq!(manager.active_channel_count(), 2);
 
         run_samples(&mut manager, BEFORE_REFRESH);
 
         // Grant update refreshes both channels.
         let update = make_grant_update_tsbk(0x6009, 100, 0x600A, 200);
-        manager.handle_grant(&update, &ident_table);
+        manager.handle_grants(&voice_grants(&update, &ident_table));
 
         // Without the refresh, both would expire at this expiry check.
         run_samples(&mut manager, AFTER_REFRESH);
@@ -1237,6 +1213,95 @@ mod tests {
             2,
             "grant update should have refreshed timeout for both channels"
         );
+    }
+
+    /// A Motorola group regroup channel grant (MOT_GRG_CN_GRANT, 0x02/$90).
+    fn make_motorola_grant_tsbk(channel: u16, supergroup: u16, source: u32) -> Tsbk {
+        Tsbk {
+            header: TsbkHeader {
+                last_block: true,
+                protected: false,
+                // Raw opcode 0x02; under MFID $90 it is MOT_GRG_CN_GRANT.
+                opcode: TsbkOpcode::GroupVoiceChannelGrantUpdate,
+                manufacturer_id: crate::p25::consts::MFID_MOTOROLA,
+            },
+            payload: TsbkPayload::MotorolaGroupRegroupChannelGrant {
+                service_options: 0,
+                channel: ChannelNumber::new(channel),
+                supergroup: TalkgroupId::new(supergroup),
+                source: SourceId::new(source),
+            },
+        }
+    }
+
+    /// The (talkgroup, source) recorded on the voice channel at `channel`.
+    fn channel_metadata(manager: &ChannelManager, channel: u16) -> (u16, u32) {
+        let frequency = make_ident_table()
+            .resolve_frequency(ChannelNumber::new(channel))
+            .unwrap();
+        let handle = &manager.active_channels[&frequency];
+        (handle.talkgroup.value(), handle.source.value())
+    }
+
+    #[test]
+    fn motorola_supergroup_grant_activates_channel() {
+        let mut manager = ChannelManager::new(make_config());
+        let ident_table = make_ident_table();
+
+        let grant = make_motorola_grant_tsbk(0x6009, 3705, 9_030_523);
+        manager.handle_grants(&voice_grants(&grant, &ident_table));
+
+        assert_eq!(manager.active_channel_count(), 1);
+        assert_eq!(channel_metadata(&manager, 0x6009), (3705, 9_030_523));
+    }
+
+    #[test]
+    fn grant_without_source_keeps_known_source() {
+        let mut manager = ChannelManager::new(make_config());
+        let ident_table = make_ident_table();
+
+        let grant = make_grant_tsbk(0x6009, 100, 12345);
+        manager.handle_grants(&voice_grants(&grant, &ident_table));
+        let update = make_grant_update_tsbk(0x6009, 100, 0x600A, 200);
+        manager.handle_grants(&voice_grants(&update, &ident_table));
+        let special_source = make_grant_tsbk(0x6009, 100, 0xFF_FFFF);
+        manager.handle_grants(&voice_grants(&special_source, &ident_table));
+        assert_eq!(channel_metadata(&manager, 0x6009), (100, 12345));
+        assert_eq!(
+            channel_metadata(&manager, 0x600A),
+            (200, 0),
+            "no source yet"
+        );
+
+        let new_talker = make_grant_tsbk(0x6009, 100, 777);
+        manager.handle_grants(&voice_grants(&new_talker, &ident_table));
+        assert_eq!(channel_metadata(&manager, 0x6009), (100, 777));
+    }
+
+    #[test]
+    fn handle_grants_spawns_exactly_the_in_band_voice_grants() {
+        let ident_table = make_ident_table();
+        // 0x6009 is 851.0625 MHz and 0x600A is 851.06875 MHz, both in band.
+        // 0x6300 is 855.80625 MHz, out of band. Identifier 7 is not in the
+        // table.
+        let cases: [(Tsbk, &[u64]); 5] = [
+            (make_grant_tsbk(0x6009, 100, 1), &[851_062_500]),
+            (make_grant_tsbk(0x6300, 100, 1), &[]),
+            (
+                make_grant_update_tsbk(0x600A, 200, 0x7009, 300),
+                &[851_068_750],
+            ),
+            (make_motorola_grant_tsbk(0x600A, 3705, 2), &[851_068_750]),
+            (make_motorola_grant_tsbk(0x6300, 3705, 2), &[]),
+        ];
+        for (tsbk, expected) in &cases {
+            let mut manager = ChannelManager::new(make_config());
+            manager.handle_grants(&voice_grants(tsbk, &ident_table));
+
+            let mut active: Vec<u64> = manager.active_channels.keys().map(|f| f.hz()).collect();
+            active.sort_unstable();
+            assert_eq!(active, *expected, "{:?}", tsbk.payload);
+        }
     }
 
     #[test]
@@ -1260,7 +1325,7 @@ mod tests {
         let ident_table = make_ident_table();
 
         let grant = make_grant_tsbk(0x6009, 100, 12345);
-        manager.handle_grant(&grant, &ident_table);
+        manager.handle_grants(&voice_grants(&grant, &ident_table));
         assert_eq!(manager.active_channel_count(), 1);
 
         run_samples(&mut manager, FIRST_CHECK);
@@ -1280,10 +1345,10 @@ mod tests {
         let ident_table = make_ident_table();
 
         let grant = make_grant_tsbk(0x6009, 100, 12345);
-        manager.handle_grant(&grant, &ident_table);
+        manager.handle_grants(&voice_grants(&grant, &ident_table));
 
         run_samples(&mut manager, BEFORE_REFRESH);
-        manager.handle_grant(&grant, &ident_table);
+        manager.handle_grants(&voice_grants(&grant, &ident_table));
         // Without the refresh, the channel would expire at this check.
         run_samples(&mut manager, AFTER_REFRESH);
 
@@ -1312,7 +1377,7 @@ mod tests {
         let ident_table = make_ident_table();
 
         let grant = make_grant_tsbk(0x6009, 100, 12345);
-        manager.handle_grant(&grant, &ident_table);
+        manager.handle_grants(&voice_grants(&grant, &ident_table));
 
         let silence = Complex::new(0.0, 0.0);
         let mut events = Vec::new();
@@ -1332,7 +1397,7 @@ mod tests {
         let empty_table = IdentTable::new(); // no identifiers loaded
 
         let grant = make_grant_tsbk(0x6009, 100, 12345);
-        manager.handle_grant(&grant, &empty_table);
+        manager.handle_grants(&voice_grants(&grant, &empty_table));
 
         assert_eq!(
             manager.active_channel_count(),
@@ -1396,7 +1461,7 @@ mod tests {
         // inside the thread, so we verify indirectly: the channel
         // was successfully created with the seed set.
         let grant = make_grant_tsbk(0x6009, 100, 12345);
-        manager.handle_grant(&grant, &ident_table);
+        manager.handle_grants(&voice_grants(&grant, &ident_table));
         assert_eq!(manager.active_channel_count(), 1);
 
         // The Costas seed was consumed during activate_channel.
@@ -1414,7 +1479,7 @@ mod tests {
         let ident_table = make_ident_table();
 
         let grant = make_grant_tsbk(0x6009, 100, 12345);
-        manager.handle_grant(&grant, &ident_table);
+        manager.handle_grants(&voice_grants(&grant, &ident_table));
 
         let handle = manager.active_channels.values().next().unwrap();
         assert!(
@@ -1432,12 +1497,12 @@ mod tests {
 
         // First grant succeeds.
         let grant1 = make_grant_tsbk(0x6009, 100, 12345);
-        manager.handle_grant(&grant1, &ident_table);
+        manager.handle_grants(&voice_grants(&grant1, &ident_table));
         assert_eq!(manager.active_channel_count(), 1);
 
         // Second grant to a different frequency is rejected.
         let grant2 = make_grant_tsbk(0x600A, 200, 54321);
-        manager.handle_grant(&grant2, &ident_table);
+        manager.handle_grants(&voice_grants(&grant2, &ident_table));
         assert_eq!(
             manager.active_channel_count(),
             1,
@@ -1453,7 +1518,7 @@ mod tests {
         let ident_table = make_ident_table();
 
         let grant = make_grant_tsbk(0x6009, 100, 12345);
-        manager.handle_grant(&grant, &ident_table);
+        manager.handle_grants(&voice_grants(&grant, &ident_table));
         assert_eq!(manager.active_channel_count(), 1);
 
         // Process 2.5M samples (just over 1 second at 2.4 MS/s).
@@ -1478,8 +1543,8 @@ mod tests {
 
         let grant1 = make_grant_tsbk(0x6009, 100, 12345);
         let grant2 = make_grant_tsbk(0x600A, 200, 54321);
-        manager.handle_grant(&grant1, &ident_table);
-        manager.handle_grant(&grant2, &ident_table);
+        manager.handle_grants(&voice_grants(&grant1, &ident_table));
+        manager.handle_grants(&voice_grants(&grant2, &ident_table));
         assert_eq!(manager.active_channel_count(), 2);
     }
 
@@ -1491,8 +1556,8 @@ mod tests {
         // Activate two voice channels.
         let grant1 = make_grant_tsbk(0x6009, 100, 12345);
         let grant2 = make_grant_tsbk(0x600A, 200, 54321);
-        manager.handle_grant(&grant1, &ident_table);
-        manager.handle_grant(&grant2, &ident_table);
+        manager.handle_grants(&voice_grants(&grant1, &ident_table));
+        manager.handle_grants(&voice_grants(&grant2, &ident_table));
         assert_eq!(manager.active_channel_count(), 2);
 
         // Feed a few samples so threads are actively receiving.
@@ -1519,7 +1584,7 @@ mod tests {
         {
             let mut manager = ChannelManager::new(make_config());
             let grant = make_grant_tsbk(0x6009, 100, 12345);
-            manager.handle_grant(&grant, &ident_table);
+            manager.handle_grants(&voice_grants(&grant, &ident_table));
             assert_eq!(manager.active_channel_count(), 1);
 
             let silence = Complex::new(0.0, 0.0);
@@ -1540,7 +1605,7 @@ mod tests {
         let ident_table = make_ident_table();
 
         let grant = make_grant_tsbk(0x6009, 100, 12345);
-        manager.handle_grant(&grant, &ident_table);
+        manager.handle_grants(&voice_grants(&grant, &ident_table));
         assert_eq!(manager.active_channel_count(), 1);
 
         run_samples(&mut manager, FIRST_CHECK);
@@ -1664,7 +1729,10 @@ mod tests {
         config.call_timeout_seconds = SHORT_TIMEOUT_SECONDS;
         let mut manager = ChannelManager::new(config);
         let ident_table = make_ident_table();
-        manager.handle_grant(&make_grant_tsbk(0x6009, 100, 12345), &ident_table);
+        manager.handle_grants(&voice_grants(
+            &make_grant_tsbk(0x6009, 100, 12345),
+            &ident_table,
+        ));
 
         run_samples(&mut manager, FIRST_CHECK);
 
@@ -1696,10 +1764,10 @@ mod tests {
         let mut manager = ChannelManager::new(config);
         let ident_table = make_ident_table();
         let grant = make_grant_tsbk(0x6009, 100, 12345);
-        manager.handle_grant(&grant, &ident_table);
+        manager.handle_grants(&voice_grants(&grant, &ident_table));
 
         run_samples(&mut manager, BEFORE_REFRESH);
-        manager.handle_grant(&grant, &ident_table);
+        manager.handle_grants(&voice_grants(&grant, &ident_table));
         run_samples(&mut manager, AFTER_REFRESH);
 
         assert!(manager.take_expired().is_empty());
@@ -1747,8 +1815,14 @@ mod tests {
         config.max_channels = Some(1);
         let mut manager = ChannelManager::new(config);
         let ident_table = make_ident_table();
-        manager.handle_grant(&make_grant_tsbk(0x6009, 100, 1), &ident_table);
-        manager.handle_grant(&make_grant_tsbk(0x600A, 200, 2), &ident_table);
+        manager.handle_grants(&voice_grants(
+            &make_grant_tsbk(0x6009, 100, 1),
+            &ident_table,
+        ));
+        manager.handle_grants(&voice_grants(
+            &make_grant_tsbk(0x600A, 200, 2),
+            &ident_table,
+        ));
 
         assert!(manager.is_channel_active(Frequency::from_hz(851_062_500)));
         assert!(

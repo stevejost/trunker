@@ -388,6 +388,7 @@ pub fn run(action: DebugAction) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_samples::{Sample, require_sample};
     use clap::Parser;
     use num_complex::Complex;
     use std::io::Write;
@@ -990,17 +991,21 @@ mod tests {
         );
     }
 
+    /// Gold voice capture, filtered to CF32 at 24 kHz.
+    const GOLD_CF32_24K: Sample = Sample {
+        path: "samples/iq/audio/gold_voice_852462500_24k.cf32",
+        variable: "TRUNKER_GOLD_VOICE_24K_CF32",
+    };
+
     #[test]
     #[ignore]
     fn decode_voice_gold_file_produces_events() {
-        let gold_path = "samples/iq/audio/gold_voice_852462500_24k.cf32";
-        if !Path::new(gold_path).exists() {
-            eprintln!("gold file not found: {gold_path}");
+        let Some(gold_path) = require_sample(&GOLD_CF32_24K) else {
             return;
-        }
+        };
 
         let file = FileInput {
-            input: gold_path.to_string(),
+            input: gold_path.to_str().unwrap().to_string(),
             format: IqFormat::Cf32,
             sample_rate: 24_000,
         };

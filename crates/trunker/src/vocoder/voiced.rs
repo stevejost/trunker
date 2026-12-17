@@ -705,4 +705,51 @@ mod tests {
             );
         }
     }
+
+    /// Phase perturbations Phi_l - Psi_l over `frames` frames, drawing
+    /// all noise from `rng`.
+    fn phase_perturbations<R: Rng>(frames: usize, mut rng: R) -> Vec<f32> {
+        let params = BaseParams::new(42);
+        let voice = VoiceDecisions::new(0, &params);
+        let prev = PrevFrame::default();
+        let base = PhaseBase::default();
+        let stop = max(params.harmonic_count, prev.params.harmonic_count) as usize;
+        let start = params.harmonic_count as usize / 4 + 1;
+
+        let mut perturbations = Vec::with_capacity(frames * stop);
+        for _ in 0..frames {
+            let phase = Phase::new(&base, &params, &prev, &voice, &mut rng);
+            perturbations.extend((start..=stop).map(|l| phase.get(l) - base.get(l)));
+        }
+        perturbations
+    }
+
+    /// Mean and RMS of `values`.
+    fn mean_and_rms(values: &[f32]) -> (f64, f64) {
+        let count = values.len() as f64;
+        let mean = values.iter().map(|&v| f64::from(v)).sum::<f64>() / count;
+        let power = values.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / count;
+        (mean, power.sqrt())
+    }
+
+    #[test]
+    fn seeded_phase_noise_matches_uniform_statistics() {
+        // All harmonics unvoiced, so the perturbation is uniform on
+        // [-pi, pi): mean 0, RMS pi / sqrt(3). The decoder's seeded stream
+        // must match both.
+        const FRAMES: usize = 2000;
+        let (seeded_mean, seeded_rms) = mean_and_rms(&phase_perturbations(
+            FRAMES,
+            crate::vocoder::decode::noise_rng(),
+        ));
+        let expected_rms = std::f64::consts::PI / 3.0f64.sqrt();
+
+        // 52,000 draws: the standard error of the mean is about 0.008 and
+        // of the RMS about 0.2 %, so these bounds are roughly 6 sigma.
+        assert!(seeded_mean.abs() < 0.05, "seeded mean {seeded_mean}");
+        assert!(
+            (seeded_rms - expected_rms).abs() / expected_rms < 0.01,
+            "seeded RMS {seeded_rms}, expected {expected_rms}"
+        );
+    }
 }

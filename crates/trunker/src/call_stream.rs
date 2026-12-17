@@ -46,10 +46,12 @@ use crate::p25::voice::control::GroupVoiceTraffic;
 /// How a grant relates to the transmission on its channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantKind {
-    /// A channel grant sent when a unit keys up (GRP_V_CH_GRANT, 0x00).
+    /// A channel grant sent when a unit keys up (GRP_V_CH_GRANT 0x00, or
+    /// Motorola MOT_GRG_CN_GRANT 0x02/$90 for a supergroup).
     Explicit,
     /// A periodic reminder of a channel in use (GRP_V_CH_GRANT_UPDT 0x02,
-    /// GRP_V_CH_GRANT_UPDT_EXP 0x03). May arrive up to about 1 s late.
+    /// GRP_V_CH_GRANT_UPDT_EXP 0x03, or Motorola MOT_GRG_CN_GRANT_UPDT
+    /// 0x03/$90). May arrive up to about 1 s late.
     Update,
 }
 
@@ -472,37 +474,10 @@ impl CallStream {
 /// Resolve every voice grant carried by a TSBK to a frequency.
 ///
 /// Explicit grants carry the requesting unit; grant updates carry no
-/// source. Channels missing from the identifier table are skipped.
+/// source. A Motorola supergroup grant uses the supergroup as its
+/// talkgroup. Channels missing from the identifier table are skipped.
 pub fn voice_grants(tsbk: &Tsbk, ident_table: &IdentTable) -> Vec<VoiceGrant> {
-    let assignments: Vec<(ChannelNumber, TalkgroupId, Option<SourceId>, GrantKind)> =
-        match &tsbk.payload {
-            TsbkPayload::GroupVoiceChannelGrant {
-                channel,
-                talkgroup,
-                source,
-            } => vec![(
-                *channel,
-                *talkgroup,
-                known_source(*source),
-                GrantKind::Explicit,
-            )],
-            TsbkPayload::GroupVoiceChannelGrantUpdate {
-                channel_a,
-                talkgroup_a,
-                channel_b,
-                talkgroup_b,
-            } => vec![
-                (*channel_a, *talkgroup_a, None, GrantKind::Update),
-                (*channel_b, *talkgroup_b, None, GrantKind::Update),
-            ],
-            TsbkPayload::GroupVoiceChannelGrantUpdateExplicit {
-                receive_channel,
-                talkgroup,
-                ..
-            } => vec![(*receive_channel, *talkgroup, None, GrantKind::Update)],
-            _ => Vec::new(),
-        };
-    assignments
+    grant_assignments(&tsbk.payload)
         .into_iter()
         .filter_map(|(channel, talkgroup, source, kind)| {
             let frequency = ident_table.resolve_frequency(channel)?;
@@ -514,6 +489,52 @@ pub fn voice_grants(tsbk: &Tsbk, ident_table: &IdentTable) -> Vec<VoiceGrant> {
             })
         })
         .collect()
+}
+
+/// A channel assignment carried by a grant, before frequency resolution.
+type GrantAssignment = (ChannelNumber, TalkgroupId, Option<SourceId>, GrantKind);
+
+/// The channel assignments a TSBK payload carries; empty for non-grants.
+fn grant_assignments(payload: &TsbkPayload) -> Vec<GrantAssignment> {
+    match payload {
+        TsbkPayload::GroupVoiceChannelGrant {
+            channel,
+            talkgroup,
+            source,
+        }
+        | TsbkPayload::MotorolaGroupRegroupChannelGrant {
+            channel,
+            supergroup: talkgroup,
+            source,
+            ..
+        } => vec![(
+            *channel,
+            *talkgroup,
+            known_source(*source),
+            GrantKind::Explicit,
+        )],
+        TsbkPayload::GroupVoiceChannelGrantUpdate {
+            channel_a,
+            talkgroup_a,
+            channel_b,
+            talkgroup_b,
+        }
+        | TsbkPayload::MotorolaGroupRegroupChannelGrantUpdate {
+            channel_a,
+            supergroup_a: talkgroup_a,
+            channel_b,
+            supergroup_b: talkgroup_b,
+        } => vec![
+            (*channel_a, *talkgroup_a, None, GrantKind::Update),
+            (*channel_b, *talkgroup_b, None, GrantKind::Update),
+        ],
+        TsbkPayload::GroupVoiceChannelGrantUpdateExplicit {
+            receive_channel,
+            talkgroup,
+            ..
+        } => vec![(*receive_channel, *talkgroup, None, GrantKind::Update)],
+        _ => Vec::new(),
+    }
 }
 
 /// The end reason for a terminator data unit, or `None` for any other.
@@ -1446,6 +1467,85 @@ mod tests {
     #[test]
     fn voice_grants_ignores_non_grant_payloads() {
         let grants = voice_grants(&tsbk(TsbkPayload::Unknown { data: [0; 8] }), &ident_table());
+        assert!(grants.is_empty());
+    }
+
+    #[test]
+    fn voice_grants_motorola_grant_is_explicit_for_supergroup() {
+        let grants = voice_grants(
+            &tsbk(TsbkPayload::MotorolaGroupRegroupChannelGrant {
+                service_options: 0,
+                channel: ChannelNumber::new(KNOWN_CHANNEL),
+                supergroup: TalkgroupId::new(100),
+                source: SourceId::new(4242),
+            }),
+            &ident_table(),
+        );
+        assert_eq!(grants, [grant(100, 4242)]);
+    }
+
+    #[test]
+    fn voice_grants_motorola_grant_special_source_is_none() {
+        let grants = voice_grants(
+            &tsbk(TsbkPayload::MotorolaGroupRegroupChannelGrant {
+                service_options: 0,
+                channel: ChannelNumber::new(KNOWN_CHANNEL),
+                supergroup: TalkgroupId::new(100),
+                source: SourceId::new(0xFF_FFFF),
+            }),
+            &ident_table(),
+        );
+        assert_eq!(grants, [grant(100, 0)]);
+    }
+
+    #[test]
+    fn voice_grants_motorola_grant_unresolvable_channel_is_skipped() {
+        let grants = voice_grants(
+            &tsbk(TsbkPayload::MotorolaGroupRegroupChannelGrant {
+                service_options: 0,
+                channel: ChannelNumber::new(UNKNOWN_CHANNEL),
+                supergroup: TalkgroupId::new(100),
+                source: SourceId::new(4242),
+            }),
+            &ident_table(),
+        );
+        assert!(grants.is_empty());
+    }
+
+    #[test]
+    fn voice_grants_motorola_update_gives_both_halves() {
+        let grants = voice_grants(
+            &tsbk(TsbkPayload::MotorolaGroupRegroupChannelGrantUpdate {
+                channel_a: ChannelNumber::new(KNOWN_CHANNEL),
+                supergroup_a: TalkgroupId::new(3705),
+                channel_b: ChannelNumber::new(UNKNOWN_CHANNEL),
+                supergroup_b: TalkgroupId::new(3706),
+            }),
+            &ident_table(),
+        );
+        assert_eq!(grants, [update(3705)], "unresolvable half skipped");
+
+        let both = voice_grants(
+            &tsbk(TsbkPayload::MotorolaGroupRegroupChannelGrantUpdate {
+                channel_a: ChannelNumber::new(KNOWN_CHANNEL),
+                supergroup_a: TalkgroupId::new(3705),
+                channel_b: ChannelNumber::new(KNOWN_CHANNEL),
+                supergroup_b: TalkgroupId::new(3705),
+            }),
+            &ident_table(),
+        );
+        assert_eq!(both, [update(3705), update(3705)]);
+    }
+
+    #[test]
+    fn voice_grants_motorola_regroup_add_carries_no_grant() {
+        let grants = voice_grants(
+            &tsbk(TsbkPayload::MotorolaGroupRegroupAdd {
+                supergroup: TalkgroupId::new(3705),
+                talkgroups: [TalkgroupId::new(3707); 3],
+            }),
+            &ident_table(),
+        );
         assert!(grants.is_empty());
     }
 }

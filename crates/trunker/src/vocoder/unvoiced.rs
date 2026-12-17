@@ -479,6 +479,63 @@ mod tests {
         assert!(has_nonzero, "unvoiced signal should be non-zero");
     }
 
+    /// Mean, RMS and mean absolute value of `samples`.
+    fn moments(samples: &[f32]) -> (f64, f64, f64) {
+        let count = samples.len() as f64;
+        let mean = samples.iter().map(|&s| f64::from(s)).sum::<f64>() / count;
+        let power = samples.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / count;
+        let mean_abs = samples.iter().map(|&s| f64::from(s).abs()).sum::<f64>() / count;
+        (mean, power.sqrt(), mean_abs)
+    }
+
+    /// Synthesize `frames` consecutive all-unvoiced frames, drawing all
+    /// noise from `rng`, and return the time-domain samples.
+    fn synthesize_unvoiced<R: Rng>(frames: usize, mut rng: R) -> Vec<f32> {
+        let params = BaseParams::new(42);
+        let voice = VoiceDecisions::new(0, &params);
+        let enhanced = EnhancedSpectrals::from_values(&[10.0; 18]);
+
+        let mut previous = UnvoicedDft::default();
+        let mut samples = Vec::with_capacity(frames * SAMPLES_PER_FRAME);
+        for _ in 0..frames {
+            let current = UnvoicedDft::new(&params, &voice, &enhanced, &mut rng);
+            let unvoiced = Unvoiced::new(&current, &previous);
+            samples.extend((0..SAMPLES_PER_FRAME).map(|n| unvoiced.get(n)));
+            previous = current;
+        }
+        samples
+    }
+
+    /// Seed of the reference stream; any value other than the decoder's.
+    const REFERENCE_SEED: u64 = 1;
+
+    #[test]
+    fn decoder_noise_matches_reference_statistics() {
+        // The decoder draws all frames from one seeded stream. Level and
+        // spread of its noise must match those of an independent stream.
+        // Both streams are seeded, so the result is the same on every run.
+        const FRAMES: usize = 2000;
+        let decoder_samples = synthesize_unvoiced(FRAMES, crate::vocoder::decode::noise_rng());
+        let reference_samples =
+            synthesize_unvoiced(FRAMES, SmallRng::seed_from_u64(REFERENCE_SEED));
+
+        let (decoder_mean, decoder_rms, decoder_abs) = moments(&decoder_samples);
+        let (reference_mean, reference_rms, reference_abs) = moments(&reference_samples);
+
+        assert!(
+            (decoder_mean - reference_mean).abs() < 0.02 * reference_rms,
+            "mean: decoder {decoder_mean}, reference {reference_mean} (RMS {reference_rms})"
+        );
+        assert!(
+            (decoder_rms - reference_rms).abs() / reference_rms < 0.03,
+            "RMS: decoder {decoder_rms}, reference {reference_rms}"
+        );
+        assert!(
+            (decoder_abs - reference_abs).abs() / reference_abs < 0.03,
+            "mean |x|: decoder {decoder_abs}, reference {reference_abs}"
+        );
+    }
+
     #[test]
     fn unvoiced_denominator_always_positive() {
         // Verify that the denominator w_s(n)^2 + w_s(n-N)^2 > 0 for all

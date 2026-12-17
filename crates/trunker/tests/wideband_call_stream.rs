@@ -12,15 +12,17 @@
 //! - every call's talkgroup was named by a voice grant on the control channel;
 //! - nearly every decoded audio frame is attributed to a call.
 //!
-//! The capture is git-ignored (4.5 GB), so the test is `#[ignore]` and skips
-//! itself when the file is absent. Run with:
+//! The capture is git-ignored (4.5 GB), so the test is `#[ignore]`. A
+//! missing capture fails the test unless `TRUNKER_ALLOW_MISSING_SAMPLES=1`
+//! is set; set `TRUNKER_WIDEBAND_IQ` to read it from another path. Run with:
 //!
 //! ```text
 //! cargo test --release -p trunker --test wideband_call_stream -- --ignored
 //! ```
 
+mod common;
+
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -34,8 +36,13 @@ use trunker::pipeline::Modulation;
 use trunker::sdr::cf32_reader::Cf32Reader;
 use trunker::sdr::sample_source::SampleSource;
 
-/// Wideband capture, relative to the workspace root.
-const WIDEBAND_PATH: &str = "samples/iq/srrcs_wideband_852350000_2400k_cf32.iq";
+use common::{Sample, require_sample};
+
+/// Wideband capture.
+const WIDEBAND: Sample = Sample {
+    path: "samples/iq/srrcs_wideband_852350000_2400k_cf32.iq",
+    variable: "TRUNKER_WIDEBAND_IQ",
+};
 
 /// Capture sample rate in samples per second.
 const SAMPLE_RATE: u32 = 2_400_000;
@@ -60,10 +67,21 @@ const MIN_CALLS: usize = 15;
 /// belong to no call and are expected to be dropped (a few percent).
 const MIN_ATTRIBUTED_FRACTION: f64 = 0.95;
 
+/// An SRRCS supergroup (Motorola group regroup patch). Its calls are
+/// granted only by Motorola group regroup grants (MFID $90).
+const SRRCS_SUPERGROUP: u16 = 3705;
+
+/// Fewest calls whose start names a non-zero source unit. A call spawned by
+/// a grant update carries no source until a grant names one. All 35 calls
+/// in the first 120 s had one when this was written; before the
+/// GRP_V_CH_GRANT layout fix (#107) none did.
+const MIN_SOURCED_FRACTION: f64 = 0.9;
+
 /// One call as seen through the sink.
 #[derive(Debug, Default)]
 struct CallRecord {
     talkgroup: u16,
+    source: Option<u32>,
     audio_sequences: Vec<u32>,
     frame_count: Option<u32>,
     ended: bool,
@@ -75,6 +93,7 @@ struct CollectingSink {
     calls: HashMap<u64, CallRecord>,
     start_order: Vec<u64>,
     grant_talkgroups: HashSet<u16>,
+    supergroup_grants: HashSet<u16>,
     decoded_audio_frames: usize,
     heartbeats: u32,
     violations: Vec<String>,
@@ -90,6 +109,7 @@ impl CollectingSink {
                 }
                 let record = CallRecord {
                     talkgroup: start.talkgroup.value(),
+                    source: start.source.map(|source| source.value()),
                     ..CallRecord::default()
                 };
                 self.calls.insert(id, record);
@@ -130,22 +150,48 @@ impl CollectingSink {
         }
     }
 
+    /// Record the talkgroup of every voice grant, read straight from the
+    /// payload so this oracle shares no code with the decoder's
+    /// `voice_grants`. Supergroups from Motorola grants are also kept apart.
     fn record_grant_talkgroups(&mut self, payload: &TsbkPayload) {
-        match payload {
+        let (talkgroups, supergroup) = match payload {
             TsbkPayload::GroupVoiceChannelGrant { talkgroup, .. }
             | TsbkPayload::GroupVoiceChannelGrantUpdateExplicit { talkgroup, .. } => {
-                self.grant_talkgroups.insert(talkgroup.value());
+                (vec![*talkgroup], false)
             }
             TsbkPayload::GroupVoiceChannelGrantUpdate {
                 talkgroup_a,
                 talkgroup_b,
                 ..
-            } => {
-                self.grant_talkgroups.insert(talkgroup_a.value());
-                self.grant_talkgroups.insert(talkgroup_b.value());
+            } => (vec![*talkgroup_a, *talkgroup_b], false),
+            TsbkPayload::MotorolaGroupRegroupChannelGrant { supergroup, .. } => {
+                (vec![*supergroup], true)
             }
-            _ => {}
+            TsbkPayload::MotorolaGroupRegroupChannelGrantUpdate {
+                supergroup_a,
+                supergroup_b,
+                ..
+            } => (vec![*supergroup_a, *supergroup_b], true),
+            _ => return,
+        };
+        for talkgroup in talkgroups {
+            self.grant_talkgroups.insert(talkgroup.value());
+            if supergroup {
+                self.supergroup_grants.insert(talkgroup.value());
+            }
         }
+    }
+
+    /// Calls whose start named a non-zero source unit.
+    fn sourced_calls(&self) -> usize {
+        let sourced = |call: &&CallRecord| call.source.is_some_and(|source| source != 0);
+        self.calls.values().filter(sourced).count()
+    }
+
+    /// Whether a call on `talkgroup` started and a Motorola grant named it.
+    fn has_supergroup_call(&self, talkgroup: u16) -> bool {
+        self.supergroup_grants.contains(&talkgroup)
+            && self.calls.values().any(|call| call.talkgroup == talkgroup)
     }
 
     fn attributed_audio_frames(&self) -> usize {
@@ -164,12 +210,6 @@ impl EventSink for CollectingSink {
         }
         self.heartbeats < HEARTBEATS_TO_RUN
     }
-}
-
-fn wideband_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(WIDEBAND_PATH)
 }
 
 fn decoder_config() -> TrunkedDecoderConfig {
@@ -219,11 +259,9 @@ fn contract_violations(sink: &CollectingSink) -> Vec<String> {
 #[test]
 #[ignore = "needs the 4.5 GB wideband capture in samples/iq/"]
 fn wideband_call_events_hold_contract() {
-    let path = wideband_path();
-    if !path.exists() {
-        eprintln!("skipping: {} not found", path.display());
+    let Some(path) = require_sample(&WIDEBAND) else {
         return;
-    }
+    };
     let reader = Cf32Reader::open(&path, SAMPLE_RATE).expect("open wideband capture");
     let mut source = SampleSource::Cf32(reader);
     let running = Arc::new(AtomicBool::new(true));
@@ -234,11 +272,14 @@ fn wideband_call_events_hold_contract() {
 
     let violations = contract_violations(&sink);
     eprintln!(
-        "calls={} attributed_audio={} decoded_audio={} granted_talkgroups={}",
+        "calls={} sourced_calls={} attributed_audio={} decoded_audio={} \
+         granted_talkgroups={} supergroups={:?}",
         sink.start_order.len(),
+        sink.sourced_calls(),
         sink.attributed_audio_frames(),
         sink.decoded_audio_frames,
-        sink.grant_talkgroups.len()
+        sink.grant_talkgroups.len(),
+        sink.supergroup_grants,
     );
     assert!(
         violations.is_empty(),
@@ -261,5 +302,16 @@ fn wideband_call_events_hold_contract() {
         "only {attributed} of {} decoded audio frames reached a call ({:.1}%)",
         sink.decoded_audio_frames,
         fraction * 100.0
+    );
+    assert!(
+        sink.has_supergroup_call(SRRCS_SUPERGROUP),
+        "no call on supergroup {SRRCS_SUPERGROUP} granted by a Motorola grant"
+    );
+    let sourced = sink.sourced_calls() as f64 / sink.start_order.len().max(1) as f64;
+    assert!(
+        sourced >= MIN_SOURCED_FRACTION,
+        "only {} of {} calls started with a source unit",
+        sink.sourced_calls(),
+        sink.start_order.len()
     );
 }

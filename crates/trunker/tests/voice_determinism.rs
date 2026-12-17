@@ -9,7 +9,8 @@
 //!   [`ChannelManager`] with a synthesized two-channel CQPSK signal.
 //! - `wideband_first_minute_is_deterministic` decodes the first 60 s of
 //!   the SRRCS wideband capture twice. The capture is git-ignored, so the
-//!   test is `#[ignore]` and skips itself when the file is absent:
+//!   test is `#[ignore]`; a missing capture fails it unless
+//!   `TRUNKER_ALLOW_MISSING_SAMPLES=1` is set:
 //!
 //! ```text
 //! cargo test --release -p trunker --test voice_determinism -- --ignored
@@ -17,15 +18,17 @@
 //!
 //! Set `TRUNKER_WIDEBAND_IQ` to read the capture from another path.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use num_complex::Complex;
 
-use trunker::call_stream::CallEvent;
+use trunker::call_stream::{CallEvent, voice_grants};
 use trunker::channel_manager::{
     ChannelManager, ChannelManagerConfig, IqDelivery, VoiceChannelEvent,
 };
@@ -40,6 +43,8 @@ use trunker::p25::types::{ChannelNumber, Dibit, Frequency, SourceId, TalkgroupId
 use trunker::pipeline::Modulation;
 use trunker::sdr::cf32_reader::Cf32Reader;
 use trunker::sdr::sample_source::SampleSource;
+
+use common::{Sample, require_sample};
 
 // ---------------------------------------------------------------------------
 // Synthetic two-channel signal
@@ -205,7 +210,7 @@ fn decode_synthetic(signal: &[Complex<f32>]) -> Vec<String> {
     });
     let table = ident_table();
     for (talkgroup, channel) in (100..).zip(CHANNELS) {
-        manager.handle_grant(&grant(channel, talkgroup), &table);
+        manager.handle_grants(&voice_grants(&grant(channel, talkgroup), &table));
     }
     assert_eq!(manager.active_channel_count(), 2);
 
@@ -245,8 +250,12 @@ fn synthetic_two_channel_run_is_deterministic() {
 // Wideband capture
 // ---------------------------------------------------------------------------
 
-/// Wideband capture, relative to the workspace root.
-const WIDEBAND_PATH: &str = "samples/iq/srrcs_wideband_852350000_2400k_cf32.iq";
+/// Wideband capture. `TRUNKER_WIDEBAND_IQ` overrides the path (for example
+/// from a worktree without `samples/`).
+const WIDEBAND: Sample = Sample {
+    path: "samples/iq/srrcs_wideband_852350000_2400k_cf32.iq",
+    variable: "TRUNKER_WIDEBAND_IQ",
+};
 
 /// Capture sample rate in samples per second.
 const WIDEBAND_RATE: u32 = 2_400_000;
@@ -267,12 +276,14 @@ const MIN_VOICE_FRAMES: usize = 1000;
 /// Records the voice frame stream of a run.
 ///
 /// The decoder forwards each voice frame's IMBE codewords, then its
-/// decoded audio, which names the frequency. The PCM itself is not
-/// compared: the vocoder's unvoiced synthesis draws from an unseeded RNG.
+/// decoded audio, which names the frequency. The vocoder's noise comes
+/// from a seeded generator, so the PCM must match bit for bit too.
 #[derive(Default)]
 struct VoiceFrameSink {
     /// (frequency in hertz, IMBE codewords) per decoded voice frame.
     frames: Vec<(u64, [u32; 8])>,
+    /// Bit patterns of every decoded PCM sample, in arrival order.
+    pcm_bits: Vec<u32>,
     /// Codewords of the voice frame whose audio comes next.
     last_codewords: Option<[u32; 8]>,
     /// One timestamp-free line per call event (see [`describe_call`]).
@@ -308,10 +319,14 @@ impl EventSink for VoiceFrameSink {
     fn handle(&mut self, event: DecoderEvent) -> bool {
         match event {
             DecoderEvent::VoiceFrame(frame) => self.last_codewords = Some(frame.chunks),
-            DecoderEvent::AudioFrame { frequency, .. } => {
+            DecoderEvent::AudioFrame {
+                frequency, samples, ..
+            } => {
                 if let Some(codewords) = self.last_codewords.take() {
                     self.frames.push((frequency, codewords));
                 }
+                self.pcm_bits
+                    .extend(samples.iter().map(|sample| sample.to_bits()));
             }
             DecoderEvent::Call(call) => self.calls.push(describe_call(&call)),
             DecoderEvent::Heartbeat { .. } => self.heartbeats += 1,
@@ -329,21 +344,6 @@ impl VoiceFrameSink {
         }
         counts
     }
-}
-
-/// Environment variable that overrides the capture path (for example
-/// from a worktree without `samples/`).
-const WIDEBAND_PATH_VARIABLE: &str = "TRUNKER_WIDEBAND_IQ";
-
-fn wideband_path() -> PathBuf {
-    std::env::var_os(WIDEBAND_PATH_VARIABLE).map_or_else(
-        || {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .join(WIDEBAND_PATH)
-        },
-        PathBuf::from,
-    )
 }
 
 fn decode_first_minute(path: &Path) -> VoiceFrameSink {
@@ -376,11 +376,9 @@ fn decode_first_minute(path: &Path) -> VoiceFrameSink {
 #[test]
 #[ignore = "needs the 4.5 GB wideband capture in samples/iq/"]
 fn wideband_first_minute_is_deterministic() {
-    let path = wideband_path();
-    if !path.exists() {
-        eprintln!("skipping: {} not found", path.display());
+    let Some(path) = require_sample(&WIDEBAND) else {
         return;
-    }
+    };
 
     let first = decode_first_minute(&path);
     let second = decode_first_minute(&path);
@@ -404,6 +402,13 @@ fn wideband_first_minute_is_deterministic() {
     assert!(
         first.frames == second.frames,
         "voice frame streams differ between runs"
+    );
+    assert!(!first.pcm_bits.is_empty(), "no PCM decoded in 60 s");
+    assert!(
+        first.pcm_bits == second.pcm_bits,
+        "PCM differs between runs ({} / {} samples)",
+        first.pcm_bits.len(),
+        second.pcm_bits.len()
     );
     assert!(
         first.calls.iter().any(|line| line.starts_with("start")),

@@ -536,8 +536,8 @@ impl VoiceCalls {
     /// Spawn or refresh voice channels for a TSBK's grants, then start
     /// the matching calls and recordings. Non-grant TSBKs are ignored.
     fn handle_grants(&mut self, tsbk: &Tsbk, ident_table: &IdentTable) {
-        self.channel_manager.handle_grant(tsbk, ident_table);
         let grants = voice_grants(tsbk, ident_table);
+        self.channel_manager.handle_grants(&grants);
         for grant in &grants {
             // Only a running pipeline can produce voice or expire; a call
             // for any other grant (out of band, over the cap) would leak.
