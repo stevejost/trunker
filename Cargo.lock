@@ -1762,14 +1762,17 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "crossbeam-channel",
  "ctrlc",
  "libc",
  "num-complex",
+ "opus",
  "serde_json",
  "tempfile",
  "tracing",
  "tracing-subscriber",
  "trunker",
+ "trunker-wire",
 ]
 
 [[package]]

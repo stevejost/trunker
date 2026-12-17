@@ -18,6 +18,8 @@ use trunker::sdr::sample_source::SampleSource;
 use trunker::sdr::soapy_source::{self, SoapySource};
 use trunker::sdr::u8_reader::U8Reader;
 
+mod serve;
+
 /// P25 trunked radio decoder — RF in, JSON out.
 #[derive(Parser)]
 #[command(name = "p25", version, about)]
@@ -300,6 +302,15 @@ enum Command {
         /// listeners. Live SDR input is already real time.
         #[arg(long, conflicts_with = "device")]
         realtime: bool,
+
+        /// Serve call events and per-call Opus audio to TCP clients on
+        /// HOST:PORT (e.g. 127.0.0.1:7355). Implies --decode-audio.
+        #[arg(long, value_name = "ADDR")]
+        serve: Option<String>,
+
+        /// System name used in served events and subscriptions.
+        #[arg(long, default_value = "p25", requires = "serve")]
+        system: String,
     },
 
     /// Diagnostic tools for inspecting IQ files and debugging the DSP pipeline.
@@ -430,6 +441,8 @@ fn main() -> Result<()> {
             heartbeat_interval,
             no_heartbeat,
             realtime,
+            serve,
+            system,
         } => {
             let running = setup_signal_handler()?;
             let settings = parse_settings(&device_settings.settings)?;
@@ -453,8 +466,12 @@ fn main() -> Result<()> {
                 0.0
             };
 
-            // --output-dir implies --decode-audio.
-            let decode_audio = decode_audio || output_dir.is_some();
+            // --output-dir and --serve imply --decode-audio.
+            let decode_audio = decode_audio || output_dir.is_some() || serve.is_some();
+            // Bind before decoding so a bad address fails fast.
+            let mut wire_sink = serve
+                .map(|address| serve::start(&address, system))
+                .transpose()?;
 
             let is_sdr = matches!(sample_source, SampleSource::Soapy(_));
             let heartbeat_seconds =
@@ -496,7 +513,15 @@ fn main() -> Result<()> {
                 control_channels: vec![], // p25 CLI doesn't support CC hunting yet
                 realtime,
             };
-            trunked::decode_trunked(&mut sample_source, &trunk_config, &running, None)?;
+            let event_sink = wire_sink
+                .as_mut()
+                .map(|sink| sink as &mut dyn trunker::decode::EventSink);
+            let result =
+                trunked::decode_trunked(&mut sample_source, &trunk_config, &running, event_sink);
+            if let Some(sink) = wire_sink {
+                sink.shutdown();
+            }
+            result?;
             check_device_error(&sample_source);
         }
         Command::Debug { action } => {
@@ -1169,6 +1194,65 @@ mod tests {
             Command::Trunk { realtime, .. } => assert!(realtime),
             _ => panic!("expected Trunk command"),
         }
+    }
+
+    #[test]
+    fn cli_trunk_serve_with_system_parses() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--input",
+            "wideband.iq",
+            "--center-freq",
+            "852350000",
+            "--serve",
+            "127.0.0.1:7355",
+            "--system",
+            "srrcs",
+        ]);
+        match cli.expect("--serve with --system should parse").command {
+            Command::Trunk { serve, system, .. } => {
+                assert_eq!(serve.as_deref(), Some("127.0.0.1:7355"));
+                assert_eq!(system, "srrcs");
+            }
+            _ => panic!("expected Trunk command"),
+        }
+    }
+
+    #[test]
+    fn cli_trunk_serve_defaults() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--input",
+            "wideband.iq",
+            "--center-freq",
+            "852350000",
+            "--serve",
+            "127.0.0.1:0",
+        ]);
+        match cli.unwrap().command {
+            Command::Trunk { serve, system, .. } => {
+                assert!(serve.is_some());
+                assert_eq!(system, "p25");
+            }
+            _ => panic!("expected Trunk command"),
+        }
+    }
+
+    #[test]
+    fn cli_trunk_system_requires_serve() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--input",
+            "wideband.iq",
+            "--center-freq",
+            "852350000",
+            "--system",
+            "srrcs",
+        ]);
+        assert!(cli.is_err(), "--system without --serve should be rejected");
     }
 
     #[test]
