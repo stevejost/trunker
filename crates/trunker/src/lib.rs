@@ -18,6 +18,10 @@ pub mod vocoder;
 
 /// The integration tests' missing-sample helper, shared with unit tests so
 /// both fail (or print `SKIPPED:`) the same way when a sample is missing.
+///
+/// Kept deliberately: one copy of the skip/fail rule cannot drift, and the
+/// `debug` unit tests that use it call private items (`decode_voice`, the
+/// private `filter` module), so they cannot move to `tests/`.
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
 mod test_samples;

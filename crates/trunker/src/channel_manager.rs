@@ -59,7 +59,9 @@ pub enum IqDelivery {
     /// Use for file input: decoding the same file twice produces the same
     /// voice events in the same order.
     Lossless,
-    /// Drop batches for a lagging thread and never wait for voice threads.
+    /// Drop batches for a lagging thread and never wait for voice threads
+    /// before [`ChannelManager::finish`]: an expired channel's thread is
+    /// joined only once it has exited, or at `finish`.
     ///
     /// Use for live SDR input, where a slow voice thread must never stall
     /// the radio.
@@ -106,6 +108,8 @@ struct VoiceThreadHandle {
     talkgroup: TalkgroupId,
     /// Source unit that initiated the call.
     source: SourceId,
+    /// Wideband sample counter when the thread was spawned.
+    spawn_sample: u64,
     /// Sample counter at last grant update (for timeout).
     last_grant_sample: u64,
     /// Wideband sample of the latest voice activity (see
@@ -152,11 +156,16 @@ impl VoiceThreadHandle {
     /// NAC. Activity is a parity-OK voice NID (see [`is_voice_data_unit`])
     /// carrying the locked NAC; voice frames are covered by their LDU's
     /// NID every 180 ms.
+    ///
+    /// Events from before the spawn sample are ignored: they come from an
+    /// expired thread on the same frequency that has not exited yet
+    /// ([`IqDelivery::DropWhenLagging`]). This thread cannot produce
+    /// them, as a NID takes far more samples than one IQ batch.
     fn note_event(&mut self, sample_index: u64, event: &ReceiverEvent) {
         let ReceiverEvent::Nid(nid) = event else {
             return;
         };
-        if !nid.parity_ok {
+        if !nid.parity_ok || sample_index < self.spawn_sample {
             return;
         }
         let locked_nac = *self.locked_nac.get_or_insert(nid.access_code);
@@ -221,8 +230,9 @@ const IQ_BATCH_SIZE: usize = 512;
 /// Capacity of the bounded IQ batch channel per voice thread.
 ///
 /// 2048 batches of 512 samples = 1048576 samples (~437 ms at 2.4 MSPS).
-/// Large buffer absorbs thread startup latency, OS scheduling jitter,
-/// and LiveKit/WebRTC thread contention without dropping batches.
+/// Large buffer absorbs thread startup latency, OS scheduling jitter and
+/// contention with other threads (such as the audio server) without
+/// dropping batches.
 /// Memory overhead is minimal: the sample data is `Arc`-shared across
 /// channels, so per-channel cost is ~32 KB for the channel's batch queue.
 const IQ_CHANNEL_CAPACITY: usize = 2048;
@@ -454,7 +464,8 @@ pub struct ChannelManager {
     max_channels: Option<usize>,
     /// Channels expired due to call timeout (carrier was acquired).
     expired_timeout: u64,
-    /// Channels expired due to no carrier acquisition within 1 second.
+    /// Channels expired due to no carrier acquisition within
+    /// [`ACQUISITION_TIMEOUT_SECONDS`].
     expired_no_carrier: u64,
     /// Frequencies torn down since the last [`ChannelManager::take_expired`].
     expired: Vec<Frequency>,
@@ -475,6 +486,9 @@ pub struct ChannelManager {
     iq_delivery: IqDelivery,
     /// IQ batches dropped for voice threads that have since been stopped.
     dropped_iq_batches: u64,
+    /// Threads of expired channels, not yet joined, keyed by their
+    /// channel's frequency ([`IqDelivery::DropWhenLagging`] only).
+    stopping_threads: Vec<(Frequency, thread::JoinHandle<()>)>,
 }
 
 /// Seconds after a grant within which a new voice channel must decode a
@@ -526,6 +540,7 @@ impl ChannelManager {
             batch_sequence: 0,
             iq_delivery: config.iq_delivery,
             dropped_iq_batches: 0,
+            stopping_threads: Vec::new(),
         }
     }
 
@@ -549,9 +564,11 @@ impl ChannelManager {
     /// points with [`IqDelivery::Lossless`], as they arrive with
     /// [`IqDelivery::DropWhenLagging`].
     ///
-    /// The final events of a voice thread stopped by expiry are returned
-    /// in the same call that reports its frequency through
-    /// [`ChannelManager::take_expired`].
+    /// With [`IqDelivery::Lossless`], the final events of a voice thread
+    /// stopped by expiry are returned in the same call that reports its
+    /// frequency through [`ChannelManager::take_expired`]. With
+    /// [`IqDelivery::DropWhenLagging`] expiry does not wait for the
+    /// thread, so its final events may be returned later.
     pub fn process_sample(&mut self, sample: Complex<f32>, events: &mut Vec<VoiceChannelEvent>) {
         self.sample_count += 1;
 
@@ -592,8 +609,9 @@ impl ChannelManager {
         self.release_pending(events);
     }
 
-    /// Stop every voice thread and release the events they produced from
-    /// the samples already fed, in sample order. Call at end of input.
+    /// Stop every voice thread, wait for it and for the threads of expired
+    /// channels to exit, and release the events they produced from the
+    /// samples already fed, in sample order. Call at end of input.
     ///
     /// Channels stopped here are not reported by
     /// [`ChannelManager::take_expired`].
@@ -603,8 +621,11 @@ impl ChannelManager {
         frequencies.sort_unstable();
         for frequency in frequencies {
             if let Some(handle) = self.active_channels.remove(&frequency) {
-                self.dropped_iq_batches += stop_voice_thread(handle);
+                self.stop_channel(handle);
             }
+        }
+        for (frequency, join_handle) in self.stopping_threads.drain(..) {
+            join_voice_thread(frequency, join_handle);
         }
         self.receive_available();
         self.release_pending(events);
@@ -747,7 +768,8 @@ impl ChannelManager {
         self.expired_timeout
     }
 
-    /// Channels expired due to no carrier acquisition within 1 second.
+    /// Channels expired due to no carrier acquisition within
+    /// [`ACQUISITION_TIMEOUT_SECONDS`].
     pub fn expired_no_carrier(&self) -> u64 {
         self.expired_no_carrier
     }
@@ -911,6 +933,7 @@ impl ChannelManager {
                 frequency,
                 talkgroup,
                 source,
+                spawn_sample: self.sample_count,
                 last_grant_sample: self.sample_count,
                 last_activity_sample: self.sample_count,
                 last_sent_sequence: None,
@@ -932,9 +955,12 @@ impl ChannelManager {
     /// carrier within [`ACQUISITION_TIMEOUT_SECONDS`] of the last grant.
     ///
     /// Expired channels have their IQ sender dropped, which causes the
-    /// voice thread to exit, then the thread is joined. Channels are torn
-    /// down in frequency order so the order of their reports is stable.
+    /// voice thread to exit once it has processed its queued batches (see
+    /// [`ChannelManager::stop_channel`] for when it is joined). Channels
+    /// are torn down in frequency order so the order of their reports is
+    /// stable.
     fn expire_channels(&mut self) {
+        self.join_exited_threads();
         let mut to_remove: Vec<(Frequency, Expiry)> = self
             .active_channels
             .values()
@@ -957,7 +983,7 @@ impl ChannelManager {
                     reason = ?expiry,
                     "voice channel expired"
                 );
-                self.dropped_iq_batches += stop_voice_thread(handle);
+                self.stop_channel(handle);
                 match expiry {
                     Expiry::Timeout => self.expired_timeout += 1,
                     Expiry::NoCarrier => self.expired_no_carrier += 1,
@@ -967,23 +993,46 @@ impl ChannelManager {
         }
     }
 
-    /// Shut down all active voice channel threads, discarding their
-    /// remaining events.
+    /// Stop a removed channel's voice thread.
     ///
-    /// Called on `ChannelManager` drop to ensure clean shutdown. Use
-    /// [`ChannelManager::finish`] to keep the events instead.
-    pub fn shutdown(&mut self) {
-        let mut discarded = Vec::new();
-        self.finish(&mut discarded);
+    /// With [`IqDelivery::Lossless`] the thread is joined at once, so its
+    /// final events are available to the caller. With
+    /// [`IqDelivery::DropWhenLagging`] the caller (the radio thread) must
+    /// not wait for a thread that may be working off a full queue, so the
+    /// thread is kept for [`ChannelManager::join_exited_threads`] or
+    /// [`ChannelManager::finish`] to join.
+    fn stop_channel(&mut self, handle: VoiceThreadHandle) {
+        let frequency = handle.frequency;
+        let (dropped_batches, join_handle) = release_voice_thread(handle);
+        self.dropped_iq_batches += dropped_batches;
+        let Some(join_handle) = join_handle else {
+            return;
+        };
+        match self.iq_delivery {
+            IqDelivery::Lossless => join_voice_thread(frequency, join_handle),
+            IqDelivery::DropWhenLagging => self.stopping_threads.push((frequency, join_handle)),
+        }
+    }
+
+    /// Join the threads of expired channels that have already exited, so
+    /// their resources are freed without waiting.
+    fn join_exited_threads(&mut self) {
+        let (exited, running) = std::mem::take(&mut self.stopping_threads)
+            .into_iter()
+            .partition(|(_, join_handle)| join_handle.is_finished());
+        self.stopping_threads = running;
+        for (frequency, join_handle) in exited {
+            join_voice_thread(frequency, join_handle);
+        }
     }
 }
 
-/// Stop a voice thread and log its IQ delivery metrics.
+/// Drop a voice thread's IQ sender and log its IQ delivery metrics.
 ///
 /// Dropping the IQ sender makes the thread exit once it has processed its
-/// queued batches; the thread is then joined. Returns the number of IQ
-/// batches dropped for the thread.
-fn stop_voice_thread(handle: VoiceThreadHandle) -> u64 {
+/// queued batches. Returns the number of IQ batches dropped for the thread
+/// and the thread's join handle.
+fn release_voice_thread(handle: VoiceThreadHandle) -> (u64, Option<thread::JoinHandle<()>>) {
     let VoiceThreadHandle {
         iq_sender,
         join_handle,
@@ -993,11 +1042,6 @@ fn stop_voice_thread(handle: VoiceThreadHandle) -> u64 {
         ..
     } = handle;
     drop(iq_sender);
-    if let Some(join_handle) = join_handle
-        && join_handle.join().is_err()
-    {
-        tracing::error!(frequency = %frequency, "voice thread panicked");
-    }
     tracing::debug!(
         frequency = %frequency,
         dropped_batches,
@@ -1011,12 +1055,22 @@ fn stop_voice_thread(handle: VoiceThreadHandle) -> u64 {
             "voice thread lagged; IQ batches were dropped"
         );
     }
-    dropped_batches
+    (dropped_batches, join_handle)
+}
+
+/// Wait for a stopped voice thread to exit, logging a panic.
+fn join_voice_thread(frequency: Frequency, join_handle: thread::JoinHandle<()>) {
+    if join_handle.join().is_err() {
+        tracing::error!(frequency = %frequency, "voice thread panicked");
+    }
 }
 
 impl Drop for ChannelManager {
+    /// Stop and join every voice thread, discarding their remaining
+    /// events. Use [`ChannelManager::finish`] to keep them.
     fn drop(&mut self) {
-        self.shutdown();
+        let mut discarded = Vec::new();
+        self.finish(&mut discarded);
     }
 }
 
@@ -1027,6 +1081,7 @@ mod tests {
     use crate::p25::ident::IdentTable;
     use crate::p25::tsbk::{Tsbk, TsbkHeader, TsbkOpcode, TsbkPayload};
     use std::sync::atomic::Ordering as AtomicOrdering;
+    use std::time::Instant;
 
     /// NAC of the test voice channels.
     const TEST_NAC_VALUE: u16 = 0x5FC;
@@ -1568,7 +1623,7 @@ mod tests {
         }
 
         // Explicit shutdown: drops senders, joins threads.
-        manager.shutdown();
+        manager.finish(&mut events);
         assert_eq!(
             manager.active_channel_count(),
             0,
@@ -1704,6 +1759,7 @@ mod tests {
                 frequency,
                 talkgroup: TalkgroupId::new(100),
                 source: SourceId::new(0),
+                spawn_sample: manager.sample_count,
                 last_grant_sample: manager.sample_count,
                 last_activity_sample: manager.sample_count,
                 last_sent_sequence: None,
@@ -1940,6 +1996,7 @@ mod tests {
             frequency: Frequency::from_hz(851_062_500),
             talkgroup: TalkgroupId::new(100),
             source: SourceId::new(0),
+            spawn_sample: 0,
             last_grant_sample: 0,
             last_activity_sample: 0,
             last_sent_sequence: None,
@@ -2470,5 +2527,113 @@ mod tests {
         assert_eq!(handle.last_activity_sample, 50);
         handle.note_event(45, &nid(0x222, DataUnit::VoiceLcTerminator, true));
         assert_eq!(handle.last_activity_sample, 50, "activity never moves back");
+    }
+
+    #[test]
+    fn note_event_ignores_events_from_before_spawn() {
+        let (mut handle, _iq_receiver) = one_slot_handle();
+        handle.spawn_sample = 100;
+        handle.last_activity_sample = 100;
+
+        handle.note_event(99, &ldu1());
+        assert_eq!(
+            handle.locked_nac, None,
+            "an expired thread's NID does not lock the new channel"
+        );
+        handle.note_event(100, &ldu1());
+        assert_eq!(handle.locked_nac, Some(Nac::new(TEST_NAC_VALUE)));
+        assert_eq!(handle.last_activity_sample, 100);
+    }
+
+    // -------------------------------------------------------------------
+    // Live expiry never waits for a voice thread (#121)
+    // -------------------------------------------------------------------
+
+    /// How long the deliberately slow voice thread waits before it starts
+    /// on its queue, unless released earlier.
+    const SLOW_THREAD_DELAY: Duration = Duration::from_secs(2);
+
+    /// Longest an expiry may take with [`IqDelivery::DropWhenLagging`]:
+    /// far below [`SLOW_THREAD_DELAY`], with room for a loaded machine.
+    const EXPIRY_TIME_LIMIT: Duration = Duration::from_millis(50);
+
+    fn drop_when_lagging_manager() -> ChannelManager {
+        let mut config = make_config();
+        config.sample_rate = FAKE_SAMPLE_RATE;
+        config.iq_delivery = IqDelivery::DropWhenLagging;
+        ChannelManager::new(config)
+    }
+
+    #[test]
+    fn drop_when_lagging_expiry_does_not_wait_for_a_slow_voice_thread() {
+        let mut manager = drop_when_lagging_manager();
+        let frequency = Frequency::from_hz(852_000_000);
+        let (gate_sender, gate) = crossbeam_channel::bounded::<()>(0);
+        // Without carrier, the channel expires at the first check.
+        insert_scripted_channel(&mut manager, frequency, false, move |iq, messages| {
+            let _ = gate.recv_timeout(SLOW_THREAD_DELAY);
+            for batch in iq {
+                let _ = messages.send(batch_done(frequency, &batch));
+            }
+            let event = frame_event(frequency, 7);
+            let _ = messages.send(VoiceThreadMessage::Event {
+                sample_index: 1,
+                event,
+            });
+        });
+        let mut events = run_samples(&mut manager, FIRST_CHECK - 1);
+
+        let start = Instant::now();
+        manager.process_sample(Complex::new(0.0, 0.0), &mut events);
+        let elapsed = start.elapsed();
+
+        assert_eq!(manager.take_expired(), [frequency]);
+        assert!(
+            elapsed < EXPIRY_TIME_LIMIT,
+            "expiry waited {elapsed:?} for the voice thread"
+        );
+        assert!(events.is_empty(), "the slow thread's event has not arrived");
+
+        drop(gate_sender);
+        manager.finish(&mut events);
+        assert_eq!(
+            frame_markers(&events),
+            [(852_000_000, 7)],
+            "finish joins the expired thread and returns its events"
+        );
+    }
+
+    #[test]
+    fn drop_when_lagging_joins_an_expired_thread_once_it_exits() {
+        let mut manager = drop_when_lagging_manager();
+        let frequency = Frequency::from_hz(852_000_000);
+        insert_fake_channel(&mut manager, frequency, false, None);
+
+        run_samples(&mut manager, FIRST_CHECK);
+        assert_eq!(manager.take_expired(), [frequency]);
+        assert_eq!(manager.stopping_threads.len(), 1, "not joined at expiry");
+
+        let deadline = Instant::now() + SLOW_THREAD_DELAY;
+        while !manager.stopping_threads[0].1.is_finished() {
+            assert!(Instant::now() < deadline, "voice thread did not exit");
+            thread::sleep(Duration::from_millis(1));
+        }
+        run_samples(&mut manager, FIRST_CHECK);
+        assert!(
+            manager.stopping_threads.is_empty(),
+            "the next expiry check joins the exited thread"
+        );
+    }
+
+    #[test]
+    fn lossless_expiry_joins_the_thread_at_once() {
+        let mut manager = fake_manager();
+        let frequency = Frequency::from_hz(852_000_000);
+        insert_fake_channel(&mut manager, frequency, false, None);
+
+        run_samples(&mut manager, FIRST_CHECK);
+
+        assert_eq!(manager.take_expired(), [frequency]);
+        assert!(manager.stopping_threads.is_empty());
     }
 }
