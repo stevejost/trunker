@@ -46,7 +46,7 @@ pub enum ParsedMessage {
         /// Talkgroup ID.
         talkgroup: u16,
     },
-    /// Identifier update (opcode 0x34 or 0x3D).
+    /// Identifier update (IDEN_UP_VU 0x34 or IDEN_UP 0x3D).
     IdentifierUpdate {
         /// 4-bit band identifier.
         identifier: u8,
@@ -68,7 +68,7 @@ pub enum ParsedMessage {
         /// Transmit offset in hertz.
         transmit_offset: i64,
     },
-    /// Network status broadcast (opcode 0x39 or 0x3B).
+    /// Network status broadcast (opcode 0x3B).
     NetworkStatusBroadcast {
         /// Wide Area Communications Network ID (hex string).
         wacn: String,
@@ -105,13 +105,6 @@ pub enum ParsedMessage {
         /// Control channel frequency in MHz if resolved, or None.
         frequency: Option<f64>,
     },
-    /// Emergency alarm (opcode 0x09).
-    EmergencyAlarm {
-        /// Target unit or talkgroup ID.
-        target: u32,
-        /// Source unit ID.
-        source: u32,
-    },
     /// Unit registration response (opcode 0x2C).
     UnitRegistrationResponse {
         /// Response code.
@@ -124,7 +117,7 @@ pub enum ParsedMessage {
         /// Source unit ID.
         source: u32,
     },
-    /// Deny response (opcode 0x16).
+    /// Deny response (opcode 0x27).
     DenyResponse {
         /// Denied service type.
         service_type: u8,
@@ -162,15 +155,16 @@ fn dispatch_message(name: &str, value: &Value) -> ParsedMessage {
     match name {
         "GRP_V_CH_GRANT" => parse_group_voice_grant(value),
         "GRP_V_CH_GRANT_UPDT" => parse_group_voice_grant_update(value),
+        "MOT_GRG_CN_GRANT" => parse_supergroup_grant(value),
+        "MOT_GRG_CN_GRANT_UPDT" => parse_supergroup_grant_update(value),
         "GRP_V_CH_GRANT_UPDT_EXP" | "GRP_V_CH_GRANT_UPDT_EXPLICIT" => {
             parse_group_voice_grant_update_explicit(value)
         }
-        "CH_PARAMS_UPDT" | "IDEN_UP_VU" => parse_identifier_update(value),
+        "IDEN_UP" | "IDEN_UP_VU" => parse_identifier_update(value),
         "IDEN_UP_TDMA" => parse_identifier_update_tdma(value),
-        "NET_STS_BCST" | "NET2_STS_BCST" => parse_network_status_broadcast(value),
+        "NET_STS_BCST" => parse_network_status_broadcast(value),
         "RFSS_STS_BCST" => parse_rfss_status_broadcast(value),
         "ADJ_STS_BCST" => parse_adjacent_status_broadcast(value),
-        "EMERGENCY_ALRM" | "EMERGENCY_ALARM" => parse_emergency_alarm(value),
         "U_REG_RSP" | "UNIT_REG_RESP" => parse_unit_registration_response(value),
         "U_DE_REG_ACK" | "UNIT_DEREG_ACK" => parse_unit_deregistration_ack(value),
         "DENY_RSP" | "DENY_RESPONSE" => parse_deny_response(value),
@@ -226,6 +220,30 @@ fn parse_group_voice_grant_update(value: &Value) -> ParsedMessage {
     }
 }
 
+/// A Motorola supergroup grant (MOT_GRG_CN_GRANT), shown as a group
+/// grant to the supergroup.
+fn parse_supergroup_grant(value: &Value) -> ParsedMessage {
+    ParsedMessage::GroupVoiceGrant {
+        channel: get_u16(value, "channel"),
+        frequency: opt_f64(value, "frequency"),
+        talkgroup: get_u16(value, "supergroup"),
+        source: get_u32(value, "source"),
+    }
+}
+
+/// A Motorola supergroup grant update (MOT_GRG_CN_GRANT_UPDT), shown as a
+/// group grant update to the supergroups.
+fn parse_supergroup_grant_update(value: &Value) -> ParsedMessage {
+    ParsedMessage::GroupVoiceGrantUpdate {
+        channel_a: get_u16(value, "channel_a"),
+        frequency_a: opt_f64(value, "frequency_a"),
+        talkgroup_a: get_u16(value, "supergroup_a"),
+        channel_b: get_u16(value, "channel_b"),
+        frequency_b: opt_f64(value, "frequency_b"),
+        talkgroup_b: get_u16(value, "supergroup_b"),
+    }
+}
+
 fn parse_group_voice_grant_update_explicit(value: &Value) -> ParsedMessage {
     ParsedMessage::GroupVoiceGrantUpdateExplicit {
         receive_channel: get_u16(value, "receive_channel"),
@@ -278,13 +296,6 @@ fn parse_adjacent_status_broadcast(value: &Value) -> ParsedMessage {
         site_id: get_u8(value, "site_id"),
         channel: get_u16(value, "channel"),
         frequency: opt_f64(value, "frequency"),
-    }
-}
-
-fn parse_emergency_alarm(value: &Value) -> ParsedMessage {
-    ParsedMessage::EmergencyAlarm {
-        target: get_u32(value, "target"),
-        source: get_u32(value, "source"),
     }
 }
 
@@ -380,7 +391,7 @@ mod tests {
 
     #[test]
     fn parse_identifier_update() {
-        let json = r#"{"nac":"0x5FC","opcode":"0x3D","name":"CH_PARAMS_UPDT","identifier":6,"bandwidth":12500,"transmit_offset":-45000000,"channel_spacing":6250,"base_frequency":851006250}"#;
+        let json = r#"{"nac":"0x5FC","opcode":"0x3D","name":"IDEN_UP","identifier":6,"bandwidth":12500,"transmit_offset":-45000000,"channel_spacing":6250,"base_frequency":851006250}"#;
         let msg = parse_json_line(json).unwrap();
         assert_eq!(
             msg,
@@ -394,26 +405,78 @@ mod tests {
     }
 
     #[test]
-    fn parse_ident_up_as_other() {
-        // Opcode 0x20 (IDENT_UP) now outputs raw data — monitor should not parse it as IdentifierUpdate
-        let json = r#"{"nac":"0x5FC","opcode":"0x20","name":"IDENT_UP","last_block":true,"manufacturer_id":0,"data":"A300FFFFFD8A4270"}"#;
+    fn parse_ack_rsp_fne_as_other() {
+        // Opcode 0x20 is ACK_RSP_FNE, not an identifier update.
+        let json = r#"{"nac":"0x5FC","opcode":"0x20","name":"ACK_RSP_FNE","last_block":true,"manufacturer_id":0,"additional_info_valid":true,"service_type":35,"source":16777213,"wacn":null,"system_id":null,"target":9051988}"#;
         let msg = parse_json_line(json).unwrap();
         assert_eq!(
             msg,
             ParsedMessage::Other {
-                name: "IDENT_UP".to_string()
+                name: "ACK_RSP_FNE".to_string()
             }
         );
     }
 
     #[test]
-    fn parse_ch_params_updt_as_identifier_update() {
-        let json = r#"{"name":"CH_PARAMS_UPDT","identifier":3,"bandwidth":12500,"transmit_offset":0,"channel_spacing":12500,"base_frequency":866000000}"#;
-        let msg = parse_json_line(json).unwrap();
-        assert!(matches!(
-            msg,
-            ParsedMessage::IdentifierUpdate { identifier: 3, .. }
-        ));
+    fn parse_retired_names_as_other() {
+        // Names the decoder emitted before the opcode audit (#118): they
+        // carried misread fields, so the monitor no longer trusts them.
+        for name in [
+            "CH_PARAMS_UPDT",
+            "NET2_STS_BCST",
+            "EMERGENCY_ALRM",
+            "IDENT_UP",
+        ] {
+            let json = format!(r#"{{"name":"{name}","identifier":3,"wacn":"0x0C018"}}"#);
+            assert_eq!(
+                parse_json_line(&json).unwrap(),
+                ParsedMessage::Other {
+                    name: name.to_string()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn parse_sccb_as_other() {
+        // SCCB names alternate control channels, not the system identity.
+        let json = r#"{"nac":"0x5FC","opcode":"0x39","name":"SCCB","rfss_id":1,"site_id":12,"channel_1":459,"frequency_1":853.875,"service_class_1":"0x04","channel_2":349,"frequency_2":853.1875,"service_class_2":"0x04"}"#;
+        assert_eq!(
+            parse_json_line(json).unwrap(),
+            ParsedMessage::Other {
+                name: "SCCB".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn parse_supergroup_grant_as_group_voice_grant() {
+        let json = r#"{"nac":"0x5FC","opcode":"0x02","name":"MOT_GRG_CN_GRANT","last_block":true,"manufacturer_id":144,"service_options":0,"channel":207,"frequency":852.3,"supergroup":3705,"source":9030523}"#;
+        assert_eq!(
+            parse_json_line(json).unwrap(),
+            ParsedMessage::GroupVoiceGrant {
+                channel: 207,
+                frequency: Some(852.3),
+                talkgroup: 3705,
+                source: 9030523,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_supergroup_grant_update_as_group_voice_grant_update() {
+        let json = r#"{"nac":"0x5FC","opcode":"0x03","name":"MOT_GRG_CN_GRANT_UPDT","last_block":true,"manufacturer_id":144,"channel_a":433,"frequency_a":853.7125,"supergroup_a":3705,"channel_b":434,"frequency_b":null,"supergroup_b":3706}"#;
+        assert_eq!(
+            parse_json_line(json).unwrap(),
+            ParsedMessage::GroupVoiceGrantUpdate {
+                channel_a: 433,
+                frequency_a: Some(853.7125),
+                talkgroup_a: 3705,
+                channel_b: 434,
+                frequency_b: None,
+                talkgroup_b: 3706,
+            }
+        );
     }
 
     #[test]
@@ -433,24 +496,17 @@ mod tests {
 
     #[test]
     fn parse_network_status_broadcast() {
-        let json = r#"{"nac":"0x5FC","opcode":"0x39","name":"NET_STS_BCST","last_block":true,"manufacturer_id":0,"wacn":"0x0C018","system_id":"0x704","channel":459,"frequency":null}"#;
+        let json = r#"{"nac":"0x5FC","opcode":"0x3B","name":"NET_STS_BCST","last_block":true,"manufacturer_id":0,"wacn":"0xBEE00","system_id":"0x5F2","channel":215,"frequency":852.35,"service_class":"0x70"}"#;
         let msg = parse_json_line(json).unwrap();
         assert_eq!(
             msg,
             ParsedMessage::NetworkStatusBroadcast {
-                wacn: "0x0C018".to_string(),
-                system_id: "0x704".to_string(),
-                channel: 459,
-                frequency: None,
+                wacn: "0xBEE00".to_string(),
+                system_id: "0x5F2".to_string(),
+                channel: 215,
+                frequency: Some(852.35),
             }
         );
-    }
-
-    #[test]
-    fn parse_net2_sts_bcst_as_network_status() {
-        let json = r#"{"name":"NET2_STS_BCST","wacn":"0xBEE00","system_id":"0x5F2","channel":215,"frequency":null}"#;
-        let msg = parse_json_line(json).unwrap();
-        assert!(matches!(msg, ParsedMessage::NetworkStatusBroadcast { .. }));
     }
 
     #[test]
@@ -486,19 +542,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_emergency_alarm() {
-        let json = r#"{"name":"EMERGENCY_ALRM","target":5000,"source":12345}"#;
-        let msg = parse_json_line(json).unwrap();
-        assert_eq!(
-            msg,
-            ParsedMessage::EmergencyAlarm {
-                target: 5000,
-                source: 12345,
-            }
-        );
-    }
-
-    #[test]
     fn parse_unit_registration_response() {
         let json = r#"{"name":"U_REG_RSP","response":0,"system_id":"0x704","source_id":100,"source_address":54321}"#;
         let msg = parse_json_line(json).unwrap();
@@ -520,8 +563,7 @@ mod tests {
 
     #[test]
     fn parse_deny_response() {
-        let json =
-            r#"{"name":"DENY_RSP","service_type":4,"reason":2,"additional":0,"target":12345}"#;
+        let json = r#"{"name":"DENY_RSP","additional_info_valid":false,"service_type":4,"reason":2,"additional":0,"target":12345}"#;
         let msg = parse_json_line(json).unwrap();
         assert_eq!(
             msg,
@@ -548,12 +590,12 @@ mod tests {
 
     #[test]
     fn parse_unknown_opcode_produces_other() {
-        let json = r#"{"name":"PWR_CTRL_BCST","data":"1122334455667788"}"#;
+        let json = r#"{"name":"UNKNOWN","data":"1122334455667788"}"#;
         let msg = parse_json_line(json).unwrap();
         assert_eq!(
             msg,
             ParsedMessage::Other {
-                name: "PWR_CTRL_BCST".to_string()
+                name: "UNKNOWN".to_string()
             }
         );
     }

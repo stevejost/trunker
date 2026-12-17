@@ -1,7 +1,7 @@
 //! End-to-end integration test: synthesize a CQPSK P25 signal with
 //! realistic impairments and decode it through the full pipeline.
 //!
-//! Constructs known TSBKs (IDENT_UP and GRP_V_CH_GRANT), modulates them
+//! Constructs known TSBKs (IDEN_UP and GRP_V_CH_GRANT), modulates them
 //! as a CQPSK signal with frequency offset, timing offset, and AWGN,
 //! then feeds the IQ samples through ChannelPipeline and verifies the
 //! decoded TSBK fields match the originals.
@@ -296,7 +296,7 @@ fn add_awgn(signal: &mut [Complex<f32>], snr_db: f32, seed: u64) {
 fn e2e_cqpsk_decode_with_impairments() {
     // 1. Define the TSBKs we want to decode.
 
-    // TSBK 1: Channel parameters update (opcode 0x3D, last_block=0).
+    // TSBK 1: Identifier update (opcode 0x3D, last_block=0).
     // id=6, bw=12500, offset=-45MHz, spacing=6250, base=851006250.
     let ident_payload: [u8; 8] = [0x63, 0x22, 0xD0, 0x32, 0x0A, 0x25, 0x10, 0xA2];
 
@@ -365,11 +365,11 @@ fn e2e_cqpsk_decode_with_impairments() {
             .collect::<Vec<_>>()
     );
 
-    // Verify TSBK 1: Channel Parameters Update (0x3D).
+    // Verify TSBK 1: Identifier Update (0x3D).
     let ident_tsbk = tsbks
         .iter()
-        .find(|t| t.header.opcode == TsbkOpcode::ChannelParametersUpdate)
-        .expect("expected ChannelParametersUpdate TSBK");
+        .find(|t| t.header.opcode == TsbkOpcode::IdentifierUpdate)
+        .expect("expected IdentifierUpdate TSBK");
 
     assert!(
         !ident_tsbk.header.last_block,
