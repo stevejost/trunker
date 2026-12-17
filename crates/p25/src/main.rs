@@ -322,13 +322,20 @@ enum Command {
         no_heartbeat: bool,
 
         /// Pace file input at real time (sample rate) instead of reading
-        /// as fast as possible. For streaming a recording to live
-        /// listeners. Live SDR input is already real time.
-        #[arg(long, conflicts_with = "device")]
+        /// as fast as possible. Implied by --serve with --input. Live SDR
+        /// input is already real time.
+        #[arg(long, conflicts_with_all = ["device", "no_realtime"])]
         realtime: bool,
 
+        /// With --serve and --input, read the file as fast as possible
+        /// instead of at real time. For tests and benchmarks only: live
+        /// listeners cannot keep up and are disconnected.
+        #[arg(long, requires = "serve", conflicts_with = "device")]
+        no_realtime: bool,
+
         /// Serve call events and per-call Opus audio to TCP clients on
-        /// HOST:PORT (e.g. 127.0.0.1:7355). Implies --decode-audio.
+        /// HOST:PORT (e.g. 127.0.0.1:7355). Implies --decode-audio, and
+        /// --realtime for file input unless --no-realtime is given.
         #[arg(long, value_name = "ADDR")]
         serve: Option<String>,
 
@@ -493,6 +500,7 @@ fn main() -> Result<()> {
             heartbeat_interval,
             no_heartbeat,
             realtime,
+            no_realtime,
             serve,
             system,
         } => {
@@ -520,12 +528,17 @@ fn main() -> Result<()> {
 
             // --output-dir and --serve imply --decode-audio.
             let decode_audio = decode_audio || output_dir.is_some() || serve.is_some();
+            let is_sdr = matches!(sample_source, SampleSource::Soapy(_));
+            let paced = pace_file_input(realtime, no_realtime, serve.is_some(), is_sdr);
+            if paced && !realtime {
+                tracing::info!("serving file input at real time; --no-realtime reads it unpaced");
+            }
+            let realtime = paced;
             // Bind before decoding so a bad address fails fast.
             let mut wire_sink = serve
                 .map(|address| serve::start(&address, system))
                 .transpose()?;
 
-            let is_sdr = matches!(sample_source, SampleSource::Soapy(_));
             let heartbeat_seconds =
                 heartbeat::resolve_heartbeat_interval(heartbeat_interval, no_heartbeat, is_sdr);
 
@@ -541,6 +554,7 @@ fn main() -> Result<()> {
                 call_timeout,
                 ?output_dir,
                 heartbeat_seconds,
+                realtime,
                 "starting wideband trunked decoder"
             );
             // max_voices=0 means unlimited; otherwise cap at the given value.
@@ -605,6 +619,17 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Whether `p25 trunk` paces its input at real time.
+///
+/// File input is paced when `--realtime` asks for it, or when it is served
+/// to live listeners (`--serve`) unless `--no-realtime` opts out: read
+/// unpaced, a file decodes many times faster than real time and listeners
+/// are disconnected for falling behind. Live SDR input is never paced; it
+/// arrives in real time already.
+fn pace_file_input(realtime: bool, no_realtime: bool, serving: bool, is_sdr: bool) -> bool {
+    !is_sdr && (realtime || (serving && !no_realtime))
 }
 
 /// Process exit code for device hardware errors.
@@ -1356,6 +1381,62 @@ mod tests {
             .err()
             .expect("--realtime with --device should be rejected");
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    fn trunk_file_args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+        let mut args = vec![
+            "p25",
+            "trunk",
+            "--input",
+            "wideband.iq",
+            "--center-freq",
+            "852350000",
+        ];
+        args.extend_from_slice(extra);
+        args
+    }
+
+    #[test]
+    fn serving_a_file_paces_it_unless_opted_out() {
+        // (realtime, no_realtime, serving, is_sdr) -> paced
+        assert!(pace_file_input(false, false, true, false), "--serve file");
+        assert!(!pace_file_input(false, true, true, false), "--no-realtime");
+        assert!(pace_file_input(true, false, false, false), "--realtime");
+        assert!(!pace_file_input(false, false, false, false), "plain file");
+        assert!(!pace_file_input(false, false, true, true), "--serve SDR");
+    }
+
+    #[test]
+    fn cli_trunk_no_realtime_parses_with_serve() {
+        let args = trunk_file_args(&["--serve", "127.0.0.1:0", "--no-realtime"]);
+        match Cli::try_parse_from(args).unwrap().command {
+            Command::Trunk {
+                realtime,
+                no_realtime,
+                ..
+            } => assert!(no_realtime && !realtime),
+            _ => panic!("expected Trunk command"),
+        }
+    }
+
+    #[test]
+    fn cli_trunk_no_realtime_requires_serve() {
+        let error = Cli::try_parse_from(trunk_file_args(&["--no-realtime"]))
+            .err()
+            .expect("--no-realtime without --serve should be rejected");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn cli_trunk_no_realtime_conflicts_with_realtime() {
+        let args = trunk_file_args(&["--serve", "127.0.0.1:0", "--realtime", "--no-realtime"]);
+        let error = Cli::try_parse_from(args)
+            .err()
+            .expect("--realtime with --no-realtime should be rejected");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     // -- Audio format CLI tests --

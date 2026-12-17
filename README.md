@@ -91,12 +91,14 @@ p25 devices
 
 `--serve` streams every call as its own Opus stream over TCP. Each listener
 subscribes to the talkgroups it wants and mixes them locally; the server
-never mixes. Use `--realtime` to replay a recording at real speed.
+never mixes. A served recording plays at real speed, as live SDR input
+would; `--no-realtime` reads it as fast as possible instead, which is only
+useful for tests and benchmarks because listeners cannot keep up.
 
 ```bash
 # Server: decode a recording (or --device for live SDR) and serve calls
 p25 trunk --input samples/iq/srrcs_wideband_852350000_2400k_cf32.iq \
-  -f 852350000 --modulation cqpsk --realtime --serve 127.0.0.1:7355 --system srrcs
+  -f 852350000 --modulation cqpsk --serve 127.0.0.1:7355 --system srrcs
 
 # Listener: talkgroup 3769 in the left ear, 3773 in the right
 # (omit --talkgroup to hear every call centred)
