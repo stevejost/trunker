@@ -45,7 +45,11 @@ pub struct CallStart {
 pub struct CallAudio {
     /// Call this audio belongs to.
     pub id: CallId,
-    /// Voice frame index within the call, starting at 0.
+    /// Index of this audio block within the call, starting at 0.
+    ///
+    /// Counts only voice frames that carried audio, so sequences are
+    /// gapless. Frames decoded before carrier acquisition have no audio
+    /// and are not numbered.
     pub sequence: u32,
     /// PCM samples: 8 kHz mono, raw vocoder scale (typical peak ~1000).
     pub samples: Vec<f32>,
@@ -58,7 +62,8 @@ pub struct CallEnd {
     pub id: CallId,
     /// Why it ended.
     pub reason: EndReason,
-    /// Number of voice frames the call carried.
+    /// Number of voice frames the call carried (including any that
+    /// carried no audio).
     pub frame_count: u32,
     /// Wall-clock time the end was detected.
     pub timestamp: SystemTime,
@@ -125,10 +130,13 @@ impl CallStream {
         if was_pending && call.state == CallState::Active {
             out.push(CallEvent::Started(call_start(call)));
         }
-        if let Some(samples) = &event.audio {
+        let Some(samples) = &event.audio else {
+            return;
+        };
+        if let Some((id, sequence)) = self.tracker.next_audio_sequence(event.frequency) {
             out.push(CallEvent::Audio(CallAudio {
-                id: call.id,
-                sequence: call.frame_count.saturating_sub(1),
+                id,
+                sequence,
                 samples: samples.clone(),
             }));
         }
@@ -139,6 +147,21 @@ impl CallStream {
         if let Some(ended) = self.tracker.timeout_call(frequency) {
             push_end(ended, out);
         }
+    }
+
+    /// End every open call, for when the decoder stops.
+    ///
+    /// Announced calls end with [`EndReason::Timeout`], so every
+    /// [`CallEvent::Started`] is matched by a [`CallEvent::Ended`].
+    pub fn finish(&mut self, out: &mut Vec<CallEvent>) {
+        for call in self.tracker.timeout_all() {
+            push_end(call, out);
+        }
+    }
+
+    /// Number of calls currently tracked (pending or active).
+    pub fn active_call_count(&self) -> usize {
+        self.tracker.active_call_count()
     }
 }
 
@@ -433,5 +456,107 @@ mod tests {
         out.clear();
         stream.handle_voice_event(&frame_with_audio(), &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn audio_sequence_contiguous_when_early_frames_lack_audio() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant(100, 4242), &mut out);
+        let frame = VoiceFrame {
+            chunks: [0; 8],
+            errors: [0; 7],
+        };
+        let silent = voice_event(ReceiverEvent::VoiceFrame(frame), None);
+        stream.handle_voice_event(&silent, &mut out);
+        stream.handle_voice_event(&silent, &mut out);
+        for _ in 0..3 {
+            stream.handle_voice_event(&frame_with_audio(), &mut out);
+        }
+        stream.handle_voice_event(&terminator(), &mut out);
+
+        let sequences: Vec<u32> = out
+            .iter()
+            .filter_map(|e| match e {
+                CallEvent::Audio(audio) => Some(audio.sequence),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sequences, [0, 1, 2], "sequence counts audio frames only");
+        let Some(CallEvent::Ended(end)) = out.last() else {
+            panic!("expected Ended last, got {out:?}");
+        };
+        assert_eq!(end.frame_count, 5, "frame_count counts every voice frame");
+    }
+
+    #[test]
+    fn shutdown_ends_open_calls() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 2);
+        let second = VoiceGrant {
+            frequency: Frequency::from_hz(FREQUENCY_HZ + 12_500),
+            ..grant(300, 0)
+        };
+        // A pending call that never carried voice ends silently.
+        stream.handle_grant(second, &mut out);
+        out.clear();
+
+        stream.finish(&mut out);
+
+        assert_eq!(out.len(), 1, "only the announced call ends: {out:?}");
+        let CallEvent::Ended(end) = &out[0] else {
+            panic!("expected Ended");
+        };
+        assert_eq!(end.reason, EndReason::Timeout);
+        assert_eq!(end.frame_count, 2);
+        assert_eq!(stream.active_call_count(), 0);
+    }
+
+    /// Check the call event contract: per id, one Started before any
+    /// Audio, at most one Ended, nothing after Ended, ids increasing.
+    fn assert_call_invariants(events: &[CallEvent]) {
+        use std::collections::HashMap;
+        let mut state: HashMap<CallId, &str> = HashMap::new();
+        let mut last_started: Option<u64> = None;
+        for event in events {
+            match event {
+                CallEvent::Started(start) => {
+                    assert!(state.insert(start.id, "started").is_none(), "{event:?}");
+                    let id = start.id.value();
+                    assert!(last_started.is_none_or(|last| id > last), "{event:?}");
+                    last_started = Some(id);
+                }
+                CallEvent::Audio(audio) => {
+                    assert_eq!(state.get(&audio.id), Some(&"started"), "{event:?}");
+                }
+                CallEvent::Ended(end) => {
+                    assert_eq!(state.insert(end.id, "ended"), Some("started"), "{event:?}");
+                }
+            }
+        }
+        assert!(
+            state.values().all(|s| *s == "ended"),
+            "every announced call must end: {state:?}"
+        );
+    }
+
+    #[test]
+    fn call_event_invariants_hold_across_lifecycle() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 2);
+        stream.handle_grant(grant(200, 7), &mut out); // displaces
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&terminator(), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out); // ignored
+        stream.handle_grant(grant(300, 8), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.finish(&mut out);
+
+        assert_call_invariants(&out);
+        let starts = out
+            .iter()
+            .filter(|e| matches!(e, CallEvent::Started(_)))
+            .count();
+        assert_eq!(starts, 3);
     }
 }
