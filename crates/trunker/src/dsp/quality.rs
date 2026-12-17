@@ -146,10 +146,10 @@ impl SymbolQuality {
 /// At high SNR, differential detection gives a phase error variance of
 /// about 1/(Es/N0). The demodulator's own floor
 /// ([`CQPSK_PHASE_ERROR_FLOOR_RAD`]) is removed first. Calibrated against
-/// a synthetic signal with known noise, the estimate is within 0.5 dB of
+/// a synthetic signal with known noise, the estimate is within 0.6 dB of
 /// Es/N0 from 8 to 20 dB; it is valid from about 8 dB (below that the
-/// phase error saturates) to about 22 dB (above that the floor
-/// dominates).
+/// phase error saturates and the estimate reads high, about 7 dB) to
+/// about 22 dB (above that the floor dominates).
 ///
 /// On air this is a modulation error ratio (MER, an SINR): simulcast
 /// delay spread and co-channel interference count as noise, not only
@@ -220,12 +220,22 @@ impl PowerMeter {
         self.samples
     }
 
+    /// Return the sums so far and start again from zero.
+    pub fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+
+    /// Mean power (`|x|²`, linear, 0 dBFS = 1.0), or 0.0 with no samples.
+    pub fn mean(&self) -> f64 {
+        if self.samples == 0 {
+            return 0.0;
+        }
+        self.sum_power / self.samples as f64
+    }
+
     /// Mean power in dBFS, or `None` with no samples or no power.
     pub fn dbfs(&self) -> Option<f64> {
-        if self.samples == 0 {
-            return None;
-        }
-        power_to_db(self.sum_power / self.samples as f64)
+        power_to_db(self.mean())
     }
 }
 
@@ -346,6 +356,17 @@ mod tests {
         meter.merge(&other);
         assert_eq!(meter.samples(), 2);
         assert!((meter.dbfs().unwrap() - (-40.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn power_meter_take_returns_the_mean_and_restarts() {
+        let mut meter = PowerMeter::default();
+        assert_eq!(meter.mean(), 0.0, "no samples");
+        meter.add(1.0);
+        meter.add(3.0);
+        let taken = meter.take();
+        assert_eq!(taken.mean(), 2.0);
+        assert_eq!(meter, PowerMeter::default());
     }
 
     #[test]

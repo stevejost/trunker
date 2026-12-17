@@ -59,12 +59,6 @@ impl Agc {
         self.power_estimate = self.reference * self.reference;
     }
 
-    /// Current estimate of the input power, `|x|²` averaged over about
-    /// 200 samples (linear; 0 dBFS = 1.0).
-    pub fn power_estimate(&self) -> f32 {
-        self.power_estimate
-    }
-
     /// Current gain factor applied to input samples.
     ///
     /// Computed as `reference / sqrt(power_estimate)`. Higher values

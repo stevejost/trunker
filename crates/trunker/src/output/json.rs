@@ -7,6 +7,7 @@
 use serde::Serialize;
 
 use crate::call_stream::EndedCallQuality;
+use crate::channel_manager::DroppedCall;
 use crate::decode::cc_follow::{CcAcquired, CcLost};
 use crate::decode::quality::{CallQuality, ChannelQuality, PROTECTED_BITS_PER_FRAME, percent};
 use crate::p25::ident::IdentTable;
@@ -1238,6 +1239,42 @@ pub fn channel_quality_line(channel: &ChannelQuality, modulation: Modulation) ->
 }
 
 // ---------------------------------------------------------------------------
+// Dropped call JSON (#142)
+// ---------------------------------------------------------------------------
+
+/// Why a `voice_dropped` call was not decoded: the `--max-voices` cap.
+pub const DROP_REASON_MAX_VOICES: &str = "max_voices";
+
+/// A `voice_dropped` line: a granted call that was not decoded.
+#[derive(Debug, Serialize)]
+pub struct VoiceDroppedJson {
+    /// Event type discriminator (always "voice_dropped").
+    #[serde(rename = "type")]
+    pub event_type: &'static str,
+    /// Receive frequency of the refused voice channel in MHz.
+    pub frequency: f64,
+    /// Talkgroup of the refused grant.
+    pub talkgroup: u16,
+    /// Why it was refused (always [`DROP_REASON_MAX_VOICES`]).
+    pub reason: &'static str,
+    /// Voice channels active when it was refused.
+    pub active_channels: usize,
+}
+
+/// Serialize a call dropped at the voice channel cap to a JSON line.
+pub fn voice_dropped_line(dropped: &DroppedCall) -> String {
+    let line = VoiceDroppedJson {
+        event_type: "voice_dropped",
+        frequency: dropped.frequency.mhz(),
+        talkgroup: dropped.talkgroup.value(),
+        reason: DROP_REASON_MAX_VOICES,
+        active_channels: dropped.active_channels,
+    };
+    // Plain numbers and static strings: serialization cannot fail.
+    serde_json::to_string(&line).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
 // Heartbeat JSON
 // ---------------------------------------------------------------------------
 
@@ -2009,6 +2046,21 @@ mod tests {
         assert!(
             line.ends_with(r#""ldus_missed":5,"idle_power_dbfs":-70.0}"#),
             "{line}"
+        );
+    }
+
+    // -- Dropped calls (#142) --
+
+    #[test]
+    fn voice_dropped_line_names_the_call_and_the_cap() {
+        let dropped = DroppedCall {
+            frequency: Frequency::from_hz(851_068_750),
+            talkgroup: TalkgroupId::new(200),
+            active_channels: 10,
+        };
+        assert_eq!(
+            voice_dropped_line(&dropped),
+            r#"{"type":"voice_dropped","frequency":851.06875,"talkgroup":200,"reason":"max_voices","active_channels":10}"#
         );
     }
 

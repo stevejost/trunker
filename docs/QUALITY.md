@@ -49,24 +49,24 @@ A dash means there was nothing to measure.
 | `frequency` | MHz | Voice channel receive frequency. |
 | `talkgroup` | | Talkgroup of the call. |
 | `source` | | Radio ID of the talker, or null if it was never known. |
-| `encrypted` | | True if most frames came from encrypted transmissions. The vote uses the header's ALGID, the LDU2 ALGID and the link control's encryption bit. Encrypted frames are never classed as repeated or silence by their content. |
+| `encrypted` | | True if most frames came from encrypted transmissions. The vote uses the header's ALGID, the LDU2 ALGID and the link control's encryption bit. Encrypted frames are never classed as repeated or silence by their content. On late entry (no header), the frames of the first LDU are classified before any vote arrives and count as clear, so an encrypted call joined late shows some repeated or silence frames from its ciphertext. |
 | `frames_expected` | frames | Decoded plus lost. One frame is 20 ms of audio. |
 | `clean` | frames | Decoded with no bit errors corrected. |
 | `corrected` | frames | FEC corrected some bit errors, and the vocoder played the frame. |
 | `repeated` | frames | The vocoder repeats the previous frame instead. This happens when the frame is invalid (b0 is not 0 to 207, or 216 to 219), or when it has too many errors (e0 ≥ 2 and eT ≥ 10 + 40·εR). The listener hears a stutter. |
 | `muted` | frames | Muted, because the error rate εR is above 0.0875. |
 | `silence` | frames | Silence frames (b0 is 216 to 219). Not damage. |
-| `lost` | frames | Never decoded. A frame is lost when its whole LDU was missed between two LDUs of one transmission. It is also lost when its LDU ended before all 9 frames decoded, through a Golay failure or lost sync. |
+| `lost` | frames | Never decoded. A frame is lost when its whole LDU was missed between two LDUs of one transmission. It is also lost when its LDU ended before all 9 frames decoded, through a Golay failure or lost sync. LDUs missed before a transmission's first decoded LDU or after its last one are not counted, nor is a final partial LDU when the call ends by timeout with no terminator or next NID. So `lost` is a lower bound, most of all on weak channels. |
 | `*_pct` | % | Each count above as a share of `frames_expected` (2 decimals). |
 | `impaired_pct` | % | (repeated + muted + lost) / frames_expected. This is the headline figure. |
 | `corrected_bits_mean` | bits | Bit errors corrected per decoded frame. |
 | `fec_ber_pct` | % | Corrected bits over the protected bits of the decoded frames (137 per frame). |
 | `symbols` | symbols | Symbols measured: those inside data units. |
-| `evm_pct`, `evm_db` | %, dB | RMS error vector magnitude relative to the outer symbol. |
+| `evm_pct`, `evm_db` | %, dB | RMS error vector magnitude relative to the RMS ideal symbol. For CQPSK that is the unit circle (phase EVM). For C4FM it is the RMS of the ideal levels ±1 and ±3, √5 levels. |
 | `phase_error_rms_deg` | degrees | CQPSK: RMS phase error of the differential symbols. Null for C4FM. |
 | `deviation_error_rms_hz` | Hz | C4FM: RMS deviation error (one level is 600 Hz). Null for CQPSK. |
-| `snr_est_db` | dB | CQPSK: Es/N0 estimated from the phase error. The demodulator's own 6.3° error floor is removed first. Valid from about 8 to 22 dB; 40 dB is the maximum. Null for C4FM. |
-| `power_dbfs` | dBFS | Mean received power while synced. CQPSK takes it from the AGC input; C4FM uses the IF sample at each decision. 0 dBFS is \|x\|² = 1. |
+| `snr_est_db` | dB | CQPSK: Es/N0 estimated from the phase error. The demodulator's own 6.3° error floor is removed first. Within 0.6 dB of the true Es/N0 from 8 to 20 dB on a synthetic signal, and valid from about 8 to 22 dB. Below 8 dB it saturates and reads high (about 7 dB). 40 dB is the maximum. Null for C4FM. |
+| `power_dbfs` | dBFS | Mean received power while synced: the IF power (channel filtered, before any AGC) averaged over each measured symbol's period. 0 dBFS is \|x\|² = 1. |
 | `sync_losses` | | Transmissions that missed at least one whole LDU. |
 | `ldus_missed` | LDUs | Whole LDUs missed (each is 9 frames, 180 ms). |
 
