@@ -1,6 +1,6 @@
 //! Message types carried inside wire frames.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{Frame, FrameKind, WireError};
 
@@ -9,12 +9,40 @@ pub const PROTOCOL_NAME: &str = "trunker";
 
 /// Protocol version sent in [`Hello`].
 ///
-/// Bump only for incompatible changes. Adding optional JSON fields or new
-/// event types is compatible: clients must ignore what they do not know.
+/// Bump only for incompatible changes. Adding optional JSON fields, event
+/// types, call end reasons or frame kinds is compatible: receivers ignore
+/// what they do not know ([`Event::Unknown`], [`CallEndReason::Unknown`],
+/// [`FrameKind::Unknown`]).
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Size of the fixed audio header: call id (8 bytes) + sequence (4 bytes).
-const AUDIO_HEADER_BYTES: usize = 12;
+/// Size of the call id at the start of an audio payload, in bytes.
+const CALL_ID_BYTES: usize = 8;
+
+/// Size of the sequence number after the call id, in bytes.
+const SEQUENCE_BYTES: usize = 4;
+
+/// Size of the fixed audio header: call id + sequence.
+const AUDIO_HEADER_BYTES: usize = CALL_ID_BYTES + SEQUENCE_BYTES;
+
+/// Codec of protocol v1 audio packets.
+pub const AUDIO_CODEC: &str = "opus";
+
+/// Sample rate of protocol v1 audio in hertz (the IMBE vocoder's output).
+pub const AUDIO_SAMPLE_RATE_HZ: u32 = 8_000;
+
+/// Channel count of protocol v1 audio: each call is mono.
+pub const AUDIO_CHANNELS: u8 = 1;
+
+/// Duration of one protocol v1 audio packet in milliseconds (one IMBE
+/// voice frame).
+pub const AUDIO_FRAME_MS: u32 = 20;
+
+/// Milliseconds in one second.
+const MILLISECONDS_PER_SECOND: u32 = 1_000;
+
+/// Samples in one protocol v1 audio packet: 160 (20 ms at 8 kHz).
+pub const AUDIO_FRAME_SAMPLES: usize =
+    (AUDIO_SAMPLE_RATE_HZ * AUDIO_FRAME_MS / MILLISECONDS_PER_SECOND) as usize;
 
 /// Engine-assigned identifier for one call, unique per server run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -33,7 +61,7 @@ pub struct Target {
 /// Audio encoding used by every [`AudioPacket`] on a connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioFormat {
-    /// Codec name; currently always `"opus"`.
+    /// Codec name; currently always [`AUDIO_CODEC`].
     pub codec: String,
     /// Sample rate in hertz.
     pub sample_rate: u32,
@@ -41,6 +69,19 @@ pub struct AudioFormat {
     pub channels: u8,
     /// Duration of one packet in milliseconds.
     pub frame_ms: u32,
+}
+
+impl AudioFormat {
+    /// The audio format of protocol v1, the only one servers send and
+    /// clients accept: 8 kHz mono Opus in 20 ms packets.
+    pub fn v1() -> Self {
+        Self {
+            codec: AUDIO_CODEC.into(),
+            sample_rate: AUDIO_SAMPLE_RATE_HZ,
+            channels: AUDIO_CHANNELS,
+            frame_ms: AUDIO_FRAME_MS,
+        }
+    }
 }
 
 /// First frame the server sends on every connection.
@@ -55,8 +96,11 @@ pub struct Hello {
 }
 
 /// Why a call ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+///
+/// Serialized as a snake_case string. A reason added by a later protocol
+/// revision deserializes as [`CallEndReason::Unknown`], so the call still
+/// ends on clients that predate it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallEndReason {
     /// The radio sent an end-of-transmission terminator.
     Terminator,
@@ -64,10 +108,48 @@ pub enum CallEndReason {
     Timeout,
     /// A new call replaced this one on the same channel.
     Displaced,
+    /// A reason this version does not know. Servers never send it.
+    Unknown,
+}
+
+impl CallEndReason {
+    /// Every reason with a wire name of its own.
+    const KNOWN: [Self; 3] = [Self::Terminator, Self::Timeout, Self::Displaced];
+
+    /// The reason's name on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Terminator => "terminator",
+            Self::Timeout => "timeout",
+            Self::Displaced => "displaced",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl Serialize for CallEndReason {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CallEndReason {
+    /// Any string is accepted; names this version does not know become
+    /// [`CallEndReason::Unknown`].
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Ok(Self::KNOWN
+            .into_iter()
+            .find(|reason| reason.as_str() == name)
+            .unwrap_or(Self::Unknown))
+    }
 }
 
 /// A server-to-client event. Sent to every client regardless of
 /// subscriptions, so user interfaces can show all activity.
+///
+/// An event type added by a later protocol revision deserializes as
+/// [`Event::Unknown`], which clients ignore.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -92,8 +174,7 @@ pub enum Event {
     ///
     /// Sent when voice link control names the talker, typically within
     /// half a second of [`Event::CallStart`]. A call keeps one talkgroup
-    /// for its whole life, so only the source is updated. Added in
-    /// protocol version 1; clients that predate it ignore it.
+    /// for its whole life, so only the source is updated.
     CallUpdate {
         /// The call that changed.
         call_id: CallId,
@@ -111,6 +192,10 @@ pub enum Event {
         /// Wall-clock end time in milliseconds since the Unix epoch.
         timestamp_ms: u64,
     },
+    /// An event type this version does not know; its fields are dropped.
+    /// Servers never send it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A client-to-server request.
@@ -149,18 +234,19 @@ impl AudioPacket {
 
     /// Decode an audio frame payload.
     pub fn from_payload(payload: &[u8]) -> Result<Self, WireError> {
-        if payload.len() < AUDIO_HEADER_BYTES {
-            return Err(WireError::AudioTooShort {
-                length: payload.len(),
-                minimum: AUDIO_HEADER_BYTES,
-            });
-        }
-        let (call_id, rest) = payload.split_at(8);
-        let (sequence, data) = rest.split_at(4);
+        let too_short = || WireError::AudioTooShort {
+            length: payload.len(),
+            minimum: AUDIO_HEADER_BYTES,
+        };
+        let (call_id, rest) = payload
+            .split_first_chunk::<CALL_ID_BYTES>()
+            .ok_or_else(too_short)?;
+        let (sequence, data) = rest
+            .split_first_chunk::<SEQUENCE_BYTES>()
+            .ok_or_else(too_short)?;
         Ok(Self {
-            // Both conversions cannot fail: split_at produced exact lengths.
-            call_id: CallId(u64::from_be_bytes(call_id.try_into().unwrap_or_default())),
-            sequence: u32::from_be_bytes(sequence.try_into().unwrap_or_default()),
+            call_id: CallId(u64::from_be_bytes(*call_id)),
+            sequence: u32::from_be_bytes(*sequence),
             data: data.to_vec(),
         })
     }
@@ -253,6 +339,52 @@ mod tests {
     }
 
     #[test]
+    fn end_reasons_round_trip() {
+        for reason in CallEndReason::KNOWN {
+            let json = serde_json::to_string(&reason).unwrap();
+            assert_eq!(
+                serde_json::from_str::<CallEndReason>(&json).unwrap(),
+                reason
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_end_reason_still_ends_the_call() {
+        let json = r#"{"type":"call_end","call_id":1,"reason":"preempted",
+                       "frame_count":3,"timestamp_ms":0}"#;
+        let event: Event = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            event,
+            Event::CallEnd {
+                call_id: CallId(1),
+                reason: CallEndReason::Unknown,
+                frame_count: 3,
+                timestamp_ms: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn end_reason_must_be_a_string() {
+        let json = r#"{"type":"call_end","call_id":1,"reason":7,
+                       "frame_count":3,"timestamp_ms":0}"#;
+        assert!(serde_json::from_str::<Event>(json).is_err());
+    }
+
+    #[test]
+    fn unknown_event_type_is_tolerated() {
+        let json = r#"{"type":"call_hold","call_id":1}"#;
+        let event: Event = serde_json::from_str(json).unwrap();
+        assert_eq!(event, Event::Unknown);
+    }
+
+    #[test]
+    fn event_without_type_is_rejected() {
+        assert!(serde_json::from_str::<Event>(r#"{"call_id":1}"#).is_err());
+    }
+
+    #[test]
     fn unknown_event_fields_are_ignored() {
         let json = r#"{"type":"call_end","call_id":1,"reason":"timeout",
                        "frame_count":3,"timestamp_ms":0,"added_in_v1_1":true}"#;
@@ -302,14 +434,27 @@ mod tests {
 
     #[test]
     fn short_audio_payload_is_rejected() {
-        let result = AudioPacket::from_payload(&[0; 11]);
-        assert!(matches!(
-            result,
-            Err(WireError::AudioTooShort {
-                length: 11,
-                minimum: 12
-            })
-        ));
+        // Short in the call id, and short in the sequence after it.
+        for length in [0, 7, 11] {
+            let result = AudioPacket::from_payload(&vec![0; length]);
+            assert!(
+                matches!(
+                    result,
+                    Err(WireError::AudioTooShort { length: actual, minimum: 12 }) if actual == length
+                ),
+                "{length}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_audio_format_is_8_khz_mono_opus_in_20_ms_packets() {
+        let json = serde_json::to_value(AudioFormat::v1()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"codec": "opus", "sample_rate": 8000, "channels": 1, "frame_ms": 20})
+        );
+        assert_eq!(AUDIO_FRAME_SAMPLES, 160);
     }
 
     #[test]
@@ -327,12 +472,7 @@ mod tests {
         let hello = Hello {
             protocol: PROTOCOL_NAME.into(),
             version: PROTOCOL_VERSION,
-            audio: AudioFormat {
-                codec: "opus".into(),
-                sample_rate: 8000,
-                channels: 1,
-                frame_ms: 20,
-            },
+            audio: AudioFormat::v1(),
         };
         let frame = Frame {
             kind: FrameKind::Hello,
