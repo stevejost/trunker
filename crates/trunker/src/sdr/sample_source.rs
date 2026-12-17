@@ -10,6 +10,7 @@ use super::error::SdrError;
 use super::sdrplay_source::SdrplaySource;
 use super::soapy_source::SoapySource;
 use super::u8_reader::U8Reader;
+use super::wav_reader::WavIqReader;
 
 /// IQ sample source: file or live SDR hardware.
 pub enum SampleSource {
@@ -17,6 +18,8 @@ pub enum SampleSource {
     Cf32(Cf32Reader),
     /// Read from a U8 IQ file (RTL-SDR native / .cu8).
     U8(U8Reader),
+    /// Read from a 16-bit stereo IQ WAV file (RIFF, RF64 or BW64).
+    Wav(WavIqReader),
     /// Stream from a SoapySDR device.
     Soapy(SoapySource),
     /// Stream from an SDRplay device through the native API.
@@ -86,6 +89,7 @@ impl Iterator for SampleSource {
         match self {
             SampleSource::Cf32(reader) => reader.next(),
             SampleSource::U8(reader) => reader.next(),
+            SampleSource::Wav(reader) => reader.next(),
             SampleSource::Soapy(source) => source.next(),
             SampleSource::Sdrplay(source) => source.next(),
         }
@@ -107,5 +111,20 @@ mod tests {
         assert!(source.sdr_stats_handles().is_none());
         assert!(source.device_error().is_none());
         assert_eq!(source.count(), 2);
+    }
+
+    #[test]
+    fn wav_source_is_a_file_source() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0")
+            .unwrap();
+        file.write_all(&48_000u32.to_le_bytes()).unwrap();
+        file.write_all(&192_000u32.to_le_bytes()).unwrap();
+        file.write_all(&[4, 0, 16, 0]).unwrap();
+        file.write_all(b"data\x04\0\0\0\0\x40\0\xc0").unwrap();
+        let source = SampleSource::Wav(WavIqReader::open(file.path()).unwrap());
+        assert!(!source.is_live());
+        assert!(source.sdr_stats_handles().is_none());
+        assert_eq!(source.collect::<Vec<_>>(), [Complex::new(0.5, -0.5)]);
     }
 }

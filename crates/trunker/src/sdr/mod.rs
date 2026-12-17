@@ -19,6 +19,7 @@ pub mod soapy_source;
 #[path = "soapy_stub.rs"]
 pub mod soapy_source;
 pub mod u8_reader;
+pub mod wav_reader;
 
 /// Whether this build has the native SDRplay source (feature `sdrplay`).
 pub const SDRPLAY_BUILT: bool = cfg!(feature = "sdrplay");

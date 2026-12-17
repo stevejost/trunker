@@ -58,7 +58,17 @@ p25 trunk --input wideband.cf32 --center-freq 852350000
 
 # With custom call timeout (default 3 seconds)
 p25 trunk --input wideband.cf32 --center-freq 852350000 --call-timeout 5.0
+
+# From an SDRconnect IQ recording (16-bit stereo WAV or RF64)
+p25 trunk --input SDRconnect_IQ_20261217_101353_852453125HZ.wav --frequency 853450000
 ```
+
+**WAV IQ input.** A 16-bit stereo IQ WAV (RIFF, RF64 or BW64, I in the left
+channel) is detected by its header; no `--format` is needed. The sample rate
+comes from the header (`-s` may only repeat it), and when `--center-freq` is
+not given it is taken from a `_<digits>HZ` suffix of the file name, as
+SDRconnect writes it. Raw files without a WAV header are still read as CF32
+unless `--format u8` is given, at `-s` or 2400000 by default.
 
 **Following a moving control channel.** Some sites rotate their control
 channel (SRRCS uses 852.350, 853.1875, 853.450 and 853.875 MHz). Repeat
@@ -492,6 +502,7 @@ trunker/
 │   │   ├── soapy_source.rs      # Live SDR via SoapySDR
 │   │   ├── cf32_reader.rs       # IQ file replay (CF32 format)
 │   │   ├── u8_reader.rs         # IQ file replay (U8 / RTL-SDR native format)
+│   │   ├── wav_reader.rs        # IQ file replay (16-bit stereo WAV / RF64, e.g. SDRconnect)
 │   │   └── error.rs
 │   │
 │   ├── dsp/
