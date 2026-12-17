@@ -348,7 +348,16 @@ cargo test tsbk::tests
 
 # Run integration tests with IQ fixtures
 cargo test --test decode_pipeline
+
+# Run the sample-file regression tests (needs the git-ignored captures in samples/iq/)
+cargo test --release -p trunker -- --ignored --skip rtlsdr_reads_nonzero_samples
 ```
+
+An ignored test whose sample file is missing fails, and the message names the
+path and the environment variable that overrides it (for example
+`TRUNKER_WIDEBAND_IQ`). To skip missing samples instead, set
+`TRUNKER_ALLOW_MISSING_SAMPLES=1`; each skipped test prints
+`SKIPPED: <test>: missing <path>` to stderr.
 
 ### Recording IQ Files for Development
 

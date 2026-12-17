@@ -9,7 +9,8 @@
 //!   [`ChannelManager`] with a synthesized two-channel CQPSK signal.
 //! - `wideband_first_minute_is_deterministic` decodes the first 60 s of
 //!   the SRRCS wideband capture twice. The capture is git-ignored, so the
-//!   test is `#[ignore]` and skips itself when the file is absent:
+//!   test is `#[ignore]`; a missing capture fails it unless
+//!   `TRUNKER_ALLOW_MISSING_SAMPLES=1` is set:
 //!
 //! ```text
 //! cargo test --release -p trunker --test voice_determinism -- --ignored
@@ -17,9 +18,11 @@
 //!
 //! Set `TRUNKER_WIDEBAND_IQ` to read the capture from another path.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -40,6 +43,8 @@ use trunker::p25::types::{ChannelNumber, Dibit, Frequency, SourceId, TalkgroupId
 use trunker::pipeline::Modulation;
 use trunker::sdr::cf32_reader::Cf32Reader;
 use trunker::sdr::sample_source::SampleSource;
+
+use common::{Sample, require_sample};
 
 // ---------------------------------------------------------------------------
 // Synthetic two-channel signal
@@ -245,8 +250,12 @@ fn synthetic_two_channel_run_is_deterministic() {
 // Wideband capture
 // ---------------------------------------------------------------------------
 
-/// Wideband capture, relative to the workspace root.
-const WIDEBAND_PATH: &str = "samples/iq/srrcs_wideband_852350000_2400k_cf32.iq";
+/// Wideband capture. `TRUNKER_WIDEBAND_IQ` overrides the path (for example
+/// from a worktree without `samples/`).
+const WIDEBAND: Sample = Sample {
+    path: "samples/iq/srrcs_wideband_852350000_2400k_cf32.iq",
+    variable: "TRUNKER_WIDEBAND_IQ",
+};
 
 /// Capture sample rate in samples per second.
 const WIDEBAND_RATE: u32 = 2_400_000;
@@ -331,21 +340,6 @@ impl VoiceFrameSink {
     }
 }
 
-/// Environment variable that overrides the capture path (for example
-/// from a worktree without `samples/`).
-const WIDEBAND_PATH_VARIABLE: &str = "TRUNKER_WIDEBAND_IQ";
-
-fn wideband_path() -> PathBuf {
-    std::env::var_os(WIDEBAND_PATH_VARIABLE).map_or_else(
-        || {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .join(WIDEBAND_PATH)
-        },
-        PathBuf::from,
-    )
-}
-
 fn decode_first_minute(path: &Path) -> VoiceFrameSink {
     let config = TrunkedDecoderConfig {
         sample_rate: WIDEBAND_RATE,
@@ -376,11 +370,9 @@ fn decode_first_minute(path: &Path) -> VoiceFrameSink {
 #[test]
 #[ignore = "needs the 4.5 GB wideband capture in samples/iq/"]
 fn wideband_first_minute_is_deterministic() {
-    let path = wideband_path();
-    if !path.exists() {
-        eprintln!("skipping: {} not found", path.display());
+    let Some(path) = require_sample(&WIDEBAND) else {
         return;
-    }
+    };
 
     let first = decode_first_minute(&path);
     let second = decode_first_minute(&path);
