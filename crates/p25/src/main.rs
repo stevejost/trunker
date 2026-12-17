@@ -435,17 +435,20 @@ fn main() -> Result<()> {
         } => {
             let running = setup_signal_handler()?;
             let settings = parse_settings(&device_settings.settings)?;
+            let live = LiveDeviceArgs {
+                gain_control: &gain_control,
+                antenna: antenna.as_deref(),
+                settings: &settings,
+                sdrplay: &sdrplay,
+                buffer_ms,
+            };
             let mut sample_source = open_sample_source(
                 source,
                 format,
-                &gain_control,
-                antenna.as_deref(),
-                &settings,
-                &sdrplay,
+                &live,
                 sample_rate,
                 live_tune_frequency(frequency, center_freq),
                 frequency,
-                buffer_ms,
                 running.clone(),
             )?;
 
@@ -513,13 +516,17 @@ fn main() -> Result<()> {
         } => {
             let running = setup_signal_handler()?;
             let settings = parse_settings(&device_settings.settings)?;
+            let live = LiveDeviceArgs {
+                gain_control: &gain_control,
+                antenna: antenna.as_deref(),
+                settings: &settings,
+                sdrplay: &sdrplay,
+                buffer_ms,
+            };
             let mut sample_source = open_sample_source(
                 source,
                 format,
-                &gain_control,
-                antenna.as_deref(),
-                &settings,
-                &sdrplay,
+                &live,
                 sample_rate,
                 center_freq,
                 if frequency != 0 {
@@ -527,7 +534,6 @@ fn main() -> Result<()> {
                 } else {
                     center_freq
                 },
-                buffer_ms,
                 running.clone(),
             )?;
 
@@ -687,24 +693,30 @@ fn live_tune_frequency(frequency: u64, center_freq: u64) -> u64 {
     }
 }
 
+/// CLI settings for a live radio (`--device`), SoapySDR or SDRplay.
+struct LiveDeviceArgs<'a> {
+    gain_control: &'a GainControl,
+    antenna: Option<&'a str>,
+    settings: &'a [(String, String)],
+    sdrplay: &'a SdrplayArgs,
+    /// Sample buffer length in milliseconds.
+    buffer_ms: u32,
+}
+
 /// Open the appropriate sample source based on CLI arguments.
 ///
 /// `frequency` is the frequency to tune; `control_channel_hz` is only
 /// used to warn when the control channel sits on the SDRplay DC spike.
-#[allow(clippy::too_many_arguments)]
 fn open_sample_source(
     source: InputSource,
     format: CliFormat,
-    gain_control: &GainControl,
-    antenna: Option<&str>,
-    settings: &[(String, String)],
-    sdrplay: &SdrplayArgs,
+    live: &LiveDeviceArgs,
     sample_rate: u32,
     frequency: u64,
     control_channel_hz: u64,
-    buffer_ms: u32,
     running: Arc<AtomicBool>,
 ) -> Result<SampleSource> {
+    let sdrplay = live.sdrplay;
     if let Some(input_path) = source.input {
         sdrplay.reject_for("file input")?;
         let path = Path::new(&input_path);
@@ -724,14 +736,10 @@ fn open_sample_source(
                 DeviceRoute::Sdrplay { serial } => {
                     return open_sdrplay(
                         serial,
-                        gain_control,
-                        antenna,
-                        settings,
-                        sdrplay,
+                        live,
                         sample_rate,
                         frequency,
                         control_channel_hz,
-                        buffer_ms,
                         running,
                     );
                 }
@@ -742,16 +750,16 @@ fn open_sample_source(
         } else {
             "this build (rebuild with --features sdrplay)"
         })?;
-        validate_device_args(frequency, gain_control)?;
-        let gain = resolve_gain(gain_control);
+        validate_device_args(frequency, live.gain_control)?;
+        let gain = resolve_gain(live.gain_control);
         let soapy = SoapySource::open(
             &device_args,
             frequency,
             sample_rate,
             gain,
-            antenna,
-            settings,
-            buffer_ms,
+            live.antenna,
+            live.settings,
+            live.buffer_ms,
             running,
         )?;
         Ok(SampleSource::Soapy(soapy))
@@ -765,20 +773,15 @@ fn open_sample_source(
 ///
 /// Warns when the control channel at `control_channel_hz` would sit on
 /// the zero-IF DC spike of a radio tuned to `frequency`.
-#[allow(clippy::too_many_arguments)]
 fn open_sdrplay(
     serial: Option<String>,
-    gain_control: &GainControl,
-    antenna: Option<&str>,
-    settings: &[(String, String)],
-    sdrplay: &SdrplayArgs,
+    live: &LiveDeviceArgs,
     sample_rate: u32,
     frequency: u64,
     control_channel_hz: u64,
-    buffer_ms: u32,
     running: Arc<AtomicBool>,
 ) -> Result<SampleSource> {
-    validate_sdrplay_args(frequency, gain_control, settings)?;
+    validate_sdrplay_args(frequency, live.gain_control, live.settings)?;
     if sdrplay_config::near_dc(frequency, control_channel_hz) {
         tracing::warn!(
             frequency,
@@ -788,6 +791,7 @@ fn open_sdrplay(
             sdrplay_config::DC_GUARD_HZ
         );
     }
+    let sdrplay = live.sdrplay;
     let options = SdrplayOptions {
         serial,
         center_frequency_hz: frequency,
@@ -795,10 +799,10 @@ fn open_sdrplay(
         bandwidth_khz: sdrplay.bandwidth,
         lna_state: sdrplay.lna_state,
         if_gain_reduction_db: sdrplay.if_gain_reduction,
-        auto_gain: gain_control.auto_gain,
-        antenna: antenna.map(str::to_string),
+        auto_gain: live.gain_control.auto_gain,
+        antenna: live.antenna.map(str::to_string),
         ppm: sdrplay.ppm,
-        buffer_ms,
+        buffer_ms: live.buffer_ms,
     };
     let source = SdrplaySource::open(&options.validate()?, running)?;
     Ok(SampleSource::Sdrplay(source))
@@ -1582,20 +1586,24 @@ mod tests {
             lna_state: Some(3),
             ..SdrplayArgs::default()
         };
+        let gain_control = GainControl {
+            gain: Some(30.0),
+            auto_gain: false,
+        };
+        let live = LiveDeviceArgs {
+            gain_control: &gain_control,
+            antenna: None,
+            settings: &[],
+            sdrplay: &sdrplay,
+            buffer_ms: 500,
+        };
         let result = open_sample_source(
             source,
             CliFormat::Cf32,
-            &GainControl {
-                gain: Some(30.0),
-                auto_gain: false,
-            },
-            None,
-            &[],
-            &sdrplay,
+            &live,
             2_400_000,
             852_350_000,
             852_350_000,
-            500,
             Arc::new(AtomicBool::new(true)),
         );
         match result {

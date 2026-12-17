@@ -3,15 +3,16 @@
 //! Open sequence: `Open` → `ApiVersion` → `LockDeviceApi` → `GetDevices`
 //! → `SelectDevice` → `UnlockDeviceApi` → `GetDeviceParams` → write the
 //! settings → `Init`. Teardown runs in reverse through guard types:
-//! `Uninit` → `ReleaseDevice` → `Close`, and only then is the callback
-//! context freed (callbacks have stopped once `Uninit` returns).
+//! `Uninit` → `ReleaseDevice` → `Close`. The callback context is freed
+//! only after `Uninit` succeeds (callbacks have stopped by then); if
+//! `Uninit` fails it is leaked, as callbacks may still be running.
 //!
 //! The callbacks run on an API thread. They only push into a lock-free
 //! ring and set atomics (see [`super::sdrplay_stream`]); the decode
 //! thread pulls CF32 samples through the [`Iterator`] impl.
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -310,6 +311,13 @@ struct CallbackContext {
     device: Option<DeviceHandle>,
 }
 
+// The API thread reads the context through a shared pointer while the
+// decode thread owns it, so it must be `Sync`.
+const _: () = {
+    const fn assert_sync<T: Sync>() {}
+    assert_sync::<CallbackContext>();
+};
+
 /// Decode an API event and its parameters.
 fn decode_event(event_id: EventT, params: Option<&EventParamsT>) -> DeviceEvent {
     match (event_id, params) {
@@ -384,50 +392,66 @@ unsafe extern "C" fn event_callback(
     run_guarded(&context.shared, || {
         // SAFETY: null-checked by as_ref; valid for the call.
         let event = decode_event(event_id, unsafe { params.as_ref() });
-        let ack = context.device.map(|handle| {
-            move || {
-                // SAFETY: the device is initialised while callbacks run.
-                unsafe {
-                    sdrplay_api_Update(
-                        handle.0,
-                        tuner,
-                        UPDATE_CTRL_OVERLOAD_MSG_ACK,
-                        UPDATE_EXT1_NONE,
-                    )
-                };
-            }
-        });
-        handle_event(&context.shared, event, ack.as_ref().map(|f| f as &dyn Fn()));
+        if handle_event(&context.shared, event)
+            && let Some(device) = context.device
+        {
+            // SAFETY: the device is initialised while callbacks run.
+            unsafe {
+                sdrplay_api_Update(
+                    device.0,
+                    tuner,
+                    UPDATE_CTRL_OVERLOAD_MSG_ACK,
+                    UPDATE_EXT1_NONE,
+                )
+            };
+        }
     });
 }
 
-/// An initialised, streaming device; `Uninit` on drop, then release,
-/// close, and only then free the callback context.
+/// Everything the API reads through our pointers between `Init` and
+/// `Uninit`, in one heap allocation.
+struct ApiCallbacks {
+    functions: CallbackFnsT,
+    context: CallbackContext,
+}
+
+/// An initialised, streaming device; `Uninit` on drop, then release and
+/// close.
 struct StreamingDevice {
     selected: SelectedDevice,
-    _callbacks: Box<CallbackFnsT>,
-    _context: Box<CallbackContext>,
+    /// Owned through a raw pointer (from `Box::leak`), never through a
+    /// `Box`: the API thread reads it until `Uninit` succeeds, and moving
+    /// a `Box` would assert unique access while it does.
+    callbacks: NonNull<ApiCallbacks>,
 }
 
 impl StreamingDevice {
     /// `Init` with our callbacks; samples start flowing.
-    fn init(mut selected: SelectedDevice, context: Box<CallbackContext>) -> Result<Self, SdrError> {
-        let mut callbacks = Box::new(CallbackFnsT {
-            stream_a: Some(stream_callback),
-            stream_b: None,
-            event: Some(event_callback),
-        });
-        let context_ptr = ptr::from_ref::<CallbackContext>(&context)
-            .cast_mut()
-            .cast::<c_void>();
-        // SAFETY: the device is selected and configured; callbacks and
-        // context are boxed and outlive Uninit (see Drop).
-        let code = unsafe { sdrplay_api_Init(selected.device.dev, &mut *callbacks, context_ptr) };
-        check("sdrplay_api_Init", code, &mut selected.device)?;
+    fn init(mut selected: SelectedDevice, context: CallbackContext) -> Result<Self, SdrError> {
+        let callbacks = NonNull::from(Box::leak(Box::new(ApiCallbacks {
+            functions: CallbackFnsT {
+                stream_a: Some(stream_callback),
+                stream_b: None,
+                event: Some(event_callback),
+            },
+            context,
+        })));
+        let raw = callbacks.as_ptr();
+        // SAFETY: `raw` is a live allocation; these only compute field
+        // addresses, without creating references.
+        let (functions, context) = unsafe { (&raw mut (*raw).functions, &raw mut (*raw).context) };
+        // SAFETY: the device is selected and configured; both pointers
+        // stay valid until Uninit succeeds (see Drop).
+        let code = unsafe { sdrplay_api_Init(selected.device.dev, functions, context.cast()) };
+        if let Err(error) = check("sdrplay_api_Init", code, &mut selected.device) {
+            // SAFETY: from Box::leak above; Init failed, so the API keeps
+            // no pointer into the allocation.
+            drop(unsafe { Box::from_raw(raw) });
+            return Err(error);
+        }
         Ok(Self {
             selected,
-            _callbacks: callbacks,
-            _context: context,
+            callbacks,
         })
     }
 }
@@ -436,8 +460,17 @@ impl Drop for StreamingDevice {
     fn drop(&mut self) {
         // SAFETY: matched with the successful Init.
         let code = unsafe { sdrplay_api_Uninit(self.selected.device.dev) };
-        if code != SUCCESS {
-            tracing::warn!(code, "sdrplay_api_Uninit failed");
+        if code == SUCCESS {
+            // SAFETY: from Box::leak in `init`; callbacks have stopped
+            // once Uninit succeeds, so nothing else uses the allocation.
+            drop(unsafe { Box::from_raw(self.callbacks.as_ptr()) });
+        } else {
+            // Callbacks may still be running: leak the context rather
+            // than free memory the API thread may read.
+            tracing::warn!(
+                code,
+                "sdrplay_api_Uninit failed; leaking the callback context"
+            );
         }
     }
 }
@@ -472,11 +505,11 @@ impl SdrplaySource {
         let shared = Arc::new(SharedState::default());
         let (writer, consumer) =
             sample_ring(ring_capacity(config.buffer_ms, config.sample_rate_hz));
-        let context = Box::new(CallbackContext {
+        let context = CallbackContext {
             writer,
             shared: shared.clone(),
             device: Some(DeviceHandle(selected.device.dev)),
-        });
+        };
         let stream = Box::new(StreamingDevice::init(selected, context)?);
         tracing::info!(
             device = ?stream.selected.info,
@@ -672,6 +705,9 @@ mod tests {
 
     /// Ring size used by the overflow test (the ring rounds nothing up).
     const MIN_TEST_RING: usize = 8;
+
+    /// `sdrplay_api_Tuner_A`.
+    const TUNER_A: TunerSelectT = 1;
 
     fn send_event(context: &CallbackContext, event_id: EventT, params: Option<EventParamsT>) {
         let mut params = params;

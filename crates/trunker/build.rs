@@ -4,7 +4,7 @@
 //! describe the build host). A missing library directory is a warning,
 //! not an error, so `cargo check` still works without the API installed.
 //!
-//! - Windows: `%SDRPLAY_API_DIR%\{x64,x86,arm64}`, default
+//! - Windows: `%SDRPLAY_API_DIR%\{x64,arm64}`, default
 //!   `C:\Program Files\SDRplay\API`, linking `sdrplay_api.lib`. At run
 //!   time `sdrplay_api.dll` must be next to `p25.exe` or on `PATH`.
 //! - Other targets: `$SDRPLAY_API_DIR/lib`, default `/usr/local/lib`,
@@ -29,8 +29,9 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let api_dir = env::var_os("SDRPLAY_API_DIR").map(PathBuf::from);
     let lib_dir = if target_os == "windows" {
+        // The bindings are 64-bit only (see sdrplay_ffi.rs), so there is
+        // no x86 arm.
         let arch_dir = match target_arch.as_str() {
-            "x86" => "x86",
             "aarch64" => "arm64",
             _ => "x64",
         };
