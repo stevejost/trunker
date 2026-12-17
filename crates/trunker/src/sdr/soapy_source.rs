@@ -624,6 +624,17 @@ fn create_stream(device: &Device) -> Result<RxStream<Complex<f32>>, SdrError> {
 /// SoapySDR and hardware drivers (RTL-SDR, etc.) print informational messages
 /// directly to stderr via C `fprintf`. When `p25 cc` is piped to `p25 monitor`,
 /// these writes share the terminal and corrupt the TUI alternate screen.
+///
+/// On non-Unix platforms the closure simply runs; driver output is not hidden.
+#[cfg(not(unix))]
+fn suppress_stderr<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    f()
+}
+
+#[cfg(unix)]
 fn suppress_stderr<F, R>(f: F) -> R
 where
     F: FnOnce() -> R,
