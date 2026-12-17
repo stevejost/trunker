@@ -15,6 +15,8 @@ use trunker::p25::nid::NidIntegrityPolicy;
 use trunker::pipeline;
 use trunker::sdr::cf32_reader::Cf32Reader;
 use trunker::sdr::sample_source::SampleSource;
+use trunker::sdr::sdrplay_config::{self, DeviceRoute, SdrplayArgs, SdrplayOptions};
+use trunker::sdr::sdrplay_source::{self, SdrplaySource};
 use trunker::sdr::soapy_source::{self, SoapySource};
 use trunker::sdr::u8_reader::U8Reader;
 
@@ -114,7 +116,9 @@ struct InputSource {
     #[arg(short, long)]
     input: Option<String>,
 
-    /// SoapySDR device argument string (e.g. "driver=rtlsdr").
+    /// SoapySDR device argument string (e.g. "driver=rtlsdr"), or
+    /// "sdrplay" / "driver=sdrplay,serial=X" for the native SDRplay source
+    /// (builds with the `sdrplay` feature).
     #[arg(short, long)]
     device: Option<String>,
 }
@@ -169,6 +173,9 @@ enum Command {
         #[command(flatten)]
         device_settings: DeviceSettings,
 
+        #[command(flatten)]
+        sdrplay: SdrplayArgs,
+
         /// Antenna port name (e.g. "Antenna A"). See `p25 devices` output.
         #[arg(long)]
         antenna: Option<String>,
@@ -185,8 +192,9 @@ enum Command {
         #[arg(short, long, default_value_t = 0)]
         frequency: u64,
 
-        /// Center frequency of the IQ capture in Hz (for file input only).
-        /// When provided with --frequency, an NCO shifts the signal to baseband.
+        /// Center frequency of the IQ capture in Hz; for live SDR, the
+        /// frequency to tune. When provided with --frequency, an NCO
+        /// shifts the signal to baseband.
         #[arg(long, default_value_t = 0)]
         center_freq: u64,
 
@@ -234,6 +242,9 @@ enum Command {
 
         #[command(flatten)]
         device_settings: DeviceSettings,
+
+        #[command(flatten)]
+        sdrplay: SdrplayArgs,
 
         /// Antenna port name (e.g. "Antenna A"). See `p25 devices` output.
         #[arg(long)]
@@ -343,7 +354,7 @@ enum Command {
         action: trunker::debug::DebugAction,
     },
 
-    /// List available SoapySDR devices.
+    /// List available SDR devices (native SDRplay, then SoapySDR).
     Devices,
 
     /// Monitor P25 control channel activity from JSON lines on stdin.
@@ -408,6 +419,7 @@ fn main() -> Result<()> {
             source,
             gain_control,
             device_settings,
+            sdrplay,
             antenna,
             format,
             sample_rate,
@@ -429,7 +441,9 @@ fn main() -> Result<()> {
                 &gain_control,
                 antenna.as_deref(),
                 &settings,
+                &sdrplay,
                 sample_rate,
+                live_tune_frequency(frequency, center_freq),
                 frequency,
                 buffer_ms,
                 running.clone(),
@@ -445,7 +459,7 @@ fn main() -> Result<()> {
                 0.0
             };
 
-            let is_sdr = matches!(sample_source, SampleSource::Soapy(_));
+            let is_sdr = sample_source.is_live();
             let heartbeat_seconds =
                 heartbeat::resolve_heartbeat_interval(heartbeat_interval, no_heartbeat, is_sdr);
 
@@ -476,6 +490,7 @@ fn main() -> Result<()> {
             source,
             gain_control,
             device_settings,
+            sdrplay,
             antenna,
             format,
             sample_rate,
@@ -504,8 +519,14 @@ fn main() -> Result<()> {
                 &gain_control,
                 antenna.as_deref(),
                 &settings,
+                &sdrplay,
                 sample_rate,
                 center_freq,
+                if frequency != 0 {
+                    frequency
+                } else {
+                    center_freq
+                },
                 buffer_ms,
                 running.clone(),
             )?;
@@ -525,7 +546,7 @@ fn main() -> Result<()> {
                 .map(|address| serve::start(&address, system))
                 .transpose()?;
 
-            let is_sdr = matches!(sample_source, SampleSource::Soapy(_));
+            let is_sdr = sample_source.is_live();
             let heartbeat_seconds =
                 heartbeat::resolve_heartbeat_interval(heartbeat_interval, no_heartbeat, is_sdr);
 
@@ -580,7 +601,10 @@ fn main() -> Result<()> {
             trunker::debug::run(action)?;
         }
         Command::Devices => {
-            soapy_source::list_devices();
+            sdrplay_source::list_devices();
+            if trunker::sdr::SOAPY_BUILT || !trunker::sdr::SDRPLAY_BUILT {
+                soapy_source::list_devices();
+            }
         }
         Command::Monitor { grant_timeout } => {
             let config = trunker::monitor::MonitorConfig {
@@ -653,7 +677,20 @@ fn setup_signal_handler() -> Result<Arc<AtomicBool>> {
     Ok(running)
 }
 
+/// Frequency to tune a live radio to in `p25 cc`: `--center-freq` when
+/// given (the NCO then moves `--frequency` to baseband), else `--frequency`.
+fn live_tune_frequency(frequency: u64, center_freq: u64) -> u64 {
+    if center_freq != 0 {
+        center_freq
+    } else {
+        frequency
+    }
+}
+
 /// Open the appropriate sample source based on CLI arguments.
+///
+/// `frequency` is the frequency to tune; `control_channel_hz` is only
+/// used to warn when the control channel sits on the SDRplay DC spike.
 #[allow(clippy::too_many_arguments)]
 fn open_sample_source(
     source: InputSource,
@@ -661,12 +698,15 @@ fn open_sample_source(
     gain_control: &GainControl,
     antenna: Option<&str>,
     settings: &[(String, String)],
+    sdrplay: &SdrplayArgs,
     sample_rate: u32,
     frequency: u64,
+    control_channel_hz: u64,
     buffer_ms: u32,
     running: Arc<AtomicBool>,
 ) -> Result<SampleSource> {
     if let Some(input_path) = source.input {
+        sdrplay.reject_for("file input")?;
         let path = Path::new(&input_path);
         match format {
             CliFormat::Cf32 => {
@@ -679,6 +719,29 @@ fn open_sample_source(
             }
         }
     } else if let Some(device_args) = source.device {
+        let device_args =
+            match sdrplay_config::route_device(&device_args, trunker::sdr::SDRPLAY_BUILT) {
+                DeviceRoute::Sdrplay { serial } => {
+                    return open_sdrplay(
+                        serial,
+                        gain_control,
+                        antenna,
+                        settings,
+                        sdrplay,
+                        sample_rate,
+                        frequency,
+                        control_channel_hz,
+                        buffer_ms,
+                        running,
+                    );
+                }
+                DeviceRoute::Soapy(device_args) => device_args,
+            };
+        sdrplay.reject_for(if trunker::sdr::SDRPLAY_BUILT {
+            "SoapySDR input"
+        } else {
+            "this build (rebuild with --features sdrplay)"
+        })?;
         validate_device_args(frequency, gain_control)?;
         let gain = resolve_gain(gain_control);
         let soapy = SoapySource::open(
@@ -696,6 +759,49 @@ fn open_sample_source(
         // clap's required group ensures we never reach here.
         bail!("specify --input or --device")
     }
+}
+
+/// Open the native SDRplay source (`--device sdrplay`).
+///
+/// Warns when the control channel at `control_channel_hz` would sit on
+/// the zero-IF DC spike of a radio tuned to `frequency`.
+#[allow(clippy::too_many_arguments)]
+fn open_sdrplay(
+    serial: Option<String>,
+    gain_control: &GainControl,
+    antenna: Option<&str>,
+    settings: &[(String, String)],
+    sdrplay: &SdrplayArgs,
+    sample_rate: u32,
+    frequency: u64,
+    control_channel_hz: u64,
+    buffer_ms: u32,
+    running: Arc<AtomicBool>,
+) -> Result<SampleSource> {
+    validate_sdrplay_args(frequency, gain_control, settings)?;
+    if sdrplay_config::near_dc(frequency, control_channel_hz) {
+        tracing::warn!(
+            frequency,
+            control_channel_hz,
+            "control channel is within {} Hz of the tuned centre (zero-IF DC spike); \
+             tune off-channel, e.g. -f 852453125 for SRRCS",
+            sdrplay_config::DC_GUARD_HZ
+        );
+    }
+    let options = SdrplayOptions {
+        serial,
+        center_frequency_hz: frequency,
+        sample_rate_hz: sample_rate,
+        bandwidth_khz: sdrplay.bandwidth,
+        lna_state: sdrplay.lna_state,
+        if_gain_reduction_db: sdrplay.if_gain_reduction,
+        auto_gain: gain_control.auto_gain,
+        antenna: antenna.map(str::to_string),
+        ppm: sdrplay.ppm,
+        buffer_ms,
+    };
+    let source = SdrplaySource::open(&options.validate()?, running)?;
+    Ok(SampleSource::Sdrplay(source))
 }
 
 /// Parse `key=value` setting strings into tuples.
@@ -717,6 +823,28 @@ fn validate_device_args(frequency: u64, gain_control: &GainControl) -> Result<()
     }
     if gain_control.gain.is_none() && !gain_control.auto_gain {
         bail!("specify --gain or --auto-gain for live SDR mode");
+    }
+    Ok(())
+}
+
+/// Validate the CLI for the native SDRplay source: a frequency is needed,
+/// and the SoapySDR-only `--gain` and `--setting` are rejected.
+fn validate_sdrplay_args(
+    frequency: u64,
+    gain_control: &GainControl,
+    settings: &[(String, String)],
+) -> Result<()> {
+    if frequency == 0 {
+        bail!("frequency is required for live SDR mode (use --frequency or --center-freq)");
+    }
+    if gain_control.gain.is_some() {
+        bail!(
+            "--gain is not used with --device sdrplay; set --lna-state and \
+             --if-gain-reduction instead, or use --auto-gain"
+        );
+    }
+    if let Some((key, _)) = settings.first() {
+        bail!("--setting {key}=... is SoapySDR-only and not used with --device sdrplay");
     }
     Ok(())
 }
@@ -1438,5 +1566,151 @@ mod tests {
             "mp3",
         ]);
         assert!(cli.is_err(), "invalid audio format should be rejected");
+    }
+
+    // -- SDRplay CLI tests (no hardware is opened) --
+
+    fn no_gain() -> GainControl {
+        GainControl {
+            gain: None,
+            auto_gain: false,
+        }
+    }
+
+    fn open_with_sdrplay_flag(source: InputSource) -> anyhow::Error {
+        let sdrplay = SdrplayArgs {
+            lna_state: Some(3),
+            ..SdrplayArgs::default()
+        };
+        let result = open_sample_source(
+            source,
+            CliFormat::Cf32,
+            &GainControl {
+                gain: Some(30.0),
+                auto_gain: false,
+            },
+            None,
+            &[],
+            &sdrplay,
+            2_400_000,
+            852_350_000,
+            852_350_000,
+            500,
+            Arc::new(AtomicBool::new(true)),
+        );
+        match result {
+            Ok(_) => panic!("SDRplay-only flag must be rejected"),
+            Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn sdrplay_flags_rejected_for_file_input() {
+        let temp = write_test_cf32(&[Complex::new(0.0, 0.0)]);
+        let err = open_with_sdrplay_flag(InputSource {
+            input: Some(temp.path().to_string_lossy().into_owned()),
+            device: None,
+        });
+        let message = err.to_string();
+        assert!(
+            message.contains("--lna-state") && message.contains("file input"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn sdrplay_flags_rejected_for_soapy_device() {
+        // Rejected before any device is opened.
+        let err = open_with_sdrplay_flag(InputSource {
+            input: None,
+            device: Some("driver=rtlsdr".to_string()),
+        });
+        assert!(err.to_string().contains("--lna-state"), "{err}");
+    }
+
+    #[test]
+    fn validate_sdrplay_args_accepts_defaults() {
+        assert!(validate_sdrplay_args(852_453_125, &no_gain(), &[]).is_ok());
+        let auto = GainControl {
+            gain: None,
+            auto_gain: true,
+        };
+        assert!(validate_sdrplay_args(852_453_125, &auto, &[]).is_ok());
+    }
+
+    #[test]
+    fn validate_sdrplay_args_requires_frequency() {
+        let err = validate_sdrplay_args(0, &no_gain(), &[]).unwrap_err();
+        assert!(err.to_string().contains("frequency is required"));
+    }
+
+    #[test]
+    fn validate_sdrplay_args_rejects_gain() {
+        let gain = GainControl {
+            gain: Some(30.0),
+            auto_gain: false,
+        };
+        let err = validate_sdrplay_args(852_453_125, &gain, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--lna-state") && err.contains("--if-gain-reduction"));
+    }
+
+    #[test]
+    fn validate_sdrplay_args_rejects_settings() {
+        let settings = [("rfgain_sel".to_string(), "5".to_string())];
+        let err = validate_sdrplay_args(852_453_125, &no_gain(), &settings)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rfgain_sel") && err.contains("SoapySDR-only"));
+    }
+
+    #[test]
+    fn live_tune_frequency_prefers_center_freq() {
+        assert_eq!(live_tune_frequency(852_350_000, 0), 852_350_000);
+        assert_eq!(live_tune_frequency(852_350_000, 852_453_125), 852_453_125);
+    }
+
+    #[test]
+    fn cli_trunk_sdrplay_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--device",
+            "sdrplay",
+            "-s",
+            "6000000",
+            "-f",
+            "852453125",
+            "--frequency",
+            "852350000",
+            "--antenna",
+            "A",
+            "--lna-state",
+            "5",
+            "--if-gain-reduction",
+            "40",
+            "--bandwidth",
+            "5000",
+            "--ppm",
+            "-1.5",
+        ])
+        .unwrap();
+        let Command::Trunk { sdrplay, .. } = cli.command else {
+            panic!("expected trunk");
+        };
+        assert_eq!(sdrplay.lna_state, Some(5));
+        assert_eq!(sdrplay.if_gain_reduction, Some(40));
+        assert_eq!(sdrplay.bandwidth, Some(5000));
+        assert_eq!(sdrplay.ppm, Some(-1.5));
+    }
+
+    #[test]
+    fn cli_cc_sdrplay_flags_default_to_none() {
+        let cli = Cli::try_parse_from(["p25", "cc", "--input", "test.iq"]).unwrap();
+        let Command::Cc { sdrplay, .. } = cli.command else {
+            panic!("expected cc");
+        };
+        assert_eq!(sdrplay.first_flag_used(), None);
     }
 }

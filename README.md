@@ -140,6 +140,48 @@ listener into `ffplay` from **cmd.exe** or **PowerShell 7.4+**: Windows
 PowerShell 5.1 re-encodes bytes passed between programs and corrupts the
 audio.
 
+### SDRplay (native API, no SoapySDR)
+
+The `sdrplay` feature talks to an RSPdx or RSPdx-R2 through the SDRplay API
+3.15 directly. Install the API from sdrplay.com first; its service must be
+running, and SDRconnect (or any other SDRplay app) must be closed, because
+the device is exclusive.
+
+- **Windows:** `cargo build --release -p p25 --no-default-features --features sdrplay`.
+  The build links `sdrplay_api.lib` from `SDRPLAY_API_DIR\x64` (default
+  `C:\Program Files\SDRplay\API`). At run time `sdrplay_api.dll` must be next
+  to `p25.exe` or on `PATH`, otherwise the exe does not start at all (error
+  0xC0000135), not even for file decodes:
+  `copy "C:\Program Files\SDRplay\API\x64\sdrplay_api.dll" target\release\`
+- **Linux:** `cargo build --release -p p25 --features sdrplay` links
+  `libsdrplay_api.so` from `/usr/local/lib` (or `$SDRPLAY_API_DIR/lib`).
+
+`p25 devices` lists each SDRplay device with the `--device` value to use.
+`--device sdrplay` opens the first one; `--device driver=sdrplay,serial=X`
+picks one by serial. In a build without the feature, these go to SoapySDR.
+
+```bash
+p25 trunk --device sdrplay -s 6000000 -f 852453125 --frequency 852350000 \
+  --modulation cqpsk --antenna A --lna-state 5 --if-gain-reduction 40 \
+  --decode-audio --json-output
+```
+
+- Tune a little off the control channel (here 103 kHz): the radio runs
+  zero-IF, and its DC spike would land on a channel tuned exactly.
+- `-s` is 2 to 10 MS/s and a multiple of 24 kHz. At 6 MS/s the default
+  5 MHz filter covers 850.05 to 854.85 MHz. At 2.4 MS/s the 1.536 MHz filter
+  attenuates channels near the band edges.
+- Gain: `--lna-state` (0 is the most gain, 0-20 at 852 MHz, default 5) and
+  `--if-gain-reduction` (20-59 dB, default 40). Hardware AGC is off unless
+  `--auto-gain` is given. `--gain` and `--setting` are SoapySDR-only.
+- Also: `--bandwidth KHZ`, `--ppm F`, `--antenna A|B|C`, `--buffer-ms`.
+- Exit code 2 means the device was removed or failed, or the stream stalled.
+- Hardware tests (run on the machine with the radio; H7 asks you to unplug
+  the radio and H8 needs SDRconnect open, so run those two on their own).
+  On Windows, first put the DLL on `PATH` for the test binary
+  (`set PATH=%PATH%;C:\Program Files\SDRplay\API\x64`):
+  `cargo test -p trunker --release --no-default-features --features sdrplay --lib -- --ignored --nocapture --test-threads=1 hardware_h1 hardware_h2 hardware_h3 hardware_h9`
+
 ---
 
 ## Filtering JSON Output
