@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use num_complex::Complex;
 
-use crate::call_stream::{CallEvent, CallStream, voice_grants};
+use crate::call_stream::{CallEvent, CallInput, CallStream, voice_grants};
 use crate::channel_manager::{ChannelManager, ChannelManagerConfig, IqDelivery, VoiceChannelEvent};
 use crate::decode::cc_follow::{CcFollower, FollowEvent, FollowTimings};
 use crate::decode::control_channel::emit_heartbeat_event;
@@ -149,8 +149,9 @@ struct TrunkedDecoder<'a, W: Write> {
     tsbk_count: u64,
     /// Voice channels, calls and their consumers.
     voice: VoiceCalls,
-    /// Voice channel events of the current step (reused buffer).
-    voice_events: Vec<VoiceChannelEvent>,
+    /// Call stream inputs of the current step: voice events, channel
+    /// expiries and held grants, in sample order (reused buffer).
+    voice_events: Vec<CallInput>,
     /// Paces decoding at the sample rate (`--realtime`).
     pacer: Option<Pacer>,
     /// JSON lines and heartbeats.
@@ -494,6 +495,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             tsbks = self.tsbk_count,
             active_voice_channels,
             dropped_iq_batches = self.voice.channel_manager.dropped_iq_batches(),
+            late_voice_events = self.voice.channel_manager.late_voice_events(),
             unattributed_voice_frames = self.voice.call_stream.unattributed_frames(),
             "trunked decode complete"
         );
@@ -522,21 +524,21 @@ fn iq_delivery_for(source: &SampleSource) -> IqDelivery {
     }
 }
 
-/// Hand released voice events to every consumer: stats, JSON output, call
-/// stream, expiry handling, then the recorder and the event sink.
+/// Hand released call stream inputs to every consumer: voice events to
+/// stats and JSON output, every input to the call stream, then voice
+/// events and call events to the recorder and the event sink.
 ///
 /// Returns `false` if the sink requested shutdown.
 fn dispatch_voice_events<S: EventSink + ?Sized>(
     voice: &mut VoiceCalls,
-    voice_events: &[VoiceChannelEvent],
+    voice_events: &[CallInput],
     stats: &mut TrunkStats,
     json_output: bool,
     out: &mut impl Write,
     mut sink: Option<&mut S>,
 ) -> bool {
     process_voice_events(voice_events, stats, json_output, out);
-    voice.track_voice_events(voice_events);
-    voice.handle_expired_channels();
+    voice.handle_call_inputs(voice_events);
 
     // Forward voice frames, decoded audio and call events to the sink.
     forward_voice_events(voice_events, sink.as_deref_mut()) && voice.deliver_call_events(sink)
@@ -544,12 +546,12 @@ fn dispatch_voice_events<S: EventSink + ?Sized>(
 
 /// Process voice channel events: count frames and emit JSON.
 fn process_voice_events(
-    voice_events: &[VoiceChannelEvent],
+    voice_events: &[CallInput],
     stats: &mut TrunkStats,
     json_output: bool,
     out: &mut impl Write,
 ) {
-    for voice_event in voice_events {
+    for voice_event in voice_events.iter().filter_map(CallInput::voice_event) {
         if matches!(voice_event.event, ReceiverEvent::VoiceFrame(_)) {
             stats.voice_frames += 1;
         }
@@ -563,13 +565,13 @@ fn process_voice_events(
 ///
 /// Returns `false` if the sink requested shutdown.
 fn forward_voice_events<S: EventSink + ?Sized>(
-    voice_events: &[VoiceChannelEvent],
+    voice_events: &[CallInput],
     sink: Option<&mut S>,
 ) -> bool {
     let Some(sink) = sink else {
         return true;
     };
-    for voice_event in voice_events {
+    for voice_event in voice_events.iter().filter_map(CallInput::voice_event) {
         let ReceiverEvent::VoiceFrame(ref vf) = voice_event.event else {
             continue;
         };
@@ -641,33 +643,21 @@ impl VoiceCalls {
     }
 
     /// Spawn or refresh voice channels for a TSBK's grants, then start
-    /// the matching calls. Non-grant TSBKs are ignored.
+    /// the matching calls, now or once the channel manager releases them
+    /// after earlier voice (see [`ChannelManager::handle_grants`]).
+    /// Non-grant TSBKs are ignored.
     fn handle_grants(&mut self, tsbk: &Tsbk, ident_table: &IdentTable) {
         let grants = voice_grants(tsbk, ident_table);
-        self.channel_manager.handle_grants(&grants);
-        for grant in &grants {
-            // Only a running pipeline can produce voice or expire; a call
-            // for any other grant (out of band, over the cap) would leak.
-            if self.channel_manager.is_channel_active(grant.frequency) {
-                self.call_stream.handle_grant(*grant, &mut self.call_events);
-            }
+        for grant in self.channel_manager.handle_grants(&grants) {
+            self.call_stream.handle_grant(grant, &mut self.call_events);
         }
     }
 
-    /// Feed voice channel events to the call stream.
-    fn track_voice_events(&mut self, voice_events: &[VoiceChannelEvent]) {
-        for voice_event in voice_events {
-            self.call_stream
-                .handle_voice_event(voice_event, &mut self.call_events);
-        }
-    }
-
-    /// End the calls of voice channels torn down by the channel manager
-    /// since the last check.
-    fn handle_expired_channels(&mut self) {
-        for frequency in self.channel_manager.take_expired() {
-            self.call_stream
-                .handle_channel_expired(frequency, &mut self.call_events);
+    /// Feed call stream inputs released by the channel manager to the call
+    /// stream.
+    fn handle_call_inputs(&mut self, inputs: &[CallInput]) {
+        for input in inputs {
+            self.call_stream.handle_input(input, &mut self.call_events);
         }
     }
 
@@ -1015,18 +1005,18 @@ mod tests {
         )
     }
 
-    fn voice_event(event: ReceiverEvent, audio: Option<Vec<f32>>) -> VoiceChannelEvent {
-        VoiceChannelEvent {
+    fn voice_event(event: ReceiverEvent, audio: Option<Vec<f32>>) -> CallInput {
+        CallInput::Voice(VoiceChannelEvent {
             frequency: Frequency::from_hz(IN_BAND_HZ),
             talkgroup: TalkgroupId::new(100),
             source: SourceId::new(0),
             nac: Nac::new(0x5FC),
             event,
             audio,
-        }
+        })
     }
 
-    fn frame_with_audio() -> VoiceChannelEvent {
+    fn frame_with_audio() -> CallInput {
         let frame = VoiceFrame {
             chunks: [0; 8],
             errors: [0; 7],
@@ -1034,7 +1024,7 @@ mod tests {
         voice_event(ReceiverEvent::VoiceFrame(frame), Some(vec![0.5; 160]))
     }
 
-    fn terminator() -> VoiceChannelEvent {
+    fn terminator() -> CallInput {
         let nid = NetworkId {
             access_code: Nac::new(0x5FC),
             data_unit: DataUnit::VoiceSimpleTerminator,
@@ -1044,7 +1034,7 @@ mod tests {
     }
 
     /// A standard Group Voice Channel User link control.
-    fn link_control(talkgroup: u16, source: u32) -> VoiceChannelEvent {
+    fn link_control(talkgroup: u16, source: u32) -> CallInput {
         let [_, s2, s1, s0] = source.to_be_bytes();
         let [t1, t0] = talkgroup.to_be_bytes();
         let lc = LinkControlFields::new([0x00, 0x00, 0, 0, t1, t0, s2, s1, s0]);
@@ -1126,7 +1116,7 @@ mod tests {
         let table = ident_table();
         let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio(), frame_with_audio(), terminator()]);
+        voice.handle_call_inputs(&[frame_with_audio(), frame_with_audio(), terminator()]);
 
         let mut sink = CollectingSink::new();
         assert!(voice.deliver_call_events(Some(&mut sink)));
@@ -1151,7 +1141,7 @@ mod tests {
         let table = ident_table();
         let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
         voice.handle_grants(&grant_update_explicit(0x6009, 100), &table);
-        voice.track_voice_events(&[frame_with_audio(), link_control(100, 55)]);
+        voice.handle_call_inputs(&[frame_with_audio(), link_control(100, 55)]);
 
         let mut sink = CollectingSink::new();
         assert!(voice.deliver_call_events(Some(&mut sink)));
@@ -1174,7 +1164,7 @@ mod tests {
         let table = ident_table();
         let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio(), frame_with_audio()]);
+        voice.handle_call_inputs(&[frame_with_audio(), frame_with_audio()]);
 
         let mut sink = CollectingSink::new();
         sink.accept_limit = 1;
@@ -1188,7 +1178,7 @@ mod tests {
         let table = ident_table();
         let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio()]);
+        voice.handle_call_inputs(&[frame_with_audio()]);
 
         assert!(voice.deliver_call_events::<CollectingSink>(None));
         assert!(voice.call_events.is_empty());
@@ -1199,7 +1189,7 @@ mod tests {
         let table = ident_table();
         let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio()]);
+        voice.handle_call_inputs(&[frame_with_audio()]);
         voice.finish();
 
         let ended = voice
@@ -1232,9 +1222,9 @@ mod tests {
         let table = ident_table();
         let mut voice = recording_voice(dir.path(), manager_config());
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio(), frame_with_audio(), terminator()]);
+        voice.handle_call_inputs(&[frame_with_audio(), frame_with_audio(), terminator()]);
         // Hang-time voice on the same talkgroup is a second call.
-        voice.track_voice_events(&[frame_with_audio(), terminator()]);
+        voice.handle_call_inputs(&[frame_with_audio(), terminator()]);
 
         let mut sink = CollectingSink::new();
         assert!(voice.deliver_call_events(Some(&mut sink)));
@@ -1258,9 +1248,9 @@ mod tests {
         let table = ident_table();
         let mut voice = recording_voice(dir.path(), manager_config());
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio()]);
+        voice.handle_call_inputs(&[frame_with_audio()]);
         voice.handle_grants(&grant(0x6009, 200, 7), &table);
-        voice.track_voice_events(&[frame_with_audio()]);
+        voice.handle_call_inputs(&[frame_with_audio()]);
 
         assert!(voice.deliver_call_events::<CollectingSink>(None));
 
@@ -1276,17 +1266,18 @@ mod tests {
         config.call_timeout_seconds = 0.02; // 48000 samples, under one sync interval
         let mut voice = recording_voice(dir.path(), config);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio()]);
+        voice.handle_call_inputs(&[frame_with_audio()]);
         assert!(voice.deliver_call_events::<CollectingSink>(None));
         assert_eq!(recorder_of(&voice).active_recording_count(), 1);
 
         let mut sink = CollectingSink::new();
-        let mut events = Vec::new();
+        let mut inputs = Vec::new();
         for _ in 0..crate::channel_manager::SYNC_INTERVAL_SAMPLES {
+            inputs.clear();
             voice
                 .channel_manager
-                .process_sample(Complex::new(0.0, 0.0), &mut events);
-            voice.handle_expired_channels();
+                .process_sample(Complex::new(0.0, 0.0), &mut inputs);
+            voice.handle_call_inputs(&inputs);
             assert!(voice.deliver_call_events(Some(&mut sink)));
         }
 
@@ -1309,7 +1300,7 @@ mod tests {
         let table = ident_table();
         let mut voice = recording_voice(dir.path(), manager_config());
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
-        voice.track_voice_events(&[frame_with_audio(), terminator()]);
+        voice.handle_call_inputs(&[frame_with_audio(), terminator()]);
 
         let mut sink = CollectingSink::new();
         sink.accept_limit = 1;
@@ -1354,7 +1345,7 @@ mod tests {
         decoder
             .voice
             .handle_grants(&grant(0x6009, 100, 4242), &ident_table());
-        decoder.voice.track_voice_events(&[frame_with_audio()]);
+        decoder.voice.handle_call_inputs(&[frame_with_audio()]);
         decoder
     }
 
