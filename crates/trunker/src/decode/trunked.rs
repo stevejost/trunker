@@ -1,7 +1,7 @@
 //! Wideband trunked decoder loop (CC + voice channels).
 //!
-//! Extracts `decode_trunked` from main.rs into the library so it can be
-//! reused by multiple frontends (CLI, LiveKit server).
+//! Lives in the library so every frontend (`p25 trunk`, `p25-server`)
+//! runs the same decoder.
 
 use std::io::Write;
 use std::path::PathBuf;
