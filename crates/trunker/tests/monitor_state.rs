@@ -5,7 +5,10 @@ use std::time::Duration;
 use trunker::monitor::parse::{ParsedMessage, parse_json_line};
 use trunker::monitor::state::MonitorState;
 
-/// Feed all 1223 lines from the SRRCS CQPSK sample through MonitorState.
+/// Feed all 1219 lines from the SRRCS CQPSK sample through MonitorState.
+///
+/// The sample is `p25 cc --modulation cqpsk` on the SRRCS control channel
+/// recording, regenerated after the opcode audit (#118).
 fn load_sample_state() -> MonitorState {
     let mut state = MonitorState::new(Duration::from_secs(3));
     let jsonl = include_str!("../../../samples/op25_reference/trunker_cqpsk_output.jsonl");
@@ -21,8 +24,8 @@ fn load_sample_state() -> MonitorState {
 fn all_messages_processed() {
     let state = load_sample_state();
     assert_eq!(
-        state.message_count, 1223,
-        "expected 1223 messages from sample file"
+        state.message_count, 1219,
+        "expected 1219 messages from sample file"
     );
 }
 
@@ -31,10 +34,11 @@ fn system_info_wacn_populated() {
     let state = load_sample_state();
     assert!(
         state.system_info.wacn.is_some(),
-        "WACN should be populated from NET_STS_BCST/NET2_STS_BCST"
+        "WACN should be populated from NET_STS_BCST"
     );
-    // Last NET_STS_BCST in file is on line 1222 with WACN=0x0C018
-    assert_eq!(state.system_info.wacn.as_deref(), Some("0x0C018"));
+    // Every NET_STS_BCST (0x3B) carries the SRRCS WACN. SCCB (0x39) carries
+    // no WACN and must not change it.
+    assert_eq!(state.system_info.wacn.as_deref(), Some("0xBEE00"));
 }
 
 #[test]
@@ -44,8 +48,8 @@ fn system_info_system_id_populated() {
         state.system_info.system_id.is_some(),
         "system_id should be populated from NET_STS_BCST"
     );
-    // Last setter is NET_STS_BCST on line 1222 with system_id=0x704
-    assert_eq!(state.system_info.system_id.as_deref(), Some("0x704"));
+    // NET_STS_BCST and RFSS_STS_BCST both give the SRRCS system ID.
+    assert_eq!(state.system_info.system_id.as_deref(), Some("0x5F2"));
 }
 
 #[test]
@@ -155,7 +159,7 @@ fn raw_log_capped_at_500() {
         "raw_log should be capped at 500, got {}",
         state.raw_log.len()
     );
-    // With 1223 messages, the cap should be hit exactly
+    // With 1219 messages, the cap should be hit exactly
     assert_eq!(
         state.raw_log.len(),
         500,
@@ -166,9 +170,9 @@ fn raw_log_capped_at_500() {
 #[test]
 fn no_panics_on_any_line() {
     // This test verifies that process_message never panics on any real data.
-    // If this test passes, we know the parser handles all 1223 lines gracefully.
+    // If this test passes, we know the parser handles all 1219 lines gracefully.
     let state = load_sample_state();
-    assert_eq!(state.message_count, 1223);
+    assert_eq!(state.message_count, 1219);
 }
 
 #[test]
@@ -189,7 +193,7 @@ fn frequency_resolution_works_after_ident_table_populated() {
 
 #[test]
 fn parse_real_group_voice_grant() {
-    let line = r#"{"nac":"0x5FC","opcode":"0x00","name":"GRP_V_CH_GRANT","last_block":false,"manufacturer_id":144,"channel":3851,"frequency":null,"talkgroup":3851,"source":985871}"#;
+    let line = r#"{"nac":"0x5FC","opcode":"0x00","name":"GRP_V_CH_GRANT","last_block":true,"manufacturer_id":0,"channel":433,"frequency":null,"talkgroup":2821,"source":9180201}"#;
     let msg = parse_json_line(line).unwrap();
     match msg {
         ParsedMessage::GroupVoiceGrant {
@@ -198,9 +202,9 @@ fn parse_real_group_voice_grant() {
             source,
             frequency,
         } => {
-            assert_eq!(channel, 3851);
-            assert_eq!(talkgroup, 3851);
-            assert_eq!(source, 985871);
+            assert_eq!(channel, 433);
+            assert_eq!(talkgroup, 2821);
+            assert_eq!(source, 9180201);
             assert!(frequency.is_none());
         }
         other => panic!("expected GroupVoiceGrant, got {other:?}"),
@@ -230,7 +234,7 @@ fn parse_real_grant_update() {
 
 #[test]
 fn parse_real_net_sts_bcst() {
-    let line = r#"{"nac":"0x5FC","opcode":"0x39","name":"NET_STS_BCST","last_block":true,"manufacturer_id":0,"wacn":"0x0C018","system_id":"0x704","channel":459,"frequency":null}"#;
+    let line = r#"{"nac":"0x5FC","opcode":"0x3B","name":"NET_STS_BCST","last_block":true,"manufacturer_id":0,"wacn":"0xBEE00","system_id":"0x5F2","channel":215,"frequency":852.35,"service_class":"0x70"}"#;
     let msg = parse_json_line(line).unwrap();
     match msg {
         ParsedMessage::NetworkStatusBroadcast {
@@ -239,10 +243,10 @@ fn parse_real_net_sts_bcst() {
             channel,
             frequency,
         } => {
-            assert_eq!(wacn, "0x0C018");
-            assert_eq!(system_id, "0x704");
-            assert_eq!(channel, 459);
-            assert!(frequency.is_none());
+            assert_eq!(wacn, "0xBEE00");
+            assert_eq!(system_id, "0x5F2");
+            assert_eq!(channel, 215);
+            assert_eq!(frequency, Some(852.35));
         }
         other => panic!("expected NetworkStatusBroadcast, got {other:?}"),
     }
@@ -271,7 +275,7 @@ fn parse_real_rfss_sts_bcst() {
 
 #[test]
 fn parse_real_iden_up_tdma() {
-    let line = r#"{"nac":"0x5FC","opcode":"0x3D","name":"IDEN_UP_TDMA","last_block":false,"manufacturer_id":0,"identifier":4,"bandwidth":12500,"transmit_offset":-39000000,"channel_spacing":12500,"base_frequency":935012500}"#;
+    let line = r#"{"nac":"0x5FC","opcode":"0x33","name":"IDEN_UP_TDMA","last_block":false,"manufacturer_id":0,"identifier":4,"bandwidth":12500,"transmit_offset":-39000000,"channel_spacing":12500,"base_frequency":935012500}"#;
     let msg = parse_json_line(line).unwrap();
     match msg {
         ParsedMessage::IdentifierUpdateTdma {
@@ -312,7 +316,7 @@ fn parse_real_adj_sts_bcst() {
 
 #[test]
 fn parse_unknown_opcode_from_sample() {
-    let line = r#"{"nac":"0x5FC","opcode":"0x30","name":"UNKNOWN","last_block":false,"manufacturer_id":0,"data":"00042A344F50EBD6"}"#;
+    let line = r#"{"nac":"0x5FC","opcode":"0x2B","name":"UNKNOWN","last_block":false,"manufacturer_id":0,"data":"000F87010C898803"}"#;
     let msg = parse_json_line(line).unwrap();
     match msg {
         ParsedMessage::Other { name } => {
@@ -324,8 +328,8 @@ fn parse_unknown_opcode_from_sample() {
 
 #[test]
 fn parse_grant_with_resolved_frequency() {
-    // Last lines of the sample file have resolved frequencies
-    let line = r#"{"nac":"0x5FC","opcode":"0x00","name":"GRP_V_CH_GRANT","last_block":false,"manufacturer_id":144,"channel":3847,"frequency":875.05,"talkgroup":3847,"source":984847}"#;
+    // Grants after the first IDEN_UP have resolved frequencies
+    let line = r#"{"nac":"0x5FC","opcode":"0x00","name":"GRP_V_CH_GRANT","last_block":true,"manufacturer_id":0,"channel":433,"frequency":853.7125,"talkgroup":2821,"source":9180201}"#;
     let msg = parse_json_line(line).unwrap();
     match msg {
         ParsedMessage::GroupVoiceGrant {
@@ -334,10 +338,10 @@ fn parse_grant_with_resolved_frequency() {
             talkgroup,
             source,
         } => {
-            assert_eq!(channel, 3847);
-            assert!((frequency.unwrap() - 875.05).abs() < 0.001);
-            assert_eq!(talkgroup, 3847);
-            assert_eq!(source, 984847);
+            assert_eq!(channel, 433);
+            assert!((frequency.unwrap() - 853.7125).abs() < 0.001);
+            assert_eq!(talkgroup, 2821);
+            assert_eq!(source, 9180201);
         }
         other => panic!("expected GroupVoiceGrant, got {other:?}"),
     }
