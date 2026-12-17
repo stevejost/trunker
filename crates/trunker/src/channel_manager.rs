@@ -157,15 +157,13 @@ impl VoiceThreadHandle {
     /// carrying the locked NAC; voice frames are covered by their LDU's
     /// NID every 180 ms.
     ///
-    /// Events from before the spawn sample are ignored: they come from an
-    /// expired thread on the same frequency that has not exited yet
-    /// ([`IqDelivery::DropWhenLagging`]). This thread cannot produce
-    /// them, as a NID takes far more samples than one IQ batch.
+    /// The caller drops events from before the spawn sample (see
+    /// [`ChannelManager::accept_message`]).
     fn note_event(&mut self, sample_index: u64, event: &ReceiverEvent) {
         let ReceiverEvent::Nid(nid) = event else {
             return;
         };
-        if !nid.parity_ok || sample_index < self.spawn_sample {
+        if !nid.parity_ok {
             return;
         }
         let locked_nac = *self.locked_nac.get_or_insert(nid.access_code);
@@ -568,7 +566,8 @@ impl ChannelManager {
     /// stopped by expiry are returned in the same call that reports its
     /// frequency through [`ChannelManager::take_expired`]. With
     /// [`IqDelivery::DropWhenLagging`] expiry does not wait for the
-    /// thread, so its final events may be returned later.
+    /// thread, so its final events may be returned later, or dropped if a
+    /// new channel has started on the frequency meanwhile.
     pub fn process_sample(&mut self, sample: Complex<f32>, events: &mut Vec<VoiceChannelEvent>) {
         self.sample_count += 1;
 
@@ -617,6 +616,11 @@ impl ChannelManager {
     /// [`ChannelManager::take_expired`].
     pub fn finish(&mut self, events: &mut Vec<VoiceChannelEvent>) {
         self.flush_iq_batch();
+        // Expired threads first, while the channels that replaced them are
+        // still active, so their late events are dropped (see
+        // `accept_message`).
+        self.join_stopping_threads();
+        self.receive_available();
         let mut frequencies: Vec<Frequency> = self.active_channels.keys().copied().collect();
         frequencies.sort_unstable();
         for frequency in frequencies {
@@ -624,11 +628,16 @@ impl ChannelManager {
                 self.stop_channel(handle);
             }
         }
+        self.join_stopping_threads();
+        self.receive_available();
+        self.release_pending(events);
+    }
+
+    /// Wait for every stopped voice thread to exit.
+    fn join_stopping_threads(&mut self) {
         for (frequency, join_handle) in self.stopping_threads.drain(..) {
             join_voice_thread(frequency, join_handle);
         }
-        self.receive_available();
-        self.release_pending(events);
     }
 
     /// Return the frequencies of channels torn down since the last call.
@@ -720,6 +729,13 @@ impl ChannelManager {
     }
 
     /// Hold a voice event for release, or record a thread's progress.
+    ///
+    /// An event from before the spawn sample of the channel now active on
+    /// its frequency is dropped. It comes from an expired thread on that
+    /// frequency that has not exited yet ([`IqDelivery::DropWhenLagging`]),
+    /// and would otherwise be counted against the new channel's call,
+    /// after events already released. The new thread cannot produce such
+    /// an event, as a frame takes far more samples than one IQ batch.
     fn accept_message(&mut self, message: VoiceThreadMessage) {
         match message {
             VoiceThreadMessage::Event {
@@ -727,6 +743,15 @@ impl ChannelManager {
                 event,
             } => {
                 if let Some(handle) = self.active_channels.get_mut(&event.frequency) {
+                    if sample_index < handle.spawn_sample {
+                        tracing::debug!(
+                            frequency = %event.frequency,
+                            sample_index,
+                            spawn_sample = handle.spawn_sample,
+                            "dropped a late event from an expired voice thread"
+                        );
+                        return;
+                    }
                     handle.note_event(sample_index, &event.event);
                 }
                 self.pending.push((sample_index, event));
@@ -1077,7 +1102,7 @@ impl Drop for ChannelManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::call_stream::voice_grants;
+    use crate::call_stream::{CallEvent, CallStream, GrantKind, VoiceGrant, voice_grants};
     use crate::p25::ident::IdentTable;
     use crate::p25::tsbk::{Tsbk, TsbkHeader, TsbkOpcode, TsbkPayload};
     use std::sync::atomic::Ordering as AtomicOrdering;
@@ -2529,20 +2554,46 @@ mod tests {
         assert_eq!(handle.last_activity_sample, 50, "activity never moves back");
     }
 
-    #[test]
-    fn note_event_ignores_events_from_before_spawn() {
-        let (mut handle, _iq_receiver) = one_slot_handle();
-        handle.spawn_sample = 100;
-        handle.last_activity_sample = 100;
+    fn event_message(sample_index: u64, event: VoiceChannelEvent) -> VoiceThreadMessage {
+        VoiceThreadMessage::Event {
+            sample_index,
+            event,
+        }
+    }
 
-        handle.note_event(99, &ldu1());
+    #[test]
+    fn accept_message_drops_events_from_before_the_active_channel_spawned() {
+        let mut manager = fake_manager();
+        let frequency = Frequency::from_hz(852_000_000);
+        manager.sample_count = 100;
+        insert_fake_channel(&mut manager, frequency, false, None);
+
+        manager.accept_message(event_message(99, channel_event(frequency, ldu1())));
+        assert!(manager.pending.is_empty(), "an expired thread's event");
+        let handle = &manager.active_channels[&frequency];
         assert_eq!(
             handle.locked_nac, None,
             "an expired thread's NID does not lock the new channel"
         );
-        handle.note_event(100, &ldu1());
+
+        manager.accept_message(event_message(100, channel_event(frequency, ldu1())));
+        assert_eq!(manager.pending.len(), 1);
+        let handle = &manager.active_channels[&frequency];
         assert_eq!(handle.locked_nac, Some(Nac::new(TEST_NAC_VALUE)));
         assert_eq!(handle.last_activity_sample, 100);
+    }
+
+    #[test]
+    fn accept_message_keeps_late_events_of_a_frequency_with_no_channel() {
+        let mut manager = fake_manager();
+        manager.sample_count = 100;
+        let frequency = Frequency::from_hz(852_000_000);
+
+        manager.accept_message(event_message(5, frame_event(frequency, 7)));
+
+        let mut events = Vec::new();
+        manager.release_pending(&mut events);
+        assert_eq!(frame_markers(&events), [(852_000_000, 7)]);
     }
 
     // -------------------------------------------------------------------
@@ -2635,5 +2686,83 @@ mod tests {
 
         assert_eq!(manager.take_expired(), [frequency]);
         assert!(manager.stopping_threads.is_empty());
+    }
+
+    /// Talkgroup of the call on a respawned channel.
+    const NEW_TALKGROUP: u16 = 200;
+
+    /// Run released voice events through a call stream that saw an
+    /// explicit grant of `frequency` to [`NEW_TALKGROUP`].
+    fn calls_after_new_grant(frequency: Frequency, events: &[VoiceChannelEvent]) -> Vec<CallEvent> {
+        let mut calls = CallStream::new();
+        let mut out = Vec::new();
+        let grant = VoiceGrant {
+            frequency,
+            talkgroup: TalkgroupId::new(NEW_TALKGROUP),
+            source: Some(SourceId::new(1234)),
+            kind: GrantKind::Explicit,
+        };
+        calls.handle_grant(grant, &mut out);
+        for event in events {
+            calls.handle_voice_event(event, &mut out);
+        }
+        calls.finish(&mut out);
+        out
+    }
+
+    #[test]
+    fn late_events_of_an_expired_thread_never_reach_its_replacement() {
+        let mut manager = drop_when_lagging_manager();
+        let frequency = Frequency::from_hz(852_000_000);
+        let (gate_sender, gate) = crossbeam_channel::bounded::<()>(0);
+        // The old transmission: a slow thread whose events are all from
+        // before the respawn, sent only once the gate opens.
+        insert_scripted_channel(&mut manager, frequency, false, move |iq, messages| {
+            let _ = gate.recv_timeout(SLOW_THREAD_DELAY);
+            for batch in iq {
+                let _ = messages.send(batch_done(frequency, &batch));
+            }
+            for (sample_index, event) in [(10, ldu1()), (20, frame(20)), (30, frame(30))] {
+                let event = channel_event(frequency, event);
+                let _ = messages.send(event_message(sample_index, event));
+            }
+        });
+        run_samples(&mut manager, FIRST_CHECK);
+        assert_eq!(manager.take_expired(), [frequency]);
+
+        // A new grant respawns the channel, which decodes one frame.
+        let new_frame = FIRST_CHECK as u64 + 600;
+        insert_emitting_channel(
+            &mut manager,
+            frequency,
+            frames_at(vec![new_frame]),
+            Duration::ZERO,
+        );
+        drop(gate_sender);
+        let mut events = run_samples(&mut manager, 2 * IQ_BATCH_SIZE);
+        manager.finish(&mut events);
+
+        assert_eq!(
+            frame_markers(&events),
+            [(852_000_000, new_frame as u32)],
+            "only the new thread's frame is released"
+        );
+        let calls = calls_after_new_grant(frequency, &events);
+        let started: Vec<u16> = calls
+            .iter()
+            .filter_map(|call| match call {
+                CallEvent::Started(start) => Some(start.talkgroup.value()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, [NEW_TALKGROUP]);
+        let frame_counts: Vec<u32> = calls
+            .iter()
+            .filter_map(|call| match call {
+                CallEvent::Ended(end) => Some(end.frame_count),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frame_counts, [1], "old frames are not counted");
     }
 }

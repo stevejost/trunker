@@ -990,4 +990,25 @@ mod tests {
             thread::sleep(JOIN_POLL_INTERVAL);
         }
     }
+
+    #[test]
+    fn failed_write_wakes_the_reader_and_removes_the_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub = Arc::new(Mutex::new(Hub::default()));
+        // The peer stays open and silent, so only the writer can notice.
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server_side, _) = listener.accept().unwrap();
+        let server_probe = server_side.try_clone().unwrap();
+        connect_client(server_side, &hub, &frame(1)).unwrap();
+        assert_eq!(lock(&hub).client_count(), 1);
+
+        server_probe.shutdown(Shutdown::Write).unwrap();
+        lock(&hub).call_started(CallId(1), frame(2));
+
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        while lock(&hub).client_count() > 0 {
+            assert!(Instant::now() < deadline, "client never reaped");
+            thread::sleep(JOIN_POLL_INTERVAL);
+        }
+    }
 }
