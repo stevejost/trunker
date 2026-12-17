@@ -129,14 +129,23 @@ Bits 9-95:   Opcode-specific fields (varies by message type)
 
 ### Key TSBK Opcodes
 
-| Hex  | Name                    | Notes                          |
-|------|-------------------------|--------------------------------|
-| 0x00 | GRP_V_CH_GRANT          | Channel grant (core message)   |
-| 0x02 | GRP_V_CH_GRANT_UPDT     | Update to ongoing grant        |
-| 0x20 | IDENT_UP                | Maps channel IDs to frequencies|
-| 0x34 | IDEN_UP_VU              | Identifier update (VHF/UHF)    |
-| 0x39 | NET_STS_BCST            | Network status broadcast       |
-| 0x3A | RFSS_STS_BCST           | RFSS status broadcast          |
+| Hex  | Name                    | Notes                                          |
+|------|-------------------------|------------------------------------------------|
+| 0x00 | GRP_V_CH_GRANT          | Channel grant (core message)                   |
+| 0x02 | GRP_V_CH_GRANT_UPDT     | Update to ongoing grants                       |
+| 0x03 | GRP_V_CH_GRANT_UPDT_EXP | Explicit tx/rx channels                        |
+| 0x14 | SN-DATA_CHN_GNT         | SNDCP data channel grant                       |
+| 0x16 | SN-DATA_CHN_ANN_EXP     | SNDCP data channel announcement                |
+| 0x20 | ACK_RSP_FNE             | Acknowledge response (not an identifier update)|
+| 0x27 | DENY_RSP                | Deny response                                  |
+| 0x30 | SYNC_BCST               | System time / TDMA sync                        |
+| 0x33 | IDEN_UP_TDMA            | Identifier update (TDMA)                       |
+| 0x34 | IDEN_UP_VU              | Identifier update (VHF/UHF)                    |
+| 0x39 | SCCB                    | Secondary (alternate) control channels         |
+| 0x3A | RFSS_STS_BCST           | RFSS status, current CC                        |
+| 0x3B | NET_STS_BCST            | Network status: WACN/SysID                     |
+| 0x3C | ADJ_STS_BCST            | Adjacent site status                           |
+| 0x3D | IDEN_UP                 | Maps channel IDs to frequencies                |
 
 ### Frequency Calculation
 

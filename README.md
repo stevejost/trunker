@@ -41,7 +41,7 @@ p25 cc --device "driver=rtlsdr" -f 852350000 --gain 40 \
 ```jsonl
 {"nac":"0x5FC","opcode":"0x00","name":"GRP_V_CH_GRANT","last_block":true,"manufacturer_id":0,"channel":24841,"frequency":851.0625,"talkgroup":3769,"source":12345}
 {"nac":"0x5FC","opcode":"0x3A","name":"RFSS_STS_BCST","last_block":true,"manufacturer_id":0,"system_id":"0x5F2","rfss_id":1,"site_id":1,"channel":56691,"frequency":852.35}
-{"nac":"0x5FC","opcode":"0x3D","name":"CH_PARAMS_UPDT","last_block":true,"manufacturer_id":0,"identifier":6,"bandwidth":12500,"transmit_offset":-45000000,"channel_spacing":6250,"base_frequency":851006250}
+{"nac":"0x5FC","opcode":"0x3D","name":"IDEN_UP","last_block":true,"manufacturer_id":0,"identifier":6,"bandwidth":12500,"transmit_offset":-45000000,"channel_spacing":6250,"base_frequency":851006250}
 ```
 
 ### `p25 trunk` — Wideband Trunked Decoder
@@ -204,11 +204,13 @@ All messages include fields suitable for filtering with `jq` or any JSON-aware t
 
 | Field | Opcodes |
 |---|---|
-| `system_id` | `NET_STS_BCST`, `RFSS_STS_BCST`, `ADJ_STS_BCST`, `U_REG_RSP`, `U_DE_REG_ACK` |
-| `wacn` | `NET_STS_BCST`, `U_DE_REG_ACK` |
-| `rfss_id`, `site_id` | `RFSS_STS_BCST`, `ADJ_STS_BCST` |
+| `system_id` | `NET_STS_BCST`, `RFSS_STS_BCST`, `ADJ_STS_BCST`, `U_REG_RSP`, `U_DE_REG_ACK`, `ACK_RSP_FNE` |
+| `wacn` | `NET_STS_BCST`, `U_DE_REG_ACK`, `ACK_RSP_FNE` |
+| `rfss_id`, `site_id` | `RFSS_STS_BCST`, `ADJ_STS_BCST`, `SCCB` |
 | `talkgroup` | `GRP_V_CH_GRANT`, `GRP_V_CH_GRANT_UPDT_EXP` |
-| `source` | `GRP_V_CH_GRANT`, `UNT_TO_UNT_ANS_REQ`, `EMERGENCY_ALRM`, `U_DE_REG_ACK` |
+| `source` | `GRP_V_CH_GRANT`, `UNT_TO_UNT_ANS_REQ`, `U_DE_REG_ACK`, `ACK_RSP_FNE` |
+| `frequency_1`, `frequency_2` | `SCCB` (the site's alternate control channels, MHz) |
+| `system_time` | `SYNC_BCST` (UTC, e.g. `"2026-02-17T04:17:53.700Z"`) |
 
 **Fields present on every voice event:**
 
@@ -234,6 +236,9 @@ p25 cc ... | jq 'select(.name == "GRP_V_CH_GRANT" and .talkgroup == 3769)'
 
 # System identity messages only
 p25 cc ... | jq 'select(.name == "NET_STS_BCST" or .name == "RFSS_STS_BCST")'
+
+# The site's alternate control channels
+p25 cc ... | jq 'select(.name == "SCCB") | [.frequency_1, .frequency_2]'
 
 # Voice frames from trunk mode
 p25 trunk ... | jq 'select(.type == "voice_frame")'
@@ -350,6 +355,7 @@ The control channel transmits **Trunking Signaling Blocks (TSBKs)** — short da
 - **Identifier Updates** (`IDEN_UP`) — maps logical channel numbers to actual RF frequencies.
 - **Adjacent Site** (`ADJ_STS_BCST`) — information about neighboring sites in a multi-site system.
 - **System Info** (`RFSS_STS_BCST`, `NET_STS_BCST`) — system identity and configuration.
+- **Alternate Control Channels** (`SCCB`) — the other frequencies this site's control channel can move to.
 
 ### C4FM Modulation
 
