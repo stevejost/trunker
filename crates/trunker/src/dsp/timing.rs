@@ -22,6 +22,11 @@ const SYNC_POSITIVE_INDICES: [usize; 11] = [0, 1, 2, 3, 4, 6, 7, 10, 11, 16, 18]
 /// Indices of dibit 11 (-3 deviation) positions in the sync pattern.
 const SYNC_NEGATIVE_INDICES: [usize; 13] = [5, 8, 9, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23];
 
+/// Soft levels per unit of slicer threshold spread (`upper - lower`):
+/// the outer levels (±3) sit 0.75 spreads either side of mid, so one
+/// spread is 4 levels.
+const SOFT_LEVELS_PER_THRESHOLD_SPREAD: f32 = 4.0;
+
 /// Maximum symbols to try at one timing offset before rotating.
 const SEARCH_WINDOW_SYMBOLS: usize = SYNC_DIBITS * 4;
 
@@ -43,6 +48,8 @@ pub struct SymbolTiming {
     search_symbols: usize,
     /// Buffer of symbol-rate samples for threshold calibration.
     sync_samples: Vec<f32>,
+    /// Baseband sample at the latest decision point. Measurement only.
+    last_sample: f32,
 }
 
 impl SymbolTiming {
@@ -56,6 +63,7 @@ impl SymbolTiming {
             locked: false,
             search_symbols: 0,
             sync_samples: Vec::with_capacity(SYNC_DIBITS),
+            last_sample: 0.0,
         }
     }
 
@@ -83,6 +91,23 @@ impl SymbolTiming {
         self.slicer.thresholds()
     }
 
+    /// The latest symbol's soft level on the 4-level scale: the sample
+    /// at the decision point, scaled so the outer levels calibrated from
+    /// the frame sync are at ±3 (one level = 600 Hz of deviation).
+    ///
+    /// Returns 0.0 while the slicer is uncalibrated (no spread between
+    /// its thresholds).
+    pub fn last_soft_level(&self) -> f32 {
+        let (upper, mid, lower) = self.slicer.thresholds();
+        let spread = upper - lower;
+        if spread <= f32::EPSILON {
+            return 0.0;
+        }
+        // The inner thresholds sit 2/3 of the way to the outer levels, so
+        // the outer levels are 0.75 * spread from mid: 3 levels.
+        SOFT_LEVELS_PER_THRESHOLD_SPREAD * (self.last_sample - mid) / spread
+    }
+
     /// Process one baseband sample.
     ///
     /// Returns `Some(SymbolEvent)` when a symbol is extracted or
@@ -95,6 +120,7 @@ impl SymbolTiming {
             return None;
         }
 
+        self.last_sample = sample;
         let dibit = self.slicer.slice(sample);
         self.sync_samples.push(sample);
 
@@ -255,6 +281,39 @@ mod tests {
         }
 
         assert!(timing.is_locked(), "should be locked after sync");
+    }
+
+    #[test]
+    fn soft_level_is_scaled_by_the_calibrated_outer_level() {
+        let mut timing = SymbolTiming::new();
+        timing.set_initial_thresholds(1.5, -1.5);
+        // A sync at half amplitude calibrates the outer levels to +/-1.5.
+        let half: Vec<f32> = dibits_to_baseband(&sync_dibits())
+            .into_iter()
+            .map(|sample| sample * 0.5)
+            .collect();
+        for sample in half {
+            timing.process(sample);
+        }
+        assert!(timing.is_locked());
+        // 0.6 is 1.2 levels at half amplitude.
+        let mut level = None;
+        for _ in 0..SAMPLES_PER_SYMBOL {
+            if let Some(SymbolEvent::Symbol(_)) = timing.process(0.6) {
+                level = Some(timing.last_soft_level());
+            }
+        }
+        let level = level.expect("one symbol per symbol period");
+        assert!((level - 1.2).abs() < 1e-5, "soft level {level}");
+    }
+
+    #[test]
+    fn soft_level_is_zero_before_calibration() {
+        let mut timing = SymbolTiming::new();
+        for _ in 0..SAMPLES_PER_SYMBOL {
+            timing.process(2.0);
+        }
+        assert_eq!(timing.last_soft_level(), 0.0);
     }
 
     #[test]

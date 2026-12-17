@@ -28,7 +28,7 @@
 //! [`ChannelManager::late_voice_events`]), so a grant is never applied
 //! before earlier voice.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -37,7 +37,9 @@ use crossbeam_channel::{RecvTimeoutError, TrySendError};
 use num_complex::Complex;
 
 use crate::call_stream::{CallInput, VoiceGrant};
+use crate::decode::quality::{EventQuality, VoiceQualityTap};
 use crate::dsp::nco::Nco;
+use crate::dsp::quality::PowerMeter;
 use crate::p25::nid::{DataUnit, NidIntegrityPolicy};
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::types::{Frequency, Nac, SourceId, TalkgroupId};
@@ -62,6 +64,9 @@ pub struct VoiceChannelEvent {
     /// Present only when `--decode-audio` is enabled and the event is a
     /// `VoiceFrame`. Contains 160 samples (20 ms at 8 kHz).
     pub audio: Option<Vec<f32>>,
+    /// Quality measured up to this event (#135): present on voice frame
+    /// and NID events.
+    pub quality: Option<EventQuality>,
 }
 
 /// How IQ batches reach a voice thread that falls behind the caller.
@@ -101,6 +106,8 @@ struct VoiceChannel {
     /// Whether a parity-OK NID has been decoded; audio is decoded only
     /// after that.
     carrier_acquired: bool,
+    /// Frame classification and lost-frame counting for this channel.
+    quality: VoiceQualityTap,
 }
 
 /// Handle to a voice channel thread.
@@ -327,6 +334,14 @@ enum VoiceThreadMessage {
         /// The decoded event with call context.
         event: VoiceChannelEvent,
     },
+    /// The thread is exiting; the power its channel measured while idle.
+    /// Sent after every event.
+    IdlePower {
+        /// Receive frequency of the reporting voice channel.
+        frequency: Frequency,
+        /// IF power while the channel was idle.
+        idle_power: PowerMeter,
+    },
     /// The thread has finished every sample of batch `sequence`; all of
     /// that batch's events were sent before this message.
     BatchDone {
@@ -394,8 +409,8 @@ impl VoiceChannel {
         for (offset, &sample) in batch.samples.iter().enumerate() {
             let shifted = self.nco.shift(sample);
             if let Some(event) = self.pipeline.process_sample(shifted) {
-                let event = self.with_context(event);
                 let sample_index = batch.first_sample + offset as u64;
+                let event = self.with_context(event, sample_index);
                 let _ = sender.send(VoiceThreadMessage::Event {
                     sample_index,
                     event,
@@ -404,9 +419,10 @@ impl VoiceChannel {
         }
     }
 
-    /// Attach call context, and decoded audio once carrier is acquired,
-    /// to a pipeline event.
-    fn with_context(&mut self, event: ReceiverEvent) -> VoiceChannelEvent {
+    /// Attach call context, quality, and decoded audio once carrier is
+    /// acquired, to a pipeline event completed at wideband sample
+    /// `sample_index`.
+    fn with_context(&mut self, event: ReceiverEvent, sample_index: u64) -> VoiceChannelEvent {
         // Mark carrier acquired on first valid NID decode.
         if let ReceiverEvent::Nid(nid) = &event
             && nid.parity_ok
@@ -423,6 +439,13 @@ impl VoiceChannel {
         } else {
             None
         };
+        let quality = self
+            .quality
+            .observe(&event, sample_index)
+            .map(|quality| EventQuality {
+                symbols: self.pipeline.take_symbol_quality(),
+                ..quality
+            });
         VoiceChannelEvent {
             frequency: self.frequency,
             talkgroup: self.talkgroup,
@@ -430,6 +453,7 @@ impl VoiceChannel {
             nac: self.pipeline.current_nac(),
             event,
             audio,
+            quality,
         }
     }
 
@@ -486,6 +510,10 @@ fn voice_thread_main(
         });
     }
     // iq_receiver disconnected — sender was dropped, thread exits cleanly.
+    let _ = message_sender.send(VoiceThreadMessage::IdlePower {
+        frequency: channel.frequency,
+        idle_power: channel.pipeline.idle_power(),
+    });
     if total_skipped > 0 {
         tracing::warn!(
             frequency = %channel.frequency,
@@ -544,8 +572,8 @@ pub struct ChannelManager {
     /// Costas loop state from the CC pipeline, used to seed new voice
     /// channel pipelines for faster carrier acquisition.
     cc_costas_seed: Option<(f32, f32)>,
-    /// Maximum simultaneous voice channels (`None` = unlimited).
-    max_channels: Option<usize>,
+    /// The voice channel cap and the calls it refused.
+    capacity: Capacity,
     /// Channels expired due to call timeout (carrier was acquired).
     expired_timeout: u64,
     /// Channels expired due to no carrier acquisition within
@@ -578,6 +606,161 @@ pub struct ChannelManager {
     /// Threads of expired channels, not yet joined, keyed by their
     /// channel's frequency ([`IqDelivery::DropWhenLagging`] only).
     stopping_threads: Vec<(Frequency, thread::JoinHandle<()>)>,
+    /// Idle power reported by exited voice threads, per frequency.
+    idle_power: BTreeMap<Frequency, PowerMeter>,
+}
+
+/// Seconds of signal between warnings about calls dropped at the voice
+/// channel cap; drops in between are counted into the next warning.
+const DROP_WARNING_INTERVAL_SECONDS: f64 = 10.0;
+
+/// A call not decoded because the voice channel cap was reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DroppedCall {
+    /// Receive frequency of the refused voice channel.
+    pub frequency: Frequency,
+    /// Talkgroup of the refused grant.
+    pub talkgroup: TalkgroupId,
+    /// Voice channels active when the grant was refused.
+    pub active_channels: usize,
+}
+
+/// A call refused at the cap, remembered so the grant updates it keeps
+/// getting are not counted as new calls.
+#[derive(Debug, Clone, Copy)]
+struct DeniedCall {
+    talkgroup: TalkgroupId,
+    /// Wideband sample of its last grant.
+    last_grant_sample: u64,
+}
+
+/// The voice channel cap and its accounting (#142).
+///
+/// A refused call is counted once: a grant on a frequency with no refused
+/// call, or for another talkgroup than the one refused there, is a new
+/// dropped call; any other is a refresh. A refused call is forgotten once
+/// it gets no grant for the call timeout (as an active channel would
+/// expire), or when its channel is activated after all; it stays counted,
+/// since its start was lost.
+#[derive(Debug)]
+struct Capacity {
+    /// Maximum simultaneous voice channels (`None` = unlimited).
+    max_channels: Option<usize>,
+    /// Refused calls still being granted, by frequency.
+    denied: HashMap<Frequency, DeniedCall>,
+    /// Dropped calls not yet handed over by
+    /// [`ChannelManager::drain_dropped_calls`].
+    unreported: Vec<DroppedCall>,
+    /// See [`ChannelManager::dropped_calls`].
+    dropped_calls: u64,
+    /// See [`ChannelManager::dropped_grants`].
+    dropped_grants: u64,
+    /// Most of active channels plus refused calls at any one time.
+    peak_demand: usize,
+    warnings: DropWarnings,
+}
+
+impl Capacity {
+    fn new(max_channels: Option<usize>, warning_interval_samples: u64) -> Self {
+        Self {
+            max_channels,
+            denied: HashMap::new(),
+            unreported: Vec::new(),
+            dropped_calls: 0,
+            dropped_grants: 0,
+            peak_demand: 0,
+            warnings: DropWarnings::new(warning_interval_samples),
+        }
+    }
+
+    /// Whether a new channel would exceed the cap with `active` running.
+    fn is_full(&self, active: usize) -> bool {
+        self.max_channels.is_some_and(|max| active >= max)
+    }
+
+    /// Record a grant refused at wideband sample `sample` with `active`
+    /// channels running, and warn (rate limited) if it starts a new call.
+    fn deny(&mut self, frequency: Frequency, talkgroup: TalkgroupId, active: usize, sample: u64) {
+        self.dropped_grants += 1;
+        let refused = DeniedCall {
+            talkgroup,
+            last_grant_sample: sample,
+        };
+        let previous = self.denied.insert(frequency, refused);
+        self.note_demand(active);
+        if previous.is_some_and(|call| call.talkgroup == talkgroup) {
+            return;
+        }
+        self.dropped_calls += 1;
+        self.unreported.push(DroppedCall {
+            frequency,
+            talkgroup,
+            active_channels: active,
+        });
+        if let Some(suppressed) = self.warnings.note(sample) {
+            tracing::warn!(
+                frequency = %frequency,
+                talkgroup = %talkgroup,
+                active,
+                "call not decoded: voice channel cap (--max-voices {}) reached \
+                 (+{suppressed} more since last warning)",
+                self.max_channels.unwrap_or_default(),
+            );
+        }
+    }
+
+    /// Record that the channel at `frequency` was activated, leaving
+    /// `active` channels running.
+    fn admit(&mut self, frequency: Frequency, active: usize) {
+        self.denied.remove(&frequency);
+        self.note_demand(active);
+    }
+
+    /// Forget refused calls with no grant in the last `call_timeout`
+    /// samples before wideband sample `now`.
+    fn expire(&mut self, now: u64, call_timeout: u64) {
+        self.denied
+            .retain(|_, call| now.saturating_sub(call.last_grant_sample) <= call_timeout);
+    }
+
+    /// Raise the peak demand to `active` channels plus refused calls.
+    fn note_demand(&mut self, active: usize) {
+        self.peak_demand = self.peak_demand.max(active + self.denied.len());
+    }
+}
+
+/// Rate limit for dropped-call warnings: at most one per interval of
+/// signal, timed in wideband samples so the log is deterministic.
+#[derive(Debug)]
+struct DropWarnings {
+    interval_samples: u64,
+    last_warning_sample: Option<u64>,
+    /// Drops noted since the last warning without one of their own.
+    suppressed: u64,
+}
+
+impl DropWarnings {
+    fn new(interval_samples: u64) -> Self {
+        Self {
+            interval_samples,
+            last_warning_sample: None,
+            suppressed: 0,
+        }
+    }
+
+    /// Note a dropped call at wideband sample `sample`. Returns, when a
+    /// warning is due, the number of drops noted since the last warning.
+    fn note(&mut self, sample: u64) -> Option<u64> {
+        let due = self
+            .last_warning_sample
+            .is_none_or(|last| sample.saturating_sub(last) >= self.interval_samples);
+        if !due {
+            self.suppressed += 1;
+            return None;
+        }
+        self.last_warning_sample = Some(sample);
+        Some(std::mem::take(&mut self.suppressed))
+    }
 }
 
 /// Seconds after a grant within which a new voice channel must decode a
@@ -617,7 +800,10 @@ impl ChannelManager {
             decode_audio: config.decode_audio,
             sample_count: 0,
             cc_costas_seed: None,
-            max_channels: config.max_channels,
+            capacity: Capacity::new(
+                config.max_channels,
+                (DROP_WARNING_INTERVAL_SECONDS * sample_rate) as u64,
+            ),
             expired_timeout: 0,
             expired_no_carrier: 0,
             message_receiver,
@@ -632,6 +818,7 @@ impl ChannelManager {
             iq_delivery: config.iq_delivery,
             dropped_iq_batches: 0,
             stopping_threads: Vec::new(),
+            idle_power: BTreeMap::new(),
         }
     }
 
@@ -851,6 +1038,14 @@ impl ChannelManager {
                 sample_index,
                 event,
             } => self.accept_event(sample_index, event),
+            VoiceThreadMessage::IdlePower {
+                frequency,
+                idle_power,
+            } => self
+                .idle_power
+                .entry(frequency)
+                .or_default()
+                .merge(&idle_power),
             VoiceThreadMessage::BatchDone {
                 frequency,
                 sequence,
@@ -979,6 +1174,42 @@ impl ChannelManager {
         self.dropped_iq_batches + active
     }
 
+    /// Calls not decoded because the voice channel cap was reached: each
+    /// call is counted once, however many grants it gets.
+    ///
+    /// Always zero without a cap.
+    pub fn dropped_calls(&self) -> u64 {
+        self.capacity.dropped_calls
+    }
+
+    /// Grants refused because the voice channel cap was reached, grant
+    /// updates of already refused calls included.
+    ///
+    /// Always zero without a cap.
+    pub fn dropped_grants(&self) -> u64 {
+        self.capacity.dropped_grants
+    }
+
+    /// Most voice channels wanted at once: active channels plus calls
+    /// refused at the cap and still being granted. The cap that would
+    /// have dropped nothing.
+    pub fn peak_demand(&self) -> usize {
+        self.capacity.peak_demand
+    }
+
+    /// Power each voice channel measured while idle (see
+    /// [`ChannelPipeline::idle_power`]), summed over the threads that have
+    /// exited; every thread has after [`ChannelManager::finish`].
+    pub fn idle_power(&self) -> &BTreeMap<Frequency, PowerMeter> {
+        &self.idle_power
+    }
+
+    /// Hand over the calls dropped at the cap since the last call, in
+    /// the order their grants arrived.
+    pub fn drain_dropped_calls(&mut self) -> std::vec::Drain<'_, DroppedCall> {
+        self.capacity.unreported.drain(..)
+    }
+
     /// Update the Costas loop seed from the control channel pipeline.
     ///
     /// Call this periodically (e.g., on each CC pipeline event) so that
@@ -1044,14 +1275,10 @@ impl ChannelManager {
         }
 
         // Enforce voice channel cap.
-        if let Some(max) = self.max_channels
-            && self.active_channels.len() >= max
-        {
-            tracing::debug!(
-                frequency = %frequency,
-                max_channels = max,
-                "max voice channels reached, skipping"
-            );
+        let active = self.active_channels.len();
+        if self.capacity.is_full(active) {
+            self.capacity
+                .deny(frequency, talkgroup, active, self.sample_count);
             return;
         }
 
@@ -1085,6 +1312,7 @@ impl ChannelManager {
             pipeline,
             decoder,
             carrier_acquired: false,
+            quality: VoiceQualityTap::new(self.pipeline_config.sample_rate),
         };
 
         let (iq_sender, iq_receiver) = crossbeam_channel::bounded(IQ_CHANNEL_CAPACITY);
@@ -1124,6 +1352,7 @@ impl ChannelManager {
                 max_queue_depth: 0,
             },
         );
+        self.capacity.admit(frequency, self.active_channels.len());
     }
 
     /// Build the decode pipeline for the voice channel at `frequency`,
@@ -1162,9 +1391,12 @@ impl ChannelManager {
     /// [`ChannelManager::stop_channel`] for when it is joined). Each
     /// expiry is held for release as a [`CallInput::Expired`] at the
     /// current sample. Channels are torn down in frequency order so the
-    /// order of their reports is stable.
+    /// order of their reports is stable. Calls refused at the cap are
+    /// forgotten by the same call timeout.
     fn expire_channels(&mut self) {
         self.join_exited_threads();
+        self.capacity
+            .expire(self.sample_count, self.call_timeout_samples);
         let mut to_remove: Vec<(Frequency, Expiry)> = self
             .active_channels
             .values()
@@ -1287,6 +1519,7 @@ mod tests {
     use crate::call_stream::{CallEvent, CallStream, GrantKind, VoiceGrant, voice_grants};
     use crate::p25::ident::IdentTable;
     use crate::p25::tsbk::{Tsbk, TsbkHeader, TsbkOpcode, TsbkPayload};
+    use crate::vocoder::FrameClass;
     use std::sync::atomic::Ordering as AtomicOrdering;
     use std::time::Instant;
 
@@ -1783,6 +2016,133 @@ mod tests {
         );
     }
 
+    /// Four in-band channels: 851.0625, 851.06875, 851.075 and 851.08125.
+    const CAP_TEST_CHANNELS: [u16; 4] = [0x6009, 0x600A, 0x600B, 0x600C];
+
+    #[test]
+    fn grants_over_the_cap_are_counted_once_per_call_and_warned_rate_limited() {
+        const CAP: usize = 2;
+        let mut config = make_config();
+        config.max_channels = Some(CAP);
+        let mut manager = ChannelManager::new(config);
+        let ident_table = make_ident_table();
+
+        // N + 2 concurrent calls, each granted three times (the
+        // control channel repeats grant updates about every second).
+        for _ in 0..3 {
+            for (talkgroup, channel) in (100..).zip(CAP_TEST_CHANNELS) {
+                let grant = make_grant_tsbk(channel, talkgroup, 12345);
+                manager.handle_grants(&voice_grants(&grant, &ident_table));
+            }
+        }
+
+        assert_eq!(manager.active_channel_count(), CAP);
+        assert_eq!(manager.dropped_calls(), 2);
+        assert_eq!(manager.dropped_grants(), 6);
+        assert_eq!(manager.peak_demand(), 4);
+        let dropped: Vec<DroppedCall> = manager.drain_dropped_calls().collect();
+        let expected: Vec<DroppedCall> = [(0x600B, 102), (0x600C, 103)]
+            .into_iter()
+            .map(|(channel, talkgroup)| DroppedCall {
+                frequency: ident_table
+                    .resolve_frequency(ChannelNumber::new(channel))
+                    .unwrap(),
+                talkgroup: TalkgroupId::new(talkgroup),
+                active_channels: CAP,
+            })
+            .collect();
+        assert_eq!(dropped, expected);
+        assert_eq!(manager.drain_dropped_calls().count(), 0, "drained");
+        // Both drops at one sample: the first warned, the second waits.
+        assert_eq!(manager.capacity.warnings.suppressed, 1);
+    }
+
+    #[test]
+    fn without_a_cap_nothing_is_dropped_and_demand_is_the_active_peak() {
+        let mut manager = ChannelManager::new(make_config());
+        let ident_table = make_ident_table();
+        for (talkgroup, channel) in (100..).zip(CAP_TEST_CHANNELS) {
+            let grant = make_grant_tsbk(channel, talkgroup, 12345);
+            manager.handle_grants(&voice_grants(&grant, &ident_table));
+        }
+        assert_eq!(manager.active_channel_count(), 4);
+        assert_eq!((manager.dropped_calls(), manager.dropped_grants()), (0, 0));
+        assert_eq!(manager.peak_demand(), 4);
+        assert_eq!(manager.drain_dropped_calls().count(), 0);
+    }
+
+    /// Frequencies for [`Capacity`] tests, which need no channel plan.
+    const CAP_A_HZ: u64 = 851_062_500;
+    const CAP_B_HZ: u64 = 851_068_750;
+
+    /// Samples between dropped-call warnings in [`Capacity`] tests.
+    const WARNING_INTERVAL: u64 = 1_000;
+
+    #[test]
+    fn a_new_talkgroup_on_a_refused_frequency_is_a_new_call() {
+        let mut capacity = Capacity::new(Some(1), WARNING_INTERVAL);
+        capacity.deny(Frequency::from_hz(CAP_A_HZ), TalkgroupId::new(100), 1, 10);
+        capacity.deny(Frequency::from_hz(CAP_A_HZ), TalkgroupId::new(100), 1, 20);
+        capacity.deny(Frequency::from_hz(CAP_A_HZ), TalkgroupId::new(200), 1, 30);
+        assert_eq!((capacity.dropped_calls, capacity.dropped_grants), (2, 3));
+        assert_eq!(capacity.peak_demand, 2, "one channel plus one call");
+    }
+
+    #[test]
+    fn a_refused_call_is_forgotten_after_the_call_timeout() {
+        let mut capacity = Capacity::new(Some(1), WARNING_INTERVAL);
+        capacity.deny(Frequency::from_hz(CAP_A_HZ), TalkgroupId::new(100), 1, 0);
+        capacity.expire(500, 500);
+        capacity.deny(Frequency::from_hz(CAP_A_HZ), TalkgroupId::new(100), 1, 500);
+        assert_eq!(capacity.dropped_calls, 1, "kept while granted");
+
+        capacity.expire(1_001, 500);
+        assert!(capacity.denied.is_empty());
+        capacity.deny(
+            Frequency::from_hz(CAP_A_HZ),
+            TalkgroupId::new(100),
+            1,
+            1_001,
+        );
+        assert_eq!(capacity.dropped_calls, 2, "a later call is a new drop");
+    }
+
+    #[test]
+    fn an_admitted_call_stays_counted_but_is_no_longer_refused() {
+        let mut capacity = Capacity::new(Some(2), WARNING_INTERVAL);
+        assert!(!capacity.is_full(1));
+        assert!(capacity.is_full(2));
+        capacity.deny(Frequency::from_hz(CAP_A_HZ), TalkgroupId::new(100), 2, 0);
+        capacity.deny(Frequency::from_hz(CAP_B_HZ), TalkgroupId::new(200), 2, 0);
+        assert_eq!(capacity.peak_demand, 4);
+
+        capacity.admit(Frequency::from_hz(CAP_A_HZ), 2);
+        assert_eq!(capacity.dropped_calls, 2);
+        assert!(!capacity.denied.contains_key(&Frequency::from_hz(CAP_A_HZ)));
+        capacity.deny(Frequency::from_hz(CAP_B_HZ), TalkgroupId::new(200), 2, 10);
+        assert_eq!(capacity.dropped_calls, 2, "B is still the same call");
+        assert_eq!(capacity.peak_demand, 4);
+    }
+
+    #[test]
+    fn without_a_cap_nothing_is_full() {
+        let capacity = Capacity::new(None, WARNING_INTERVAL);
+        assert!(!capacity.is_full(0));
+        assert!(!capacity.is_full(usize::MAX));
+    }
+
+    #[test]
+    fn drop_warnings_are_rate_limited_by_sample_time() {
+        let mut warnings = DropWarnings::new(WARNING_INTERVAL);
+        assert_eq!(warnings.note(5), Some(0), "the first drop warns");
+        assert_eq!(warnings.note(6), None);
+        assert_eq!(warnings.note(1_004), None, "one sample short");
+        assert_eq!(warnings.note(1_005), Some(2), "with the two held back");
+        assert_eq!(warnings.note(1_006), None);
+        assert_eq!(warnings.note(5_000), Some(1));
+        assert_eq!(warnings.note(10_000), Some(0));
+    }
+
     #[test]
     fn unacquired_channel_expires_early() {
         let mut config = make_config();
@@ -2076,6 +2436,7 @@ mod tests {
                 errors: [0; 7],
             }),
             audio: None,
+            quality: None,
         };
         insert_fake_channel(&mut manager, frequency, true, Some(final_event));
 
@@ -2143,6 +2504,7 @@ mod tests {
             .unwrap(),
             decoder: None,
             carrier_acquired: false,
+            quality: VoiceQualityTap::new(config.sample_rate),
         }
     }
 
@@ -2152,7 +2514,7 @@ mod tests {
             .try_iter()
             .filter_map(|message| match message {
                 VoiceThreadMessage::BatchDone { sequence, .. } => Some(sequence),
-                VoiceThreadMessage::Event { .. } => None,
+                VoiceThreadMessage::Event { .. } | VoiceThreadMessage::IdlePower { .. } => None,
             })
             .collect()
     }
@@ -2337,6 +2699,7 @@ mod tests {
             nac: Nac::new(TEST_NAC_VALUE),
             event,
             audio: None,
+            quality: None,
         }
     }
 
@@ -2827,6 +3190,51 @@ mod tests {
         let mut inputs = Vec::new();
         manager.release_ready(&mut inputs);
         assert_eq!(frame_markers(&inputs), [(852_000_000, 7)]);
+    }
+
+    #[test]
+    fn idle_power_reports_merge_per_frequency() {
+        let mut manager = fake_manager();
+        let low = Frequency::from_hz(851_000_000);
+        let high = Frequency::from_hz(852_000_000);
+        let report = |frequency, power: f32| {
+            let mut idle_power = PowerMeter::default();
+            idle_power.add(power);
+            VoiceThreadMessage::IdlePower {
+                frequency,
+                idle_power,
+            }
+        };
+        manager.accept_message(report(high, 1e-6));
+        manager.accept_message(report(low, 1e-4));
+        manager.accept_message(report(high, 3e-6));
+
+        let idle_power = manager.idle_power();
+        let frequencies: Vec<Frequency> = idle_power.keys().copied().collect();
+        assert_eq!(frequencies, [low, high], "ascending frequency");
+        assert_eq!(idle_power[&high].samples(), 2);
+        let high_dbfs = idle_power[&high].dbfs().unwrap();
+        assert!(
+            (high_dbfs - -56.99).abs() < 0.01,
+            "mean of 1e-6 and 3e-6: {high_dbfs}"
+        );
+    }
+
+    #[test]
+    fn voice_events_carry_frame_quality_but_other_events_do_not() {
+        let mut channel = test_voice_channel();
+        let frame_event = channel.with_context(frame(0), 0);
+        let quality = frame_event.quality.expect("a voice frame has quality");
+        assert_eq!(quality.frame.map(|f| f.class), Some(FrameClass::Clean));
+        assert_eq!(quality.symbols.symbols(), 0, "no symbols were measured");
+
+        let nid_event = channel.with_context(ldu1(), 1);
+        assert!(nid_event.quality.is_some_and(|q| q.frame.is_none()));
+        let lc_event = channel.with_context(
+            ReceiverEvent::LinkControl(crate::p25::voice::control::LinkControlFields::new([0; 9])),
+            2,
+        );
+        assert!(lc_event.quality.is_none());
     }
 
     // -------------------------------------------------------------------
