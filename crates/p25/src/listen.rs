@@ -24,24 +24,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use trunker_wire::{
+    AUDIO_CHANNELS, AUDIO_CODEC, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ,
     AudioFormat, AudioPacket, CallId, Command, Event, Frame, FrameKind, Hello, PROTOCOL_NAME,
     PROTOCOL_VERSION, Target, WireError, read_frame, write_frame,
 };
 
 use crate::lock;
 use crate::mixer::{
-    FrameDecoder, MAX_QUEUE_FRAMES, Mixer, MonoFrame, Pan, PanError, SAMPLES_PER_FRAME,
-    frame_to_s16le,
+    FrameDecoder, MAX_QUEUE_FRAMES, Mixer, MonoFrame, Pan, PanError, frame_to_s16le,
 };
-
-/// Audio codec this client can decode.
-const SUPPORTED_CODEC: &str = "opus";
-
-/// Audio sample rate this client mixes at, in hertz.
-const SAMPLE_RATE_HZ: u32 = 8_000;
-
-/// Duration of one audio packet and one output tick, in milliseconds.
-const FRAME_MS: u32 = 20;
 
 /// Longest wait for the server to accept a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,13 +40,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest wait for the server's Hello after connecting.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Duration of one output tick.
-const FRAME_INTERVAL: Duration = Duration::from_millis(FRAME_MS as u64);
+/// Duration of one output tick: one audio packet.
+const FRAME_INTERVAL: Duration = Duration::from_millis(AUDIO_FRAME_MS as u64);
 
 /// Longest wait for queued audio to play out after the server goes away:
 /// a full queue plus one frame.
 const DRAIN_TIMEOUT: Duration =
-    Duration::from_millis(FRAME_MS as u64 * (MAX_QUEUE_FRAMES as u64 + 1));
+    Duration::from_millis(AUDIO_FRAME_MS as u64 * (MAX_QUEUE_FRAMES as u64 + 1));
 
 /// Mixer type used with real Opus decoding.
 type CallMixer = Mixer<OpusFrameDecoder>;
@@ -138,7 +129,8 @@ pub enum ListenError {
     /// The server's audio format cannot be mixed by this client.
     #[error(
         "server audio is {} at {} Hz, {} channel(s), {} ms frames; this client needs \
-         {SUPPORTED_CODEC} at {SAMPLE_RATE_HZ} Hz, 1 channel, {FRAME_MS} ms frames",
+         {AUDIO_CODEC} at {AUDIO_SAMPLE_RATE_HZ} Hz, {AUDIO_CHANNELS} channel, \
+         {AUDIO_FRAME_MS} ms frames",
         .0.codec, .0.sample_rate, .0.channels, .0.frame_ms
     )]
     UnsupportedAudio(AudioFormat),
@@ -262,12 +254,7 @@ fn read_hello(reader: &mut impl Read, address: &str) -> Result<Hello, ListenErro
             version: hello.version,
         });
     }
-    let audio = &hello.audio;
-    if audio.codec != SUPPORTED_CODEC
-        || audio.sample_rate != SAMPLE_RATE_HZ
-        || audio.channels != 1
-        || audio.frame_ms != FRAME_MS
-    {
+    if hello.audio != AudioFormat::v1() {
         return Err(ListenError::UnsupportedAudio(hello.audio));
     }
     Ok(hello)
@@ -485,15 +472,15 @@ struct OpusFrameDecoder(opus::Decoder);
 
 impl OpusFrameDecoder {
     fn new() -> Result<Self, opus::Error> {
-        opus::Decoder::new(SAMPLE_RATE_HZ, opus::Channels::Mono).map(Self)
+        opus::Decoder::new(AUDIO_SAMPLE_RATE_HZ, opus::Channels::Mono).map(Self)
     }
 
     /// Decode `packet` (empty means "conceal") into one frame.
     fn decode_into_frame(&mut self, packet: &[u8]) -> MonoFrame {
-        let mut frame = [0; SAMPLES_PER_FRAME];
+        let mut frame = [0; AUDIO_FRAME_SAMPLES];
         if let Err(error) = self.0.decode(packet, &mut frame, false) {
             tracing::warn!(%error, "Opus decode failed; playing silence");
-            frame = [0; SAMPLES_PER_FRAME];
+            frame = [0; AUDIO_FRAME_SAMPLES];
         }
         frame
     }
@@ -503,7 +490,7 @@ impl FrameDecoder for OpusFrameDecoder {
     fn decode(&mut self, packet: &[u8]) -> MonoFrame {
         // An empty packet would be taken as a concealment request.
         if packet.is_empty() {
-            return [0; SAMPLES_PER_FRAME];
+            return [0; AUDIO_FRAME_SAMPLES];
         }
         self.decode_into_frame(packet)
     }
@@ -744,6 +731,26 @@ mod tests {
     }
 
     #[test]
+    fn hello_validation_requires_every_v1_audio_field() {
+        let mutations: [fn(&mut AudioFormat); 3] = [
+            |audio| audio.codec = "pcm".into(),
+            |audio| audio.channels = 2,
+            |audio| audio.frame_ms = 40,
+        ];
+        for mutate in mutations {
+            let mut hello = hello();
+            mutate(&mut hello.audio);
+            let result = read_hello(&mut frame_bytes(&hello).as_slice(), "x");
+            assert!(
+                matches!(result, Err(ListenError::UnsupportedAudio(_))),
+                "{:?}",
+                hello.audio
+            );
+        }
+        assert!(read_hello(&mut frame_bytes(&hello()).as_slice(), "x").is_ok());
+    }
+
+    #[test]
     fn hello_validation_rejects_non_hello_first_frame() {
         let mut bytes = Vec::new();
         write_frame(&mut bytes, FrameKind::Event, b"{}").unwrap();
@@ -766,10 +773,10 @@ mod tests {
         let packet = encoder.encode_vec(&tone(0), 4000).unwrap();
         let mut decoder = OpusFrameDecoder::new().unwrap();
         let decoded = decoder.decode(&packet);
-        assert_eq!(decoded.len(), SAMPLES_PER_FRAME);
-        assert_eq!(decoder.conceal().len(), SAMPLES_PER_FRAME);
-        assert_eq!(decoder.decode(&[]), [0; SAMPLES_PER_FRAME]);
-        assert_eq!(decoder.decode(&[0xFF; 3]).len(), SAMPLES_PER_FRAME);
+        assert_eq!(decoded.len(), AUDIO_FRAME_SAMPLES);
+        assert_eq!(decoder.conceal().len(), AUDIO_FRAME_SAMPLES);
+        assert_eq!(decoder.decode(&[]), [0; AUDIO_FRAME_SAMPLES]);
+        assert_eq!(decoder.decode(&[0xFF; 3]).len(), AUDIO_FRAME_SAMPLES);
     }
 
     // -- Integration with a scripted fake server --
@@ -782,12 +789,7 @@ mod tests {
         Hello {
             protocol: PROTOCOL_NAME.into(),
             version: PROTOCOL_VERSION,
-            audio: AudioFormat {
-                codec: SUPPORTED_CODEC.into(),
-                sample_rate: SAMPLE_RATE_HZ,
-                channels: 1,
-                frame_ms: FRAME_MS,
-            },
+            audio: AudioFormat::v1(),
         }
     }
 
@@ -821,7 +823,7 @@ mod tests {
 
     fn test_encoder() -> opus::Encoder {
         opus::Encoder::new(
-            SAMPLE_RATE_HZ,
+            AUDIO_SAMPLE_RATE_HZ,
             opus::Channels::Mono,
             opus::Application::Voip,
         )
@@ -830,10 +832,11 @@ mod tests {
 
     /// One 20 ms frame of a continuous sine tone.
     fn tone(frame_index: u32) -> Vec<i16> {
-        let first = frame_index as usize * SAMPLES_PER_FRAME;
-        (first..first + SAMPLES_PER_FRAME)
+        let first = frame_index as usize * AUDIO_FRAME_SAMPLES;
+        (first..first + AUDIO_FRAME_SAMPLES)
             .map(|n| {
-                let phase = std::f32::consts::TAU * TONE_HZ * n as f32 / SAMPLE_RATE_HZ as f32;
+                let phase =
+                    std::f32::consts::TAU * TONE_HZ * n as f32 / AUDIO_SAMPLE_RATE_HZ as f32;
                 (TONE_AMPLITUDE * phase.sin()) as i16
             })
             .collect()
@@ -941,7 +944,7 @@ mod tests {
         // A 400 Hz tone at amplitude 8000 has mean power 3.2e7 per sample;
         // nearly every packet must have played on the louder channel.
         let mono_energy = right / f64::from(right_gain * right_gain);
-        let played_frames = mono_energy / (3.2e7 * SAMPLES_PER_FRAME as f64);
+        let played_frames = mono_energy / (3.2e7 * AUDIO_FRAME_SAMPLES as f64);
         assert!(
             played_frames > f64::from(PACKET_COUNT) * 0.8,
             "{played_frames}"
