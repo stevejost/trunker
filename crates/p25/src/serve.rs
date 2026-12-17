@@ -16,7 +16,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
-use trunker::call_stream::{CallAudio, CallEnd, CallEvent, CallStart};
+use trunker::call_stream::{CallAudio, CallEnd, CallEvent, CallStart, CallUpdate};
 use trunker::call_tracker::{CallId as EngineCallId, EndReason};
 use trunker::decode::{DecoderEvent, EventSink};
 use trunker_wire::{
@@ -79,6 +79,7 @@ fn serve(listener: TcpListener, system: String) -> Result<WireSink> {
         system,
         hub,
         calls: HashMap::new(),
+        starts: HashMap::new(),
         pcm: Vec::with_capacity(FRAME_SAMPLES),
         packet: vec![0; MAX_PACKET_BYTES],
     })
@@ -96,6 +97,9 @@ pub struct WireSink {
     hub: Arc<Mutex<Hub>>,
     /// Open calls by call id; each has its own encoder.
     calls: HashMap<CallId, CallEncoder>,
+    /// Start event of each open call, kept current by call updates so
+    /// late joiners are replayed the latest source.
+    starts: HashMap<CallId, Event>,
     /// Reused buffer for leveled i16 samples.
     pcm: Vec<i16>,
     /// Reused buffer for one encoded Opus packet.
@@ -141,6 +145,28 @@ impl WireSink {
         if let Some(frame) = json_frame(FrameKind::Event, &event) {
             lock(&self.hub).call_started(call_id, frame);
         }
+        self.starts.insert(call_id, event);
+    }
+
+    fn call_updated(&mut self, update: &CallUpdate) {
+        let call_id = wire_call_id(update.id);
+        let source = update.source.value();
+        let Some(start) = self.starts.get_mut(&call_id) else {
+            return;
+        };
+        if let Event::CallStart {
+            source: current, ..
+        } = start
+        {
+            *current = Some(source);
+        }
+        let event = Event::CallUpdate { call_id, source };
+        if let (Some(start), Some(frame)) = (
+            json_frame(FrameKind::Event, start),
+            json_frame(FrameKind::Event, &event),
+        ) {
+            lock(&self.hub).call_updated(call_id, start, frame);
+        }
     }
 
     fn call_audio(&mut self, audio: &CallAudio) {
@@ -177,6 +203,7 @@ impl WireSink {
     fn call_ended(&mut self, end: &CallEnd) {
         let call_id = wire_call_id(end.id);
         self.calls.remove(&call_id);
+        self.starts.remove(&call_id);
         let event = Event::CallEnd {
             call_id,
             reason: end_reason(end.reason),
@@ -194,6 +221,7 @@ impl EventSink for WireSink {
         match event {
             DecoderEvent::Call(CallEvent::Started(start)) => self.call_started(start),
             DecoderEvent::Call(CallEvent::Audio(audio)) => self.call_audio(&audio),
+            DecoderEvent::Call(CallEvent::Updated(update)) => self.call_updated(&update),
             DecoderEvent::Call(CallEvent::Ended(end)) => self.call_ended(&end),
             _ => {}
         }
@@ -370,6 +398,13 @@ mod tests {
             id: EngineCallId::new(id),
             sequence,
             samples,
+        }))
+    }
+
+    fn updated(id: u64, source: u32) -> DecoderEvent {
+        DecoderEvent::Call(CallEvent::Updated(CallUpdate {
+            id: EngineCallId::new(id),
+            source: SourceId::new(source),
         }))
     }
 
@@ -612,6 +647,47 @@ mod tests {
         sink.handle(ended(2, EndReason::Displaced));
         assert_eq!(read_audio(&mut late).sequence, 1);
         expect_end(&mut late, 2, CallEndReason::Displaced);
+        sink.shutdown();
+    }
+
+    #[test]
+    fn call_update_reaches_clients_and_late_joiners() {
+        let (mut sink, address) = start_server();
+        let mut early = connect(address);
+        sink.handle(started(1, 100, 0));
+        sink.handle(audio(1, 0));
+        assert!(sink.handle(updated(1, 5_001_234)));
+        assert!(
+            sink.handle(updated(99, 7)),
+            "update for unknown call is dropped"
+        );
+
+        expect_start(&mut early, 1);
+        assert_eq!(read_audio(&mut early).sequence, 0);
+        assert_eq!(
+            read_event(&mut early),
+            Event::CallUpdate {
+                call_id: CallId(1),
+                source: 5_001_234
+            }
+        );
+
+        let mut late = connect(address);
+        let replayed = expect_start(&mut late, 1);
+        assert!(
+            matches!(
+                replayed,
+                Event::CallStart {
+                    source: Some(5_001_234),
+                    ..
+                }
+            ),
+            "late joiner's start carries the latest source: {replayed:?}"
+        );
+        sink.handle(ended(1, EndReason::SimpleTerminator));
+        expect_end(&mut early, 1, CallEndReason::Terminator);
+        expect_end(&mut late, 1, CallEndReason::Terminator);
+        assert!(sink.starts.is_empty(), "start forgotten when the call ends");
         sink.shutdown();
     }
 

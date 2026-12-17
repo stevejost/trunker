@@ -395,7 +395,8 @@ fn handle_event(
             ..
         }) => start_call(mixer, config, call_id, &system, talkgroup),
         Ok(Event::CallEnd { call_id, .. }) => lock(mixer).end_call(call_id),
-        Err(_) => {}
+        // Logged above; the mixer does not need the talker.
+        Ok(Event::CallUpdate { .. }) | Err(_) => {}
     }
     Ok(())
 }
@@ -605,6 +606,27 @@ mod tests {
             "unknown events still logged"
         );
         assert_eq!(lock(&mixer).call_count(), 1);
+    }
+
+    #[test]
+    fn call_update_is_logged_and_keeps_call() {
+        let config = config(&[]);
+        let mixer = Mutex::new(CallMixer::new(2));
+        let mut events = Vec::new();
+        let update = Event::CallUpdate {
+            call_id: CallId(5),
+            source: 42,
+        };
+        for event in [call_start(5, 1), update] {
+            let payload = serde_json::to_vec(&event).unwrap();
+            handle_event(&payload, &mixer, &config, &mut events).unwrap();
+        }
+
+        let text = String::from_utf8(events).unwrap();
+        let logged: serde_json::Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(logged["type"], "call_update");
+        assert_eq!(logged["source"], 42);
+        assert_eq!(lock(&mixer).call_count(), 1, "update does not end the call");
     }
 
     #[test]

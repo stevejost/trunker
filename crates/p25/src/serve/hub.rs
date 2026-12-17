@@ -130,6 +130,17 @@ impl Hub {
         self.broadcast(&frame);
     }
 
+    /// Send an open call's update event to every client, and replay
+    /// `start` (the call's start event with the update applied) to clients
+    /// that join later. Updates for calls that are not open are dropped.
+    pub fn call_updated(&mut self, call_id: CallId, start: SharedFrame, frame: SharedFrame) {
+        let Some(replay) = self.open_calls.get_mut(&call_id) else {
+            return;
+        };
+        *replay = start;
+        self.broadcast(&frame);
+    }
+
     /// Forget an ended call and send its end event to every client.
     pub fn call_ended(&mut self, call_id: CallId, frame: SharedFrame) {
         self.open_calls.remove(&call_id);
@@ -384,6 +395,25 @@ mod tests {
         hub.send_audio("srrcs", 100, &frame(3));
         assert_eq!(received(&wanted_rx), [1, 3]);
         assert_eq!(received(&other_rx), [1]);
+    }
+
+    #[test]
+    fn update_replaces_replayed_start() {
+        let mut hub = Hub::default();
+        let (client, receiver, _) = test_client(AudioFilter::All);
+        hub.add_client(client, &frame(1));
+        hub.call_started(CallId(1), frame(10));
+        hub.call_updated(CallId(1), frame(12), frame(13));
+        hub.call_updated(CallId(9), frame(92), frame(93)); // not open: dropped
+        assert_eq!(received(&receiver), [1, 10, 13]);
+
+        let (late, late_receiver, _) = test_client(AudioFilter::All);
+        hub.add_client(late, &frame(1));
+        assert_eq!(
+            received(&late_receiver),
+            [1, 12],
+            "updated start, no update"
+        );
     }
 
     #[test]

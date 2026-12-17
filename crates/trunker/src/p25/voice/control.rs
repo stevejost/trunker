@@ -4,11 +4,12 @@
 //! transmissions. The 9-byte LC payload appears in LDU1 frames (reassembled
 //! from six "extra" pieces after Reed-Solomon correction).
 //!
-//! Layout (9 bytes, 72 bits):
-//! - Bit 0: Protected flag (encrypted LC)
-//! - Bit 1: Reserved
-//! - Bits 2-7: LC Opcode (6 bits)
-//! - Bytes 1-8: Opcode-specific payload
+//! Layout (9 octets, 72 bits; TIA-102.AABF-D §7.1 and §7.2):
+//! - Octet 0, bit 7: P, protected flag (octets 1/2 through 8 encrypted)
+//! - Octet 0, bit 6: SF, 1 for the implicit (standard) MFID format
+//! - Octet 0, bits 5-0: LCO, the link control opcode
+//! - Octet 1: MFID in the explicit format (SF = 0), payload otherwise
+//! - Octets 2-8: opcode-specific payload
 
 use crate::p25::types::{SourceId, TalkgroupId};
 use serde::Serialize;
@@ -16,6 +17,28 @@ use std::fmt;
 
 /// Number of bytes in a Link Control payload.
 pub const LINK_CONTROL_BYTES: usize = 9;
+
+/// Octet 0 bit marking the LC as protected (TIA-102.AABF-D §7.1).
+const PROTECTED_FLAG: u8 = 0x80;
+/// Octet 0 bit selecting the implicit standard MFID format (TIA-102.AABF-D §7.1).
+const IMPLICIT_MFID_FLAG: u8 = 0x40;
+/// Octet 0 bits holding the link control opcode.
+const OPCODE_MASK: u8 = 0x3F;
+
+/// The standard Project 25 manufacturer IDs, $00 and $01 (TIA-102.AABF-D §7.2).
+pub const STANDARD_MANUFACTURER_IDS: [u8; 2] = [0x00, 0x01];
+/// Motorola's manufacturer ID. Its Group Voice Channel User LC (group
+/// regroup) uses the standard layout with a supergroup as the talkgroup.
+pub const MOTOROLA_MANUFACTURER_ID: u8 = 0x90;
+
+/// Octet 0 of an accepted Group Voice Channel User LC: P = 0, SF = 0,
+/// LCO = 0 (TIA-102.AABF-D §7.3.1 defines it only with SF = 0).
+const GROUP_VOICE_CHANNEL_USER_OCTET_0: u8 = 0x00;
+/// Octet 3 bit S: an explicit source ID is required and the next LC is
+/// the Source ID Extension (TIA-102.AABF-D §7.3.1).
+const EXPLICIT_SOURCE_FLAG: u8 = 0x01;
+/// Talkgroup and source address meaning "unassigned".
+const UNASSIGNED_ADDRESS: u32 = 0;
 
 // ---------------------------------------------------------------------------
 // Link Control opcode
@@ -157,14 +180,35 @@ impl LinkControlFields {
         Self(buf)
     }
 
-    /// Whether the LC payload is encrypted (protected).
+    /// Whether the LC payload is encrypted (protected), from the P flag.
     pub fn protected(&self) -> bool {
-        self.0[0] >> 7 == 1
+        self.0[0] & PROTECTED_FLAG != 0
+    }
+
+    /// Whether the LC uses the implicit standard MFID format (SF flag).
+    ///
+    /// When set, octet 1 is payload and the standard MFID $00 is implied
+    /// (TIA-102.AABF-D §7.1).
+    pub fn implicit_manufacturer(&self) -> bool {
+        self.0[0] & IMPLICIT_MFID_FLAG != 0
+    }
+
+    /// Manufacturer ID: octet 1 in the explicit format, $00 when implicit.
+    pub fn manufacturer_id(&self) -> u8 {
+        if self.implicit_manufacturer() {
+            STANDARD_MANUFACTURER_IDS[0]
+        } else {
+            self.0[1]
+        }
     }
 
     /// The LC opcode (6 bits from byte 0).
+    ///
+    /// Ignores the P and SF flags and the manufacturer, so a vendor LC can
+    /// share a standard opcode; use [`GroupVoiceTraffic::from_link_control`]
+    /// to accept only the standard message.
     pub fn opcode(&self) -> LinkControlOpcode {
-        LinkControlOpcode::from_bits(self.0[0] & 0x3F)
+        LinkControlOpcode::from_bits(self.0[0] & OPCODE_MASK)
     }
 
     /// The 8-byte opcode-specific payload (bytes 1 through 8).
@@ -193,22 +237,56 @@ impl fmt::Display for LinkControlFields {
 // Group Voice Traffic (opcode 0x00)
 // ---------------------------------------------------------------------------
 
-/// Group Voice Channel User — identifies the unit transmitting on a
-/// talkgroup traffic channel.
+/// Group Voice Channel User (GRP_V_CH_USR) — identifies the unit
+/// transmitting on a talkgroup traffic channel (TIA-102.AABF-D §7.3.1).
 ///
-/// Layout of payload (bytes 1-8 of LC):
-/// - Byte 1: Manufacturer ID (MFID)
-/// - Byte 2: Service options
-/// - Bytes 3-4: Reserved
-/// - Bytes 4-5: Talkgroup ID (16 bits)
-/// - Bytes 6-8: Source unit address (24 bits)
+/// Layout (octets of the LC):
+/// - Octet 0: P, SF and LCO = 0
+/// - Octet 1: Manufacturer ID (MFID)
+/// - Octet 2: Service options
+/// - Octet 3: Reserved (bits 7-1); bit 0 is S, explicit source required
+/// - Octets 4-5: Group address, the talkgroup (16 bits, big-endian)
+/// - Octets 6-8: Source address of the talker (24 bits; 0 if unassigned)
 #[derive(Clone, Copy, Debug)]
 pub struct GroupVoiceTraffic(LinkControlFields);
 
 impl GroupVoiceTraffic {
-    /// Create from a base LC decoder.
+    /// Create from a base LC decoder without checking the opcode.
     pub fn new(lc: LinkControlFields) -> Self {
         Self(lc)
+    }
+
+    /// Accept an LC only if it is an unprotected Group Voice Channel User
+    /// message with a usable talkgroup.
+    ///
+    /// Octet 0 must be exactly $00 (P = 0, SF = 0, LCO = 0), the MFID must
+    /// be standard ($00, $01) or Motorola group regroup ($90), and the
+    /// talkgroup must not be 0. Returns `None` for any other LC.
+    pub fn from_link_control(lc: LinkControlFields) -> Option<Self> {
+        let user = Self(lc);
+        let accepted_manufacturer =
+            STANDARD_MANUFACTURER_IDS.contains(&user.manufacturer_id()) || user.is_group_regroup();
+        let usable = lc.raw()[0] == GROUP_VOICE_CHANNEL_USER_OCTET_0
+            && accepted_manufacturer
+            && u32::from(user.talkgroup().value()) != UNASSIGNED_ADDRESS;
+        usable.then_some(user)
+    }
+
+    /// Whether this is Motorola's group regroup voice channel user, whose
+    /// talkgroup is the supergroup.
+    pub fn is_group_regroup(&self) -> bool {
+        self.manufacturer_id() == MOTOROLA_MANUFACTURER_ID
+    }
+
+    /// Whether the next LC carries the Source ID Extension (S flag).
+    pub fn explicit_source_required(&self) -> bool {
+        self.0.0[3] & EXPLICIT_SOURCE_FLAG != 0
+    }
+
+    /// Source address of the talker, or `None` when unassigned (0).
+    pub fn source(&self) -> Option<SourceId> {
+        let source = self.source_unit();
+        (source.value() != UNASSIGNED_ADDRESS).then_some(source)
     }
 
     /// Manufacturer ID.
@@ -226,7 +304,7 @@ impl GroupVoiceTraffic {
         TalkgroupId::new(u16::from_be_bytes([self.0.0[4], self.0.0[5]]))
     }
 
-    /// Source unit (subscriber radio) address.
+    /// Source unit (subscriber radio) address, including the unassigned 0.
     pub fn source_unit(&self) -> SourceId {
         let bytes = &self.0.0;
         SourceId::new(((bytes[6] as u32) << 16) | ((bytes[7] as u32) << 8) | (bytes[8] as u32))
@@ -442,5 +520,107 @@ mod tests {
     fn service_options_display() {
         let opts = ServiceOptions::new(0b10110101);
         assert_eq!(format!("{opts}"), "EMERG+DUPLEX+PKT pri=5");
+    }
+
+    // -- Group Voice Channel User acceptance (TIA-102.AABF-D §7.3.1) --
+
+    /// A GRP_V_CH_USR LC: octet 0, MFID, service options, octet 3,
+    /// talkgroup and 24-bit source.
+    fn group_voice_user(octet_0: u8, manufacturer: u8, talkgroup: u16, source: u32) -> [u8; 9] {
+        let [_, s2, s1, s0] = source.to_be_bytes();
+        let [t1, t0] = talkgroup.to_be_bytes();
+        [octet_0, manufacturer, 0x00, 0x00, t1, t0, s2, s1, s0]
+    }
+
+    fn accepted(bytes: [u8; 9]) -> Option<GroupVoiceTraffic> {
+        GroupVoiceTraffic::from_link_control(LinkControlFields::new(bytes))
+    }
+
+    #[test]
+    fn standard_group_voice_user_is_accepted() {
+        for manufacturer in STANDARD_MANUFACTURER_IDS {
+            let user = accepted(group_voice_user(0x00, manufacturer, 3769, 0x1A_2B3C))
+                .expect("standard MFID accepted");
+            assert_eq!(user.talkgroup(), TalkgroupId::new(3769));
+            assert_eq!(user.source(), Some(SourceId::new(0x1A_2B3C)));
+            assert!(!user.is_group_regroup());
+        }
+    }
+
+    #[test]
+    fn motorola_group_regroup_user_is_accepted_as_supergroup() {
+        let user = accepted(group_voice_user(
+            0x00,
+            MOTOROLA_MANUFACTURER_ID,
+            0x2D01,
+            1234,
+        ))
+        .expect("Motorola group regroup accepted");
+        assert!(user.is_group_regroup());
+        assert_eq!(user.talkgroup(), TalkgroupId::new(0x2D01), "supergroup");
+        assert_eq!(user.source(), Some(SourceId::new(1234)));
+    }
+
+    #[test]
+    fn unassigned_source_is_none() {
+        let user = accepted(group_voice_user(0x00, 0x00, 3769, 0)).unwrap();
+        assert_eq!(user.source(), None);
+        assert_eq!(user.source_unit(), SourceId::new(0), "raw value kept");
+    }
+
+    #[test]
+    fn other_link_control_is_rejected() {
+        let cases = [
+            (0x80, 0x00, "protected (P = 1)"),
+            (
+                0x40,
+                0x00,
+                "implicit MFID (SF = 1): not defined for GRP_V_CH_USR",
+            ),
+            (0x42, 0x00, "GRP_V_CH_UPDT"),
+            (0x44, 0x00, "GRP_V_CH_UPDT_EXP"),
+            (0x4F, 0x00, "call termination"),
+            (0x62, 0x00, "adjacent site"),
+            (0x03, 0x00, "unit-to-unit"),
+            (0x01, 0x90, "Motorola 0x01"),
+            (0x0F, 0x90, "Motorola 0x0F"),
+            (0x00, 0xA4, "other manufacturer"),
+        ];
+        for (octet_0, manufacturer, name) in cases {
+            let bytes = group_voice_user(octet_0, manufacturer, 3769, 1234);
+            assert!(accepted(bytes).is_none(), "{name} must be ignored");
+        }
+    }
+
+    #[test]
+    fn talkgroup_zero_is_rejected() {
+        assert!(accepted(group_voice_user(0x00, 0x00, 0, 1234)).is_none());
+    }
+
+    #[test]
+    fn explicit_source_flag_is_octet_3_bit_0() {
+        let mut bytes = group_voice_user(0x00, 0x00, 3769, 1234);
+        assert!(!accepted(bytes).unwrap().explicit_source_required());
+        bytes[3] = 0xFE; // reserved bits only
+        assert!(!accepted(bytes).unwrap().explicit_source_required());
+        bytes[3] = 0x01;
+        let user = accepted(bytes).unwrap();
+        assert!(user.explicit_source_required());
+        assert_eq!(
+            user.talkgroup(),
+            TalkgroupId::new(3769),
+            "octet 3 is not talkgroup"
+        );
+    }
+
+    #[test]
+    fn manufacturer_id_depends_on_format() {
+        let explicit = LinkControlFields::new([0x00, 0x90, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(!explicit.implicit_manufacturer());
+        assert_eq!(explicit.manufacturer_id(), 0x90);
+
+        let implicit = LinkControlFields::new([0x42, 0x90, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(implicit.implicit_manufacturer());
+        assert_eq!(implicit.manufacturer_id(), 0x00, "octet 1 is payload");
     }
 }

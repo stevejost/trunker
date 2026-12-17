@@ -88,6 +88,18 @@ pub enum Event {
         /// Wall-clock start time in milliseconds since the Unix epoch.
         timestamp_ms: u64,
     },
+    /// The transmitting unit of a started call became known or changed.
+    ///
+    /// Sent when voice link control names the talker, typically within
+    /// half a second of [`Event::CallStart`]. A call keeps one talkgroup
+    /// for its whole life, so only the source is updated. Added in
+    /// protocol version 1; clients that predate it ignore it.
+    CallUpdate {
+        /// The call that changed.
+        call_id: CallId,
+        /// Transmitting unit; never 0.
+        source: u32,
+    },
     /// A call ended; no more audio will arrive for it.
     CallEnd {
         /// The call that ended.
@@ -203,10 +215,35 @@ mod tests {
             frame_count: 90,
             timestamp_ms: 1,
         };
-        for event in [call_start(), end] {
+        let update = Event::CallUpdate {
+            call_id: CallId(7),
+            source: 42,
+        };
+        for event in [call_start(), update, end] {
             let json = serde_json::to_vec(&event).unwrap();
             assert_eq!(serde_json::from_slice::<Event>(&json).unwrap(), event);
         }
+    }
+
+    #[test]
+    fn call_update_json_shape_is_stable() {
+        let update = Event::CallUpdate {
+            call_id: CallId(7),
+            source: 5_001_234,
+        };
+        let json = serde_json::to_value(&update).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "call_update", "call_id": 7, "source": 5_001_234})
+        );
+        let decoded: Event = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, update);
+    }
+
+    #[test]
+    fn call_update_without_source_is_rejected() {
+        let json = r#"{"type":"call_update","call_id":7}"#;
+        assert!(serde_json::from_str::<Event>(json).is_err());
     }
 
     #[test]
