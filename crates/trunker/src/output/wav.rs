@@ -7,11 +7,15 @@ use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use super::level::level_vocoder_block;
+
 /// WAV file writer that streams 16-bit PCM samples incrementally.
 pub struct WavWriter {
     writer: BufWriter<File>,
     /// Number of audio data bytes written (excluding header).
     data_bytes: u32,
+    /// Reused buffer for one leveled block of samples.
+    pcm: Vec<i16>,
 }
 
 /// Sample rate for IMBE decoded audio (8 kHz).
@@ -35,19 +39,19 @@ impl WavWriter {
         Ok(Self {
             writer,
             data_bytes: 0,
+            pcm: Vec::new(),
         })
     }
 
-    /// Write f32 audio samples as 16-bit signed PCM.
+    /// Write one block of raw vocoder output as 16-bit signed PCM.
     ///
-    /// Samples are clamped to the i16 range (-32768, 32767). The IMBE
-    /// vocoder outputs raw synthesis values (typical peak ~1000) which
-    /// fit within i16 range without additional scaling.
+    /// The block is leveled with [`level_vocoder_block`] (fixed gain and a
+    /// per-block peak limiter), the same level `p25 trunk --serve` streams.
+    /// Pass one vocoder frame (160 samples, 20 ms) per call.
     pub fn write_samples(&mut self, samples: &[f32]) -> std::io::Result<()> {
-        for &sample in samples {
-            let clamped = sample.clamp(i16::MIN as f32, i16::MAX as f32);
-            let pcm = clamped as i16;
-            self.writer.write_all(&pcm.to_le_bytes())?;
+        level_vocoder_block(samples, &mut self.pcm);
+        for sample in &self.pcm {
+            self.writer.write_all(&sample.to_le_bytes())?;
         }
         self.data_bytes += (samples.len() as u32) * 2;
         Ok(())
@@ -159,25 +163,33 @@ mod tests {
         assert_eq!(bits, 16);
     }
 
-    #[test]
-    fn clamps_out_of_range_samples() {
+    /// Write one block and read back its samples.
+    fn round_trip(samples: &[f32]) -> Vec<i16> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.wav");
 
         let mut writer = WavWriter::create(&path).unwrap();
-        writer.write_samples(&[50000.0, -50000.0, 500.0]).unwrap();
+        writer.write_samples(samples).unwrap();
         writer.finalize().unwrap();
 
         let mut data = Vec::new();
         File::open(&path).unwrap().read_to_end(&mut data).unwrap();
+        data[HEADER_SIZE as usize..]
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect()
+    }
 
-        // Read back the 3 i16 samples.
-        let s0 = i16::from_le_bytes([data[44], data[45]]);
-        let s1 = i16::from_le_bytes([data[46], data[47]]);
-        let s2 = i16::from_le_bytes([data[48], data[49]]);
+    #[test]
+    fn applies_the_shared_vocoder_level() {
+        // Typical vocoder output (peak ~1000) gets the fixed +24 dB gain.
+        assert_eq!(round_trip(&[1000.0, -500.0, 0.0]), [16_000, -8_000, 0]);
+    }
 
-        assert_eq!(s0, 32767, "50000.0 should clamp to i16::MAX");
-        assert_eq!(s1, -32768, "-50000.0 should clamp to i16::MIN");
-        assert_eq!(s2, 500, "500.0 should pass through as 500");
+    #[test]
+    fn limits_loud_blocks_instead_of_clipping() {
+        let samples = round_trip(&[50000.0, -50000.0, 25000.0]);
+        let limit = crate::output::level::LIMIT_PEAK as i16;
+        assert_eq!(samples, [limit, -limit, limit / 2]);
     }
 }
