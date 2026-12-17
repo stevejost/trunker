@@ -3,8 +3,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use trunker::decode::ControlChannelConfig;
 use trunker::decode::TrunkedDecoderConfig;
 use trunker::decode::control_channel;
@@ -17,6 +17,32 @@ use trunker::sdr::cf32_reader::Cf32Reader;
 use trunker::sdr::sample_source::SampleSource;
 use trunker::sdr::soapy_source::{self, SoapySource};
 use trunker::sdr::u8_reader::U8Reader;
+
+mod listen;
+mod mixer;
+mod serve;
+
+/// Lock a mutex, recovering the data if another thread panicked holding it.
+///
+/// The shared state here (mixer, client registry) holds no invariant a
+/// panic mid-update could break badly enough to matter.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Parse `--prefill`: a frame count from 1 to [`mixer::MAX_QUEUE_FRAMES`].
+///
+/// The jitter buffer trims an over-full queue down to the prefill depth, so
+/// a prefill at or above the maximum depth would leave the queue unbounded.
+fn parse_prefill(text: &str) -> Result<usize, String> {
+    let max = mixer::MAX_QUEUE_FRAMES;
+    match text.parse::<usize>() {
+        Ok(frames) if (1..=max).contains(&frames) => Ok(frames),
+        _ => Err(format!(
+            "prefill must be a whole number of frames from 1 to {max} (20 ms each)"
+        )),
+    }
+}
 
 /// P25 trunked radio decoder — RF in, JSON out.
 #[derive(Parser)]
@@ -294,6 +320,21 @@ enum Command {
         /// Disable heartbeat JSON output.
         #[arg(long)]
         no_heartbeat: bool,
+
+        /// Pace file input at real time (sample rate) instead of reading
+        /// as fast as possible. For streaming a recording to live
+        /// listeners. Live SDR input is already real time.
+        #[arg(long, conflicts_with = "device")]
+        realtime: bool,
+
+        /// Serve call events and per-call Opus audio to TCP clients on
+        /// HOST:PORT (e.g. 127.0.0.1:7355). Implies --decode-audio.
+        #[arg(long, value_name = "ADDR")]
+        serve: Option<String>,
+
+        /// System name used in served events and subscriptions.
+        #[arg(long, default_value = "p25", requires = "serve")]
+        system: String,
     },
 
     /// Diagnostic tools for inspecting IQ files and debugging the DSP pipeline.
@@ -311,6 +352,32 @@ enum Command {
         #[arg(long, default_value_t = 3)]
         grant_timeout: u64,
     },
+
+    /// Play live calls from a `p25 trunk --serve` server.
+    ///
+    /// Writes 8 kHz stereo s16le PCM to stdout and every server event as a
+    /// JSON line to stderr. Each call is mixed locally at its own pan:
+    ///
+    ///   p25 listen 127.0.0.1:7355 --talkgroup 1234:L | aplay -f S16_LE -r 8000 -c 2
+    Listen {
+        /// Server address, such as 127.0.0.1:7355.
+        address: String,
+
+        /// Talkgroup to play as TG or TG:PAN, where PAN is L, C, R, or a
+        /// number from -1 (left) to 1 (right). Repeatable. Without any,
+        /// every call plays centred.
+        #[arg(long = "talkgroup", value_name = "TG[:PAN]")]
+        talkgroups: Vec<listen::TalkgroupPan>,
+
+        /// System name the talkgroups belong to (as named by the server).
+        #[arg(long, default_value = "p25")]
+        system: String,
+
+        /// Frames (20 ms each) to buffer before a call starts playing.
+        /// 6 suits live SDR; 4 is enough for file input on a LAN.
+        #[arg(long, default_value_t = mixer::DEFAULT_PREFILL_FRAMES, value_parser = parse_prefill)]
+        prefill: usize,
+    },
 }
 
 fn main() -> Result<()> {
@@ -319,8 +386,12 @@ fn main() -> Result<()> {
     // and cannot be individually silenced, corrupting downstream TUI displays.
     // Skip suppression if RUST_LOG is set so debug output is visible.
     // To view logs while piping: `p25 cc ... 2>decode.log | p25 monitor`
+    // `p25 listen` is exempt: its stdout is always piped audio and its
+    // stderr carries the event stream.
+    let cli = Cli::parse();
     let rust_log_set = std::env::var_os("RUST_LOG").is_some();
-    if !std::io::stdout().is_terminal() && !rust_log_set {
+    let is_listen = matches!(cli.command, Command::Listen { .. });
+    if !std::io::stdout().is_terminal() && !rust_log_set && !is_listen {
         suppress_stderr();
     }
 
@@ -331,8 +402,6 @@ fn main() -> Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
-
-    let cli = Cli::parse();
 
     match cli.command {
         Command::Cc {
@@ -423,6 +492,9 @@ fn main() -> Result<()> {
             json_output,
             heartbeat_interval,
             no_heartbeat,
+            realtime,
+            serve,
+            system,
         } => {
             let running = setup_signal_handler()?;
             let settings = parse_settings(&device_settings.settings)?;
@@ -446,8 +518,12 @@ fn main() -> Result<()> {
                 0.0
             };
 
-            // --output-dir implies --decode-audio.
-            let decode_audio = decode_audio || output_dir.is_some();
+            // --output-dir and --serve imply --decode-audio.
+            let decode_audio = decode_audio || output_dir.is_some() || serve.is_some();
+            // Bind before decoding so a bad address fails fast.
+            let mut wire_sink = serve
+                .map(|address| serve::start(&address, system))
+                .transpose()?;
 
             let is_sdr = matches!(sample_source, SampleSource::Soapy(_));
             let heartbeat_seconds =
@@ -487,8 +563,17 @@ fn main() -> Result<()> {
                 json_output,
                 heartbeat_seconds,
                 control_channels: vec![], // p25 CLI doesn't support CC hunting yet
+                realtime,
             };
-            trunked::decode_trunked(&mut sample_source, &trunk_config, &running, None)?;
+            let event_sink = wire_sink
+                .as_mut()
+                .map(|sink| sink as &mut dyn trunker::decode::EventSink);
+            let result =
+                trunked::decode_trunked(&mut sample_source, &trunk_config, &running, event_sink);
+            if let Some(sink) = wire_sink {
+                sink.shutdown();
+            }
+            result?;
             check_device_error(&sample_source);
         }
         Command::Debug { action } => {
@@ -502,6 +587,20 @@ fn main() -> Result<()> {
                 grant_timeout: std::time::Duration::from_secs(grant_timeout),
             };
             trunker::monitor::run(config)?;
+        }
+        Command::Listen {
+            address,
+            talkgroups,
+            system,
+            prefill,
+        } => {
+            let config = listen::ListenConfig {
+                address,
+                targets: talkgroups,
+                system,
+                prefill_frames: prefill,
+            };
+            listen::run(&config)?;
         }
     }
 
@@ -1144,6 +1243,117 @@ mod tests {
             } => assert_eq!(heartbeat_interval, Some(5)),
             _ => panic!("expected Trunk command"),
         }
+    }
+
+    #[test]
+    fn cli_trunk_realtime_parses_for_file_input() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--input",
+            "wideband.iq",
+            "--center-freq",
+            "852350000",
+            "--realtime",
+        ]);
+        match cli.expect("--realtime with --input should parse").command {
+            Command::Trunk { realtime, .. } => assert!(realtime),
+            _ => panic!("expected Trunk command"),
+        }
+    }
+
+    #[test]
+    fn cli_trunk_serve_with_system_parses() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--input",
+            "wideband.iq",
+            "--center-freq",
+            "852350000",
+            "--serve",
+            "127.0.0.1:7355",
+            "--system",
+            "srrcs",
+        ]);
+        match cli.expect("--serve with --system should parse").command {
+            Command::Trunk { serve, system, .. } => {
+                assert_eq!(serve.as_deref(), Some("127.0.0.1:7355"));
+                assert_eq!(system, "srrcs");
+            }
+            _ => panic!("expected Trunk command"),
+        }
+    }
+
+    #[test]
+    fn cli_trunk_serve_defaults() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--input",
+            "wideband.iq",
+            "--center-freq",
+            "852350000",
+            "--serve",
+            "127.0.0.1:0",
+        ]);
+        match cli.unwrap().command {
+            Command::Trunk { serve, system, .. } => {
+                assert!(serve.is_some());
+                assert_eq!(system, "p25");
+            }
+            _ => panic!("expected Trunk command"),
+        }
+    }
+
+    #[test]
+    fn cli_trunk_system_requires_serve() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--input",
+            "wideband.iq",
+            "--center-freq",
+            "852350000",
+            "--system",
+            "srrcs",
+        ]);
+        assert!(cli.is_err(), "--system without --serve should be rejected");
+    }
+
+    #[test]
+    fn cli_trunk_realtime_defaults_off() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--input",
+            "wideband.iq",
+            "--center-freq",
+            "852350000",
+        ]);
+        match cli.unwrap().command {
+            Command::Trunk { realtime, .. } => assert!(!realtime),
+            _ => panic!("expected Trunk command"),
+        }
+    }
+
+    #[test]
+    fn cli_trunk_realtime_rejected_with_device() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--device",
+            "driver=rtlsdr",
+            "--center-freq",
+            "852350000",
+            "--gain",
+            "40",
+            "--realtime",
+        ]);
+        let err = cli
+            .err()
+            .expect("--realtime with --device should be rejected");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     // -- Audio format CLI tests --

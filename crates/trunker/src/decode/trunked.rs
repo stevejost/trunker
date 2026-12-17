@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::call_stream::{CallEvent, CallStream, VoiceGrant, voice_grants};
 use crate::channel_manager::{ChannelManager, ChannelManagerConfig, VoiceChannelEvent};
 use crate::decode::cc_hunter;
 use crate::decode::control_channel::emit_heartbeat_event;
@@ -20,9 +21,10 @@ use crate::output::json;
 use crate::p25::ident::IdentTable;
 use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::receiver::ReceiverEvent;
-use crate::p25::tsbk::{Tsbk, TsbkOpcode, TsbkPayload};
-use crate::p25::types::{Frequency, SourceId};
+use crate::p25::tsbk::{Tsbk, TsbkPayload};
+use crate::p25::types::Frequency;
 use crate::pipeline::{self, ChannelPipeline, PipelineConfig};
+use crate::sdr::pacer::Pacer;
 use crate::sdr::sample_source::{SampleSource, SdrStatsHandles};
 
 /// Configuration for the wideband trunked decoder.
@@ -57,6 +59,11 @@ pub struct TrunkedDecoderConfig {
     /// to find the active CC before starting normal trunked decode.
     /// If empty, uses `cc_offset_hz` directly (legacy behavior).
     pub control_channels: Vec<u64>,
+    /// Pace sample processing at the sample rate (wall-clock real time).
+    ///
+    /// For streaming a recorded file to live listeners. Live SDR input is
+    /// already real time and should leave this off.
+    pub realtime: bool,
 }
 
 /// Run the wideband trunked decoder (CC + voice channels).
@@ -100,21 +107,12 @@ pub fn decode_trunked(
     }
     tsbk_count += collected_tsbks.len() as u64;
 
-    let mut channel_manager = ChannelManager::new(ChannelManagerConfig {
-        center_frequency: Frequency::from_hz(config.center_frequency),
-        sample_rate: config.sample_rate,
-        call_timeout_seconds: config.call_timeout,
-        nid_integrity: config.nid_integrity,
-        modulation: config.modulation,
-        decode_audio: config.decode_audio,
-        max_channels: config.max_voices,
-    });
-
-    let mut recorder = config
-        .output_dir
-        .as_deref()
-        .map(|dir| CallRecorder::new(dir, config.audio_format));
+    let mut voice = VoiceCalls::new(config);
     let mut voice_events = Vec::new();
+    let mut pacer = config
+        .realtime
+        .then(|| Pacer::new(config.sample_rate))
+        .transpose()?;
     let mut stdout = std::io::LineWriter::new(std::io::stdout().lock());
 
     let sdr_handles = source.sdr_stats_handles();
@@ -140,6 +138,9 @@ pub fn decode_trunked(
             tracing::info!("interrupted by signal");
             break;
         }
+        if let Some(pacer) = &mut pacer {
+            pacer.tick();
+        }
 
         // Accumulate raw IQ power for diagnostics.
         stats.iq_power_sum += (iq_sample.re * iq_sample.re + iq_sample.im * iq_sample.im) as f64;
@@ -154,7 +155,7 @@ pub fn decode_trunked(
             let nac = cc_pipeline.current_nac();
 
             // Keep voice channel Costas seed in sync with CC's locked state.
-            channel_manager.update_costas_seed(&cc_pipeline);
+            voice.channel_manager.update_costas_seed(&cc_pipeline);
 
             // Count CC syncs for stats mode and heartbeat.
             if matches!(event, ReceiverEvent::Nid(_)) {
@@ -188,58 +189,35 @@ pub fn decode_trunked(
                     nac,
                     &mut ident_table,
                     &mut tsbk_count,
-                    &mut channel_manager,
-                    recorder.as_mut(),
+                    &mut voice,
                     event,
                     &mut stdout,
                 );
             } else {
                 // Stats mode: process the event without JSON output.
-                handle_cc_event_quiet(
-                    &mut ident_table,
-                    &mut tsbk_count,
-                    &mut channel_manager,
-                    recorder.as_mut(),
-                    event,
-                );
+                handle_cc_event_quiet(&mut ident_table, &mut tsbk_count, &mut voice, event);
             }
         }
 
         // Feed to all active voice channel pipelines.
         voice_events.clear();
-        channel_manager.process_sample(iq_sample, &mut voice_events);
+        voice
+            .channel_manager
+            .process_sample(iq_sample, &mut voice_events);
         process_voice_events(
             &voice_events,
-            recorder.as_mut(),
+            voice.recorder.as_mut(),
             &mut stats,
             config.json_output,
             &mut stdout,
         );
-        // Forward voice frames and decoded audio to the event sink.
-        let mut sink_shutdown = false;
-        if let Some(sink) = &mut event_sink {
-            for voice_event in &voice_events {
-                if let ReceiverEvent::VoiceFrame(ref vf) = voice_event.event {
-                    if !sink.handle(DecoderEvent::VoiceFrame(vf.clone())) {
-                        sink_shutdown = true;
-                        break;
-                    }
-                    // Send decoded PCM audio if available.
-                    if let Some(ref samples) = voice_event.audio
-                        && !sink.handle(DecoderEvent::AudioFrame {
-                            frequency: voice_event.frequency.hz(),
-                            talkgroup: voice_event.talkgroup.value(),
-                            source: voice_event.source.value(),
-                            samples: samples.clone(),
-                        })
-                    {
-                        sink_shutdown = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if sink_shutdown {
+        voice.track_voice_events(&voice_events);
+        voice.handle_expired_channels();
+
+        // Forward voice frames, decoded audio and call events to the sink.
+        let sink_open = forward_voice_events(&voice_events, event_sink.as_deref_mut())
+            && forward_call_events(&mut voice.call_events, event_sink.as_deref_mut());
+        if !sink_open {
             tracing::info!("event sink requested shutdown");
             break;
         }
@@ -249,7 +227,7 @@ pub fn decode_trunked(
             heartbeat_samples,
             config.heartbeat_seconds,
             tsbk_count,
-            channel_manager.active_channel_count() as u32,
+            voice.channel_manager.active_channel_count() as u32,
         ) {
             emit_heartbeat_event(&hb_event, &mut stdout);
             if let Some(sink) = &mut event_sink
@@ -269,7 +247,7 @@ pub fn decode_trunked(
                     &mut stats,
                     total_elapsed_seconds,
                     tsbk_count,
-                    &channel_manager,
+                    &voice.channel_manager,
                     &cc_pipeline,
                     sdr_handles.as_ref(),
                 );
@@ -291,22 +269,14 @@ pub fn decode_trunked(
         }
     }
 
-    // Finalize any open recordings on shutdown.
-    if let Some(recorder) = recorder.as_mut() {
-        let recordings = recorder.finalize_all();
-        for recording in &recordings {
-            log_completed_recording(recording);
-        }
-        tracing::info!(
-            finalized = recordings.len(),
-            "finalized open recordings on shutdown"
-        );
-    }
+    // Finalize open recordings and end open calls on shutdown.
+    voice.finish();
+    forward_call_events(&mut voice.call_events, event_sink);
 
     tracing::info!(
         samples = cc_pipeline.sample_count(),
         tsbks = tsbk_count,
-        active_voice_channels = channel_manager.active_channel_count(),
+        active_voice_channels = voice.channel_manager.active_channel_count(),
         "trunked decode complete"
     );
     Ok(())
@@ -399,6 +369,160 @@ fn process_voice_events(
     }
 }
 
+/// Forward voice frames and their decoded audio to the event sink.
+///
+/// Returns `false` if the sink requested shutdown.
+fn forward_voice_events<S: EventSink + ?Sized>(
+    voice_events: &[VoiceChannelEvent],
+    sink: Option<&mut S>,
+) -> bool {
+    let Some(sink) = sink else {
+        return true;
+    };
+    for voice_event in voice_events {
+        let ReceiverEvent::VoiceFrame(ref vf) = voice_event.event else {
+            continue;
+        };
+        if !sink.handle(DecoderEvent::VoiceFrame(vf.clone())) {
+            return false;
+        }
+        if let Some(ref samples) = voice_event.audio
+            && !sink.handle(DecoderEvent::AudioFrame {
+                frequency: voice_event.frequency.hz(),
+                talkgroup: voice_event.talkgroup.value(),
+                source: voice_event.source.value(),
+                samples: samples.clone(),
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Send pending call events to the event sink, emptying the buffer.
+///
+/// Without a sink the events are discarded. Returns `false` if the sink
+/// requested shutdown.
+fn forward_call_events<S: EventSink + ?Sized>(
+    events: &mut Vec<CallEvent>,
+    sink: Option<&mut S>,
+) -> bool {
+    let Some(sink) = sink else {
+        events.clear();
+        return true;
+    };
+    for event in events.drain(..) {
+        if !sink.handle(DecoderEvent::Call(event)) {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Voice calls
+// ---------------------------------------------------------------------------
+
+/// Voice channel pipelines and the consumers of their call lifecycle.
+///
+/// Grants, voice channel events and channel expiry all pass through here
+/// so the call stream and the recorder see them in the same order.
+struct VoiceCalls {
+    /// Per-frequency voice channel pipelines.
+    channel_manager: ChannelManager,
+    /// Per-call audio recorder (present with `--output-dir`).
+    recorder: Option<CallRecorder>,
+    /// Call lifecycle tracking for live consumers.
+    call_stream: CallStream,
+    /// Call events not yet forwarded (reused to avoid allocation).
+    call_events: Vec<CallEvent>,
+}
+
+impl VoiceCalls {
+    /// Build the channel manager and recorder from the decoder config.
+    fn new(config: &TrunkedDecoderConfig) -> Self {
+        let channel_manager = ChannelManager::new(ChannelManagerConfig {
+            center_frequency: Frequency::from_hz(config.center_frequency),
+            sample_rate: config.sample_rate,
+            call_timeout_seconds: config.call_timeout,
+            nid_integrity: config.nid_integrity,
+            modulation: config.modulation,
+            decode_audio: config.decode_audio,
+            max_channels: config.max_voices,
+        });
+        let recorder = config
+            .output_dir
+            .as_deref()
+            .map(|dir| CallRecorder::new(dir, config.audio_format));
+        Self::with_parts(channel_manager, recorder)
+    }
+
+    /// Assemble from an existing channel manager and recorder.
+    fn with_parts(channel_manager: ChannelManager, recorder: Option<CallRecorder>) -> Self {
+        Self {
+            channel_manager,
+            recorder,
+            call_stream: CallStream::new(),
+            call_events: Vec::new(),
+        }
+    }
+
+    /// Spawn or refresh voice channels for a TSBK's grants, then start
+    /// the matching calls and recordings. Non-grant TSBKs are ignored.
+    fn handle_grants(&mut self, tsbk: &Tsbk, ident_table: &IdentTable) {
+        self.channel_manager.handle_grant(tsbk, ident_table);
+        let grants = voice_grants(tsbk, ident_table);
+        for grant in &grants {
+            // Only a running pipeline can produce voice or expire; a call
+            // for any other grant (out of band, over the cap) would leak.
+            if self.channel_manager.is_channel_active(grant.frequency) {
+                self.call_stream.handle_grant(*grant, &mut self.call_events);
+            }
+        }
+        if let Some(recorder) = self.recorder.as_mut() {
+            start_recordings(recorder, &grants, &self.channel_manager);
+        }
+    }
+
+    /// Feed voice channel events to the call stream.
+    fn track_voice_events(&mut self, voice_events: &[VoiceChannelEvent]) {
+        for voice_event in voice_events {
+            self.call_stream
+                .handle_voice_event(voice_event, &mut self.call_events);
+        }
+    }
+
+    /// End the calls and recordings of voice channels torn down by the
+    /// channel manager since the last check.
+    fn handle_expired_channels(&mut self) {
+        for frequency in self.channel_manager.take_expired() {
+            self.call_stream
+                .handle_channel_expired(frequency, &mut self.call_events);
+            if let Some(recorder) = self.recorder.as_mut()
+                && let Some(completed) = recorder.timeout_call(frequency)
+            {
+                log_completed_recording(&completed);
+            }
+        }
+    }
+
+    /// Finalize open recordings and end every open call (for shutdown).
+    fn finish(&mut self) {
+        if let Some(recorder) = self.recorder.as_mut() {
+            let recordings = recorder.finalize_all();
+            for recording in &recordings {
+                log_completed_recording(recording);
+            }
+            tracing::info!(
+                finalized = recordings.len(),
+                "finalized open recordings on shutdown"
+            );
+        }
+        self.call_stream.finish(&mut self.call_events);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Stats reporting
 // ---------------------------------------------------------------------------
@@ -441,32 +565,18 @@ fn report_stats(
 // CC event handling (trunked mode)
 // ---------------------------------------------------------------------------
 
-/// Process a TSBK: update ident table, forward grants to the channel
-/// manager, and start recordings. Returns `true` if it was a TSBK event.
+/// Process a TSBK: update the ident table, then hand any voice grants
+/// to the voice channels, call stream and recorder.
 fn process_tsbk(
     ident_table: &mut IdentTable,
     tsbk_count: &mut u64,
-    channel_manager: &mut ChannelManager,
-    recorder: Option<&mut CallRecorder>,
+    voice: &mut VoiceCalls,
     tsbk: &Tsbk,
 ) {
     if matches!(tsbk.payload, TsbkPayload::IdentifierUpdate { .. }) {
         ident_table.update(tsbk);
     }
-
-    let is_grant = matches!(
-        tsbk.header.opcode,
-        TsbkOpcode::GroupVoiceChannelGrant
-            | TsbkOpcode::GroupVoiceChannelGrantUpdate
-            | TsbkOpcode::GroupVoiceChannelGrantUpdateExplicit
-    );
-    if is_grant {
-        channel_manager.handle_grant(tsbk, ident_table);
-        if let Some(recorder) = recorder {
-            start_recording_for_grant(recorder, tsbk, ident_table, channel_manager);
-        }
-    }
-
+    voice.handle_grants(tsbk, ident_table);
     *tsbk_count += 1;
 }
 
@@ -476,8 +586,7 @@ fn handle_cc_event(
     nac: crate::p25::types::Nac,
     ident_table: &mut IdentTable,
     tsbk_count: &mut u64,
-    channel_manager: &mut ChannelManager,
-    recorder: Option<&mut CallRecorder>,
+    voice: &mut VoiceCalls,
     event: ReceiverEvent,
     out: &mut impl Write,
 ) {
@@ -491,7 +600,7 @@ fn handle_cc_event(
             );
         }
         ReceiverEvent::Tsbk(tsbk) => {
-            process_tsbk(ident_table, tsbk_count, channel_manager, recorder, &tsbk);
+            process_tsbk(ident_table, tsbk_count, voice, &tsbk);
             let line = json::to_json_line(nac, &tsbk, ident_table);
             let _ = writeln!(out, "{line}");
         }
@@ -508,13 +617,12 @@ fn handle_cc_event(
 fn handle_cc_event_quiet(
     ident_table: &mut IdentTable,
     tsbk_count: &mut u64,
-    channel_manager: &mut ChannelManager,
-    recorder: Option<&mut CallRecorder>,
+    voice: &mut VoiceCalls,
     event: ReceiverEvent,
 ) {
     match event {
         ReceiverEvent::Tsbk(tsbk) => {
-            process_tsbk(ident_table, tsbk_count, channel_manager, recorder, &tsbk);
+            process_tsbk(ident_table, tsbk_count, voice, &tsbk);
         }
         ReceiverEvent::Error(err) => {
             tracing::debug!(error = %err, "CC decode error");
@@ -523,65 +631,21 @@ fn handle_cc_event_quiet(
     }
 }
 
-/// Start a call recording for a grant TSBK if it represents a new channel
-/// activation and the frequency is within capture bandwidth.
-fn start_recording_for_grant(
+/// Start a call recording for each in-band grant whose frequency is not
+/// already being recorded.
+fn start_recordings(
     recorder: &mut CallRecorder,
-    tsbk: &Tsbk,
-    ident_table: &IdentTable,
+    grants: &[VoiceGrant],
     channel_manager: &ChannelManager,
 ) {
-    match &tsbk.payload {
-        TsbkPayload::GroupVoiceChannelGrant {
-            channel,
-            talkgroup,
-            source,
-        } => {
-            if let Some(freq) = ident_table.resolve_frequency(*channel)
-                && channel_manager.is_in_band(freq)
-                && !recorder.has_active_recording(&freq)
-                && let Some(displaced) = recorder.start_call(freq, *talkgroup, *source)
-            {
-                log_completed_recording(&displaced);
-            }
+    for grant in grants {
+        if channel_manager.is_in_band(grant.frequency)
+            && !recorder.has_active_recording(&grant.frequency)
+            && let Some(displaced) =
+                recorder.start_call(grant.frequency, grant.talkgroup, grant.source)
+        {
+            log_completed_recording(&displaced);
         }
-        TsbkPayload::GroupVoiceChannelGrantUpdate {
-            channel_a,
-            talkgroup_a,
-            channel_b,
-            talkgroup_b,
-        } => {
-            let zero_source = SourceId::new(0);
-            if let Some(freq) = ident_table.resolve_frequency(*channel_a)
-                && channel_manager.is_in_band(freq)
-                && !recorder.has_active_recording(&freq)
-                && let Some(displaced) = recorder.start_call(freq, *talkgroup_a, zero_source)
-            {
-                log_completed_recording(&displaced);
-            }
-            if let Some(freq) = ident_table.resolve_frequency(*channel_b)
-                && channel_manager.is_in_band(freq)
-                && !recorder.has_active_recording(&freq)
-                && let Some(displaced) = recorder.start_call(freq, *talkgroup_b, zero_source)
-            {
-                log_completed_recording(&displaced);
-            }
-        }
-        TsbkPayload::GroupVoiceChannelGrantUpdateExplicit {
-            receive_channel,
-            talkgroup,
-            ..
-        } => {
-            let zero_source = SourceId::new(0);
-            if let Some(freq) = ident_table.resolve_frequency(*receive_channel)
-                && channel_manager.is_in_band(freq)
-                && !recorder.has_active_recording(&freq)
-                && let Some(displaced) = recorder.start_call(freq, *talkgroup, zero_source)
-            {
-                log_completed_recording(&displaced);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -751,6 +815,328 @@ impl TrunkStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::call_tracker::EndReason;
+    use crate::p25::nid::{DataUnit, NetworkId};
+    use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
+    use crate::p25::types::{ChannelNumber, Nac, SourceId, TalkgroupId};
+    use crate::p25::voice::frame::VoiceFrame;
+    use num_complex::Complex;
+
+    /// Channel 0x6009 resolves to this in-band frequency.
+    const IN_BAND_HZ: u64 = 851_062_500;
+    /// Channel 0x600A resolves to this in-band frequency.
+    const SECOND_IN_BAND_HZ: u64 = 851_068_750;
+    /// Channel 0x6300 (855.806 MHz) is outside the 2.4 MS/s capture.
+    const OUT_OF_BAND_CHANNEL: u16 = 0x6300;
+    /// Identifier 5 is not in the test ident table.
+    const UNRESOLVABLE_CHANNEL: u16 = 0x5009;
+
+    fn manager_config() -> ChannelManagerConfig {
+        ChannelManagerConfig {
+            center_frequency: Frequency::from_hz(852_000_000),
+            sample_rate: 2_400_000,
+            call_timeout_seconds: 3.0,
+            modulation: pipeline::Modulation::Cqpsk,
+            nid_integrity: NidIntegrityPolicy::default(),
+            decode_audio: false,
+            max_channels: None,
+        }
+    }
+
+    fn ident_table() -> IdentTable {
+        let mut table = IdentTable::new();
+        table.update(&tsbk(
+            TsbkOpcode::IdentifierUpdate,
+            TsbkPayload::IdentifierUpdate {
+                identifier: 6,
+                bandwidth: 12_500,
+                transmit_offset: -45_000_000,
+                channel_spacing: 6_250,
+                base_frequency: 851_006_250,
+            },
+        ));
+        table
+    }
+
+    fn tsbk(opcode: TsbkOpcode, payload: TsbkPayload) -> Tsbk {
+        Tsbk {
+            header: TsbkHeader {
+                last_block: true,
+                protected: false,
+                opcode,
+                manufacturer_id: 0,
+            },
+            payload,
+        }
+    }
+
+    fn grant(channel: u16, talkgroup: u16, source: u32) -> Tsbk {
+        tsbk(
+            TsbkOpcode::GroupVoiceChannelGrant,
+            TsbkPayload::GroupVoiceChannelGrant {
+                channel: ChannelNumber::new(channel),
+                talkgroup: TalkgroupId::new(talkgroup),
+                source: SourceId::new(source),
+            },
+        )
+    }
+
+    fn grant_update(channel_a: u16, talkgroup_a: u16, channel_b: u16, talkgroup_b: u16) -> Tsbk {
+        tsbk(
+            TsbkOpcode::GroupVoiceChannelGrantUpdate,
+            TsbkPayload::GroupVoiceChannelGrantUpdate {
+                channel_a: ChannelNumber::new(channel_a),
+                talkgroup_a: TalkgroupId::new(talkgroup_a),
+                channel_b: ChannelNumber::new(channel_b),
+                talkgroup_b: TalkgroupId::new(talkgroup_b),
+            },
+        )
+    }
+
+    fn grant_update_explicit(receive_channel: u16, talkgroup: u16) -> Tsbk {
+        tsbk(
+            TsbkOpcode::GroupVoiceChannelGrantUpdateExplicit,
+            TsbkPayload::GroupVoiceChannelGrantUpdateExplicit {
+                service_options: 0,
+                transmit_channel: ChannelNumber::new(receive_channel),
+                receive_channel: ChannelNumber::new(receive_channel),
+                talkgroup: TalkgroupId::new(talkgroup),
+            },
+        )
+    }
+
+    fn voice_event(event: ReceiverEvent, audio: Option<Vec<f32>>) -> VoiceChannelEvent {
+        VoiceChannelEvent {
+            frequency: Frequency::from_hz(IN_BAND_HZ),
+            talkgroup: TalkgroupId::new(100),
+            source: SourceId::new(0),
+            nac: Nac::new(0x5FC),
+            event,
+            audio,
+        }
+    }
+
+    fn frame_with_audio() -> VoiceChannelEvent {
+        let frame = VoiceFrame {
+            chunks: [0; 8],
+            errors: [0; 7],
+        };
+        voice_event(ReceiverEvent::VoiceFrame(frame), Some(vec![0.5; 160]))
+    }
+
+    fn terminator() -> VoiceChannelEvent {
+        let nid = NetworkId {
+            access_code: Nac::new(0x5FC),
+            data_unit: DataUnit::VoiceSimpleTerminator,
+            parity_ok: true,
+        };
+        voice_event(ReceiverEvent::Nid(nid), None)
+    }
+
+    /// A sink that keeps call events and can refuse after a limit.
+    struct CollectingSink {
+        calls: Vec<CallEvent>,
+        accept_limit: usize,
+    }
+
+    impl CollectingSink {
+        fn new() -> Self {
+            Self {
+                calls: Vec::new(),
+                accept_limit: usize::MAX,
+            }
+        }
+    }
+
+    impl EventSink for CollectingSink {
+        fn handle(&mut self, event: DecoderEvent) -> bool {
+            if let DecoderEvent::Call(call) = event {
+                self.calls.push(call);
+            }
+            self.calls.len() < self.accept_limit
+        }
+    }
+
+    #[test]
+    fn grant_not_spawned_does_not_create_call() {
+        let table = ident_table();
+        let mut config = manager_config();
+        config.max_channels = Some(0);
+        let mut capped = VoiceCalls::with_parts(ChannelManager::new(config), None);
+        capped.handle_grants(&grant(0x6009, 100, 1), &table);
+        assert_eq!(capped.call_stream.active_call_count(), 0, "over the cap");
+
+        let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
+        voice.handle_grants(&grant(OUT_OF_BAND_CHANNEL, 100, 1), &table);
+        assert_eq!(voice.call_stream.active_call_count(), 0, "out of band");
+
+        voice.handle_grants(&grant(0x6009, 100, 1), &table);
+        assert_eq!(voice.call_stream.active_call_count(), 1, "spawned channel");
+    }
+
+    #[test]
+    fn call_events_order_start_audio_end() {
+        let table = ident_table();
+        let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
+        voice.handle_grants(&grant(0x6009, 100, 4242), &table);
+        voice.track_voice_events(&[frame_with_audio(), frame_with_audio(), terminator()]);
+
+        let mut sink = CollectingSink::new();
+        assert!(forward_call_events(&mut voice.call_events, Some(&mut sink)));
+
+        assert!(voice.call_events.is_empty(), "forwarded events are drained");
+        let [
+            CallEvent::Started(start),
+            CallEvent::Audio(first),
+            CallEvent::Audio(second),
+            CallEvent::Ended(end),
+        ] = sink.calls.as_slice()
+        else {
+            panic!("expected Started, Audio, Audio, Ended: {:?}", sink.calls);
+        };
+        assert_eq!([first.id, second.id, end.id], [start.id; 3]);
+        assert_eq!((first.sequence, second.sequence), (0, 1));
+        assert_eq!(end.reason, EndReason::SimpleTerminator);
+    }
+
+    #[test]
+    fn forward_call_events_stops_when_sink_shuts_down() {
+        let table = ident_table();
+        let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
+        voice.handle_grants(&grant(0x6009, 100, 4242), &table);
+        voice.track_voice_events(&[frame_with_audio(), frame_with_audio()]);
+
+        let mut sink = CollectingSink::new();
+        sink.accept_limit = 1;
+        assert!(!forward_call_events(
+            &mut voice.call_events,
+            Some(&mut sink)
+        ));
+        assert_eq!(sink.calls.len(), 1);
+    }
+
+    #[test]
+    fn forward_call_events_without_sink_discards() {
+        let mut events = vec![CallEvent::Audio(crate::call_stream::CallAudio {
+            id: crate::call_tracker::CallId::new(1),
+            sequence: 0,
+            samples: Vec::new(),
+        })];
+        assert!(forward_call_events::<CollectingSink>(&mut events, None));
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn shutdown_ends_open_calls_through_voice_calls() {
+        let table = ident_table();
+        let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
+        voice.handle_grants(&grant(0x6009, 100, 4242), &table);
+        voice.track_voice_events(&[frame_with_audio()]);
+        voice.finish();
+
+        let ended = voice
+            .call_events
+            .iter()
+            .filter(|e| matches!(e, CallEvent::Ended(end) if end.reason == EndReason::Timeout))
+            .count();
+        assert_eq!(ended, 1);
+    }
+
+    #[test]
+    fn recorder_timeout_called_on_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = ident_table();
+        let mut config = manager_config();
+        config.call_timeout_seconds = 0.01; // 24000 samples
+        let recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
+        let mut voice = VoiceCalls::with_parts(ChannelManager::new(config), Some(recorder));
+        voice.handle_grants(&grant(0x6009, 100, 4242), &table);
+        voice.track_voice_events(&[frame_with_audio()]);
+        let frequency = Frequency::from_hz(IN_BAND_HZ);
+        assert!(recorder_of(&voice).has_active_recording(&frequency));
+
+        let mut events = Vec::new();
+        for _ in 0..30_000 {
+            voice
+                .channel_manager
+                .process_sample(Complex::new(0.0, 0.0), &mut events);
+            voice.handle_expired_channels();
+        }
+
+        assert!(!recorder_of(&voice).has_active_recording(&frequency));
+        assert_eq!(recorder_of(&voice).active_recording_count(), 0);
+        let ends: Vec<EndReason> = voice
+            .call_events
+            .iter()
+            .filter_map(|e| match e {
+                CallEvent::Ended(end) => Some(end.reason),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [EndReason::Timeout]);
+    }
+
+    fn recorder_of(voice: &VoiceCalls) -> &CallRecorder {
+        voice.recorder.as_ref().unwrap()
+    }
+
+    /// Start recordings for `tsbks` and return (frequency, talkgroup,
+    /// source) for every recording that was started.
+    fn recorded_calls(tsbks: &[Tsbk]) -> Vec<(u64, u16, u32)> {
+        let dir = tempfile::tempdir().unwrap();
+        let table = ident_table();
+        let recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
+        let mut voice =
+            VoiceCalls::with_parts(ChannelManager::new(manager_config()), Some(recorder));
+        for tsbk in tsbks {
+            voice.handle_grants(tsbk, &table);
+        }
+        let mut calls: Vec<_> = voice
+            .recorder
+            .as_mut()
+            .unwrap()
+            .finalize_all()
+            .iter()
+            .map(|r| (r.frequency.hz(), r.talkgroup.value(), r.source.value()))
+            .collect();
+        calls.sort_unstable();
+        calls
+    }
+
+    #[test]
+    fn start_recording_uses_voice_grants() {
+        assert_eq!(
+            recorded_calls(&[grant_update(0x6009, 100, 0x600A, 200)]),
+            [(IN_BAND_HZ, 100, 0), (SECOND_IN_BAND_HZ, 200, 0)],
+            "grant update starts both channels"
+        );
+        assert_eq!(
+            recorded_calls(&[grant_update_explicit(0x6009, 300)]),
+            [(IN_BAND_HZ, 300, 0)],
+            "explicit update"
+        );
+        assert_eq!(
+            recorded_calls(&[grant(0x6009, 100, 4242)]),
+            [(IN_BAND_HZ, 100, 4242)],
+            "explicit grant keeps its source"
+        );
+        assert!(
+            recorded_calls(&[
+                grant(UNRESOLVABLE_CHANNEL, 100, 1),
+                grant(OUT_OF_BAND_CHANNEL, 100, 1)
+            ])
+            .is_empty(),
+            "unresolvable and out-of-band grants record nothing"
+        );
+    }
+
+    #[test]
+    fn start_recording_does_not_restart_existing_recording() {
+        assert_eq!(
+            recorded_calls(&[grant(0x6009, 100, 4242), grant(0x6009, 200, 7)]),
+            [(IN_BAND_HZ, 100, 4242)]
+        );
+    }
 
     #[test]
     fn config_defaults_are_sensible() {
@@ -768,6 +1154,7 @@ mod tests {
             json_output: false,
             heartbeat_seconds: 10,
             control_channels: vec![],
+            realtime: false,
         };
         assert_eq!(config.sample_rate, 2_400_000);
         assert_eq!(config.center_frequency, 852_350_000);

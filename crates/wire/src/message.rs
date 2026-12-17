@@ -1,0 +1,306 @@
+//! Message types carried inside wire frames.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Frame, FrameKind, WireError};
+
+/// Protocol name sent in [`Hello`]; clients reject any other value.
+pub const PROTOCOL_NAME: &str = "trunker";
+
+/// Protocol version sent in [`Hello`].
+///
+/// Bump only for incompatible changes. Adding optional JSON fields or new
+/// event types is compatible: clients must ignore what they do not know.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Size of the fixed audio header: call id (8 bytes) + sequence (4 bytes).
+const AUDIO_HEADER_BYTES: usize = 12;
+
+/// Engine-assigned identifier for one call, unique per server run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CallId(pub u64);
+
+/// Something a client can subscribe to: a talkgroup on a named system.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Target {
+    /// Operator-assigned system name, such as `"srrcs"`.
+    pub system: String,
+    /// Talkgroup number (protocol-agnostic width).
+    pub talkgroup: u32,
+}
+
+/// Audio encoding used by every [`AudioPacket`] on a connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioFormat {
+    /// Codec name; currently always `"opus"`.
+    pub codec: String,
+    /// Sample rate in hertz.
+    pub sample_rate: u32,
+    /// Channel count; call audio is mono.
+    pub channels: u8,
+    /// Duration of one packet in milliseconds.
+    pub frame_ms: u32,
+}
+
+/// First frame the server sends on every connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    /// Always [`PROTOCOL_NAME`].
+    pub protocol: String,
+    /// The server's [`PROTOCOL_VERSION`].
+    pub version: u32,
+    /// Encoding of all audio packets on this connection.
+    pub audio: AudioFormat,
+}
+
+/// Why a call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallEndReason {
+    /// The radio sent an end-of-transmission terminator.
+    Terminator,
+    /// The voice channel went idle without a terminator.
+    Timeout,
+    /// A new call replaced this one on the same channel.
+    Displaced,
+}
+
+/// A server-to-client event. Sent to every client regardless of
+/// subscriptions, so user interfaces can show all activity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    /// A call started producing audio.
+    CallStart {
+        /// Identifier used by this call's audio packets and end event.
+        call_id: CallId,
+        /// Operator-assigned system name.
+        system: String,
+        /// Talkgroup number.
+        talkgroup: u32,
+        /// Transmitting unit, when the protocol reports one.
+        source: Option<u32>,
+        /// Voice channel receive frequency in hertz.
+        frequency_hz: u64,
+        /// TDMA timeslot, or `None` on FDMA channels.
+        slot: Option<u8>,
+        /// Wall-clock start time in milliseconds since the Unix epoch.
+        timestamp_ms: u64,
+    },
+    /// A call ended; no more audio will arrive for it.
+    CallEnd {
+        /// The call that ended.
+        call_id: CallId,
+        /// Why it ended.
+        reason: CallEndReason,
+        /// Number of voice frames the call carried.
+        frame_count: u32,
+        /// Wall-clock end time in milliseconds since the Unix epoch.
+        timestamp_ms: u64,
+    },
+}
+
+/// A client-to-server request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Command {
+    /// Receive audio only for these targets (replaces any prior choice).
+    Subscribe {
+        /// Targets to receive audio for; empty means no audio.
+        targets: Vec<Target>,
+    },
+    /// Receive audio for every call (the default for new connections).
+    SubscribeAll,
+}
+
+/// One encoded audio packet belonging to a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioPacket {
+    /// Call this packet belongs to.
+    pub call_id: CallId,
+    /// Packet index within the call, starting at 0.
+    pub sequence: u32,
+    /// Encoded audio in the connection's [`AudioFormat`].
+    pub data: Vec<u8>,
+}
+
+impl AudioPacket {
+    /// Encode as an audio frame payload: call id, sequence, data.
+    pub fn to_payload(&self) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(AUDIO_HEADER_BYTES + self.data.len());
+        payload.extend_from_slice(&self.call_id.0.to_be_bytes());
+        payload.extend_from_slice(&self.sequence.to_be_bytes());
+        payload.extend_from_slice(&self.data);
+        payload
+    }
+
+    /// Decode an audio frame payload.
+    pub fn from_payload(payload: &[u8]) -> Result<Self, WireError> {
+        if payload.len() < AUDIO_HEADER_BYTES {
+            return Err(WireError::AudioTooShort {
+                length: payload.len(),
+                minimum: AUDIO_HEADER_BYTES,
+            });
+        }
+        let (call_id, rest) = payload.split_at(8);
+        let (sequence, data) = rest.split_at(4);
+        Ok(Self {
+            // Both conversions cannot fail: split_at produced exact lengths.
+            call_id: CallId(u64::from_be_bytes(call_id.try_into().unwrap_or_default())),
+            sequence: u32::from_be_bytes(sequence.try_into().unwrap_or_default()),
+            data: data.to_vec(),
+        })
+    }
+}
+
+impl Frame {
+    /// Decode a JSON payload, checking the frame is of the `expected` kind.
+    pub fn json<T: for<'de> Deserialize<'de>>(&self, expected: FrameKind) -> Result<T, WireError> {
+        if self.kind != expected {
+            return Err(WireError::UnexpectedKind {
+                expected,
+                actual: self.kind,
+            });
+        }
+        Ok(serde_json::from_slice(&self.payload)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call_start() -> Event {
+        Event::CallStart {
+            call_id: CallId(7),
+            system: "srrcs".into(),
+            talkgroup: 1234,
+            source: Some(5_001_234),
+            frequency_hz: 851_062_500,
+            slot: None,
+            timestamp_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn call_start_json_shape_is_stable() {
+        let json = serde_json::to_value(call_start()).unwrap();
+        assert_eq!(json["type"], "call_start");
+        assert_eq!(json["call_id"], 7);
+        assert_eq!(json["system"], "srrcs");
+        assert_eq!(json["talkgroup"], 1234);
+        assert_eq!(json["source"], 5_001_234);
+        assert_eq!(json["frequency_hz"], 851_062_500u64);
+        assert!(json["slot"].is_null());
+    }
+
+    #[test]
+    fn events_round_trip() {
+        let end = Event::CallEnd {
+            call_id: CallId(7),
+            reason: CallEndReason::Terminator,
+            frame_count: 90,
+            timestamp_ms: 1,
+        };
+        for event in [call_start(), end] {
+            let json = serde_json::to_vec(&event).unwrap();
+            assert_eq!(serde_json::from_slice::<Event>(&json).unwrap(), event);
+        }
+    }
+
+    #[test]
+    fn end_reason_is_snake_case() {
+        let json = serde_json::to_string(&CallEndReason::Displaced).unwrap();
+        assert_eq!(json, "\"displaced\"");
+    }
+
+    #[test]
+    fn unknown_event_fields_are_ignored() {
+        let json = r#"{"type":"call_end","call_id":1,"reason":"timeout",
+                       "frame_count":3,"timestamp_ms":0,"added_in_v1_1":true}"#;
+        let event: Event = serde_json::from_str(json).unwrap();
+        assert!(matches!(event, Event::CallEnd { frame_count: 3, .. }));
+    }
+
+    #[test]
+    fn subscribe_command_parses() {
+        let json = r#"{"type":"subscribe","targets":[{"system":"srrcs","talkgroup":42}]}"#;
+        let command: Command = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            command,
+            Command::Subscribe {
+                targets: vec![Target {
+                    system: "srrcs".into(),
+                    talkgroup: 42
+                }]
+            }
+        );
+    }
+
+    #[test]
+    fn subscribe_all_command_parses() {
+        let command: Command = serde_json::from_str(r#"{"type":"subscribe_all"}"#).unwrap();
+        assert_eq!(command, Command::SubscribeAll);
+    }
+
+    #[test]
+    fn audio_packet_round_trips() {
+        let packet = AudioPacket {
+            call_id: CallId(0x0102_0304_0506_0708),
+            sequence: 42,
+            data: vec![9, 8, 7],
+        };
+        let payload = packet.to_payload();
+        assert_eq!(&payload[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&payload[8..12], &[0, 0, 0, 42]);
+        assert_eq!(AudioPacket::from_payload(&payload).unwrap(), packet);
+    }
+
+    #[test]
+    fn audio_packet_with_empty_data_is_valid() {
+        let packet = AudioPacket::from_payload(&[0; AUDIO_HEADER_BYTES]).unwrap();
+        assert!(packet.data.is_empty());
+    }
+
+    #[test]
+    fn short_audio_payload_is_rejected() {
+        let result = AudioPacket::from_payload(&[0; 11]);
+        assert!(matches!(
+            result,
+            Err(WireError::AudioTooShort {
+                length: 11,
+                minimum: 12
+            })
+        ));
+    }
+
+    #[test]
+    fn frame_json_checks_kind() {
+        let frame = Frame {
+            kind: FrameKind::Audio,
+            payload: b"{}".to_vec(),
+        };
+        let result: Result<Event, _> = frame.json(FrameKind::Event);
+        assert!(matches!(result, Err(WireError::UnexpectedKind { .. })));
+    }
+
+    #[test]
+    fn frame_json_decodes_hello() {
+        let hello = Hello {
+            protocol: PROTOCOL_NAME.into(),
+            version: PROTOCOL_VERSION,
+            audio: AudioFormat {
+                codec: "opus".into(),
+                sample_rate: 8000,
+                channels: 1,
+                frame_ms: 20,
+            },
+        };
+        let frame = Frame {
+            kind: FrameKind::Hello,
+            payload: serde_json::to_vec(&hello).unwrap(),
+        };
+        assert_eq!(frame.json::<Hello>(FrameKind::Hello).unwrap(), hello);
+    }
+}

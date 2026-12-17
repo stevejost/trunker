@@ -501,7 +501,7 @@ mod tests {
         let displaced = recorder.start_call(freq, TalkgroupId::new(200), test_source());
         let recording = displaced.expect("should return displaced recording");
         assert_eq!(recording.talkgroup, TalkgroupId::new(100));
-        assert_eq!(recording.end_reason, EndReason::Timeout);
+        assert_eq!(recording.end_reason, EndReason::Displaced);
         assert!(recording.audio_file.is_some());
 
         let second_path = recording_path(recorder.recordings.get(&freq).unwrap()).to_path_buf();
