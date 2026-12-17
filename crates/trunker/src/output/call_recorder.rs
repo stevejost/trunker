@@ -1,16 +1,17 @@
-//! Per-call audio recording tied to voice call lifecycle.
+//! Per-call audio recording driven by call events.
 //!
-//! Combines [`CallTracker`] with [`AudioWriter`] to automatically record
-//! each voice call to a separate audio file. Files are placed in the
-//! output directory following the `{date}/{talkgroup}_{timestamp}.{ext}`
-//! convention from [`call_audio`].
+//! [`CallRecorder`] consumes the [`CallEvent`]s that `p25 trunk --serve`
+//! streams, so each recording has exactly the boundaries, talkgroup and
+//! source of a served call. A call that carries audio is written to one
+//! file, named by [`call_audio`] from its talkgroup and call id. Audio is
+//! written at the shared level from [`level`](crate::output::level), the
+//! same as `p25 trunk --serve`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
-use crate::call_tracker::{Call, CallTracker, EndReason};
-use crate::channel_manager::VoiceChannelEvent;
+use crate::call_stream::{CallAudio, CallEnd, CallEvent, CallStart};
+use crate::call_tracker::{CallId, EndReason};
 use crate::output::call_audio;
 use crate::output::call_writer::{AudioFormat, AudioWriter};
 use crate::p25::types::{Frequency, SourceId, TalkgroupId};
@@ -18,13 +19,15 @@ use crate::p25::types::{Frequency, SourceId, TalkgroupId};
 /// Metadata emitted when a call recording completes.
 #[derive(Debug, Clone)]
 pub struct CompletedRecording {
+    /// Call this recording belongs to.
+    pub id: CallId,
     /// Talkgroup for this call.
     pub talkgroup: TalkgroupId,
-    /// Source unit that initiated the call.
-    pub source: SourceId,
+    /// Last known transmitting unit, if any.
+    pub source: Option<SourceId>,
     /// Receive frequency in hertz.
     pub frequency: Frequency,
-    /// Number of decoded voice frames.
+    /// Number of voice frames the call carried, from its end event.
     pub frame_count: u32,
     /// Why the call ended.
     pub end_reason: EndReason,
@@ -32,232 +35,154 @@ pub struct CompletedRecording {
     pub audio_file: Option<PathBuf>,
 }
 
-/// State of a recording at a given frequency.
-///
-/// Transitions from `Pending` to `Active` on first audio data.
-/// Both states count as "active" for duplicate-start suppression.
-enum RecordingState {
-    /// Path allocated, waiting for first audio data.
-    Pending(PathBuf),
-    /// Audio file open and being written.
-    Active(PathBuf, AudioWriter),
+/// The audio file of a call being recorded.
+enum AudioFile {
+    /// No audio has arrived yet, so no file exists.
+    Unopened,
+    /// The file is open and being written.
+    Open(PathBuf, AudioWriter),
+    /// The file could not be created; the call's audio is dropped.
+    Failed,
 }
 
-/// Records voice calls to per-call audio files.
+/// A call between its start and end events.
+struct Recording {
+    talkgroup: TalkgroupId,
+    source: Option<SourceId>,
+    frequency: Frequency,
+    file: AudioFile,
+}
+
+/// Records each announced call to its own audio file.
 ///
-/// Wraps a [`CallTracker`] and manages one [`RecordingState`] per active
-/// call. Audio samples from [`VoiceChannelEvent`]s are written to
-/// the appropriate audio file. When a call ends, the file is
-/// finalized and a [`CompletedRecording`] is returned.
+/// Feed every [`CallEvent`] to [`handle_event`](CallRecorder::handle_event)
+/// in order. The file is created on a call's first audio, so a call that
+/// never carries audio leaves no file.
 pub struct CallRecorder {
-    tracker: CallTracker,
-    /// Output directory root for audio files.
+    /// Directory the audio files are written to.
     output_dir: PathBuf,
     /// Audio encoding format (WAV or Opus).
     audio_format: AudioFormat,
-    /// Recording state per frequency.
-    recordings: HashMap<Frequency, RecordingState>,
+    /// Calls started but not yet ended.
+    recordings: HashMap<CallId, Recording>,
 }
 
 impl CallRecorder {
-    /// Create a new call recorder writing to the given output directory.
+    /// Create a recorder writing to the given output directory.
     pub fn new(output_dir: &Path, audio_format: AudioFormat) -> Self {
         Self {
-            tracker: CallTracker::new(),
             output_dir: output_dir.to_path_buf(),
             audio_format,
             recordings: HashMap::new(),
         }
     }
 
-    /// Start recording a new call.
+    /// Apply one call event.
     ///
-    /// Prepares an audio file path but defers file creation until the first
-    /// audio data arrives via [`process_event`]. If a recording already
-    /// exists at this frequency, it is finalized and returned as a
-    /// completed recording.
-    pub fn start_call(
-        &mut self,
-        frequency: Frequency,
-        talkgroup: TalkgroupId,
-        source: SourceId,
-    ) -> Option<CompletedRecording> {
-        // Finalize any existing recording at this frequency.
-        let audio_file = self.finalize_recording(frequency);
-
-        // Start tracking; get the displaced call if one existed.
-        let completed = self
-            .tracker
-            .start_call(frequency, talkgroup, source)
-            .map(|displaced| CompletedRecording {
-                talkgroup: displaced.talkgroup,
-                source: displaced.source,
-                frequency: displaced.frequency,
-                frame_count: displaced.frame_count,
-                end_reason: displaced.end_reason.unwrap_or_else(|| {
-                    tracing::warn!("displaced call missing end_reason, defaulting to Timeout");
-                    EndReason::Timeout
-                }),
-                audio_file,
-            });
-
-        // Store the intended path; the file is created lazily on first audio.
-        let timestamp = SystemTime::now();
-        let extension = self.audio_format.extension();
-        match call_audio::call_audio_path(&self.output_dir, talkgroup, timestamp, extension) {
-            Ok(path) => {
-                self.recordings
-                    .insert(frequency, RecordingState::Pending(path));
-            }
-            Err(e) => {
-                tracing::warn!(
-                    talkgroup = %talkgroup,
-                    error = %e,
-                    "failed to create output directory"
-                );
-            }
-        }
-
-        completed
-    }
-
-    /// Process a voice channel event, writing audio and tracking state.
-    ///
-    /// The audio file is created lazily on the first event that carries
-    /// audio data, avoiding empty files for calls that are terminated
-    /// before any voice frames arrive.
-    ///
-    /// Returns `Some(recording)` when a call ends.
-    pub fn process_event(&mut self, event: &VoiceChannelEvent) -> Option<CompletedRecording> {
-        // Write audio samples if available.
-        if let Some(audio) = &event.audio {
-            // Transition Pending → Active on first audio.
-            if let Some(RecordingState::Pending(_)) = self.recordings.get(&event.frequency) {
-                // Take ownership to transition state.
-                if let Some(RecordingState::Pending(path)) =
-                    self.recordings.remove(&event.frequency)
-                {
-                    match AudioWriter::create(self.audio_format, &path) {
-                        Ok(writer) => {
-                            tracing::info!(
-                                frequency = %event.frequency,
-                                path = %path.display(),
-                                format = ?self.audio_format,
-                                "recording started"
-                            );
-                            self.recordings
-                                .insert(event.frequency, RecordingState::Active(path, writer));
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                path = %path.display(),
-                                error = %e,
-                                "failed to create audio file"
-                            );
-                        }
-                    }
+    /// Returns the finished recording when an announced call ends. Events
+    /// for calls this recorder never saw start are ignored.
+    pub fn handle_event(&mut self, event: &CallEvent) -> Option<CompletedRecording> {
+        match event {
+            CallEvent::Started(start) => self.start(start),
+            CallEvent::Audio(audio) => self.write_audio(audio),
+            CallEvent::Updated(update) => {
+                if let Some(recording) = self.recordings.get_mut(&update.id) {
+                    recording.source = Some(update.source);
                 }
             }
-
-            if let Some(RecordingState::Active(_, writer)) =
-                self.recordings.get_mut(&event.frequency)
-                && let Err(e) = writer.write_samples(audio)
-            {
-                tracing::warn!(
-                    frequency = %event.frequency,
-                    error = %e,
-                    "failed to write audio samples"
-                );
-            }
+            CallEvent::Ended(end) => return self.finish(end),
         }
-
-        // Update call state and check for termination.
-        let ended_call = self.tracker.process_event(event)?;
-        Some(self.complete_recording(ended_call))
+        None
     }
 
-    /// End a call due to grant timeout.
-    ///
-    /// Returns the completed recording metadata.
-    pub fn timeout_call(&mut self, frequency: Frequency) -> Option<CompletedRecording> {
-        let ended_call = self.tracker.timeout_call(frequency)?;
-        Some(self.complete_recording(ended_call))
-    }
-
-    /// Finalize all open recordings (for graceful shutdown).
-    ///
-    /// Returns metadata for all recordings that were in progress,
-    /// including pending recordings that never received audio.
-    pub fn finalize_all(&mut self) -> Vec<CompletedRecording> {
-        let frequencies: Vec<Frequency> = self.recordings.keys().copied().collect();
-        let mut completed = Vec::new();
-
-        for frequency in frequencies {
-            let audio_file = self.finalize_recording(frequency);
-            if let Some(call) = self.tracker.timeout_call(frequency) {
-                completed.push(CompletedRecording {
-                    talkgroup: call.talkgroup,
-                    source: call.source,
-                    frequency: call.frequency,
-                    frame_count: call.frame_count,
-                    end_reason: call.end_reason.unwrap_or_else(|| {
-                        tracing::warn!("finalized call missing end_reason, defaulting to Timeout");
-                        EndReason::Timeout
-                    }),
-                    audio_file,
-                });
-            }
-        }
-
-        completed
-    }
-
-    /// Return the number of currently active recordings (pending or active).
+    /// Number of calls started but not yet ended.
     pub fn active_recording_count(&self) -> usize {
         self.recordings.len()
     }
 
-    /// Check whether a recording exists at the given frequency.
-    pub fn has_active_recording(&self, frequency: &Frequency) -> bool {
-        self.recordings.contains_key(frequency)
+    /// Begin tracking an announced call; its file waits for audio.
+    fn start(&mut self, start: &CallStart) {
+        let recording = Recording {
+            talkgroup: start.talkgroup,
+            source: start.source,
+            frequency: start.frequency,
+            file: AudioFile::Unopened,
+        };
+        self.recordings.insert(start.id, recording);
     }
 
-    /// Finalize a recording and return the file path if audio was written.
-    ///
-    /// Returns `None` if the recording was still pending (no audio received).
-    fn finalize_recording(&mut self, frequency: Frequency) -> Option<PathBuf> {
-        match self.recordings.remove(&frequency) {
-            Some(RecordingState::Active(path, writer)) => {
-                if let Err(e) = writer.finalize() {
-                    tracing::warn!(
-                        frequency = %frequency,
-                        error = %e,
-                        "failed to finalize audio file"
-                    );
-                }
-                Some(path)
-            }
-            Some(RecordingState::Pending(_)) => {
-                // No writer was created -- no audio was received. No file exists.
-                None
-            }
-            None => None,
+    /// Write a block of audio, creating the call's file on its first block.
+    fn write_audio(&mut self, audio: &CallAudio) {
+        let Some(recording) = self.recordings.get_mut(&audio.id) else {
+            return;
+        };
+        if let AudioFile::Unopened = recording.file {
+            recording.file = open_file(
+                &self.output_dir,
+                self.audio_format,
+                recording.talkgroup,
+                audio.id,
+            );
+        }
+        if let AudioFile::Open(path, writer) = &mut recording.file
+            && let Err(error) = writer.write_samples(&audio.samples)
+        {
+            tracing::warn!(path = %path.display(), %error, "failed to write audio samples");
         }
     }
 
-    /// Build a CompletedRecording from an ended call.
-    fn complete_recording(&mut self, call: Call) -> CompletedRecording {
-        let audio_file = self.finalize_recording(call.frequency);
-        CompletedRecording {
-            talkgroup: call.talkgroup,
-            source: call.source,
-            frequency: call.frequency,
-            frame_count: call.frame_count,
-            end_reason: call.end_reason.unwrap_or_else(|| {
-                tracing::warn!("completed call missing end_reason, defaulting to Timeout");
-                EndReason::Timeout
-            }),
+    /// Close a call's file and describe the finished recording.
+    fn finish(&mut self, end: &CallEnd) -> Option<CompletedRecording> {
+        let recording = self.recordings.remove(&end.id)?;
+        let audio_file = match recording.file {
+            AudioFile::Open(path, writer) => {
+                if let Err(error) = writer.finalize() {
+                    tracing::warn!(path = %path.display(), %error, "failed to finalize audio file");
+                }
+                Some(path)
+            }
+            AudioFile::Unopened | AudioFile::Failed => None,
+        };
+        Some(CompletedRecording {
+            id: end.id,
+            talkgroup: recording.talkgroup,
+            source: recording.source,
+            frequency: recording.frequency,
+            frame_count: end.frame_count,
+            end_reason: end.reason,
             audio_file,
+        })
+    }
+}
+
+/// Create the audio file for a call, logging why if that fails.
+fn open_file(
+    output_dir: &Path,
+    format: AudioFormat,
+    talkgroup: TalkgroupId,
+    id: CallId,
+) -> AudioFile {
+    let created = call_audio::call_audio_path(output_dir, talkgroup, id, format.extension())
+        .and_then(|path| AudioWriter::create(format, &path).map(|writer| (path, writer)));
+    match created {
+        Ok((path, writer)) => {
+            tracing::info!(
+                call_id = id.value(),
+                path = %path.display(),
+                ?format,
+                "recording started"
+            );
+            AudioFile::Open(path, writer)
+        }
+        Err(error) => {
+            tracing::warn!(
+                call_id = id.value(),
+                talkgroup = %talkgroup,
+                output_dir = %output_dir.display(),
+                %error,
+                "failed to create audio file"
+            );
+            AudioFile::Failed
         }
     }
 }
@@ -265,291 +190,319 @@ impl CallRecorder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::p25::nid::{DataUnit, NetworkId};
-    use crate::p25::receiver::ReceiverEvent;
-    use crate::p25::types::Nac;
-    use crate::p25::voice::frame::VoiceFrame;
+    use crate::call_stream::CallUpdate;
     use crate::vocoder::{AudioBuffer, ImbeDecoder, ReceivedFrame, SAMPLES_PER_FRAME};
+    use std::time::SystemTime;
 
-    fn test_frequency() -> Frequency {
-        Frequency::from_hz(851_062_500)
+    /// WAV header size in bytes.
+    const WAV_HEADER_BYTES: usize = 44;
+
+    fn started(id: u64, talkgroup: u16, source: Option<u32>) -> CallEvent {
+        CallEvent::Started(CallStart {
+            id: CallId::new(id),
+            talkgroup: TalkgroupId::new(talkgroup),
+            source: source.map(SourceId::new),
+            frequency: Frequency::from_hz(851_062_500),
+            timestamp: SystemTime::UNIX_EPOCH,
+        })
     }
 
-    fn test_talkgroup() -> TalkgroupId {
-        TalkgroupId::new(100)
+    fn audio_of(id: u64, sequence: u32, samples: Vec<f32>) -> CallEvent {
+        CallEvent::Audio(CallAudio {
+            id: CallId::new(id),
+            sequence,
+            samples,
+        })
     }
 
-    fn test_source() -> SourceId {
-        SourceId::new(12345)
+    fn audio(id: u64, sequence: u32) -> CallEvent {
+        audio_of(id, sequence, vec![0.0; SAMPLES_PER_FRAME])
     }
 
-    fn make_voice_event_with_audio(frequency: Frequency) -> VoiceChannelEvent {
-        VoiceChannelEvent {
-            frequency,
-            talkgroup: test_talkgroup(),
-            source: test_source(),
-            nac: Nac::new(0x293),
-            event: ReceiverEvent::VoiceFrame(VoiceFrame {
-                chunks: [0; 8],
-                errors: [0; 7],
-            }),
-            audio: Some(vec![0.0; 160]),
-        }
+    fn updated(id: u64, source: u32) -> CallEvent {
+        CallEvent::Updated(CallUpdate {
+            id: CallId::new(id),
+            source: SourceId::new(source),
+        })
     }
 
-    fn make_terminator_event(frequency: Frequency) -> VoiceChannelEvent {
-        VoiceChannelEvent {
-            frequency,
-            talkgroup: test_talkgroup(),
-            source: test_source(),
-            nac: Nac::new(0x293),
-            event: ReceiverEvent::Nid(NetworkId {
-                access_code: Nac::new(0x293),
-                data_unit: DataUnit::VoiceLcTerminator,
-                parity_ok: true,
-            }),
-            audio: None,
-        }
+    fn ended(id: u64, reason: EndReason, frame_count: u32) -> CallEvent {
+        CallEvent::Ended(CallEnd {
+            id: CallId::new(id),
+            reason,
+            frame_count,
+            timestamp: SystemTime::UNIX_EPOCH,
+        })
+    }
+
+    /// Feed events and return every completed recording.
+    fn run(recorder: &mut CallRecorder, events: &[CallEvent]) -> Vec<CompletedRecording> {
+        events
+            .iter()
+            .filter_map(|event| recorder.handle_event(event))
+            .collect()
+    }
+
+    fn wav_recorder(dir: &Path) -> CallRecorder {
+        CallRecorder::new(dir, AudioFormat::Wav)
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    fn pcm_samples(path: &Path) -> Vec<i16> {
+        std::fs::read(path).unwrap()[WAV_HEADER_BYTES..]
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect()
     }
 
     #[test]
     fn new_recorder_has_no_active_recordings() {
         let dir = tempfile::tempdir().unwrap();
-        let recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
-        assert_eq!(recorder.active_recording_count(), 0);
-    }
-
-    /// Extract the path from a RecordingState.
-    fn recording_path(state: &RecordingState) -> &Path {
-        match state {
-            RecordingState::Pending(p) | RecordingState::Active(p, _) => p,
-        }
+        assert_eq!(wav_recorder(dir.path()).active_recording_count(), 0);
     }
 
     #[test]
-    fn start_call_defers_wav_creation() {
+    fn call_is_recorded_from_start_to_end() {
         let dir = tempfile::tempdir().unwrap();
-        let mut recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
+        let mut recorder = wav_recorder(dir.path());
 
-        recorder.start_call(test_frequency(), test_talkgroup(), test_source());
-
-        // Recording is pending (counted as active) but file is NOT created yet.
-        assert_eq!(recorder.active_recording_count(), 1);
-        assert!(recorder.has_active_recording(&test_frequency()));
-        let state = recorder.recordings.get(&test_frequency()).unwrap();
-        assert!(matches!(state, RecordingState::Pending(_)));
-        let path = recording_path(state);
-        assert!(
-            !path.exists(),
-            "audio file should not exist until audio arrives"
-        );
-        assert!(
-            path.extension().is_some_and(|ext| ext == "wav"),
-            "path should have .wav extension"
-        );
-    }
-
-    #[test]
-    fn start_call_defers_opus_creation() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut recorder = CallRecorder::new(dir.path(), AudioFormat::Opus);
-
-        recorder.start_call(test_frequency(), test_talkgroup(), test_source());
-
-        assert_eq!(recorder.active_recording_count(), 1);
-        assert!(recorder.has_active_recording(&test_frequency()));
-        let state = recorder.recordings.get(&test_frequency()).unwrap();
-        assert!(matches!(state, RecordingState::Pending(_)));
-        let path = recording_path(state);
-        assert!(
-            !path.exists(),
-            "audio file should not exist until audio arrives"
-        );
-        assert!(
-            path.extension().is_some_and(|ext| ext == "opus"),
-            "path should have .opus extension"
-        );
-    }
-
-    #[test]
-    fn voice_event_writes_audio_to_wav() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
-        let freq = test_frequency();
-
-        recorder.start_call(freq, test_talkgroup(), test_source());
-        recorder.process_event(&make_voice_event_with_audio(freq));
-
-        // Finalize by ending the call (flushes BufWriter).
-        let completed = recorder.timeout_call(freq).unwrap();
-        let path = completed.audio_file.unwrap();
-
-        // File should contain 44-byte header + 160 samples * 2 bytes = 364 bytes.
-        let metadata = std::fs::metadata(&path).unwrap();
-        assert_eq!(
-            metadata.len(),
-            364,
-            "WAV file should be 364 bytes (header + 160 PCM samples)"
-        );
-    }
-
-    #[test]
-    fn voice_event_writes_audio_to_opus() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut recorder = CallRecorder::new(dir.path(), AudioFormat::Opus);
-        let freq = test_frequency();
-
-        recorder.start_call(freq, test_talkgroup(), test_source());
-        recorder.process_event(&make_voice_event_with_audio(freq));
-
-        let completed = recorder.timeout_call(freq).unwrap();
-        let path = completed.audio_file.unwrap();
-
-        let data = std::fs::read(&path).unwrap();
-        assert_eq!(&data[0..4], b"OggS", "Opus file should start with OggS");
-        assert!(data.len() > 100, "Opus file with audio should not be tiny");
-        assert!(
-            path.extension().is_some_and(|ext| ext == "opus"),
-            "file should have .opus extension"
-        );
-    }
-
-    #[test]
-    fn terminator_ends_recording() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
-        let freq = test_frequency();
-
-        recorder.start_call(freq, test_talkgroup(), test_source());
-        recorder.process_event(&make_voice_event_with_audio(freq));
-        let completed = recorder.process_event(&make_terminator_event(freq));
-
-        let recording = completed.expect("should return completed recording");
-        assert_eq!(recording.talkgroup, test_talkgroup());
-        assert_eq!(recording.end_reason, EndReason::LcTerminator);
-        assert!(recording.audio_file.is_some());
-        assert_eq!(recorder.active_recording_count(), 0);
-
-        // Audio file should still exist on disk.
-        let path = recording.audio_file.unwrap();
-        assert!(path.exists(), "finalized audio file should exist");
-    }
-
-    #[test]
-    fn timeout_without_audio_produces_no_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
-        let freq = test_frequency();
-
-        recorder.start_call(freq, test_talkgroup(), test_source());
-        let completed = recorder.timeout_call(freq);
-
-        let recording = completed.expect("should return completed recording");
-        assert_eq!(recording.end_reason, EndReason::Timeout);
-        assert!(
-            recording.audio_file.is_none(),
-            "no audio was written, so no file should exist"
-        );
-        assert_eq!(recorder.active_recording_count(), 0);
-    }
-
-    #[test]
-    fn finalize_all_closes_open_recordings() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
-
-        let freq_a = Frequency::from_hz(851_062_500);
-        let freq_b = Frequency::from_hz(851_068_750);
-
-        recorder.start_call(freq_a, TalkgroupId::new(100), test_source());
-        recorder.start_call(freq_b, TalkgroupId::new(200), test_source());
-
-        // Send audio to both so writers are created.
-        recorder.process_event(&make_voice_event_with_audio(freq_a));
-        recorder.process_event(&make_voice_event_with_audio(freq_b));
-        assert_eq!(recorder.active_recording_count(), 2);
-
-        let recordings = recorder.finalize_all();
-        assert_eq!(recordings.len(), 2);
-        assert_eq!(recorder.active_recording_count(), 0);
-
-        for recording in &recordings {
-            assert!(recording.audio_file.is_some());
-            assert!(recording.audio_file.as_ref().unwrap().exists());
-        }
-    }
-
-    #[test]
-    fn start_call_returns_displaced_recording() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
-        let freq = test_frequency();
-
-        // First call: no displacement.
-        let displaced = recorder.start_call(freq, TalkgroupId::new(100), test_source());
-        assert!(
-            displaced.is_none(),
-            "first call should not displace anything"
+        let done = run(
+            &mut recorder,
+            &[
+                started(7, 100, Some(4242)),
+                audio(7, 0),
+                audio(7, 1),
+                ended(7, EndReason::LcTerminator, 3),
+            ],
         );
 
-        // Write some audio so the first call has a file.
-        recorder.process_event(&make_voice_event_with_audio(freq));
-        let first_path = recording_path(recorder.recordings.get(&freq).unwrap()).to_path_buf();
-        assert!(first_path.exists(), "first file should exist after audio");
-
-        // Starting a new call at the same frequency finalizes the old one.
-        let displaced = recorder.start_call(freq, TalkgroupId::new(200), test_source());
-        let recording = displaced.expect("should return displaced recording");
-        assert_eq!(recording.talkgroup, TalkgroupId::new(100));
-        assert_eq!(recording.end_reason, EndReason::Timeout);
-        assert!(recording.audio_file.is_some());
-
-        let second_path = recording_path(recorder.recordings.get(&freq).unwrap()).to_path_buf();
-        assert_eq!(recorder.active_recording_count(), 1, "new call is pending");
-        assert!(
-            first_path.exists(),
-            "first file should be finalized on disk"
-        );
-        assert!(
-            !second_path.exists(),
-            "second file should not exist until audio arrives"
-        );
-    }
-
-    #[test]
-    fn event_without_audio_does_not_create_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
-        let freq = test_frequency();
-
-        recorder.start_call(freq, test_talkgroup(), test_source());
-        let path = recording_path(recorder.recordings.get(&freq).unwrap()).to_path_buf();
-
-        // Event with no audio (e.g., NID event) should not create the file.
-        let event = VoiceChannelEvent {
-            frequency: freq,
-            talkgroup: test_talkgroup(),
-            source: test_source(),
-            nac: Nac::new(0x293),
-            event: ReceiverEvent::Nid(NetworkId {
-                access_code: Nac::new(0x293),
-                data_unit: DataUnit::VoiceLcFrameGroup,
-                parity_ok: true,
-            }),
-            audio: None,
+        let [recording] = done.as_slice() else {
+            panic!("expected one recording: {done:?}");
         };
-        recorder.process_event(&event);
+        assert_eq!(recording.id, CallId::new(7));
+        assert_eq!(recording.talkgroup, TalkgroupId::new(100));
+        assert_eq!(recording.source, Some(SourceId::new(4242)));
+        assert_eq!(recording.frame_count, 3, "taken from the end event");
+        assert_eq!(recording.end_reason, EndReason::LcTerminator);
+        let path = recording.audio_file.as_ref().unwrap();
+        assert_eq!(path, &dir.path().join("100_7.wav"));
+        assert_eq!(pcm_samples(path).len(), 2 * SAMPLES_PER_FRAME);
+        assert_eq!(recorder.active_recording_count(), 0);
+    }
 
-        assert!(!path.exists(), "file should not be created without audio");
+    #[test]
+    fn file_waits_for_first_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = wav_recorder(dir.path());
+
+        recorder.handle_event(&started(1, 100, None));
+        assert_eq!(recorder.active_recording_count(), 1);
+        assert!(file_names(dir.path()).is_empty(), "no audio yet");
+
+        recorder.handle_event(&audio(1, 0));
+        assert_eq!(file_names(dir.path()), ["100_1.wav"]);
+    }
+
+    #[test]
+    fn call_without_audio_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = wav_recorder(dir.path());
+
+        let done = run(
+            &mut recorder,
+            &[started(1, 100, None), ended(1, EndReason::Timeout, 2)],
+        );
+
+        assert_eq!(done.len(), 1);
+        assert!(done[0].audio_file.is_none());
+        assert_eq!(done[0].frame_count, 2);
+        assert!(file_names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn same_talkgroup_calls_never_share_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = wav_recorder(dir.path());
+
+        let done = run(
+            &mut recorder,
+            &[
+                started(1, 100, None),
+                audio(1, 0),
+                ended(1, EndReason::SimpleTerminator, 1),
+                started(2, 100, None),
+                audio(2, 0),
+                audio(2, 1),
+                ended(2, EndReason::SimpleTerminator, 2),
+            ],
+        );
+
+        assert_eq!(done.len(), 2);
+        assert_eq!(file_names(dir.path()), ["100_1.wav", "100_2.wav"]);
+        assert_eq!(pcm_samples(&dir.path().join("100_1.wav")).len(), 160);
+        assert_eq!(pcm_samples(&dir.path().join("100_2.wav")).len(), 320);
+    }
+
+    #[test]
+    fn concurrent_calls_record_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = wav_recorder(dir.path());
+
+        let done = run(
+            &mut recorder,
+            &[
+                started(1, 100, None),
+                started(2, 200, None),
+                audio(1, 0),
+                audio(2, 0),
+                audio(1, 1),
+                ended(2, EndReason::Displaced, 1),
+                ended(1, EndReason::Timeout, 2),
+            ],
+        );
+
+        let ids: Vec<u64> = done.iter().map(|r| r.id.value()).collect();
+        assert_eq!(ids, [2, 1], "in end order");
+        assert_eq!(pcm_samples(&dir.path().join("100_1.wav")).len(), 320);
+        assert_eq!(pcm_samples(&dir.path().join("200_2.wav")).len(), 160);
+    }
+
+    #[test]
+    fn update_sets_the_recorded_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = wav_recorder(dir.path());
+
+        let done = run(
+            &mut recorder,
+            &[
+                started(1, 100, None),
+                updated(1, 55),
+                ended(1, EndReason::Timeout, 0),
+            ],
+        );
+
+        assert_eq!(done[0].source, Some(SourceId::new(55)));
+    }
+
+    #[test]
+    fn events_for_unknown_calls_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = wav_recorder(dir.path());
+
+        let done = run(
+            &mut recorder,
+            &[audio(9, 0), updated(9, 1), ended(9, EndReason::Timeout, 1)],
+        );
+
+        assert!(done.is_empty());
+        assert!(file_names(dir.path()).is_empty());
+        assert_eq!(recorder.active_recording_count(), 0);
+    }
+
+    #[test]
+    fn earlier_run_recordings_are_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("100_1.wav"), b"earlier run").unwrap();
+        let mut recorder = wav_recorder(dir.path());
+
+        let done = run(
+            &mut recorder,
+            &[
+                started(1, 100, None),
+                audio(1, 0),
+                ended(1, EndReason::Timeout, 1),
+            ],
+        );
+
+        assert_eq!(
+            done[0].audio_file.as_deref(),
+            Some(dir.path().join("100_1_1.wav").as_path())
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("100_1.wav")).unwrap(),
+            b"earlier run"
+        );
+    }
+
+    #[test]
+    fn unwritable_output_directory_drops_audio_but_reports_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_directory = dir.path().join("file");
+        std::fs::write(&not_a_directory, b"").unwrap();
+        let mut recorder = wav_recorder(&not_a_directory);
+
+        let done = run(
+            &mut recorder,
+            &[
+                started(1, 100, None),
+                audio(1, 0),
+                audio(1, 1),
+                ended(1, EndReason::Timeout, 2),
+            ],
+        );
+
+        assert_eq!(done.len(), 1);
+        assert!(done[0].audio_file.is_none());
+        assert_eq!(done[0].frame_count, 2);
+    }
+
+    #[test]
+    fn opus_recording_is_an_ogg_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = CallRecorder::new(dir.path(), AudioFormat::Opus);
+
+        let done = run(
+            &mut recorder,
+            &[
+                started(3, 100, None),
+                audio(3, 0),
+                ended(3, EndReason::Timeout, 1),
+            ],
+        );
+
+        let path = done[0].audio_file.as_ref().unwrap();
+        assert_eq!(path, &dir.path().join("100_3.opus"));
+        let data = std::fs::read(path).unwrap();
+        assert_eq!(&data[0..4], b"OggS");
+        assert!(data.len() > 100, "Opus file with audio should not be tiny");
+    }
+
+    #[test]
+    fn recorded_audio_uses_the_shared_vocoder_level() {
+        use crate::output::level::{LIMIT_PEAK, VOCODER_GAIN};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = wav_recorder(dir.path());
+
+        // A quiet frame gets the fixed gain; a loud one is limited.
+        let done = run(
+            &mut recorder,
+            &[
+                started(1, 100, None),
+                audio_of(1, 0, vec![500.0; SAMPLES_PER_FRAME]),
+                audio_of(1, 1, vec![4000.0; SAMPLES_PER_FRAME]),
+                ended(1, EndReason::Timeout, 2),
+            ],
+        );
+
+        let samples = pcm_samples(done[0].audio_file.as_ref().unwrap());
+        let (quiet, loud) = samples.split_at(SAMPLES_PER_FRAME);
+        assert!(quiet.iter().all(|&s| f32::from(s) == 500.0 * VOCODER_GAIN));
+        assert!(loud.iter().all(|&s| f32::from(s) == LIMIT_PEAK));
     }
 
     #[test]
     fn vocoder_decoded_audio_produces_non_silent_wav() {
         let dir = tempfile::tempdir().unwrap();
-        let mut recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
-        let freq = test_frequency();
-
-        recorder.start_call(freq, test_talkgroup(), test_source());
+        let mut recorder = wav_recorder(dir.path());
 
         // Decode a real IMBE voice frame through the vocoder.
         let mut decoder = ImbeDecoder::new();
@@ -569,114 +522,20 @@ mod tests {
         let mut buffer: AudioBuffer = [0.0; SAMPLES_PER_FRAME];
         decoder.decode(frame, &mut buffer);
 
-        // Feed vocoder output through the recorder.
-        let event = VoiceChannelEvent {
-            frequency: freq,
-            talkgroup: test_talkgroup(),
-            source: test_source(),
-            nac: Nac::new(0x293),
-            event: ReceiverEvent::VoiceFrame(VoiceFrame {
-                chunks: [0; 8],
-                errors: [0; 7],
-            }),
-            audio: Some(buffer.to_vec()),
-        };
-        recorder.process_event(&event);
-
-        // Finalize the recording.
-        let completed = recorder.timeout_call(freq).unwrap();
-        let path = completed.audio_file.unwrap();
-
-        // WAV should contain header + audio data.
-        let file_size = std::fs::metadata(&path).unwrap().len();
-        assert_eq!(
-            file_size, 364,
-            "WAV file should be 44-byte header + 160 samples * 2 bytes"
+        let done = run(
+            &mut recorder,
+            &[
+                started(1, 100, None),
+                audio_of(1, 0, buffer.to_vec()),
+                ended(1, EndReason::Timeout, 1),
+            ],
         );
 
-        // Read the PCM samples from the WAV file (skip 44-byte header).
-        let file_data = std::fs::read(&path).unwrap();
-        let pcm_data = &file_data[44..];
-        let samples: Vec<i16> = pcm_data
-            .chunks_exact(2)
-            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
-            .collect();
-
-        assert_eq!(samples.len(), 160);
-
-        // At least some samples should be non-zero (real IMBE produces audio).
-        let has_nonzero = samples.iter().any(|&s| s != 0);
+        let samples = pcm_samples(done[0].audio_file.as_ref().unwrap());
+        assert_eq!(samples.len(), SAMPLES_PER_FRAME);
         assert!(
-            has_nonzero,
+            samples.iter().any(|&s| s != 0),
             "vocoder-decoded audio should produce non-silent WAV output"
-        );
-    }
-
-    #[test]
-    fn grant_update_before_audio_does_not_duplicate() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
-        let freq = test_frequency();
-
-        // Initial grant starts the recording (pending state).
-        recorder.start_call(freq, test_talkgroup(), test_source());
-        assert!(recorder.has_active_recording(&freq));
-        assert_eq!(recorder.active_recording_count(), 1);
-        let original_path = recording_path(recorder.recordings.get(&freq).unwrap()).to_path_buf();
-
-        // Simulate a grant update arriving before first audio — the caller
-        // checks has_active_recording() and should NOT call start_call again.
-        assert!(
-            recorder.has_active_recording(&freq),
-            "pending recording must block duplicate start"
-        );
-
-        // Now audio arrives and transitions Pending → Active.
-        recorder.process_event(&make_voice_event_with_audio(freq));
-        assert!(matches!(
-            recorder.recordings.get(&freq),
-            Some(RecordingState::Active(_, _))
-        ));
-        let active_path = recording_path(recorder.recordings.get(&freq).unwrap()).to_path_buf();
-        assert_eq!(original_path, active_path, "path should not change");
-    }
-
-    #[test]
-    fn finalize_all_includes_pending_recordings() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
-
-        let freq_a = Frequency::from_hz(851_062_500);
-        let freq_b = Frequency::from_hz(851_068_750);
-
-        recorder.start_call(freq_a, TalkgroupId::new(100), test_source());
-        recorder.start_call(freq_b, TalkgroupId::new(200), test_source());
-
-        // Only send audio to freq_a; freq_b stays pending.
-        recorder.process_event(&make_voice_event_with_audio(freq_a));
-        assert_eq!(recorder.active_recording_count(), 2);
-
-        let recordings = recorder.finalize_all();
-        // Both should be finalized: one with audio, one without.
-        assert_eq!(recordings.len(), 2);
-        assert_eq!(recorder.active_recording_count(), 0);
-
-        let with_audio = recordings
-            .iter()
-            .find(|r| r.talkgroup == TalkgroupId::new(100))
-            .unwrap();
-        assert!(
-            with_audio.audio_file.is_some(),
-            "active recording should have a file"
-        );
-
-        let without_audio = recordings
-            .iter()
-            .find(|r| r.talkgroup == TalkgroupId::new(200))
-            .unwrap();
-        assert!(
-            without_audio.audio_file.is_none(),
-            "pending recording should have no file"
         );
     }
 }

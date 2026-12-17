@@ -17,7 +17,7 @@ use crate::dsp::timing::{SymbolEvent, SymbolTiming};
 use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::receiver::{DataUnitReceiver, ReceiverEvent};
 use crate::p25::status::{StatusDeinterleaver, StreamSymbol};
-use crate::p25::types::{Dibit, Nac};
+use crate::p25::types::{Dibit, Frequency, Nac};
 
 /// Target IF rate after all decimation: 24 kHz (5 samples/symbol at 4800 baud).
 const CHANNEL_RATE: u32 = 24_000;
@@ -263,10 +263,12 @@ pub struct PipelineConfig {
     /// demod for re-acquisition. `None` disables the timeout entirely.
     ///
     /// CC pipelines use [`CC_SYNC_TIMEOUT_SAMPLES`] (24000, ~1 s) to
-    /// allow cold-start re-acquisition after PLL divergence. Voice channel pipelines should
-    /// set `None` — they need 250 ms-1 s for initial acquisition, and
-    /// zombie channels are handled by the acquisition timeout in
-    /// [`ChannelManager`].
+    /// allow cold-start re-acquisition after PLL divergence. Voice channel
+    /// pipelines use a shorter timeout (see `ChannelManager`), so a failed
+    /// initial acquisition can retry; channels that never acquire are torn
+    /// down by the manager's acquisition timeout.
+    ///
+    /// [`ChannelManager`]: crate::channel_manager::ChannelManager
     pub sync_timeout_samples: Option<u32>,
 }
 
@@ -294,6 +296,11 @@ pub struct ChannelPipeline {
     unsynced_samples: u32,
     /// Sync timeout threshold in post-decimation samples (`None` = disabled).
     sync_timeout_samples: Option<u32>,
+    /// Number of times the sync timeout has reset the demodulator.
+    sync_timeout_resets: u64,
+    /// Voice channel this pipeline decodes; `None` for a control channel.
+    /// Only used to label diagnostics.
+    voice_frequency: Option<Frequency>,
 }
 
 impl ChannelPipeline {
@@ -346,6 +353,8 @@ impl ChannelPipeline {
             sample_count: 0,
             unsynced_samples: 0,
             sync_timeout_samples: config.sync_timeout_samples,
+            sync_timeout_resets: 0,
+            voice_frequency: None,
         })
     }
 
@@ -409,6 +418,21 @@ impl ChannelPipeline {
         self.sample_count
     }
 
+    /// Number of times the sync timeout has reset the demodulator for
+    /// re-acquisition. Always 0 when the timeout is disabled.
+    pub fn sync_timeout_resets(&self) -> u64 {
+        self.sync_timeout_resets
+    }
+
+    /// Mark this pipeline as decoding the voice channel at `frequency`.
+    ///
+    /// Voice channels reset routinely while idle, so their sync-timeout
+    /// resets are logged at debug level with the frequency; control
+    /// channel resets are logged at info.
+    pub fn set_voice_frequency(&mut self, frequency: Frequency) {
+        self.voice_frequency = Some(frequency);
+    }
+
     /// Return the Costas loop state from a CQPSK pipeline.
     ///
     /// Returns `Some((phase, frequency))` for CQPSK pipelines, `None`
@@ -454,27 +478,8 @@ impl ChannelPipeline {
     /// so stale samples don't prevent the Costas loop from converging.
     fn reset_tracking(&mut self) {
         // Log diagnostics BEFORE reset so we can see what state the demod was in.
-        match &self.demod_path {
-            DemodPath::Cqpsk { demod } => {
-                let (agc_gain, costas_phase, costas_freq, locked) = demod.diagnostics();
-                tracing::info!(
-                    sample = self.sample_count,
-                    unsynced_samples = self.unsynced_samples,
-                    agc_gain = format_args!("{agc_gain:.2}"),
-                    costas_phase = format_args!("{costas_phase:.4}"),
-                    costas_freq = format_args!("{costas_freq:.6}"),
-                    locked,
-                    "CC sync timeout: resetting demodulator"
-                );
-            }
-            DemodPath::C4fm { .. } => {
-                tracing::info!(
-                    sample = self.sample_count,
-                    unsynced_samples = self.unsynced_samples,
-                    "CC sync timeout: resetting demodulator"
-                );
-            }
-        }
+        self.log_sync_timeout();
+        self.sync_timeout_resets += 1;
         for filter in &mut self.filters {
             filter.reset();
         }
@@ -492,6 +497,40 @@ impl ChannelPipeline {
             }
         }
         self.unsynced_samples = 0;
+    }
+
+    /// Log a sync-timeout reset: debug for a voice channel, info (with
+    /// demodulator diagnostics) for a control channel.
+    fn log_sync_timeout(&self) {
+        if let Some(frequency) = self.voice_frequency {
+            tracing::debug!(
+                frequency = %frequency,
+                sample = self.sample_count,
+                "voice channel sync timeout: resetting demodulator"
+            );
+            return;
+        }
+        match &self.demod_path {
+            DemodPath::Cqpsk { demod } => {
+                let (agc_gain, costas_phase, costas_freq, locked) = demod.diagnostics();
+                tracing::info!(
+                    sample = self.sample_count,
+                    unsynced_samples = self.unsynced_samples,
+                    agc_gain = format_args!("{agc_gain:.2}"),
+                    costas_phase = format_args!("{costas_phase:.4}"),
+                    costas_freq = format_args!("{costas_freq:.6}"),
+                    locked,
+                    "control channel sync timeout: resetting demodulator"
+                );
+            }
+            DemodPath::C4fm { .. } => {
+                tracing::info!(
+                    sample = self.sample_count,
+                    unsynced_samples = self.unsynced_samples,
+                    "control channel sync timeout: resetting demodulator"
+                );
+            }
+        }
     }
 
     /// Reset protocol state when a new frame sync is detected.
@@ -612,6 +651,132 @@ mod tests {
         }
 
         assert_eq!(pipeline.sample_count(), 50_000);
+    }
+
+    // -- Sync timeout --
+
+    /// Input rate for sync-timeout tests: 2x decimation to the 24 kHz IF.
+    const TEST_RATE: u32 = 48_000;
+    /// Input samples per post-decimation sample at `TEST_RATE`.
+    const TEST_DECIMATION: usize = 2;
+    /// A short sync timeout, in post-decimation samples.
+    const SHORT_TIMEOUT: u32 = 1_000;
+
+    fn cqpsk_pipeline(sync_timeout_samples: Option<u32>) -> ChannelPipeline {
+        ChannelPipeline::new(PipelineConfig {
+            sample_rate: TEST_RATE,
+            modulation: Modulation::Cqpsk,
+            nid_integrity: NidIntegrityPolicy::default(),
+            sync_timeout_samples,
+        })
+        .expect("48 kHz is a valid rate")
+    }
+
+    /// Feed `post_decimation_samples` worth of silence.
+    fn feed_silence(pipeline: &mut ChannelPipeline, post_decimation_samples: u32) {
+        for _ in 0..post_decimation_samples as usize * TEST_DECIMATION {
+            assert!(pipeline.process_sample(Complex::new(0.0, 0.0)).is_none());
+        }
+    }
+
+    #[test]
+    fn sync_timeout_resets_after_exactly_timeout_unsynced_samples() {
+        let mut pipeline = cqpsk_pipeline(Some(SHORT_TIMEOUT));
+        feed_silence(&mut pipeline, SHORT_TIMEOUT - 1);
+        assert_eq!(pipeline.sync_timeout_resets(), 0);
+        feed_silence(&mut pipeline, 1);
+        assert_eq!(pipeline.sync_timeout_resets(), 1);
+        feed_silence(&mut pipeline, SHORT_TIMEOUT - 1);
+        assert_eq!(pipeline.sync_timeout_resets(), 1, "count restarts at reset");
+        feed_silence(&mut pipeline, 1);
+        assert_eq!(pipeline.sync_timeout_resets(), 2);
+    }
+
+    #[test]
+    fn disabled_sync_timeout_never_resets() {
+        let mut pipeline = cqpsk_pipeline(None);
+        feed_silence(&mut pipeline, 20 * SHORT_TIMEOUT);
+        assert_eq!(pipeline.sync_timeout_resets(), 0);
+    }
+
+    #[test]
+    fn voice_label_does_not_change_reset_behavior() {
+        let mut pipeline = cqpsk_pipeline(Some(SHORT_TIMEOUT));
+        pipeline.set_voice_frequency(Frequency::from_hz(851_062_500));
+        feed_silence(&mut pipeline, SHORT_TIMEOUT);
+        assert_eq!(pipeline.sync_timeout_resets(), 1);
+    }
+
+    /// Samples per symbol at `TEST_RATE` (4800 baud).
+    const SAMPLES_PER_SYMBOL: usize = 10;
+    /// Idle symbols before the first frame, for demodulator lock.
+    const WARMUP_SYMBOLS: usize = 2000;
+    /// Symbols per synthetic frame: sync, TDU NID, status, idle padding.
+    const FRAME_SYMBOLS: usize = 180;
+    /// Synthetic frames after the reset.
+    const FRAMES: usize = 20;
+    /// Every 36th symbol from the start of frame sync is a status symbol.
+    const STATUS_PERIOD: usize = 36;
+    /// Frame sync pattern (48 bits).
+    const FRAME_SYNC: u64 = 0x5575_F5FF_77FF;
+    /// DUID of a voice simple terminator (TDU).
+    const TDU_DUID: u16 = 0x3;
+    /// NAC of the synthetic frames.
+    const TEST_NAC: u16 = 0x293;
+
+    /// The low `count` dibits of `word`, most significant first.
+    fn word_dibits(word: u64, count: usize) -> impl Iterator<Item = Dibit> {
+        (0..count)
+            .rev()
+            .map(move |i| Dibit::new(((word >> (2 * i)) & 0x03) as u8))
+    }
+
+    /// Alternating outer constellation points used for idle symbols.
+    fn idle(index: usize) -> Dibit {
+        Dibit::new(if index.is_multiple_of(2) { 0b01 } else { 0b11 })
+    }
+
+    /// CQPSK baseband: warmup idle, then frames of sync plus a TDU NID.
+    fn synthetic_frames() -> Vec<Complex<f32>> {
+        let codeword = crate::p25::bch::encode((TEST_NAC << 4) | TDU_DUID) << 1;
+        let nid = codeword | u64::from(!codeword.count_ones().is_multiple_of(2));
+        let mut dibits: Vec<Dibit> = (0..WARMUP_SYMBOLS).map(idle).collect();
+        for _ in 0..FRAMES {
+            let mut data = word_dibits(FRAME_SYNC, 24).chain(word_dibits(nid, 32));
+            dibits.extend((0..FRAME_SYMBOLS).map(|position| {
+                if (position + 1).is_multiple_of(STATUS_PERIOD) {
+                    Dibit::new(0b11)
+                } else {
+                    data.next().unwrap_or_else(|| idle(position))
+                }
+            }));
+        }
+        crate::dsp::cqpsk_mod::cqpsk_modulate(&dibits, SAMPLES_PER_SYMBOL, 0.2)
+    }
+
+    #[test]
+    fn pipeline_acquires_after_sync_timeout_reset() {
+        // Longer than the warmup, so only the silence triggers a reset.
+        let timeout = 12_000;
+        let mut pipeline = cqpsk_pipeline(Some(timeout));
+        feed_silence(&mut pipeline, timeout);
+        assert_eq!(pipeline.sync_timeout_resets(), 1);
+
+        let nids = synthetic_frames()
+            .into_iter()
+            .filter_map(|sample| pipeline.process_sample(sample))
+            .filter(|event| matches!(event, ReceiverEvent::Nid(nid) if nid.access_code == Nac::new(TEST_NAC)))
+            .count();
+
+        assert!(
+            nids >= FRAMES - 2,
+            "decoded {nids} of {FRAMES} NIDs after reset"
+        );
+        assert_eq!(
+            pipeline.sync_timeout_resets(),
+            1,
+            "frame sync restarts the unsynced count"
+        );
     }
 
     #[test]

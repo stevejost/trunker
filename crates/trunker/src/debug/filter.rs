@@ -143,6 +143,7 @@ mod tests {
     use super::*;
     use crate::debug::{FileInput, IqFormat};
     use crate::sdr::cf32_reader::Cf32Reader;
+    use crate::test_samples::{Sample, require_sample};
     use num_complex::Complex;
     use std::f32::consts::PI;
     use std::io::Write as IoWrite;
@@ -317,20 +318,33 @@ mod tests {
         );
     }
 
+    /// Gold voice capture, u8 at 2.4 MS/s.
+    const GOLD_U8: Sample = Sample {
+        path: "samples/iq/audio/gold_voice_852462500.u8",
+        variable: "TRUNKER_GOLD_VOICE_U8",
+    };
+
+    /// The same capture, already filtered to CF32 at 24 kHz.
+    const GOLD_CF32_24K: Sample = Sample {
+        path: "samples/iq/audio/gold_voice_852462500_24k.cf32",
+        variable: "TRUNKER_GOLD_VOICE_24K_CF32",
+    };
+
     #[test]
     #[ignore]
     fn gold_file_filter_produces_readable_output() {
-        let gold_u8_path = "samples/iq/audio/gold_voice_852462500.u8";
-        if !Path::new(gold_u8_path).exists() {
-            eprintln!("gold file not found: {gold_u8_path}");
+        let Some(gold_u8_path) = require_sample(&GOLD_U8) else {
             return;
-        }
+        };
+        let Some(gold_cf32_path) = require_sample(&GOLD_CF32_24K) else {
+            return;
+        };
 
         let dir = tempfile::tempdir().expect("create temp dir");
         let out_path = dir.path().join("filtered_24k.cf32");
 
         let file = FileInput {
-            input: gold_u8_path.to_string(),
+            input: gold_u8_path.to_str().unwrap().to_string(),
             format: IqFormat::U8,
             sample_rate: 2_400_000,
         };
@@ -341,18 +355,14 @@ mod tests {
         let output: Vec<_> = reader.collect();
         assert!(!output.is_empty(), "filtered output should not be empty");
 
-        // Compare against pre-filtered gold file if it exists.
-        let gold_cf32_path = "samples/iq/audio/gold_voice_852462500_24k.cf32";
-        if Path::new(gold_cf32_path).exists() {
-            let gold_reader = Cf32Reader::open(Path::new(gold_cf32_path), 24_000).unwrap();
-            let gold: Vec<_> = gold_reader.collect();
-            let diff = (output.len() as i64 - gold.len() as i64).unsigned_abs();
-            assert!(
-                diff <= 1,
-                "sample count diff {diff} exceeds tolerance (output={}, gold={})",
-                output.len(),
-                gold.len()
-            );
-        }
+        let gold_reader = Cf32Reader::open(&gold_cf32_path, 24_000).unwrap();
+        let gold: Vec<_> = gold_reader.collect();
+        let diff = (output.len() as i64 - gold.len() as i64).unsigned_abs();
+        assert!(
+            diff <= 1,
+            "sample count diff {diff} exceeds tolerance (output={}, gold={})",
+            output.len(),
+            gold.len()
+        );
     }
 }

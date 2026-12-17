@@ -5,7 +5,10 @@
 
 use num_complex::Complex;
 
-use trunker::channel_manager::{ChannelManager, ChannelManagerConfig};
+use trunker::call_stream::voice_grants;
+use trunker::channel_manager::{
+    ChannelManager, ChannelManagerConfig, IqDelivery, SYNC_INTERVAL_SAMPLES,
+};
 use trunker::dsp::nco::Nco;
 use trunker::p25::ident::IdentTable;
 use trunker::p25::nid::NidIntegrityPolicy;
@@ -134,13 +137,14 @@ fn channel_manager_tracks_multiple_grants() {
         nid_integrity: NidIntegrityPolicy::default(),
         decode_audio: false,
         max_channels: None,
+        iq_delivery: IqDelivery::Lossless,
     });
     let ident_table = make_ident_table();
 
     // Grant on channel 0x6009: 851062500 Hz (offset = -937500)
-    manager.handle_grant(&make_grant(0x6009, 100, 11111), &ident_table);
+    manager.handle_grants(&voice_grants(&make_grant(0x6009, 100, 11111), &ident_table));
     // Grant on channel 0x600A: 851068750 Hz (offset = -931250)
-    manager.handle_grant(&make_grant(0x600A, 200, 22222), &ident_table);
+    manager.handle_grants(&voice_grants(&make_grant(0x600A, 200, 22222), &ident_table));
 
     assert_eq!(manager.active_channel_count(), 2);
 
@@ -167,17 +171,18 @@ fn channel_manager_rejects_out_of_band() {
         nid_integrity: NidIntegrityPolicy::default(),
         decode_audio: false,
         max_channels: None,
+        iq_delivery: IqDelivery::Lossless,
     });
     let ident_table = make_ident_table();
 
     // In-band: 851062500 (offset -937500, within +/-960000)
-    manager.handle_grant(&make_grant(0x6009, 100, 11111), &ident_table);
+    manager.handle_grants(&voice_grants(&make_grant(0x6009, 100, 11111), &ident_table));
 
     // Out-of-band: 851006250 + 6250*300 = 852881250 (offset +881250, in-band)
-    manager.handle_grant(&make_grant(0x612C, 200, 22222), &ident_table);
+    manager.handle_grants(&voice_grants(&make_grant(0x612C, 200, 22222), &ident_table));
 
     // Way out-of-band: 851006250 + 6250*768 = 855806250 (offset +3806250)
-    manager.handle_grant(&make_grant(0x6300, 300, 33333), &ident_table);
+    manager.handle_grants(&voice_grants(&make_grant(0x6300, 300, 33333), &ident_table));
 
     assert_eq!(
         manager.active_channel_count(),
@@ -193,31 +198,33 @@ fn channel_manager_timeout_lifecycle() {
     let mut manager = ChannelManager::new(ChannelManagerConfig {
         center_frequency: Frequency::from_hz(852_000_000),
         sample_rate: 2_400_000,
-        call_timeout_seconds: 0.01, // Very short: 24000 samples
+        call_timeout_seconds: 0.02, // 48000 samples, under one sync interval
         modulation: Modulation::Cqpsk,
         nid_integrity: NidIntegrityPolicy::default(),
         decode_audio: false,
         max_channels: None,
+        iq_delivery: IqDelivery::Lossless,
     });
     let ident_table = make_ident_table();
 
     // Activate two channels.
-    manager.handle_grant(&make_grant(0x6009, 100, 11111), &ident_table);
-    manager.handle_grant(&make_grant(0x600A, 200, 22222), &ident_table);
+    manager.handle_grants(&voice_grants(&make_grant(0x6009, 100, 11111), &ident_table));
+    manager.handle_grants(&voice_grants(&make_grant(0x600A, 200, 22222), &ident_table));
     assert_eq!(manager.active_channel_count(), 2);
 
-    // Run 15k samples (not enough to timeout).
+    // Run 30k samples (not enough to timeout).
     let silence = Complex::new(0.0, 0.0);
     let mut events = Vec::new();
-    for _ in 0..15_000 {
+    for _ in 0..30_000 {
         manager.process_sample(silence, &mut events);
     }
 
     // Refresh only channel 0x6009.
-    manager.handle_grant(&make_grant(0x6009, 100, 11111), &ident_table);
+    manager.handle_grants(&voice_grants(&make_grant(0x6009, 100, 11111), &ident_table));
 
-    // Run another 15k samples (total 30k > 24k timeout).
-    for _ in 0..15_000 {
+    // Run up to the first expiry check (at SYNC_INTERVAL_SAMPLES): the
+    // unrefreshed channel is then older than the 48k timeout.
+    for _ in 30_000..SYNC_INTERVAL_SAMPLES {
         manager.process_sample(silence, &mut events);
     }
 

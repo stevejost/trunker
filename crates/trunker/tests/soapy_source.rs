@@ -6,6 +6,7 @@
 //!   cargo test -- --ignored
 //!
 //! Ensure the device is plugged in and SoapySDR drivers are installed.
+#![cfg(feature = "soapy")]
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;

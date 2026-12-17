@@ -88,6 +88,19 @@ pub const DEVIATION_INNER_HZ: f32 = 600.0;
 /// P25 channel bandwidth in Hz.
 pub const CHANNEL_BANDWIDTH_HZ: u32 = 12_500;
 
+/// Standard TIA-102 manufacturer ID ($00): the message uses the standard
+/// layout for its opcode (TIA-102.AABF-D §7.2). Shared by TSBKs and Link
+/// Control.
+pub const MFID_STANDARD: u8 = 0x00;
+
+/// Alternate standard TIA-102 manufacturer ID ($01), treated like $00.
+pub const MFID_STANDARD_ALT: u8 = 0x01;
+
+/// Motorola manufacturer ID ($90). In a TSBK the opcode selects a Motorola
+/// message, not the standard message with the same opcode; in Link Control
+/// it marks Motorola's group regroup voice channel user.
+pub const MFID_MOTOROLA: u8 = 0x90;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +118,6 @@ mod tests {
 
     #[test]
     fn frame_sync_fits_in_48_bits() {
-        assert!(FRAME_SYNC < (1u64 << FRAME_SYNC_BITS));
+        const { assert!(FRAME_SYNC < (1u64 << FRAME_SYNC_BITS)) };
     }
 }

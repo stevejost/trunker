@@ -178,10 +178,7 @@ impl AudioPublisher {
 
         // Apply gain and soft-limit to i16. No upsampling -- WebRTC
         // resamples internally with a proper sinc filter.
-        let pcm_i16: Vec<i16> = samples
-            .iter()
-            .map(|&s| soft_limit(s * gain))
-            .collect();
+        let pcm_i16: Vec<i16> = samples.iter().map(|&s| soft_limit(s * gain)).collect();
 
         let frame = AudioFrame {
             data: pcm_i16.into(),

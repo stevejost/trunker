@@ -109,7 +109,7 @@ impl EventSink for BroadcastSink {
                     cc_sync,
                 });
             }
-            DecoderEvent::Tsbk(_) | DecoderEvent::RecordingCompleted(_) => {}
+            DecoderEvent::Tsbk(_) => {}
             DecoderEvent::VoiceFrame(_vf) => {
                 // Raw IMBE frame — ignored, we use AudioFrame for PCM.
             }

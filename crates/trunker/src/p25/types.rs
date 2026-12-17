@@ -135,9 +135,27 @@ impl fmt::Display for Nac {
 pub struct SourceId(u32);
 
 impl SourceId {
+    /// "No unit" address $000000: the source is unassigned or unknown
+    /// (TIA-102.AABF-D, Subscriber Unit Address).
+    pub const UNKNOWN: SourceId = SourceId(0);
+
+    /// Highest assignable subscriber unit address. $FFFFFC-$FFFFFF are
+    /// special: reserved for FNE use, System Default, Registration Default
+    /// and ALL unit (TIA-102.AABF-D, Subscriber Unit Address).
+    const MAX_ASSIGNABLE_UNIT: u32 = 0x00FF_FFFB;
+
     /// Create a source ID from the 24 least significant bits of the input.
     pub fn new(id: u32) -> Self {
         Self(id & 0x00FF_FFFF)
+    }
+
+    /// This address if it names an individual unit ($000001-$FFFFFB), or
+    /// `None` for "no unit" ($000000) and the special addresses above
+    /// $FFFFFB, none of which can be a talker.
+    pub fn assignable(self) -> Option<SourceId> {
+        (1..=Self::MAX_ASSIGNABLE_UNIT)
+            .contains(&self.0)
+            .then_some(self)
     }
 
     /// Return the raw source ID value.
@@ -357,6 +375,19 @@ mod tests {
     fn source_id_masks_to_24_bits() {
         assert_eq!(SourceId::new(0xFFFF_FFFF).value(), 0x00FF_FFFF);
         assert_eq!(SourceId::new(123456).value(), 123456);
+    }
+
+    #[test]
+    fn source_id_assignable_range() {
+        assert_eq!(SourceId::UNKNOWN.assignable(), None);
+        assert_eq!(SourceId::new(1).assignable(), Some(SourceId::new(1)));
+        assert_eq!(
+            SourceId::new(0xFF_FFFB).assignable(),
+            Some(SourceId::new(0xFF_FFFB))
+        );
+        for special in [0xFF_FFFC, 0xFF_FFFD, 0xFF_FFFE, 0xFF_FFFF] {
+            assert_eq!(SourceId::new(special).assignable(), None, "{special:#X}");
+        }
     }
 
     #[test]

@@ -3,7 +3,9 @@
 //! Gold files in `samples/iq/audio/` are git-ignored (too large for the repo).
 //! All tests that depend on them are marked `#[ignore]` so `cargo test` passes
 //! without the files present. Run with `cargo test -- --ignored` when the gold
-//! files are available.
+//! files are available. A missing gold file fails the test unless
+//! `TRUNKER_ALLOW_MISSING_SAMPLES=1` is set (see `tests/common/mod.rs`); each
+//! file's path can be overridden with the variable named on its [`Sample`].
 //!
 //! Gold file inventory (from issue #55 investigation):
 //! - `gold_voice_852462500.u8`       — 68,943,872 bytes, raw RTL-SDR u8 @ 2.4 MS/s
@@ -28,7 +30,9 @@
 //! additional decimation filter destroys the narrowband signal, producing 0
 //! events.
 
-use std::path::Path;
+mod common;
+
+use std::path::PathBuf;
 
 use num_complex::Complex;
 
@@ -38,13 +42,24 @@ use trunker::pipeline::{ChannelPipeline, Modulation, PipelineConfig};
 use trunker::sdr::cf32_reader::Cf32Reader;
 use trunker::sdr::u8_reader::U8Reader;
 
+use common::{Sample, require_sample};
+
 // ---------------------------------------------------------------------------
 // Gold file paths and expected sizes (detect accidental truncation/corruption)
 // ---------------------------------------------------------------------------
 
-const GOLD_U8_PATH: &str = "samples/iq/audio/gold_voice_852462500.u8";
-const GOLD_CF32_24K_PATH: &str = "samples/iq/audio/gold_voice_852462500_24k.cf32";
-const GOLD_CF32_48K_PATH: &str = "samples/iq/audio/gold_voice_852462500_48k.cf32";
+const GOLD_U8: Sample = Sample {
+    path: "samples/iq/audio/gold_voice_852462500.u8",
+    variable: "TRUNKER_GOLD_VOICE_U8",
+};
+const GOLD_CF32_24K: Sample = Sample {
+    path: "samples/iq/audio/gold_voice_852462500_24k.cf32",
+    variable: "TRUNKER_GOLD_VOICE_24K_CF32",
+};
+const GOLD_CF32_48K: Sample = Sample {
+    path: "samples/iq/audio/gold_voice_852462500_48k.cf32",
+    variable: "TRUNKER_GOLD_VOICE_48K_CF32",
+};
 
 const GOLD_U8_SIZE: u64 = 68_943_872;
 const GOLD_CF32_24K_SIZE: u64 = 2_757_760;
@@ -68,22 +83,20 @@ const MIN_DECODED_EVENTS: usize = 200;
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Check that a gold file exists and has the expected size.
-/// Returns false (with a diagnostic message) if the file is missing or wrong size.
-fn verify_gold_file(path: &str, expected_size: u64) -> bool {
-    let p = Path::new(path);
-    if !p.exists() {
-        eprintln!("Gold file not present: {path} (run with gold files to enable this test)");
-        return false;
-    }
-    let metadata = std::fs::metadata(p).expect("failed to stat gold file");
+/// Locate a gold file (see [`require_sample`]) and check it has the expected
+/// size. `None` means the file is missing and skipping is allowed.
+fn gold_file(sample: &Sample, expected_size: u64) -> Option<PathBuf> {
+    let path = require_sample(sample)?;
+    let metadata = std::fs::metadata(&path).expect("failed to stat gold file");
     let actual_size = metadata.len();
     assert_eq!(
-        actual_size, expected_size,
-        "Gold file {path} has unexpected size: expected {expected_size}, got {actual_size}. \
-         File may be truncated or corrupted."
+        actual_size,
+        expected_size,
+        "Gold file {} has unexpected size: expected {expected_size}, got {actual_size}. \
+         File may be truncated or corrupted.",
+        path.display()
     );
-    true
+    Some(path)
 }
 
 /// Compute signal statistics for a sequence of complex samples.
@@ -170,12 +183,11 @@ fn count_events(events: &[ReceiverEvent]) -> EventCounts {
 #[test]
 #[ignore]
 fn gold_cf32_24k_is_readable_and_has_expected_sample_count() {
-    if !verify_gold_file(GOLD_CF32_24K_PATH, GOLD_CF32_24K_SIZE) {
+    let Some(gold_24k) = gold_file(&GOLD_CF32_24K, GOLD_CF32_24K_SIZE) else {
         return;
-    }
+    };
 
-    let reader = Cf32Reader::open(Path::new(GOLD_CF32_24K_PATH), 24_000)
-        .expect("failed to open gold CF32 24k file");
+    let reader = Cf32Reader::open(&gold_24k, 24_000).expect("failed to open gold CF32 24k file");
     assert_eq!(reader.sample_rate(), 24_000);
 
     let samples: Vec<Complex<f32>> = reader.collect();
@@ -205,12 +217,11 @@ fn gold_cf32_24k_is_readable_and_has_expected_sample_count() {
 #[test]
 #[ignore]
 fn gold_cf32_48k_is_readable_and_has_expected_sample_count() {
-    if !verify_gold_file(GOLD_CF32_48K_PATH, GOLD_CF32_48K_SIZE) {
+    let Some(gold_48k) = gold_file(&GOLD_CF32_48K, GOLD_CF32_48K_SIZE) else {
         return;
-    }
+    };
 
-    let reader = Cf32Reader::open(Path::new(GOLD_CF32_48K_PATH), 48_000)
-        .expect("failed to open gold CF32 48k file");
+    let reader = Cf32Reader::open(&gold_48k, 48_000).expect("failed to open gold CF32 48k file");
     assert_eq!(reader.sample_rate(), 48_000);
 
     let samples: Vec<Complex<f32>> = reader.collect();
@@ -224,12 +235,12 @@ fn gold_cf32_48k_is_readable_and_has_expected_sample_count() {
 #[test]
 #[ignore]
 fn gold_cf32_24k_and_48k_have_matching_duration() {
-    if !verify_gold_file(GOLD_CF32_24K_PATH, GOLD_CF32_24K_SIZE) {
+    let Some(_) = gold_file(&GOLD_CF32_24K, GOLD_CF32_24K_SIZE) else {
         return;
-    }
-    if !verify_gold_file(GOLD_CF32_48K_PATH, GOLD_CF32_48K_SIZE) {
+    };
+    let Some(_) = gold_file(&GOLD_CF32_48K, GOLD_CF32_48K_SIZE) else {
         return;
-    }
+    };
 
     let samples_24k = GOLD_CF32_24K_SIZE / CF32_BYTES_PER_SAMPLE;
     let samples_48k = GOLD_CF32_48K_SIZE / CF32_BYTES_PER_SAMPLE;
@@ -263,12 +274,11 @@ fn gold_cf32_24k_and_48k_have_matching_duration() {
 #[test]
 #[ignore]
 fn gold_cf32_24k_signal_statistics() {
-    if !verify_gold_file(GOLD_CF32_24K_PATH, GOLD_CF32_24K_SIZE) {
+    let Some(gold_24k) = gold_file(&GOLD_CF32_24K, GOLD_CF32_24K_SIZE) else {
         return;
-    }
+    };
 
-    let reader = Cf32Reader::open(Path::new(GOLD_CF32_24K_PATH), 24_000)
-        .expect("failed to open gold CF32 24k file");
+    let reader = Cf32Reader::open(&gold_24k, 24_000).expect("failed to open gold CF32 24k file");
 
     let stats = compute_signal_stats(reader);
 
@@ -292,12 +302,11 @@ fn gold_cf32_24k_signal_statistics() {
 #[test]
 #[ignore]
 fn gold_cf32_48k_signal_statistics() {
-    if !verify_gold_file(GOLD_CF32_48K_PATH, GOLD_CF32_48K_SIZE) {
+    let Some(gold_48k) = gold_file(&GOLD_CF32_48K, GOLD_CF32_48K_SIZE) else {
         return;
-    }
+    };
 
-    let reader = Cf32Reader::open(Path::new(GOLD_CF32_48K_PATH), 48_000)
-        .expect("failed to open gold CF32 48k file");
+    let reader = Cf32Reader::open(&gold_48k, 48_000).expect("failed to open gold CF32 48k file");
 
     let stats = compute_signal_stats(reader);
 
@@ -325,9 +334,9 @@ fn gold_cf32_48k_signal_statistics() {
 #[test]
 #[ignore]
 fn gold_u8_file_has_expected_properties() {
-    if !verify_gold_file(GOLD_U8_PATH, GOLD_U8_SIZE) {
+    let Some(_) = gold_file(&GOLD_U8, GOLD_U8_SIZE) else {
         return;
-    }
+    };
 
     assert_eq!(
         GOLD_U8_SIZE % 2,
@@ -352,11 +361,11 @@ fn gold_u8_file_has_expected_properties() {
 #[test]
 #[ignore]
 fn gold_u8_file_byte_statistics() {
-    if !verify_gold_file(GOLD_U8_PATH, GOLD_U8_SIZE) {
+    let Some(gold_u8) = gold_file(&GOLD_U8, GOLD_U8_SIZE) else {
         return;
-    }
+    };
 
-    let data = std::fs::read(GOLD_U8_PATH).expect("failed to read gold u8 file");
+    let data = std::fs::read(&gold_u8).expect("failed to read gold u8 file");
     assert_eq!(data.len() as u64, GOLD_U8_SIZE);
 
     let sample_size = 100_000.min(data.len());
@@ -392,12 +401,11 @@ fn gold_u8_file_byte_statistics() {
 #[test]
 #[ignore]
 fn u8_reader_gold_file_samples_in_range() {
-    if !verify_gold_file(GOLD_U8_PATH, GOLD_U8_SIZE) {
+    let Some(gold_u8) = gold_file(&GOLD_U8, GOLD_U8_SIZE) else {
         return;
-    }
+    };
 
-    let reader =
-        U8Reader::open(Path::new(GOLD_U8_PATH), 2_400_000).expect("failed to open gold u8 file");
+    let reader = U8Reader::open(&gold_u8, 2_400_000).expect("failed to open gold u8 file");
 
     let mut count: u64 = 0;
     let mut any_nonzero = false;
@@ -429,12 +437,11 @@ fn u8_reader_gold_file_samples_in_range() {
 #[test]
 #[ignore]
 fn u8_reader_gold_file_signal_statistics() {
-    if !verify_gold_file(GOLD_U8_PATH, GOLD_U8_SIZE) {
+    let Some(gold_u8) = gold_file(&GOLD_U8, GOLD_U8_SIZE) else {
         return;
-    }
+    };
 
-    let reader =
-        U8Reader::open(Path::new(GOLD_U8_PATH), 2_400_000).expect("failed to open gold u8 file");
+    let reader = U8Reader::open(&gold_u8, 2_400_000).expect("failed to open gold u8 file");
 
     let stats = compute_signal_stats(reader);
 
@@ -461,12 +468,11 @@ fn u8_reader_gold_file_signal_statistics() {
 #[test]
 #[ignore]
 fn pipeline_48k_cqpsk_processes_gold_file_without_panic() {
-    if !verify_gold_file(GOLD_CF32_48K_PATH, GOLD_CF32_48K_SIZE) {
+    let Some(gold_48k) = gold_file(&GOLD_CF32_48K, GOLD_CF32_48K_SIZE) else {
         return;
-    }
+    };
 
-    let reader = Cf32Reader::open(Path::new(GOLD_CF32_48K_PATH), 48_000)
-        .expect("failed to open gold CF32 48k file");
+    let reader = Cf32Reader::open(&gold_48k, 48_000).expect("failed to open gold CF32 48k file");
 
     let config = PipelineConfig {
         sample_rate: 48_000,
@@ -501,12 +507,11 @@ fn pipeline_48k_cqpsk_processes_gold_file_without_panic() {
 #[test]
 #[ignore]
 fn c4fm_pipeline_handles_cqpsk_gold_file_without_panic() {
-    if !verify_gold_file(GOLD_CF32_48K_PATH, GOLD_CF32_48K_SIZE) {
+    let Some(gold_48k) = gold_file(&GOLD_CF32_48K, GOLD_CF32_48K_SIZE) else {
         return;
-    }
+    };
 
-    let reader = Cf32Reader::open(Path::new(GOLD_CF32_48K_PATH), 48_000)
-        .expect("failed to open gold CF32 48k file");
+    let reader = Cf32Reader::open(&gold_48k, 48_000).expect("failed to open gold CF32 48k file");
 
     let config = PipelineConfig {
         sample_rate: 48_000,
@@ -532,12 +537,11 @@ fn c4fm_pipeline_handles_cqpsk_gold_file_without_panic() {
 #[test]
 #[ignore]
 fn pipeline_2400k_cqpsk_processes_wideband_u8_without_panic() {
-    if !verify_gold_file(GOLD_U8_PATH, GOLD_U8_SIZE) {
+    let Some(gold_u8) = gold_file(&GOLD_U8, GOLD_U8_SIZE) else {
         return;
-    }
+    };
 
-    let reader =
-        U8Reader::open(Path::new(GOLD_U8_PATH), 2_400_000).expect("failed to open gold u8 file");
+    let reader = U8Reader::open(&gold_u8, 2_400_000).expect("failed to open gold u8 file");
 
     let config = PipelineConfig {
         sample_rate: 2_400_000,
@@ -575,12 +579,11 @@ fn pipeline_2400k_cqpsk_processes_wideband_u8_without_panic() {
 #[test]
 #[ignore]
 fn strict_nid_produces_fewer_or_equal_events_vs_permissive() {
-    if !verify_gold_file(GOLD_CF32_48K_PATH, GOLD_CF32_48K_SIZE) {
+    let Some(gold_48k) = gold_file(&GOLD_CF32_48K, GOLD_CF32_48K_SIZE) else {
         return;
-    }
+    };
 
-    let reader_permissive =
-        Cf32Reader::open(Path::new(GOLD_CF32_48K_PATH), 48_000).expect("failed to open gold file");
+    let reader_permissive = Cf32Reader::open(&gold_48k, 48_000).expect("failed to open gold file");
     let config_permissive = PipelineConfig {
         sample_rate: 48_000,
         modulation: Modulation::Cqpsk,
@@ -596,8 +599,7 @@ fn strict_nid_produces_fewer_or_equal_events_vs_permissive() {
         }
     }
 
-    let reader_strict =
-        Cf32Reader::open(Path::new(GOLD_CF32_48K_PATH), 48_000).expect("failed to open gold file");
+    let reader_strict = Cf32Reader::open(&gold_48k, 48_000).expect("failed to open gold file");
     let config_strict = PipelineConfig {
         sample_rate: 48_000,
         modulation: Modulation::Cqpsk,
@@ -642,11 +644,11 @@ fn strict_nid_produces_fewer_or_equal_events_vs_permissive() {
 // fn decode_voice_gold_u8_with_nco_shift() {
 //     use trunker::dsp::nco::Nco;
 //
-//     if !verify_gold_file(GOLD_U8_PATH, GOLD_U8_SIZE) {
+//     let Some(gold_u8) = gold_file(&GOLD_U8, GOLD_U8_SIZE) else {
 //         return;
-//     }
+//     };
 //
-//     let reader = U8Reader::open(Path::new(GOLD_U8_PATH), 2_400_000)
+//     let reader = U8Reader::open(&gold_u8, 2_400_000)
 //         .expect("failed to open gold u8 file");
 //
 //     // NCO shift to extract voice channel from wideband capture.
@@ -693,12 +695,11 @@ fn filter_gold_u8_to_24k_cf32_round_trip() {
     use trunker::dsp::filter::DecimatingFilter;
     use trunker::pipeline::DecimationConfig;
 
-    if !verify_gold_file(GOLD_U8_PATH, GOLD_U8_SIZE) {
+    let Some(gold_u8) = gold_file(&GOLD_U8, GOLD_U8_SIZE) else {
         return;
-    }
+    };
 
-    let reader =
-        U8Reader::open(Path::new(GOLD_U8_PATH), 2_400_000).expect("failed to open gold u8 file");
+    let reader = U8Reader::open(&gold_u8, 2_400_000).expect("failed to open gold u8 file");
 
     let decimation =
         DecimationConfig::compute_to(2_400_000, 24_000).expect("2.4M -> 24k should be valid");
@@ -785,12 +786,11 @@ fn filter_gold_u8_to_24k_cf32_round_trip() {
 fn decode_cc_with_offset_from_gold_wideband() {
     use trunker::dsp::nco::Nco;
 
-    if !verify_gold_file(GOLD_U8_PATH, GOLD_U8_SIZE) {
+    let Some(gold_u8) = gold_file(&GOLD_U8, GOLD_U8_SIZE) else {
         return;
-    }
+    };
 
-    let reader =
-        U8Reader::open(Path::new(GOLD_U8_PATH), 2_400_000).expect("failed to open gold u8 file");
+    let reader = U8Reader::open(&gold_u8, 2_400_000).expect("failed to open gold u8 file");
 
     // CC is at 852.350 MHz, capture center is 852.4625 MHz.
     // Offset = 852350000 - 852462500 = -112500 Hz.
