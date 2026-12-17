@@ -40,7 +40,7 @@ A dash means there was nothing to measure.
 ## `call_quality`
 
 ```jsonl
-{"type":"call_quality","call_id":12,"frequency":851.625,"talkgroup":3277,"source":9025055,"encrypted":false,"frames_expected":640,"clean":300,"corrected":250,"repeated":40,"muted":0,"silence":2,"lost":48,"clean_pct":46.88,"corrected_pct":39.06,"repeated_pct":6.25,"muted_pct":0.0,"lost_pct":7.5,"impaired_pct":13.75,"corrected_bits_mean":1.66,"fec_ber_pct":1.21,"symbols":1000,"evm_pct":23.56,"evm_db":-12.6,"phase_error_rms_deg":13.5,"deviation_error_rms_hz":null,"snr_est_db":13.6,"power_dbfs":-40.0,"sync_losses":4,"ldus_missed":5}
+{"type":"call_quality","call_id":12,"frequency":851.625,"talkgroup":3277,"source":9025055,"encrypted":false,"frames_expected":640,"clean":300,"corrected":250,"repeated":40,"muted":0,"silence":2,"lost":48,"clean_pct":46.88,"corrected_pct":39.06,"repeated_pct":6.25,"muted_pct":0.0,"lost_pct":7.5,"impaired_pct":13.75,"corrected_bits_mean":1.66,"fec_ber_pct":1.21,"symbols":1000,"evm_pct":23.56,"evm_db":-12.6,"phase_error_rms_deg":13.5,"deviation_error_rms_hz":null,"snr_est_db":14.1,"power_dbfs":-40.0,"sync_losses":4,"ldus_missed":5}
 ```
 
 | Field | Unit | Meaning |
@@ -65,7 +65,7 @@ A dash means there was nothing to measure.
 | `evm_pct`, `evm_db` | %, dB | RMS error vector magnitude relative to the RMS ideal symbol. For CQPSK that is the unit circle (phase EVM). For C4FM it is the RMS of the ideal levels ±1 and ±3, √5 levels. |
 | `phase_error_rms_deg` | degrees | CQPSK: RMS phase error of the differential symbols. Null for C4FM. |
 | `deviation_error_rms_hz` | Hz | C4FM: RMS deviation error (one level is 600 Hz). Null for CQPSK. |
-| `snr_est_db` | dB | CQPSK: Es/N0 estimated from the phase error. The demodulator's own 6.3° error floor is removed first. Within 0.6 dB of the true Es/N0 from 8 to 20 dB on a synthetic signal, and valid from about 8 to 22 dB. Below 8 dB it saturates and reads high (about 7 dB). 40 dB is the maximum. Null for C4FM. |
+| `snr_est_db` | dB | CQPSK: Es/N0 estimated from the phase error. The demodulator's own 4.1° error floor is removed first, and the receive filter's noise bandwidth (1.09 dB wider than the symbol rate) is added back. Within 0.75 dB of the true Es/N0 from 10 to 24 dB on a synthetic signal. At 8 dB it reads about 1 dB high, and below that it saturates near 8 dB. Above about 24 dB the floor dominates, so a high figure means only "very clean". 40 dB is the maximum. Null for C4FM. |
 | `power_dbfs` | dBFS | Mean received power while synced: the IF power (channel filtered, before any AGC) averaged over each measured symbol's period. 0 dBFS is \|x\|² = 1. |
 | `sync_losses` | | Transmissions that missed at least one whole LDU. |
 | `ldus_missed` | LDUs | Whole LDUs missed (each is 9 frames, 180 ms). |
@@ -102,9 +102,15 @@ On the SRRCS rush-hour capture the two groups separate cleanly:
 
 | Group | Phase error | SNR | Impaired |
 |-------|-------------|-----|----------|
-| Channels that sound clean | 10 to 12° | 15 to 17 dB | under 1% |
-| Channels that sound bad | 17 to 18° | 10.5 to 11 dB | 21 to 33% |
+| Channels that sound clean | 4 to 6.5° | 22 to 40 dB | under 1% |
+| Channels that sound bad | 11 to 13.5° | 14 to 16 dB | 6 to 13% |
 
-As a rough guide for CQPSK: below 12° (SNR above 15 dB) sounds clean.
-From 15° (12 dB) the listener starts to hear repeats. Above 18° (10 dB) the
-audio breaks up.
+As a rough guide for CQPSK: below 7° (SNR above 20 dB) sounds clean.
+Around 9° (18 dB) the listener hears the odd repeat. From 11° (16 dB)
+repeats are frequent, and above about 15° (13 dB) the audio breaks up. The
+control channels measure 4.6° (rush hour) to 7° (the CC sample).
+
+These figures are for the receive filter that is flat over the
+transmitted spectrum (#155). Before it, the receiver's own intersymbol
+interference held even clean channels at 10 to 12° (15 to 17 dB), and the
+bad ones measured 17 to 18° with 21 to 33% impaired.

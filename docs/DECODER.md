@@ -49,7 +49,7 @@ IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
 │  (fm_demod.rs, timing.rs)     │ │  (cqpsk_demod.rs)                      │
 │                               │ │                                        │
 │  IQ ──► FM Discriminator      │ │  IQ ──► AGC                            │
-│     ──► DC Blocker            │ │     ──► Complex RRC Matched Filter     │
+│     ──► DC Blocker            │ │     ──► Receive Filter (flat to 2880)  │
 │     ──► RRC Matched Filter    │ │     ──► Gardner TED + Interpolator     │
 │     ──► Symbol Timing (M&M)   │ │     ──► Differential Decoder           │
 │     ──► 4-Level Slicer        │ │     ──► Costas PLL                     │
@@ -234,7 +234,7 @@ Frame Sync ────────► Correlates 48-bit sync word (24 dibits)
 
 #### 3b. CQPSK Path
 
-**Files:** `dsp/cqpsk_demod.rs`, `dsp/agc.rs`, `dsp/rrc_filter.rs`, `dsp/gardner.rs`, `dsp/costas.rs`, `dsp/diff_decoder.rs`, `dsp/interpolator.rs`, `dsp/slicer.rs`
+**Files:** `dsp/cqpsk_demod.rs`, `dsp/agc.rs`, `dsp/cqpsk_rx_filter.rs`, `dsp/rrc_filter.rs`, `dsp/gardner.rs`, `dsp/costas.rs`, `dsp/diff_decoder.rs`, `dsp/interpolator.rs`, `dsp/slicer.rs`
 
 ```
 IQ @ 24 kHz
@@ -243,8 +243,8 @@ IQ @ 24 kHz
 AGC ───────────────► Automatic gain control (normalizes power)
     │
     ▼
-Complex RRC Filter ► Complex root raised cosine matched filter
-    │                 α = 0.2, 5 symbol spans, operates on I+jQ
+Receive Filter ────► Flat to 2880 Hz, cosine taper to zero at 3840 Hz
+    │                 51 taps, Blackman window, operates on I+jQ
     ▼
 Gardner TED ───────► Gardner timing error detector
     │                 Interpolates between samples to find symbol center
@@ -266,6 +266,19 @@ arg() + Rescale ───► Converts complex point to angle (radians)
     ▼
 Frame Sync ────────► Same 48-bit sync correlation as C4FM
 ```
+
+The transmitter shapes CQPSK with the *full* Nyquist raised cosine of
+TIA-102.BAAA-B §8.3 and §8.5 (flat to 1920 Hz, zero from 2880 Hz), which
+has no intersymbol interference (ISI) on its own. So the receive filter
+must not shape the pulse again: it is flat wherever the transmitted
+spectrum is non-zero, and only rejects noise and adjacent energy above
+2880 Hz. BAAA-B does not specify a CQPSK receive filter. Until #155 we used
+a root raised cosine (α = 0.2), the matched filter for an RRC
+transmitter. After the BAAA-B transmitter that cascade leaves a symbol
+signal-to-ISI ratio of only 22 dB (44 dB with the spec filter), which
+held even clean channels at about 11° of phase error. The hidden option
+`--cqpsk-rx-filter rrc` brings the old filter back, for live A/B
+comparison only.
 
 ### 4. Status Symbol Deinterleaving
 

@@ -10,6 +10,7 @@ use trunker::decode::TrunkedDecoderConfig;
 use trunker::decode::control_channel;
 use trunker::decode::heartbeat;
 use trunker::decode::trunked;
+use trunker::dsp::cqpsk_rx_filter::{self, CqpskRxFilter};
 use trunker::output::call_writer::AudioFormat;
 use trunker::p25::nid::NidIntegrityPolicy;
 use trunker::p25::types::Frequency;
@@ -90,6 +91,39 @@ impl From<CliNidIntegrity> for NidIntegrityPolicy {
             CliNidIntegrity::Permissive => Self::Permissive,
         }
     }
+}
+
+/// CQPSK receive filter for CLI argument parsing (#155, hidden: for the
+/// live A/B of the old RRC against the spec filter only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliCqpskRxFilter {
+    /// Flat over the TIA-102.BAAA-B transmitted spectrum (the default).
+    Spec,
+    /// The root raised cosine used before #155.
+    Rrc,
+}
+
+impl From<CliCqpskRxFilter> for CqpskRxFilter {
+    fn from(filter: CliCqpskRxFilter) -> Self {
+        match filter {
+            CliCqpskRxFilter::Spec => Self::Spec,
+            CliCqpskRxFilter::Rrc => Self::Rrc,
+        }
+    }
+}
+
+/// Use `filter` for every CQPSK demodulator of this run, and log it when
+/// it is not the default.
+fn apply_cqpsk_rx_filter(filter: CliCqpskRxFilter) -> Result<()> {
+    let filter = CqpskRxFilter::from(filter);
+    if filter != CqpskRxFilter::default() {
+        tracing::warn!(
+            ?filter,
+            "CQPSK receive filter overridden (A/B testing only)"
+        );
+    }
+    cqpsk_rx_filter::set_process_rx_filter(filter)?;
+    Ok(())
 }
 
 /// Audio file format for CLI argument parsing.
@@ -241,6 +275,11 @@ enum Command {
         /// estimate, power). Without it the output is unchanged.
         #[arg(long)]
         quality: bool,
+
+        /// CQPSK receive filter: spec (default) or rrc, the filter used
+        /// before #155. Hidden: for live A/B comparison only.
+        #[arg(long, value_enum, default_value = "spec", hide = true)]
+        cqpsk_rx_filter: CliCqpskRxFilter,
     },
 
     /// Decode a wideband P25 trunked system (control + voice channels).
@@ -389,6 +428,11 @@ enum Command {
         /// Without it the output is unchanged.
         #[arg(long)]
         quality: bool,
+
+        /// CQPSK receive filter: spec (default) or rrc, the filter used
+        /// before #155. Hidden: for live A/B comparison only.
+        #[arg(long, value_enum, default_value = "spec", hide = true)]
+        cqpsk_rx_filter: CliCqpskRxFilter,
     },
 
     /// Diagnostic tools for inspecting IQ files and debugging the DSP pipeline.
@@ -476,7 +520,9 @@ fn main() -> Result<()> {
             heartbeat_interval,
             no_heartbeat,
             quality,
+            cqpsk_rx_filter,
         } => {
+            apply_cqpsk_rx_filter(cqpsk_rx_filter)?;
             let running = setup_signal_handler()?;
             let settings = parse_settings(&device_settings.settings)?;
             let live = LiveDeviceArgs {
@@ -569,7 +615,9 @@ fn main() -> Result<()> {
             serve,
             system,
             quality,
+            cqpsk_rx_filter,
         } => {
+            apply_cqpsk_rx_filter(cqpsk_rx_filter)?;
             let running = setup_signal_handler()?;
             let settings = parse_settings(&device_settings.settings)?;
             let live = LiveDeviceArgs {
@@ -1104,6 +1152,69 @@ mod tests {
             "device mode with auto-gain should parse: {:?}",
             cli.err()
         );
+    }
+
+    /// The CQPSK receive filter of a parsed `cc` or `trunk` command line.
+    fn parsed_rx_filter(args: &[&str]) -> CliCqpskRxFilter {
+        match Cli::try_parse_from(args).expect("parses").command {
+            Command::Cc {
+                cqpsk_rx_filter, ..
+            }
+            | Command::Trunk {
+                cqpsk_rx_filter, ..
+            } => cqpsk_rx_filter,
+            _ => panic!("not cc or trunk"),
+        }
+    }
+
+    #[test]
+    fn cqpsk_rx_filter_defaults_to_spec() {
+        let filter = parsed_rx_filter(&["p25", "cc", "--input", "x.iq"]);
+        assert_eq!(filter, CliCqpskRxFilter::Spec);
+        assert_eq!(CqpskRxFilter::from(filter), CqpskRxFilter::Spec);
+    }
+
+    #[test]
+    fn cqpsk_rx_filter_rrc_parses_on_cc_and_trunk() {
+        for command in ["cc", "trunk"] {
+            let args = [
+                "p25",
+                command,
+                "--input",
+                "x.iq",
+                "--cqpsk-rx-filter",
+                "rrc",
+            ];
+            let filter = parsed_rx_filter(&args);
+            assert_eq!(CqpskRxFilter::from(filter), CqpskRxFilter::Rrc, "{command}");
+        }
+    }
+
+    #[test]
+    fn cqpsk_rx_filter_rejects_unknown_values() {
+        let args = [
+            "p25",
+            "cc",
+            "--input",
+            "x.iq",
+            "--cqpsk-rx-filter",
+            "boxcar",
+        ];
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn cqpsk_rx_filter_is_hidden_from_help() {
+        use clap::CommandFactory;
+        let mut command = Cli::command();
+        for name in ["cc", "trunk"] {
+            let help = command
+                .find_subcommand_mut(name)
+                .expect("subcommand")
+                .render_long_help()
+                .to_string();
+            assert!(!help.contains("cqpsk-rx-filter"), "{name} help shows it");
+        }
     }
 
     #[test]

@@ -252,7 +252,7 @@ enum DemodPath {
         rrc: RrcFilter,
         timing: SymbolTiming,
     },
-    /// CQPSK: coherent demodulation (AGC, RRC, Gardner, diff decoder).
+    /// CQPSK: coherent demodulation (AGC, receive filter, Gardner, diff decoder).
     Cqpsk { demod: CqpskDemodulator },
 }
 
@@ -948,12 +948,41 @@ mod tests {
         signal.into_iter().map(|sample| sample * scale).collect()
     }
 
+    /// Mean power of `signal` over the symbols the pipeline measures in
+    /// each frame (the NID and its status symbol, after the frame sync), in
+    /// dBFS.
+    fn nid_power_dbfs(signal: &[Complex<f32>], warmup_symbols: usize) -> f64 {
+        const SYNC_SYMBOLS: usize = 24;
+        const NID_SYMBOLS: usize = 33;
+        let spans = (0..FRAMES).flat_map(|frame| {
+            let start =
+                (warmup_symbols + frame * FRAME_SYMBOLS + SYNC_SYMBOLS) * SAMPLES_PER_SYMBOL;
+            start..start + NID_SYMBOLS * SAMPLES_PER_SYMBOL
+        });
+        let (sum, count) = spans.fold((0.0, 0), |(sum, count), n| {
+            (sum + f64::from(signal[n].norm_sqr()), count + 1)
+        });
+        10.0 * (sum / f64::from(count)).log10()
+    }
+
     #[test]
     fn cqpsk_power_is_unbiased_when_a_new_pipeline_syncs_early() {
         // A fresh voice pipeline whose first sync comes 12.5 ms (60
         // symbols) after it starts: the AGC has not settled by then.
         const LEVEL_DBFS: f64 = -40.0;
-        let signal = scaled_to_dbfs(synthetic_frames_after(60), LEVEL_DBFS);
+        const WARMUP: usize = 60;
+        let signal = scaled_to_dbfs(synthetic_frames_after(WARMUP), LEVEL_DBFS);
+        // The reference is the power of the measured symbols, not of the
+        // whole signal: through the BAAA-B raised cosine the idle padding
+        // (alternating outer points, energy at DC and 2400 Hz) is about
+        // 2 dB weaker than data, so the NIDs sit about 1 dB above the
+        // signal's mean (#155; with the old RRC test transmitter the two
+        // were within 0.1 dB).
+        let expected = nid_power_dbfs(&signal, WARMUP);
+        assert!(
+            (expected - LEVEL_DBFS).abs() < 2.0,
+            "NIDs at {expected:.2} dBFS"
+        );
         let mut pipeline = cqpsk_pipeline(None);
 
         let nids = count_nids(&mut pipeline, signal);
@@ -962,8 +991,8 @@ mod tests {
         let metrics = pipeline.take_symbol_quality().metrics(Modulation::Cqpsk);
         let power = metrics.power_dbfs.unwrap();
         assert!(
-            (power - LEVEL_DBFS).abs() < 0.5,
-            "signal at {LEVEL_DBFS} dBFS measured at {power:.2} dBFS"
+            (power - expected).abs() < 0.5,
+            "NIDs at {expected:.2} dBFS measured at {power:.2} dBFS"
         );
     }
 
