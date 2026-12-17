@@ -29,7 +29,8 @@
 //!   treated as unknown, so they never become or displace a talker.
 //!
 //! Inputs must be applied in sample order: every voice event earlier than
-//! a grant must be handled before that grant.
+//! a grant must be handled before that grant. The channel manager releases
+//! [`CallInput`]s in that order.
 
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -67,6 +68,37 @@ pub struct VoiceGrant {
     pub source: Option<SourceId>,
     /// Whether this is an explicit grant or a grant update.
     pub kind: GrantKind,
+}
+
+/// One input to the [`CallStream`], as released by the channel manager in
+/// sample order.
+#[derive(Debug)]
+pub enum CallInput {
+    /// An event decoded on a voice channel.
+    Voice(VoiceChannelEvent),
+    /// A voice channel was torn down for inactivity.
+    Expired(Frequency),
+    /// An in-band grant for a channel with a running pipeline.
+    Grant(VoiceGrant),
+}
+
+impl CallInput {
+    /// The voice channel event, if this input is one.
+    pub fn voice_event(&self) -> Option<&VoiceChannelEvent> {
+        match self {
+            Self::Voice(event) => Some(event),
+            Self::Expired(_) | Self::Grant(_) => None,
+        }
+    }
+
+    /// The voice channel frequency this input concerns.
+    pub fn frequency(&self) -> Frequency {
+        match self {
+            Self::Voice(event) => event.frequency,
+            Self::Expired(frequency) => *frequency,
+            Self::Grant(grant) => grant.frequency,
+        }
+    }
 }
 
 /// A call began carrying voice.
@@ -154,6 +186,15 @@ impl CallStream {
     /// Create a call stream with no active calls.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Apply one input: a voice event, a channel expiry or a grant.
+    pub fn handle_input(&mut self, input: &CallInput, out: &mut Vec<CallEvent>) {
+        match input {
+            CallInput::Voice(event) => self.handle_voice_event(event, out),
+            CallInput::Expired(frequency) => self.handle_channel_expired(*frequency, out),
+            CallInput::Grant(grant) => self.handle_grant(*grant, out),
+        }
     }
 
     /// Handle an in-band voice grant.
@@ -712,6 +753,50 @@ mod tests {
         assert!(
             state.values().all(|s| *s == "ended"),
             "every announced call must end: {state:?}"
+        );
+    }
+
+    // -- Inputs released by the channel manager --
+
+    #[test]
+    fn handle_input_routes_grant_voice_and_expiry() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        let inputs = [
+            CallInput::Grant(grant(100, 4242)),
+            CallInput::Voice(frame_with_audio()),
+            CallInput::Expired(frequency()),
+            // The expiry forgot the talkgroup, so this frame has no call.
+            CallInput::Voice(frame_with_audio()),
+        ];
+        for input in &inputs {
+            stream.handle_input(input, &mut out);
+        }
+
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg100 src4242",
+                "audio 1 #0",
+                "end 1 Timeout frames1"
+            ]
+        );
+        assert_eq!(stream.unattributed_frames(), 1);
+    }
+
+    #[test]
+    fn call_input_exposes_voice_event_and_frequency() {
+        let other = Frequency::from_hz(FREQUENCY_HZ + 12_500);
+        let voice = CallInput::Voice(terminator());
+        let expired = CallInput::Expired(other);
+        let granted = CallInput::Grant(update(200));
+
+        assert!(voice.voice_event().is_some());
+        assert!(expired.voice_event().is_none());
+        assert!(granted.voice_event().is_none());
+        assert_eq!(
+            [voice.frequency(), expired.frequency(), granted.frequency()],
+            [frequency(), other, frequency()]
         );
     }
 

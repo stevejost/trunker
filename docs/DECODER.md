@@ -320,28 +320,36 @@ Parse Opcode ───► First byte: opcode (8 bits)
 TsbkPayload enum
 ```
 
-**Supported TSBK opcodes** (`p25/tsbk.rs`):
+**Supported TSBK opcodes** (`p25/tsbk.rs`), standard MFID ($00/$01).
+Names follow TIA-102.AABC; layouts are checked against OP25 `tk_p25.py`
+and SRRCS traffic (#118):
 
-| Opcode | Name | Key Fields |
+| Opcode | JSON name | Key Fields |
 |---|---|---|
 | 0x00 | GRP_V_CH_GRANT | channel, talkgroup, source |
-| 0x02 | GRP_V_CH_GRANT_UPDT | channel1, tg1, channel2, tg2 |
-| 0x04 | UNT_TO_UNT_ANS_REQ | channel, target, source |
-| 0x14 | SNDCP_DATA_CH_ANN | channel |
-| 0x20 | IDENT_UP | identifier, bw, offset, spacing, base_freq |
-| 0x28 | SYS_SRV_BCST | services bitmask |
-| 0x29 | SCND_CC_BCST | rfss_id, site_id, channel |
-| 0x2C | GRP_AFF_RSP | talkgroup, source |
-| 0x2F | U_REG_RSP | source, system_id |
-| 0x34 | IDEN_UP_VU | identifier, bw, offset, spacing, base_freq |
-| 0x39 | NET_STS_BCST | wacn, system_id, channel |
-| 0x3A | RFSS_STS_BCST | system_id, rfss_id, site_id, channel |
-| 0x3B | NET_STS_BCST (alt) | Same as 0x39 |
+| 0x02 | GRP_V_CH_GRANT_UPDT | channel_a, talkgroup_a, channel_b, talkgroup_b |
+| 0x03 | GRP_V_CH_GRANT_UPDT_EXP | transmit_channel, receive_channel, talkgroup |
+| 0x05 | UNT_TO_UNT_ANS_REQ | target, source |
+| 0x09 | TELE_INT_CH_GRANT_UPDT | channel, call_timer_ms, target |
+| 0x14 | SNDCP_DATA_CH_GRANT | transmit_channel, receive_channel, target |
+| 0x16 | SNDCP_DATA_CH_ANN_EXP | autonomous_access, requested_access, transmit_channel, receive_channel, data_access_control |
+| 0x20 | ACK_RSP_FNE | service_type, source or wacn/system_id, target |
+| 0x27 | DENY_RSP | service_type, reason, additional, target |
+| 0x28 | GRP_AFF_RSP | local_global, group_affiliation_value, group, target |
+| 0x2C | U_REG_RSP | response, system_id, source_id, source_address |
+| 0x2F | U_DE_REG_ACK | wacn, system_id, source |
+| 0x30 | SYNC_BCST | system_time, microslot, flags |
+| 0x33 | IDEN_UP_TDMA | identifier, offset, spacing, base_freq |
+| 0x34 | IDEN_UP_VU | identifier, offset, spacing, base_freq |
+| 0x39 | SCCB | rfss_id, site_id, channel_1/2, service_class_1/2 (alternate CCs) |
+| 0x3A | RFSS_STS_BCST | system_id, rfss_id, site_id, channel (current CC) |
+| 0x3B | NET_STS_BCST | wacn, system_id, channel, service_class |
 | 0x3C | ADJ_STS_BCST | system_id, rfss_id, site_id, channel |
-| 0x3D | CH_PARAMS_UPDT | identifier, bw, offset, spacing, base_freq |
-| 0x24 | EMERGENCY_ALRM | source |
-| 0x44 | U_DE_REG_ACK | wacn, source, system_id |
-| 0x54 | GRP_V_CH_GRANT_UPDT_EXP | channel, talkgroup, source |
+| 0x3D | IDEN_UP | identifier, bw, offset, spacing, base_freq |
+
+Under the Motorola MFID ($90), 0x00, 0x02 and 0x03 are MOT_GRG_ADD_CMD,
+MOT_GRG_CN_GRANT and MOT_GRG_CN_GRANT_UPDT. Every other (MFID, opcode)
+pair is emitted as UNKNOWN with the raw payload.
 
 ### 7. Voice Frame Decode (DUID 0x5, 0xA)
 
@@ -404,7 +412,7 @@ Overlap-Add ─────► Window and combine voiced + unvoiced
 
 **File:** `p25/ident.rs` — `IdentTable`
 
-Channel numbers in TSBKs are 16-bit values encoding an identifier (4 bits) and channel index (12 bits). The `IdentTable` maps identifiers to frequency parameters from `IDENT_UP` / `IDEN_UP_VU` / `CH_PARAMS_UPDT` messages:
+Channel numbers in TSBKs are 16-bit values encoding an identifier (4 bits) and channel index (12 bits). The `IdentTable` maps identifiers to frequency parameters from `IDEN_UP_TDMA` / `IDEN_UP_VU` / `IDEN_UP` messages:
 
 ```
 frequency = base_frequency + (channel_spacing × channel_index) + transmit_offset

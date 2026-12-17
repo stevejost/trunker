@@ -258,10 +258,14 @@ enum Command {
         #[arg(short, long, default_value_t = 2_400_000)]
         sample_rate: u32,
 
-        /// Control channel frequency in Hz. When different from
-        /// --center-freq, an NCO shifts the CC to baseband.
-        #[arg(long, default_value_t = 0)]
-        frequency: u64,
+        /// Control channel frequency in Hz; repeat it for a site that
+        /// moves its control channel (e.g. --frequency 853450000
+        /// --frequency 852350000). The candidates are probed in order and
+        /// the decoder follows the control channel between them and the
+        /// alternates the site announces. All must lie inside the capture.
+        /// Defaults to --center-freq.
+        #[arg(long)]
+        frequency: Vec<u64>,
 
         /// Center frequency of the capture in Hz.
         #[arg(short = 'f', long)]
@@ -538,21 +542,9 @@ fn main() -> Result<()> {
                 &live,
                 sample_rate,
                 center_freq,
-                if frequency != 0 {
-                    frequency
-                } else {
-                    center_freq
-                },
+                frequency.first().copied().unwrap_or(center_freq),
                 running.clone(),
             )?;
-
-            // Compute NCO offset to shift the CC to baseband when
-            // --frequency (CC freq) differs from --center-freq.
-            let cc_offset_hz = if frequency != 0 {
-                frequency as f64 - center_freq as f64
-            } else {
-                0.0
-            };
 
             // --output-dir and --serve imply --decode-audio.
             let decode_audio = decode_audio || output_dir.is_some() || serve.is_some();
@@ -575,8 +567,7 @@ fn main() -> Result<()> {
             tracing::info!(
                 sample_rate,
                 center_freq,
-                ?frequency,
-                cc_offset_hz,
+                control_channels = ?frequency,
                 modulation = ?modulation,
                 nid_integrity = ?nid_policy,
                 call_timeout,
@@ -594,7 +585,8 @@ fn main() -> Result<()> {
             let trunk_config = TrunkedDecoderConfig {
                 sample_rate,
                 center_frequency: center_freq,
-                cc_offset_hz,
+                // With no --frequency the control channel is the center.
+                cc_offset_hz: 0.0,
                 modulation: pipeline_modulation,
                 nid_integrity: nid_policy,
                 call_timeout,
@@ -604,7 +596,7 @@ fn main() -> Result<()> {
                 max_voices,
                 json_output,
                 heartbeat_seconds,
-                control_channels: vec![], // p25 CLI doesn't support CC hunting yet
+                control_channels: frequency,
                 realtime,
             };
             let event_sink = wire_sink
@@ -1109,6 +1101,59 @@ mod tests {
             "852350000",
         ]);
         assert!(cli.is_ok(), "trunk file mode should parse: {:?}", cli.err());
+    }
+
+    #[test]
+    fn cli_trunk_frequency_repeats_in_order() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--input",
+            "wideband.iq",
+            "--center-freq",
+            "852350000",
+            "--frequency",
+            "853450000",
+            "--frequency",
+            "852350000",
+        ])
+        .unwrap();
+        let Command::Trunk { frequency, .. } = cli.command else {
+            panic!("expected trunk");
+        };
+        assert_eq!(frequency, [853_450_000, 852_350_000]);
+    }
+
+    #[test]
+    fn cli_trunk_frequency_defaults_to_none() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--input",
+            "wideband.iq",
+            "--center-freq",
+            "852350000",
+        ])
+        .unwrap();
+        let Command::Trunk { frequency, .. } = cli.command else {
+            panic!("expected trunk");
+        };
+        assert!(frequency.is_empty());
+    }
+
+    #[test]
+    fn cli_trunk_frequency_rejects_non_numbers() {
+        let cli = Cli::try_parse_from([
+            "p25",
+            "trunk",
+            "--input",
+            "wideband.iq",
+            "--center-freq",
+            "852350000",
+            "--frequency",
+            "853.45MHz",
+        ]);
+        assert!(cli.is_err());
     }
 
     #[test]

@@ -28,10 +28,8 @@ use std::sync::atomic::AtomicBool;
 
 use num_complex::Complex;
 
-use trunker::call_stream::{CallEvent, voice_grants};
-use trunker::channel_manager::{
-    ChannelManager, ChannelManagerConfig, IqDelivery, VoiceChannelEvent,
-};
+use trunker::call_stream::{CallEvent, CallInput, voice_grants};
+use trunker::channel_manager::{ChannelManager, ChannelManagerConfig, IqDelivery};
 use trunker::decode::trunked::{self, TrunkedDecoderConfig};
 use trunker::decode::{DecoderEvent, EventSink};
 use trunker::dsp::cqpsk_mod::cqpsk_modulate;
@@ -214,13 +212,14 @@ fn decode_synthetic(signal: &[Complex<f32>]) -> Vec<String> {
     }
     assert_eq!(manager.active_channel_count(), 2);
 
-    let mut events: Vec<VoiceChannelEvent> = Vec::new();
+    let mut inputs: Vec<CallInput> = Vec::new();
     for &sample in signal {
-        manager.process_sample(sample, &mut events);
+        manager.process_sample(sample, &mut inputs);
     }
-    manager.finish(&mut events);
-    events
+    manager.finish(&mut inputs);
+    inputs
         .iter()
+        .filter_map(CallInput::voice_event)
         .map(|event| format!("{} {:?}", event.frequency, event.event))
         .collect()
 }
