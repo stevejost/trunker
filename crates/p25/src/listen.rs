@@ -19,7 +19,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ use trunker_wire::{
     PROTOCOL_VERSION, Target, WireError, read_frame, write_frame,
 };
 
+use crate::lock;
 use crate::mixer::{
     FrameDecoder, MAX_QUEUE_FRAMES, Mixer, MonoFrame, Pan, PanError, SAMPLES_PER_FRAME,
     frame_to_s16le,
@@ -464,12 +465,6 @@ fn play(mixer: &Mutex<CallMixer>, mut output: impl Write, running: &AtomicBool) 
         }
     }
     Ok(())
-}
-
-/// Lock the mixer, recovering from a poisoned lock (the mixer holds no
-/// invariants a panic mid-update could break badly enough to matter).
-fn lock(mixer: &Mutex<CallMixer>) -> MutexGuard<'_, CallMixer> {
-    mixer.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Opus decoder for one call's mono 8 kHz stream.
@@ -997,6 +992,21 @@ mod cli_tests {
             .unwrap()
             .to_string();
         assert!(error.contains("-1 (left) to 1 (right)"), "{error}");
+    }
+
+    #[test]
+    fn cli_listen_rejects_prefill_0_and_above_max() {
+        let too_many = (crate::mixer::MAX_QUEUE_FRAMES + 1).to_string();
+        for prefill in ["0", too_many.as_str(), "six"] {
+            let error = Cli::try_parse_from(["p25", "listen", "x:1", "--prefill", prefill])
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("from 1 to 15"), "{prefill}: {error}");
+        }
+        let max = crate::mixer::MAX_QUEUE_FRAMES.to_string();
+        let cli = Cli::try_parse_from(["p25", "listen", "x:1", "--prefill", &max]).unwrap();
+        assert!(matches!(cli.command, Command::Listen { prefill: 15, .. }));
     }
 
     #[test]

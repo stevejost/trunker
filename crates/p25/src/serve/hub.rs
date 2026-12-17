@@ -8,38 +8,32 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
-use trunker_wire::{Command, Frame, FrameKind, read_frame};
+use trunker_wire::{CallId, Command, Frame, FrameKind, read_frame};
+
+use crate::lock;
+use crate::mixer::MAX_QUEUE_FRAMES;
 
 /// A complete wire frame (length prefix, kind and payload), encoded once and
 /// shared by every client it is sent to.
 pub type SharedFrame = Arc<[u8]>;
 
-/// Packets one call may queue before the client counts as too slow.
-///
-/// Matches the client jitter buffer's maximum depth (15 × 20 ms = 300 ms).
-const MAX_QUEUED_PACKETS_PER_CALL: usize = 15;
-
 /// Concurrent calls a client queue is sized for.
 ///
 /// Exceeds the default `--max-voices` of 10, so a client subscribed to
 /// everything can fall 300 ms behind on a busy system before it is dropped.
+/// (300 ms is the client jitter buffer's maximum depth, [`MAX_QUEUE_FRAMES`].)
 const QUEUE_CALL_HEADROOM: usize = 16;
 
 /// Frames a client's outgoing queue holds before the client is dropped.
-pub const CLIENT_QUEUE_FRAMES: usize = MAX_QUEUED_PACKETS_PER_CALL * QUEUE_CALL_HEADROOM;
+pub const CLIENT_QUEUE_FRAMES: usize = MAX_QUEUE_FRAMES * QUEUE_CALL_HEADROOM;
 
 /// Longest a single socket write may block before the client is dropped.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Lock a mutex, recovering the data if another thread panicked holding it.
-pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// Which calls' audio a client receives. Events are never filtered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +104,7 @@ impl Client {
 pub struct Hub {
     clients: Vec<Client>,
     /// Call id to its encoded `call_start` frame, replayed to late joiners.
-    open_calls: BTreeMap<u64, SharedFrame>,
+    open_calls: BTreeMap<CallId, SharedFrame>,
 }
 
 impl Hub {
@@ -131,13 +125,13 @@ impl Hub {
     }
 
     /// Record a started call and send its start event to every client.
-    pub fn call_started(&mut self, call_id: u64, frame: SharedFrame) {
+    pub fn call_started(&mut self, call_id: CallId, frame: SharedFrame) {
         self.open_calls.insert(call_id, Arc::clone(&frame));
         self.broadcast(&frame);
     }
 
     /// Forget an ended call and send its end event to every client.
-    pub fn call_ended(&mut self, call_id: u64, frame: SharedFrame) {
+    pub fn call_ended(&mut self, call_id: CallId, frame: SharedFrame) {
         self.open_calls.remove(&call_id);
         self.broadcast(&frame);
     }
@@ -373,9 +367,9 @@ mod tests {
         let (client, receiver, _) = test_client(AudioFilter::Targets(vec![]));
         hub.add_client(client, &frame(1));
 
-        hub.call_started(7, frame(2));
+        hub.call_started(CallId(7), frame(2));
         hub.send_audio("srrcs", 100, &frame(3));
-        hub.call_ended(7, frame(4));
+        hub.call_ended(CallId(7), frame(4));
         assert_eq!(received(&receiver), [1, 2, 4]);
     }
 
@@ -395,14 +389,26 @@ mod tests {
     #[test]
     fn replay_in_progress_calls_only() {
         let mut hub = Hub::default();
-        hub.call_started(1, frame(10));
-        hub.call_started(2, frame(20));
-        hub.call_ended(1, frame(11));
+        hub.call_started(CallId(1), frame(10));
+        hub.call_started(CallId(2), frame(20));
+        hub.call_ended(CallId(1), frame(11));
 
         let (late, receiver, _) = test_client(AudioFilter::All);
         hub.add_client(late, &frame(1));
         // Hello, then the original start frame of the still-open call only.
         assert_eq!(received(&receiver), [1, 20]);
+    }
+
+    #[test]
+    fn client_whose_greeting_overflows_its_queue_is_not_registered() {
+        let mut hub = Hub::default();
+        // Hello plus this many replayed starts is one more than fits.
+        for id in 0..CLIENT_QUEUE_FRAMES {
+            hub.call_started(CallId(id as u64), frame(2));
+        }
+        let (client, _receiver, _) = test_client(AudioFilter::All);
+        hub.add_client(client, &frame(1));
+        assert_eq!(hub.client_count(), 0);
     }
 
     #[test]
@@ -479,7 +485,7 @@ mod tests {
         hub.add_client(client, &frame(1));
         drop(receiver);
 
-        hub.call_started(1, frame(2));
+        hub.call_started(CallId(1), frame(2));
         assert_eq!(hub.client_count(), 0);
     }
 
@@ -488,7 +494,7 @@ mod tests {
         let mut hub = Hub::default();
         let (client, _receiver, _) = test_client(AudioFilter::All);
         hub.add_client(client, &frame(1));
-        hub.call_started(1, frame(2));
+        hub.call_started(CallId(1), frame(2));
 
         assert!(hub.close().is_empty(), "test client has no writer thread");
         assert_eq!(hub.client_count(), 0);
