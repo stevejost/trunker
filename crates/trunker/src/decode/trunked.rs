@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::call_stream::{CallEvent, CallStream, VoiceGrant, voice_grants};
+use crate::call_stream::{CallEvent, CallStream, voice_grants};
 use crate::channel_manager::{ChannelManager, ChannelManagerConfig, IqDelivery, VoiceChannelEvent};
 use crate::decode::cc_hunter;
 use crate::decode::control_channel::emit_heartbeat_event;
@@ -22,7 +22,7 @@ use crate::p25::ident::IdentTable;
 use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::tsbk::{Tsbk, TsbkPayload};
-use crate::p25::types::{Frequency, SourceId};
+use crate::p25::types::Frequency;
 use crate::pipeline::{self, ChannelPipeline, PipelineConfig};
 use crate::sdr::pacer::Pacer;
 use crate::sdr::sample_source::{SampleSource, SdrStatsHandles};
@@ -295,7 +295,7 @@ pub fn decode_trunked(
         event_sink.as_deref_mut(),
     );
     voice.finish();
-    forward_call_events(&mut voice.call_events, event_sink);
+    voice.deliver_call_events(event_sink);
 
     tracing::info!(
         samples = cc_pipeline.sample_count(),
@@ -383,8 +383,8 @@ fn iq_delivery_for(source: &SampleSource) -> IqDelivery {
     }
 }
 
-/// Hand released voice events to every consumer: recorder, stats, JSON
-/// output, call stream, expiry handling and the event sink.
+/// Hand released voice events to every consumer: stats, JSON output, call
+/// stream, expiry handling, then the recorder and the event sink.
 ///
 /// Returns `false` if the sink requested shutdown.
 fn dispatch_voice_events<S: EventSink + ?Sized>(
@@ -395,35 +395,22 @@ fn dispatch_voice_events<S: EventSink + ?Sized>(
     out: &mut impl Write,
     mut sink: Option<&mut S>,
 ) -> bool {
-    process_voice_events(
-        voice_events,
-        voice.recorder.as_mut(),
-        stats,
-        json_output,
-        out,
-    );
+    process_voice_events(voice_events, stats, json_output, out);
     voice.track_voice_events(voice_events);
     voice.handle_expired_channels();
 
     // Forward voice frames, decoded audio and call events to the sink.
-    forward_voice_events(voice_events, sink.as_deref_mut())
-        && forward_call_events(&mut voice.call_events, sink)
+    forward_voice_events(voice_events, sink.as_deref_mut()) && voice.deliver_call_events(sink)
 }
 
-/// Process voice channel events: update recorder, count frames, emit JSON.
+/// Process voice channel events: count frames and emit JSON.
 fn process_voice_events(
     voice_events: &[VoiceChannelEvent],
-    mut recorder: Option<&mut CallRecorder>,
     stats: &mut TrunkStats,
     json_output: bool,
     out: &mut impl Write,
 ) {
     for voice_event in voice_events {
-        if let Some(recorder) = recorder.as_mut()
-            && let Some(completed) = recorder.process_event(voice_event)
-        {
-            log_completed_recording(&completed);
-        }
         if matches!(voice_event.event, ReceiverEvent::VoiceFrame(_)) {
             stats.voice_frames += 1;
         }
@@ -464,42 +451,23 @@ fn forward_voice_events<S: EventSink + ?Sized>(
     true
 }
 
-/// Send pending call events to the event sink, emptying the buffer.
-///
-/// Without a sink the events are discarded. Returns `false` if the sink
-/// requested shutdown.
-fn forward_call_events<S: EventSink + ?Sized>(
-    events: &mut Vec<CallEvent>,
-    sink: Option<&mut S>,
-) -> bool {
-    let Some(sink) = sink else {
-        events.clear();
-        return true;
-    };
-    for event in events.drain(..) {
-        if !sink.handle(DecoderEvent::Call(event)) {
-            return false;
-        }
-    }
-    true
-}
-
 // ---------------------------------------------------------------------------
 // Voice calls
 // ---------------------------------------------------------------------------
 
 /// Voice channel pipelines and the consumers of their call lifecycle.
 ///
-/// Grants, voice channel events and channel expiry all pass through here
-/// so the call stream and the recorder see them in the same order.
+/// Grants, voice channel events and channel expiry all pass through here,
+/// in sample order, to the call stream. The call stream alone decides call
+/// boundaries; the recorder and the event sink consume its events.
 struct VoiceCalls {
     /// Per-frequency voice channel pipelines.
     channel_manager: ChannelManager,
     /// Per-call audio recorder (present with `--output-dir`).
     recorder: Option<CallRecorder>,
-    /// Call lifecycle tracking for live consumers.
+    /// Call lifecycle tracking: the one source of call events.
     call_stream: CallStream,
-    /// Call events not yet forwarded (reused to avoid allocation).
+    /// Call events not yet delivered (reused to avoid allocation).
     call_events: Vec<CallEvent>,
 }
 
@@ -534,7 +502,7 @@ impl VoiceCalls {
     }
 
     /// Spawn or refresh voice channels for a TSBK's grants, then start
-    /// the matching calls and recordings. Non-grant TSBKs are ignored.
+    /// the matching calls. Non-grant TSBKs are ignored.
     fn handle_grants(&mut self, tsbk: &Tsbk, ident_table: &IdentTable) {
         let grants = voice_grants(tsbk, ident_table);
         self.channel_manager.handle_grants(&grants);
@@ -544,9 +512,6 @@ impl VoiceCalls {
             if self.channel_manager.is_channel_active(grant.frequency) {
                 self.call_stream.handle_grant(*grant, &mut self.call_events);
             }
-        }
-        if let Some(recorder) = self.recorder.as_mut() {
-            start_recordings(recorder, &grants, &self.channel_manager);
         }
     }
 
@@ -558,33 +523,40 @@ impl VoiceCalls {
         }
     }
 
-    /// End the calls and recordings of voice channels torn down by the
-    /// channel manager since the last check.
+    /// End the calls of voice channels torn down by the channel manager
+    /// since the last check.
     fn handle_expired_channels(&mut self) {
         for frequency in self.channel_manager.take_expired() {
             self.call_stream
                 .handle_channel_expired(frequency, &mut self.call_events);
-            if let Some(recorder) = self.recorder.as_mut()
-                && let Some(completed) = recorder.timeout_call(frequency)
-            {
-                log_completed_recording(&completed);
-            }
         }
     }
 
-    /// Finalize open recordings and end every open call (for shutdown).
+    /// End every open call (for shutdown).
     fn finish(&mut self) {
-        if let Some(recorder) = self.recorder.as_mut() {
-            let recordings = recorder.finalize_all();
-            for recording in &recordings {
-                log_completed_recording(recording);
-            }
-            tracing::info!(
-                finalized = recordings.len(),
-                "finalized open recordings on shutdown"
-            );
-        }
         self.call_stream.finish(&mut self.call_events);
+    }
+
+    /// Hand pending call events to the recorder, then to the event sink,
+    /// emptying the buffer.
+    ///
+    /// The recorder sees every event, so each announced call is recorded
+    /// with the boundaries it is served with. The sink gets events until
+    /// it asks to stop; the rest are dropped for it. Returns `false` if the
+    /// sink requested shutdown.
+    fn deliver_call_events<S: EventSink + ?Sized>(&mut self, mut sink: Option<&mut S>) -> bool {
+        let mut accepting = true;
+        for event in self.call_events.drain(..) {
+            if let Some(recorder) = self.recorder.as_mut()
+                && let Some(completed) = recorder.handle_event(&event)
+            {
+                log_completed_recording(&completed);
+            }
+            if accepting && let Some(sink) = sink.as_deref_mut() {
+                accepting = sink.handle(DecoderEvent::Call(event));
+            }
+        }
+        accepting
     }
 }
 
@@ -696,32 +668,12 @@ fn handle_cc_event_quiet(
     }
 }
 
-/// Start a call recording for each in-band grant whose frequency is not
-/// already being recorded.
-fn start_recordings(
-    recorder: &mut CallRecorder,
-    grants: &[VoiceGrant],
-    channel_manager: &ChannelManager,
-) {
-    for grant in grants {
-        if channel_manager.is_in_band(grant.frequency)
-            && !recorder.has_active_recording(&grant.frequency)
-            && let Some(displaced) = recorder.start_call(
-                grant.frequency,
-                grant.talkgroup,
-                grant.source.unwrap_or(SourceId::UNKNOWN),
-            )
-        {
-            log_completed_recording(&displaced);
-        }
-    }
-}
-
 /// Log metadata for a completed call recording.
-pub(crate) fn log_completed_recording(recording: &CompletedRecording) {
+fn log_completed_recording(recording: &CompletedRecording) {
     tracing::info!(
+        call_id = recording.id.value(),
         talkgroup = %recording.talkgroup,
-        source = %recording.source,
+        source = ?recording.source.map(|source| source.value()),
         frequency = %recording.frequency,
         frame_count = recording.frame_count,
         end_reason = ?recording.end_reason,
@@ -886,7 +838,7 @@ mod tests {
     use crate::call_tracker::EndReason;
     use crate::p25::nid::{DataUnit, NetworkId};
     use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
-    use crate::p25::types::{ChannelNumber, Nac, TalkgroupId};
+    use crate::p25::types::{ChannelNumber, Nac, SourceId, TalkgroupId};
     use crate::p25::voice::control::LinkControlFields;
     use crate::p25::voice::frame::VoiceFrame;
     use num_complex::Complex;
@@ -1053,6 +1005,25 @@ mod tests {
     }
 
     #[test]
+    fn grants_start_calls_on_every_resolvable_channel() {
+        let table = ident_table();
+        let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
+        voice.handle_grants(&grant(UNRESOLVABLE_CHANNEL, 100, 1), &table);
+        assert_eq!(voice.call_stream.active_call_count(), 0, "unresolvable");
+
+        voice.handle_grants(&grant_update(0x6009, 100, 0x600A, 200), &table);
+
+        assert_eq!(voice.call_stream.active_call_count(), 2);
+        for hz in [IN_BAND_HZ, SECOND_IN_BAND_HZ] {
+            assert!(
+                voice
+                    .channel_manager
+                    .is_channel_active(Frequency::from_hz(hz))
+            );
+        }
+    }
+
+    #[test]
     fn call_events_order_start_audio_end() {
         let table = ident_table();
         let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
@@ -1060,7 +1031,7 @@ mod tests {
         voice.track_voice_events(&[frame_with_audio(), frame_with_audio(), terminator()]);
 
         let mut sink = CollectingSink::new();
-        assert!(forward_call_events(&mut voice.call_events, Some(&mut sink)));
+        assert!(voice.deliver_call_events(Some(&mut sink)));
 
         assert!(voice.call_events.is_empty(), "forwarded events are drained");
         let [
@@ -1085,7 +1056,7 @@ mod tests {
         voice.track_voice_events(&[frame_with_audio(), link_control(100, 55)]);
 
         let mut sink = CollectingSink::new();
-        assert!(forward_call_events(&mut voice.call_events, Some(&mut sink)));
+        assert!(voice.deliver_call_events(Some(&mut sink)));
 
         let [
             CallEvent::Started(start),
@@ -1101,7 +1072,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_call_events_stops_when_sink_shuts_down() {
+    fn deliver_call_events_stops_when_sink_shuts_down() {
         let table = ident_table();
         let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
@@ -1109,22 +1080,20 @@ mod tests {
 
         let mut sink = CollectingSink::new();
         sink.accept_limit = 1;
-        assert!(!forward_call_events(
-            &mut voice.call_events,
-            Some(&mut sink)
-        ));
+        assert!(!voice.deliver_call_events(Some(&mut sink)));
         assert_eq!(sink.calls.len(), 1);
+        assert!(voice.call_events.is_empty(), "the rest are dropped");
     }
 
     #[test]
-    fn forward_call_events_without_sink_discards() {
-        let mut events = vec![CallEvent::Audio(crate::call_stream::CallAudio {
-            id: crate::call_tracker::CallId::new(1),
-            sequence: 0,
-            samples: Vec::new(),
-        })];
-        assert!(forward_call_events::<CollectingSink>(&mut events, None));
-        assert!(events.is_empty());
+    fn deliver_call_events_without_sink_discards() {
+        let table = ident_table();
+        let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
+        voice.handle_grants(&grant(0x6009, 100, 4242), &table);
+        voice.track_voice_events(&[frame_with_audio()]);
+
+        assert!(voice.deliver_call_events::<CollectingSink>(None));
+        assert!(voice.call_events.is_empty());
     }
 
     #[test]
@@ -1143,31 +1112,89 @@ mod tests {
         assert_eq!(ended, 1);
     }
 
+    /// Voice calls with a WAV recorder writing into `dir`.
+    fn recording_voice(dir: &std::path::Path, config: ChannelManagerConfig) -> VoiceCalls {
+        let recorder = CallRecorder::new(dir, AudioFormat::Wav);
+        VoiceCalls::with_parts(ChannelManager::new(config), Some(recorder))
+    }
+
+    /// Recording file names in `dir`, sorted.
+    fn recording_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
     #[test]
-    fn recorder_timeout_called_on_expiry() {
+    fn recordings_follow_served_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = ident_table();
+        let mut voice = recording_voice(dir.path(), manager_config());
+        voice.handle_grants(&grant(0x6009, 100, 4242), &table);
+        voice.track_voice_events(&[frame_with_audio(), frame_with_audio(), terminator()]);
+        // Hang-time voice on the same talkgroup is a second call.
+        voice.track_voice_events(&[frame_with_audio(), terminator()]);
+
+        let mut sink = CollectingSink::new();
+        assert!(voice.deliver_call_events(Some(&mut sink)));
+
+        let served: Vec<(u64, u32)> = sink
+            .calls
+            .iter()
+            .filter_map(|event| match event {
+                CallEvent::Ended(end) => Some((end.id.value(), end.frame_count)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(served, [(1, 2), (2, 1)]);
+        assert_eq!(recording_names(dir.path()), ["100_1.wav", "100_2.wav"]);
+        assert_eq!(recorder_of(&voice).active_recording_count(), 0);
+    }
+
+    #[test]
+    fn displaced_call_recording_ends_with_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = ident_table();
+        let mut voice = recording_voice(dir.path(), manager_config());
+        voice.handle_grants(&grant(0x6009, 100, 4242), &table);
+        voice.track_voice_events(&[frame_with_audio()]);
+        voice.handle_grants(&grant(0x6009, 200, 7), &table);
+        voice.track_voice_events(&[frame_with_audio()]);
+
+        assert!(voice.deliver_call_events::<CollectingSink>(None));
+
+        assert_eq!(recording_names(dir.path()), ["100_1.wav", "200_2.wav"]);
+        assert_eq!(recorder_of(&voice).active_recording_count(), 1, "200 open");
+    }
+
+    #[test]
+    fn recording_ends_when_channel_expires() {
         let dir = tempfile::tempdir().unwrap();
         let table = ident_table();
         let mut config = manager_config();
         config.call_timeout_seconds = 0.02; // 48000 samples, under one sync interval
-        let recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
-        let mut voice = VoiceCalls::with_parts(ChannelManager::new(config), Some(recorder));
+        let mut voice = recording_voice(dir.path(), config);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
         voice.track_voice_events(&[frame_with_audio()]);
-        let frequency = Frequency::from_hz(IN_BAND_HZ);
-        assert!(recorder_of(&voice).has_active_recording(&frequency));
+        assert!(voice.deliver_call_events::<CollectingSink>(None));
+        assert_eq!(recorder_of(&voice).active_recording_count(), 1);
 
+        let mut sink = CollectingSink::new();
         let mut events = Vec::new();
         for _ in 0..crate::channel_manager::SYNC_INTERVAL_SAMPLES {
             voice
                 .channel_manager
                 .process_sample(Complex::new(0.0, 0.0), &mut events);
             voice.handle_expired_channels();
+            assert!(voice.deliver_call_events(Some(&mut sink)));
         }
 
-        assert!(!recorder_of(&voice).has_active_recording(&frequency));
         assert_eq!(recorder_of(&voice).active_recording_count(), 0);
-        let ends: Vec<EndReason> = voice
-            .call_events
+        let ends: Vec<EndReason> = sink
+            .calls
             .iter()
             .filter_map(|e| match e {
                 CallEvent::Ended(end) => Some(end.reason),
@@ -1175,68 +1202,28 @@ mod tests {
             })
             .collect();
         assert_eq!(ends, [EndReason::Timeout]);
+        assert_eq!(recording_names(dir.path()), ["100_1.wav"]);
+    }
+
+    #[test]
+    fn recorder_sees_events_the_sink_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = ident_table();
+        let mut voice = recording_voice(dir.path(), manager_config());
+        voice.handle_grants(&grant(0x6009, 100, 4242), &table);
+        voice.track_voice_events(&[frame_with_audio(), terminator()]);
+
+        let mut sink = CollectingSink::new();
+        sink.accept_limit = 1;
+        assert!(!voice.deliver_call_events(Some(&mut sink)));
+
+        assert_eq!(sink.calls.len(), 1, "only the start was accepted");
+        assert_eq!(recorder_of(&voice).active_recording_count(), 0, "ended");
+        assert_eq!(recording_names(dir.path()), ["100_1.wav"]);
     }
 
     fn recorder_of(voice: &VoiceCalls) -> &CallRecorder {
         voice.recorder.as_ref().unwrap()
-    }
-
-    /// Start recordings for `tsbks` and return (frequency, talkgroup,
-    /// source) for every recording that was started.
-    fn recorded_calls(tsbks: &[Tsbk]) -> Vec<(u64, u16, u32)> {
-        let dir = tempfile::tempdir().unwrap();
-        let table = ident_table();
-        let recorder = CallRecorder::new(dir.path(), AudioFormat::Wav);
-        let mut voice =
-            VoiceCalls::with_parts(ChannelManager::new(manager_config()), Some(recorder));
-        for tsbk in tsbks {
-            voice.handle_grants(tsbk, &table);
-        }
-        let mut calls: Vec<_> = voice
-            .recorder
-            .as_mut()
-            .unwrap()
-            .finalize_all()
-            .iter()
-            .map(|r| (r.frequency.hz(), r.talkgroup.value(), r.source.value()))
-            .collect();
-        calls.sort_unstable();
-        calls
-    }
-
-    #[test]
-    fn start_recording_uses_voice_grants() {
-        assert_eq!(
-            recorded_calls(&[grant_update(0x6009, 100, 0x600A, 200)]),
-            [(IN_BAND_HZ, 100, 0), (SECOND_IN_BAND_HZ, 200, 0)],
-            "grant update starts both channels"
-        );
-        assert_eq!(
-            recorded_calls(&[grant_update_explicit(0x6009, 300)]),
-            [(IN_BAND_HZ, 300, 0)],
-            "explicit update"
-        );
-        assert_eq!(
-            recorded_calls(&[grant(0x6009, 100, 4242)]),
-            [(IN_BAND_HZ, 100, 4242)],
-            "explicit grant keeps its source"
-        );
-        assert!(
-            recorded_calls(&[
-                grant(UNRESOLVABLE_CHANNEL, 100, 1),
-                grant(OUT_OF_BAND_CHANNEL, 100, 1)
-            ])
-            .is_empty(),
-            "unresolvable and out-of-band grants record nothing"
-        );
-    }
-
-    #[test]
-    fn start_recording_does_not_restart_existing_recording() {
-        assert_eq!(
-            recorded_calls(&[grant(0x6009, 100, 4242), grant(0x6009, 200, 7)]),
-            [(IN_BAND_HZ, 100, 4242)]
-        );
     }
 
     #[test]

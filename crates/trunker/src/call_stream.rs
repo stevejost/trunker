@@ -451,7 +451,7 @@ impl CallStream {
     /// announced. Does nothing when the channel has no call.
     fn end_call(&mut self, frequency: Frequency, reason: EndReason, out: &mut Vec<CallEvent>) {
         let announced = self.is_active(frequency);
-        if let Some(call) = self.tracker.end_call(frequency, reason)
+        if let Some(call) = self.tracker.remove_call(frequency)
             && announced
         {
             out.push(CallEvent::Ended(CallEnd {
