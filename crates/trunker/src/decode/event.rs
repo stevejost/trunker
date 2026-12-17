@@ -7,6 +7,7 @@
 use std::time::SystemTime;
 
 use crate::call_stream::CallEvent;
+use crate::decode::cc_follow::{CcAcquired, CcLost};
 use crate::p25::error::P25Error;
 use crate::p25::nid::NetworkId;
 use crate::p25::tsbk::Tsbk;
@@ -27,6 +28,14 @@ pub enum DecoderEvent {
 
     /// The control channel pipeline acquired frame sync.
     CcSync,
+
+    /// The trunked decoder acquired a control channel (on start-up or
+    /// after a switch). Sent before the channel's first TSBK.
+    CcAcquired(CcAcquired),
+
+    /// The followed control channel went quiet; the trunked decoder probes
+    /// the other candidates.
+    CcLost(CcLost),
 
     /// The identifier table was updated with new channel parameters.
     IdentTableUpdated,

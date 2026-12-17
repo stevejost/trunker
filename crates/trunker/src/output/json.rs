@@ -6,6 +6,7 @@
 
 use serde::Serialize;
 
+use crate::decode::cc_follow::{CcAcquired, CcLost};
 use crate::p25::ident::IdentTable;
 use crate::p25::tsbk::{AcknowledgedAddress, Tsbk, TsbkPayload};
 use crate::p25::types::{Frequency, Nac, SourceId, TalkgroupId};
@@ -974,6 +975,76 @@ pub fn data_fragment_with_context(
 }
 
 // ---------------------------------------------------------------------------
+// Control channel following JSON
+// ---------------------------------------------------------------------------
+
+/// A `cc_acquired` line: the trunked decoder locked a control channel.
+#[derive(Debug, Serialize)]
+pub struct CcAcquiredJson {
+    /// Event type discriminator (always "cc_acquired").
+    #[serde(rename = "type")]
+    pub event_type: &'static str,
+    /// Control channel frequency in MHz.
+    pub frequency: f64,
+    /// Network access code (hex string).
+    pub nac: String,
+    /// System ID (hex string), or null until the first RFSS_STS_BCST.
+    pub system_id: Option<String>,
+    /// RFSS ID, or null until the first RFSS_STS_BCST.
+    pub rfss_id: Option<u8>,
+    /// Site ID, or null until the first RFSS_STS_BCST.
+    pub site_id: Option<u8>,
+}
+
+impl From<&CcAcquired> for CcAcquiredJson {
+    fn from(acquired: &CcAcquired) -> Self {
+        let site = acquired.site;
+        Self {
+            event_type: "cc_acquired",
+            frequency: acquired.frequency.mhz(),
+            nac: acquired.nac.to_string(),
+            system_id: site.map(|site| site.system_id.to_string()),
+            rfss_id: site.map(|site| site.rfss_id.value()),
+            site_id: site.map(|site| site.site_id.value()),
+        }
+    }
+}
+
+/// A `cc_lost` line: the followed control channel went quiet.
+#[derive(Debug, Serialize)]
+pub struct CcLostJson {
+    /// Event type discriminator (always "cc_lost").
+    #[serde(rename = "type")]
+    pub event_type: &'static str,
+    /// Frequency of the lost control channel in MHz.
+    pub frequency: f64,
+    /// Seconds since its last TSBK.
+    pub seconds_since_tsbk: f64,
+}
+
+impl From<&CcLost> for CcLostJson {
+    fn from(lost: &CcLost) -> Self {
+        Self {
+            event_type: "cc_lost",
+            frequency: lost.frequency.mhz(),
+            seconds_since_tsbk: lost.seconds_since_tsbk,
+        }
+    }
+}
+
+/// Serialize a control channel acquisition to a single JSON line.
+pub fn cc_acquired_line(acquired: &CcAcquired) -> String {
+    serde_json::to_string(&CcAcquiredJson::from(acquired))
+        .expect("CcAcquiredJson serialization should not fail")
+}
+
+/// Serialize a control channel loss to a single JSON line.
+pub fn cc_lost_line(lost: &CcLost) -> String {
+    serde_json::to_string(&CcLostJson::from(lost))
+        .expect("CcLostJson serialization should not fail")
+}
+
+// ---------------------------------------------------------------------------
 // Heartbeat JSON
 // ---------------------------------------------------------------------------
 
@@ -1587,5 +1658,51 @@ mod tests {
         assert!((freq_mhz - 852.1).abs() < 0.0001);
         assert_eq!(v["talkgroup"], 200);
         assert_eq!(v["source"], 99999);
+    }
+
+    #[test]
+    fn cc_acquired_line_without_site_has_null_identity() {
+        use crate::decode::cc_follow::CcAcquired;
+        let acquired = CcAcquired {
+            frequency: Frequency::from_hz(852_350_000),
+            nac: Nac::new(0x5FC),
+            site: None,
+        };
+        assert_eq!(
+            cc_acquired_line(&acquired),
+            r#"{"type":"cc_acquired","frequency":852.35,"nac":"0x5FC","system_id":null,"rfss_id":null,"site_id":null}"#
+        );
+    }
+
+    #[test]
+    fn cc_acquired_line_with_site() {
+        use crate::decode::cc_follow::{CcAcquired, SiteIdentity};
+        use crate::p25::types::{RfssId, SiteId, SystemId};
+        let acquired = CcAcquired {
+            frequency: Frequency::from_hz(853_450_000),
+            nac: Nac::new(0x5FC),
+            site: Some(SiteIdentity {
+                system_id: SystemId::new(0x5F2),
+                rfss_id: RfssId::new(1),
+                site_id: SiteId::new(12),
+            }),
+        };
+        assert_eq!(
+            cc_acquired_line(&acquired),
+            r#"{"type":"cc_acquired","frequency":853.45,"nac":"0x5FC","system_id":"0x5F2","rfss_id":1,"site_id":12}"#
+        );
+    }
+
+    #[test]
+    fn cc_lost_line_reports_frequency_and_silence() {
+        use crate::decode::cc_follow::CcLost;
+        let lost = CcLost {
+            frequency: Frequency::from_hz(852_350_000),
+            seconds_since_tsbk: 2.0,
+        };
+        assert_eq!(
+            cc_lost_line(&lost),
+            r#"{"type":"cc_lost","frequency":852.35,"seconds_since_tsbk":2.0}"#
+        );
     }
 }

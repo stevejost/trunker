@@ -60,6 +60,32 @@ p25 trunk --input wideband.cf32 --center-freq 852350000
 p25 trunk --input wideband.cf32 --center-freq 852350000 --call-timeout 5.0
 ```
 
+**Following a moving control channel.** Some sites rotate their control
+channel (SRRCS uses 852.350, 853.1875, 853.450 and 853.875 MHz). Repeat
+`--frequency` to list the candidates; the decoder probes each for 1 s in
+order, locks the first that sends TSBKs, and after 2 s without one probes
+the others (the lost one last). It also learns the alternates the site
+announces (RFSS_STS_BCST, SCCB). After a switch it holds TSBKs back until an
+RFSS_STS_BCST shows the same system, RFSS and site. There is no retuning, so
+every candidate must be inside the usable 80% of the capture; others are
+skipped with a warning. With no `--frequency`, the control channel is
+`--center-freq`. In `--json-output` mode each lock and loss is a line:
+
+```bash
+p25 trunk --device sdrplay -s 6000000 -f 852453125 --modulation cqpsk --json-output \
+  --frequency 853450000 --frequency 852350000 --frequency 853187500 --frequency 853875000
+```
+
+```jsonl
+{"type":"cc_acquired","frequency":852.35,"nac":"0x5FC","system_id":null,"rfss_id":null,"site_id":null}
+{"type":"cc_lost","frequency":852.35,"seconds_since_tsbk":2.0}
+{"type":"cc_acquired","frequency":853.45,"nac":"0x5FC","system_id":"0x5F2","rfss_id":1,"site_id":12}
+```
+
+The first `cc_acquired` comes before the first TSBK, so its site fields are
+null. To compare with older output, drop these lines:
+`jq -c 'select(.type // "" | startswith("cc_") | not)'`.
+
 Voice events include call context (frequency, talkgroup, source) from the CC grant:
 
 ```jsonl
