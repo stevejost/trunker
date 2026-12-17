@@ -78,28 +78,44 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // uncorrectable, and 557 lines. Every frame decoded before is unchanged
 // and every other line is identical; only the digest, the line count and
 // the voice frame count moved.
+//
+// Re-measured on feat/rx-filter (#155): the CQPSK receive filter is now
+// flat over the TIA-102.BAAA-B transmitted spectrum instead of a root
+// raised cosine, which left about 22 dB of ISI. Voice frames 56,992 ->
+// 58,720 (+1,728): 1,368 frames that were lost inside calls now decode,
+// 297 more frames sit at call edges (LDUs before or after the first and
+// last decoded one, which `lost` does not count), and two calls are new
+// (852.6875 TG 3277, 54 frames; 851.85 TG 3671, 9 frames), so calls
+// 329 -> 331. Of the +1,728, the weak
+// four give 1,485 and 853.6125 144. The control channel loses no TSBK and
+// gains two whole TSDUs (6 TSBKs): one at the start, where it acquires
+// earlier (an IDEN_UP that also resolves the frequency of 23 earlier
+// TSBKs), and one mid-run. Lines 91,026 -> 93,495.
 
 /// FNV-1a digest of the default JSON output (every line).
-const EXPECTED_DECODE_DIGEST: u64 = 0x00d5_1be4_12b8_8985;
+const EXPECTED_DECODE_DIGEST: u64 = 0x3ea9_ffb6_8b4c_0472;
 /// JSON lines in the default output.
-const EXPECTED_LINES: usize = 91_026;
+const EXPECTED_LINES: usize = 93_495;
 
 /// `voice_frame` lines in the decode.
-const EXPECTED_VOICE_FRAMES: usize = 56_992;
+const EXPECTED_VOICE_FRAMES: usize = 58_720;
 /// Distinct voice channel frequencies carrying voice frames.
 const EXPECTED_VOICE_FREQUENCIES: usize = 23;
 /// Distinct talkgroups carrying voice frames.
 const EXPECTED_TALKGROUPS: usize = 42;
 /// Calls announced (and ended) by the call stream.
-const EXPECTED_CALLS: usize = 329;
+const EXPECTED_CALLS: usize = 331;
 /// Calls whose start named a non-zero source unit. A call started from a
 /// grant update or from voice on a known channel has no source yet.
-const EXPECTED_SOURCED_CALLS: usize = 319;
+///
+/// 319 before #155: of the two calls the receive filter recovers (TG 3671
+/// on 851.85 and TG 3277 on 852.6875), one starts with a source.
+const EXPECTED_SOURCED_CALLS: usize = 320;
 /// Most calls open at the same time. (The peak of voice pipelines is 11:
 /// a pipeline can run with no call, e.g. after a terminator.)
 const EXPECTED_PEAK_CALLS: usize = 10;
 
-/// Fewest voice frames that must belong to a call. All 56,992 did when
+/// Fewest voice frames that must belong to a call. All of them did when
 /// measured; frames heard on a channel no grant has named yet would not.
 const MIN_ATTRIBUTED_FRACTION: f64 = 0.999;
 
@@ -110,24 +126,25 @@ const WEAK_CHANNELS_MHZ: [f64; 4] = [851.625, 851.825, 852.7375, 853.1625];
 const GOOD_CHANNELS_MHZ: [f64; 3] = [851.05, 853.9, 853.2625];
 
 // Quality thresholds sit in the gaps between the two groups, with margin
-// on both sides. Measured: the weak channels 17.0-18.1 degrees, 10.6-11.2
-// dB, 20.8-32.4 % impaired (21.2-33.0 % before #146: recovered frames that
-// were lost are now repeats or corrected); the good ones 10.2-12.3
-// degrees, 14.7-17.0 dB, 0.0-0.96 % impaired.
+// on both sides. Measured with the spec receive filter (#155): the weak
+// channels 11.3-13.4 degrees, 14.1-15.8 dB, 6.4-12.8 % impaired; the good
+// ones 4.1-6.3 degrees, 22.6-40.0 dB, 0.0-0.96 % impaired. (With the RRC
+// before #155: weak 17.0-18.1 degrees, 10.6-11.2 dB, 20.8-32.4 %; good
+// 10.2-12.3 degrees, 14.7-17.0 dB, 0.0-0.96 %.)
 
 /// A weak channel's RMS phase error is at least this, in degrees.
-const WEAK_MIN_PHASE_ERROR_DEG: f64 = 15.5;
+const WEAK_MIN_PHASE_ERROR_DEG: f64 = 9.0;
 /// A weak channel's SNR estimate is at most this, in dB.
-const WEAK_MAX_SNR_DB: f64 = 12.5;
+const WEAK_MAX_SNR_DB: f64 = 19.0;
 /// At least this percentage of a weak channel's frames is impaired.
-const WEAK_MIN_IMPAIRED_PCT: f64 = 12.0;
+const WEAK_MIN_IMPAIRED_PCT: f64 = 3.5;
 
 /// A good channel's RMS phase error is at most this, in degrees.
-const GOOD_MAX_PHASE_ERROR_DEG: f64 = 14.0;
+const GOOD_MAX_PHASE_ERROR_DEG: f64 = 8.0;
 /// A good channel's SNR estimate is at least this, in dB.
-const GOOD_MIN_SNR_DB: f64 = 13.5;
+const GOOD_MIN_SNR_DB: f64 = 20.0;
 /// At most this percentage of a good channel's frames is impaired.
-const GOOD_MAX_IMPAIRED_PCT: f64 = 4.0;
+const GOOD_MAX_IMPAIRED_PCT: f64 = 2.5;
 
 /// FNV-1a 64-bit offset basis.
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;

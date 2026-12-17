@@ -1980,7 +1980,7 @@ mod tests {
                 r#""clean_pct":46.88,"corrected_pct":39.06,"repeated_pct":6.25,"muted_pct":0.0,"#,
                 r#""lost_pct":7.5,"impaired_pct":13.75,"corrected_bits_mean":1.66,"#,
                 r#""fec_ber_pct":1.21,"symbols":1000,"evm_pct":23.56,"evm_db":-12.6,"#,
-                r#""phase_error_rms_deg":13.5,"deviation_error_rms_hz":null,"snr_est_db":13.6,"#,
+                r#""phase_error_rms_deg":13.5,"deviation_error_rms_hz":null,"snr_est_db":14.1,"#,
                 r#""power_dbfs":-40.0,"sync_losses":4,"ldus_missed":5}"#
             )
         );

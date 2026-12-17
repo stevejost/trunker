@@ -1,14 +1,26 @@
 //! CQPSK (pi/4 DQPSK) test signal modulator.
 //!
 //! Generates synthetic CQPSK baseband signals from a dibit sequence
-//! using the TIA-102.BAAA-B Table 21 I/Q lookup table. Used for
+//! using the TIA-102.BAAA-B Table 21 I/Q lookup table, shaped with the
+//! Nyquist raised cosine filter of §8.3 as §8.5 specifies. Used for
 //! testing the CQPSK demodulation chain end-to-end.
+//!
+//! Until #155 this transmitted a *root* raised cosine, which matched our
+//! RRC receive filter but not the air interface, so no test could see
+//! that the RRC receiver leaves intersymbol interference on real signals.
 
-use std::f32::consts::{FRAC_1_SQRT_2, PI};
+use std::f32::consts::FRAC_1_SQRT_2;
 
 use num_complex::Complex;
 
+use super::cqpsk_rx_filter::{normalize_energy, raised_cosine};
 use crate::p25::types::Dibit;
+
+/// Span of the transmit filter on each side of its centre, in symbols.
+/// A real transmitter's filter is long; truncating the raised cosine at
+/// ±5 symbols would itself limit the symbol SIR after the spec receive
+/// filter to about 39 dB, where ±8 gives the untruncated 44 dB.
+const TX_SPAN_SYMBOLS: usize = 8;
 
 /// Number of phase states in the pi/4 DQPSK constellation.
 const NUM_PHASE_STATES: usize = 8;
@@ -49,11 +61,13 @@ const IQ_LEVELS: [[(f32, f32); 4]; NUM_PHASE_STATES] = [
 /// Modulate a dibit sequence into CQPSK complex baseband samples.
 ///
 /// Produces `dibits.len() * samples_per_symbol` output samples.
-/// Each symbol is upsampled (zero-stuffed) and RRC pulse-shaped.
+/// Each symbol is upsampled (zero-stuffed) and pulse-shaped with the
+/// BAAA-B Nyquist raised cosine (±8 symbols, unit energy), so the output
+/// at each symbol instant is the Table 21 point, scaled.
 ///
 /// * `dibits` - Input dibit sequence to modulate.
 /// * `samples_per_symbol` - Number of output samples per symbol.
-/// * `excess_bandwidth` - RRC roll-off factor (0.2 for P25).
+/// * `excess_bandwidth` - Raised cosine roll-off (0.2 per BAAA-B §8.3).
 pub fn cqpsk_modulate(
     dibits: &[Dibit],
     samples_per_symbol: usize,
@@ -69,12 +83,8 @@ pub fn cqpsk_modulate(
         upsampled[i * samples_per_symbol] = sym;
     }
 
-    // Design RRC filter for pulse shaping.
-    let filter_span_symbols = 5;
-    let num_taps = 2 * filter_span_symbols * samples_per_symbol + 1;
-    let coefficients = design_rrc(samples_per_symbol, excess_bandwidth, num_taps);
-
-    // Apply RRC filter (convolution).
+    // Pulse-shape with the BAAA-B Nyquist raised cosine.
+    let coefficients = nyquist_raised_cosine(samples_per_symbol, excess_bandwidth);
     convolve_complex(&upsampled, &coefficients)
 }
 
@@ -96,40 +106,16 @@ pub fn dibits_to_symbols(dibits: &[Dibit]) -> Vec<Complex<f32>> {
     symbols
 }
 
-/// Design RRC filter coefficients (same algorithm as rrc_filter.rs).
-fn design_rrc(samples_per_symbol: usize, alpha: f32, num_taps: usize) -> Vec<f32> {
-    let sps = samples_per_symbol as f32;
-    let center = (num_taps - 1) as f32 / 2.0;
-
+/// Taps of the TIA-102.BAAA-B §8.3 Nyquist raised cosine filter at
+/// `samples_per_symbol`, roll-off `rolloff` (0.2 in the spec), spanning
+/// ±[`TX_SPAN_SYMBOLS`], at unit energy.
+pub(crate) fn nyquist_raised_cosine(samples_per_symbol: usize, rolloff: f32) -> Vec<f32> {
+    let num_taps = 2 * TX_SPAN_SYMBOLS * samples_per_symbol + 1;
+    let centre = (num_taps - 1) as f32 / 2.0;
     let mut coefficients: Vec<f32> = (0..num_taps)
-        .map(|i| {
-            let t = (i as f32 - center) / sps;
-
-            if t.abs() < 1e-7 {
-                1.0 - alpha + 4.0 * alpha / PI
-            } else if (t.abs() - 1.0 / (4.0 * alpha)).abs() < 1e-7 {
-                (alpha / 2.0_f32.sqrt())
-                    * ((1.0 + 2.0 / PI) * (PI / (4.0 * alpha)).sin()
-                        + (1.0 - 2.0 / PI) * (PI / (4.0 * alpha)).cos())
-            } else {
-                let pi_t = PI * t;
-                let numerator =
-                    (pi_t * (1.0 - alpha)).sin() + 4.0 * alpha * t * (pi_t * (1.0 + alpha)).cos();
-                let denominator = pi_t * (1.0 - (4.0 * alpha * t).powi(2));
-                numerator / denominator
-            }
-        })
+        .map(|i| raised_cosine((i as f32 - centre) / samples_per_symbol as f32, rolloff))
         .collect();
-
-    // Normalize to unit energy.
-    let energy: f32 = coefficients.iter().map(|c| c * c).sum();
-    let norm = energy.sqrt();
-    if norm > 1e-10 {
-        for c in &mut coefficients {
-            *c /= norm;
-        }
-    }
-
+    normalize_energy(&mut coefficients);
     coefficients
 }
 
@@ -154,6 +140,8 @@ fn convolve_complex(signal: &[Complex<f32>], coefficients: &[f32]) -> Vec<Comple
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::PI;
+
     use super::*;
 
     /// Phase angle for each state (radians). State n = n * pi/4.
@@ -325,7 +313,32 @@ mod tests {
     }
 
     #[test]
+    fn transmit_pulse_is_nyquist() {
+        let sps = 5;
+        let taps = nyquist_raised_cosine(sps, 0.2);
+        assert_eq!(taps.len(), 2 * TX_SPAN_SYMBOLS * sps + 1);
+        let centre = taps.len() / 2;
+        for k in (0..taps.len()).step_by(sps).filter(|&k| k != centre) {
+            assert!(taps[k].abs() < 1e-6 * taps[centre], "tap {k}: {}", taps[k]);
+        }
+    }
+
+    #[test]
+    fn symbol_instants_carry_the_table_21_points() {
+        let dibits: Vec<Dibit> = (0..40).map(|i| Dibit::new((i * 7 % 4) as u8)).collect();
+        let sps = 5;
+        let output = cqpsk_modulate(&dibits, sps, 0.2);
+        let points = dibits_to_symbols(&dibits);
+        let gain = nyquist_raised_cosine(sps, 0.2)[TX_SPAN_SYMBOLS * sps];
+        for (k, point) in points.iter().enumerate() {
+            let error = (output[k * sps] - point * gain).norm();
+            assert!(error < 1e-5, "symbol {k}: error {error}");
+        }
+    }
+
+    #[test]
     fn modulate_round_trip_with_pulse_shaping() {
+        use crate::dsp::cqpsk_rx_filter::CqpskRxFilter;
         use crate::dsp::diff_decoder::DifferentialDecoder;
 
         // Longer sequence to let the filter settle.
@@ -342,11 +355,9 @@ mod tests {
         let excess_bw = 0.2;
         let tx_output = cqpsk_modulate(&input_dibits, sps, excess_bw);
 
-        // Apply matched RRC filter on the receive side. Transmit RRC +
-        // receive RRC = raised cosine, which has zero ISI at symbol centers.
-        let filter_span_symbols = 5;
-        let num_taps = 2 * filter_span_symbols * sps + 1;
-        let rx_coefficients = design_rrc(sps, excess_bw, num_taps);
+        // Apply the spec receive filter. It is flat over the transmitted
+        // spectrum, so the cascade stays Nyquist: no ISI at symbol centers.
+        let rx_coefficients = CqpskRxFilter::Spec.coefficients();
         let rx_output = convolve_complex(&tx_output, &rx_coefficients);
 
         // The convolve_complex function is centered (subtracts half from
@@ -376,7 +387,7 @@ mod tests {
         let accuracy = correct as f32 / total as f32;
         assert!(
             accuracy > 0.9,
-            "round-trip accuracy with matched RRC should be >90%: got {correct}/{total} ({:.0}%)",
+            "round-trip accuracy with the spec RX filter should be >90%: got {correct}/{total} ({:.0}%)",
             accuracy * 100.0
         );
     }

@@ -28,7 +28,7 @@ use trunker::pipeline::{ChannelPipeline, Modulation, PipelineConfig};
 /// Samples per symbol at 24 kHz channel rate / 4800 baud.
 const SAMPLES_PER_SYMBOL: usize = 5;
 
-/// RRC excess bandwidth (roll-off) for P25 CQPSK.
+/// Raised cosine roll-off of the CQPSK transmit filter (TIA-102.BAAA-B §8.3).
 const EXCESS_BANDWIDTH: f32 = 0.2;
 
 /// Channel rate after decimation (hertz).
