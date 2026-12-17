@@ -205,8 +205,7 @@ impl<'a> Voiced<'a> {
 
         // Eq 136: quadratic phase with smooth frequency sweep.
         let phase = self.prev.phase.get(l)
-            + (self.prev.params.fundamental_frequency * l as f32
-                + self.smooth_delta_omega[l - 1])
+            + (self.prev.params.fundamental_frequency * l as f32 + self.smooth_delta_omega[l - 1])
                 * n_f
             + (self.fundamental_frequency - self.prev.params.fundamental_frequency)
                 * l as f32
@@ -250,19 +249,13 @@ impl<'a> Voiced<'a> {
 /// Precompute per-harmonic smooth frequency deltas for l = 1..=7 (Eqs 137-138).
 ///
 /// Returns delta_omega_l values used in the smooth phase formula (Eq 136).
-fn compute_smooth_delta_omega(
-    w0: f32,
-    w0_prev: f32,
-    phase: &Phase,
-    prev: &PrevFrame,
-) -> [f32; 7] {
+fn compute_smooth_delta_omega(w0: f32, w0_prev: f32, phase: &Phase, prev: &PrevFrame) -> [f32; 7] {
     let big_n = SAMPLES_PER_FRAME as f32;
     let mut result = [0.0f32; 7];
 
     for l in 1..=7 {
         // Eq 137: delta_phi_l = phi_l(0) - phi_l(-1) - [w0(-1) + w0(0)] * l * N / 2
-        let delta_phi =
-            phase.get(l) - prev.phase.get(l) - (w0_prev + w0) * l as f32 * big_n / 2.0;
+        let delta_phi = phase.get(l) - prev.phase.get(l) - (w0_prev + w0) * l as f32 * big_n / 2.0;
 
         // Eq 138: delta_omega_l = (1/N) * wrap_to_pi(delta_phi_l)
         let wrapped = delta_phi - 2.0 * PI * ((delta_phi + PI) / (2.0 * PI)).floor();
@@ -463,8 +456,13 @@ mod tests {
 
     /// Build a voiced-voiced scenario with close w0 values to trigger smooth
     /// interpolation for l < 8. Returns (Voiced, prev, params).
-    fn setup_smooth_scenario() -> (PrevFrame, BaseParams, Phase, EnhancedSpectrals, VoiceDecisions)
-    {
+    fn setup_smooth_scenario() -> (
+        PrevFrame,
+        BaseParams,
+        Phase,
+        EnhancedSpectrals,
+        VoiceDecisions,
+    ) {
         // period=32 -> w0 ~ 0.1757, L=16
         let params = BaseParams::new(32);
         // Use same period for prev so w0_prev == w0 (delta = 0, smooth eligible).
@@ -488,7 +486,13 @@ mod tests {
         // Update prev phase for consistency.
         let prev_rng = SmallRng::seed_from_u64(7);
         let prev_pb = PhaseBase::default();
-        prev.phase = Phase::new(&prev_pb, &prev.params, &PrevFrame::default(), &prev.voice, prev_rng);
+        prev.phase = Phase::new(
+            &prev_pb,
+            &prev.params,
+            &PrevFrame::default(),
+            &prev.voice,
+            prev_rng,
+        );
         prev.phase_base = prev_pb;
 
         (prev, params, phase, enhanced, voice)
@@ -692,11 +696,17 @@ mod tests {
         prev.enhanced = enhanced.clone();
 
         let voiced = Voiced::new(&params, &prev, &phase, &enhanced, &voice);
-        assert!(voiced.smooth_eligible, "should be smooth-eligible (same w0)");
+        assert!(
+            voiced.smooth_eligible,
+            "should be smooth-eligible (same w0)"
+        );
 
         for n in 0..SAMPLES_PER_FRAME {
             let s = voiced.get(n);
-            assert!(s.is_finite(), "sample {n} not finite with phase near boundary: {s}");
+            assert!(
+                s.is_finite(),
+                "sample {n} not finite with phase near boundary: {s}"
+            );
         }
     }
 }

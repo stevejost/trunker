@@ -309,8 +309,7 @@ mod tests {
         decoder.decode(test_frame(), &mut buf_valid);
 
         // Two consecutive invalid frames trigger two repeats.
-        let invalid =
-            ReceivedFrame::new([0b110100000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
+        let invalid = ReceivedFrame::new([0b110100000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
         decoder.decode(invalid.clone(), &mut buf_repeat1);
         decoder.decode(invalid, &mut buf_repeat2);
 
@@ -341,8 +340,7 @@ mod tests {
         let mut buf = [0.0f32; SAMPLES_PER_FRAME];
         decoder_a.decode(test_frame(), &mut buf);
 
-        let invalid =
-            ReceivedFrame::new([0b110100000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
+        let invalid = ReceivedFrame::new([0b110100000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
         decoder_a.decode(invalid, &mut buf);
         let mut buf_a_final = [0.0f32; SAMPLES_PER_FRAME];
         decoder_a.decode(test_frame(), &mut buf_a_final);
@@ -384,8 +382,7 @@ mod tests {
         decoder.decode(test_frame(), &mut buf_valid);
 
         // Two consecutive silence/mute frames.
-        let silence =
-            ReceivedFrame::new([0b110110000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
+        let silence = ReceivedFrame::new([0b110110000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
         decoder.decode(silence.clone(), &mut buf_mute1);
         decoder.decode(silence, &mut buf_mute2);
 
@@ -423,8 +420,7 @@ mod tests {
         let mut buf = [0.0f32; SAMPLES_PER_FRAME];
         decoder_a.decode(test_frame(), &mut buf);
 
-        let silence =
-            ReceivedFrame::new([0b110110000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
+        let silence = ReceivedFrame::new([0b110110000000, 0, 0, 0, 0, 0, 0, 0b0000000], [0; 7]);
         decoder_a.decode(silence, &mut buf);
         let mut buf_a_final = [0.0f32; SAMPLES_PER_FRAME];
         decoder_a.decode(test_frame(), &mut buf_a_final);
