@@ -19,6 +19,7 @@ use trunker::sdr::sdrplay_config::{self, DeviceRoute, SdrplayArgs, SdrplayOption
 use trunker::sdr::sdrplay_source::{self, SdrplaySource};
 use trunker::sdr::soapy_source::{self, SoapySource};
 use trunker::sdr::u8_reader::U8Reader;
+use trunker::sdr::wav_reader::{self, WavIqReader};
 
 mod listen;
 mod mixer;
@@ -124,10 +125,9 @@ struct InputSource {
 }
 
 /// IQ file sample format.
-#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum CliFormat {
     /// Interleaved 32-bit float I/Q pairs (8 bytes per sample).
-    #[default]
     Cf32,
     /// Unsigned 8-bit I/Q pairs (2 bytes per sample, RTL-SDR native).
     U8,
@@ -180,13 +180,16 @@ enum Command {
         #[arg(long)]
         antenna: Option<String>,
 
-        /// IQ file format: cf32 (default) or u8 (RTL-SDR native / .cu8).
-        #[arg(long, default_value = "cf32")]
-        format: CliFormat,
+        /// Raw IQ file format: cf32 or u8 (RTL-SDR native / .cu8).
+        /// Without it, a WAV file (16-bit stereo IQ, e.g. from SDRconnect)
+        /// is detected by its header and anything else is read as cf32.
+        #[arg(long)]
+        format: Option<CliFormat>,
 
-        /// Sample rate in Hz.
-        #[arg(short, long, default_value_t = 2_400_000)]
-        sample_rate: u32,
+        /// Sample rate in Hz [default: 2400000]. WAV input takes it from
+        /// the file header.
+        #[arg(short, long)]
+        sample_rate: Option<u32>,
 
         /// Signal frequency in Hz (required for live SDR mode).
         #[arg(short, long, default_value_t = 0)]
@@ -194,9 +197,10 @@ enum Command {
 
         /// Center frequency of the IQ capture in Hz; for live SDR, the
         /// frequency to tune. When provided with --frequency, an NCO
-        /// shifts the signal to baseband.
-        #[arg(long, default_value_t = 0)]
-        center_freq: u64,
+        /// shifts the signal to baseband. For file input it defaults to
+        /// a `_<digits>HZ` suffix of the file name, if there is one.
+        #[arg(long)]
+        center_freq: Option<u64>,
 
         /// Modulation type: c4fm (default) or cqpsk (simulcast).
         #[arg(short, long, default_value = "c4fm")]
@@ -250,13 +254,16 @@ enum Command {
         #[arg(long)]
         antenna: Option<String>,
 
-        /// IQ file format: cf32 (default) or u8 (RTL-SDR native / .cu8).
-        #[arg(long, default_value = "cf32")]
-        format: CliFormat,
+        /// Raw IQ file format: cf32 or u8 (RTL-SDR native / .cu8).
+        /// Without it, a WAV file (16-bit stereo IQ, e.g. from SDRconnect)
+        /// is detected by its header and anything else is read as cf32.
+        #[arg(long)]
+        format: Option<CliFormat>,
 
-        /// Sample rate in Hz.
-        #[arg(short, long, default_value_t = 2_400_000)]
-        sample_rate: u32,
+        /// Sample rate in Hz [default: 2400000]. WAV input takes it from
+        /// the file header.
+        #[arg(short, long)]
+        sample_rate: Option<u32>,
 
         /// Control channel frequency in Hz; repeat it for a site that
         /// moves its control channel (e.g. --frequency 853450000
@@ -267,9 +274,12 @@ enum Command {
         #[arg(long)]
         frequency: Vec<u64>,
 
-        /// Center frequency of the capture in Hz.
+        /// Center frequency of the capture in Hz; for live SDR, the
+        /// frequency to tune. For file input it defaults to a
+        /// `_<digits>HZ` suffix of the file name, such as SDRconnect's
+        /// `..._852453125HZ.wav`.
         #[arg(short = 'f', long)]
-        center_freq: u64,
+        center_freq: Option<u64>,
 
         /// Modulation type: c4fm or cqpsk (default cqpsk for trunking).
         #[arg(short, long, default_value = "cqpsk")]
@@ -454,7 +464,10 @@ fn main() -> Result<()> {
                 sdrplay: &sdrplay,
                 buffer_ms,
             };
-            let mut sample_source = open_sample_source(
+            // No centre frequency means the signal is at the centre.
+            let center_freq =
+                resolve_center_freq(center_freq, source.input.as_deref()).unwrap_or(0);
+            let (mut sample_source, sample_rate) = open_sample_source(
                 source,
                 format,
                 &live,
@@ -536,7 +549,14 @@ fn main() -> Result<()> {
                 sdrplay: &sdrplay,
                 buffer_ms,
             };
-            let mut sample_source = open_sample_source(
+            let center_freq = resolve_center_freq(center_freq, source.input.as_deref())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--center-freq is required: give it in Hz, or name the IQ file \
+                         with a _<digits>HZ suffix (e.g. capture_852453125HZ.wav)"
+                    )
+                })?;
+            let (mut sample_source, sample_rate) = open_sample_source(
                 source,
                 format,
                 &live,
@@ -725,66 +745,177 @@ struct LiveDeviceArgs<'a> {
 ///
 /// `frequency` is the frequency to tune; `control_channel_hz` is only
 /// used to warn when the control channel sits on the SDRplay DC spike.
+///
+/// Returns the source and its sample rate in Hz: `sample_rate` (the `-s`
+/// flag), the WAV header's rate, or [`DEFAULT_SAMPLE_RATE_HZ`].
 fn open_sample_source(
     source: InputSource,
-    format: CliFormat,
+    format: Option<CliFormat>,
+    live: &LiveDeviceArgs,
+    sample_rate: Option<u32>,
+    frequency: u64,
+    control_channel_hz: u64,
+    running: Arc<AtomicBool>,
+) -> Result<(SampleSource, u32)> {
+    let sdrplay = live.sdrplay;
+    if let Some(input_path) = source.input {
+        sdrplay.reject_for("file input")?;
+        return open_file_source(Path::new(&input_path), format, sample_rate);
+    }
+    let Some(device_args) = source.device else {
+        // clap's required group ensures we never reach here.
+        bail!("specify --input or --device")
+    };
+    let sample_rate = resolve_sample_rate(sample_rate, None)?;
+    let opened = open_device_source(
+        &device_args,
+        live,
+        sample_rate,
+        frequency,
+        control_channel_hz,
+        running,
+    )?;
+    Ok((opened, sample_rate))
+}
+
+/// Sample rate of raw IQ files and live radios without `-s`, in Hz.
+const DEFAULT_SAMPLE_RATE_HZ: u32 = 2_400_000;
+
+/// How to read an `--input` file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileKind {
+    /// Interleaved f32 I/Q.
+    Cf32,
+    /// Unsigned 8-bit I/Q.
+    U8,
+    /// 16-bit stereo IQ WAV (RIFF, RF64 or BW64).
+    Wav,
+}
+
+/// Choose how to read `path`: `--format` when given (with a warning if
+/// the file is really a WAV), else WAV when the header says so, else CF32.
+fn detect_file_kind(path: &Path, format: Option<CliFormat>) -> Result<FileKind> {
+    let is_wav = wav_reader::is_wav_file(path)?;
+    let kind = match format {
+        None if is_wav => FileKind::Wav,
+        None | Some(CliFormat::Cf32) => FileKind::Cf32,
+        Some(CliFormat::U8) => FileKind::U8,
+    };
+    if is_wav && format.is_some() {
+        tracing::warn!(
+            path = %path.display(),
+            "file has a WAV header but --format {kind:?} was given; reading it as raw \
+             {kind:?} (drop --format to read the WAV)"
+        );
+    }
+    Ok(kind)
+}
+
+/// Open an IQ file; see [`open_sample_source`] for the returned rate.
+fn open_file_source(
+    path: &Path,
+    format: Option<CliFormat>,
+    sample_rate: Option<u32>,
+) -> Result<(SampleSource, u32)> {
+    match detect_file_kind(path, format)? {
+        FileKind::Wav => {
+            let reader = WavIqReader::open(path)?;
+            let sample_rate = resolve_sample_rate(sample_rate, Some(reader.sample_rate()))?;
+            Ok((SampleSource::Wav(reader), sample_rate))
+        }
+        FileKind::Cf32 => {
+            let sample_rate = resolve_sample_rate(sample_rate, None)?;
+            let reader = Cf32Reader::open(path, sample_rate)?;
+            Ok((SampleSource::Cf32(reader), sample_rate))
+        }
+        FileKind::U8 => {
+            let sample_rate = resolve_sample_rate(sample_rate, None)?;
+            let reader = U8Reader::open(path, sample_rate)?;
+            Ok((SampleSource::U8(reader), sample_rate))
+        }
+    }
+}
+
+/// The sample rate in Hz: the WAV header's (`-s` may only repeat it),
+/// else `-s`, else [`DEFAULT_SAMPLE_RATE_HZ`].
+fn resolve_sample_rate(flag: Option<u32>, header: Option<u32>) -> Result<u32> {
+    match (flag, header) {
+        (Some(flag), Some(header)) if flag != header => {
+            bail!("WAV header says {header} Hz but -s {flag} was given; drop -s")
+        }
+        (_, Some(header)) => Ok(header),
+        (flag, None) => Ok(flag.unwrap_or(DEFAULT_SAMPLE_RATE_HZ)),
+    }
+}
+
+/// The capture's centre frequency in Hz: `--center-freq`, else the
+/// `_<digits>HZ` suffix of the `--input` file name, else `None`.
+///
+/// When both are present and differ, the flag wins with a warning.
+fn resolve_center_freq(flag: Option<u64>, input: Option<&str>) -> Option<u64> {
+    let from_name =
+        input.and_then(|path| wav_reader::center_frequency_from_filename(Path::new(path)));
+    match (flag, from_name) {
+        (Some(flag), Some(name)) if flag != name => {
+            tracing::warn!(
+                center_freq = flag,
+                file_name_hz = name,
+                "--center-freq differs from the file name's frequency; using --center-freq"
+            );
+            Some(flag)
+        }
+        (Some(flag), _) => Some(flag),
+        (None, Some(name)) => {
+            tracing::info!(
+                center_freq = name,
+                "centre frequency taken from the file name"
+            );
+            Some(name)
+        }
+        (None, None) => None,
+    }
+}
+
+/// Open a live radio (`--device`): native SDRplay or SoapySDR.
+fn open_device_source(
+    device_args: &str,
     live: &LiveDeviceArgs,
     sample_rate: u32,
     frequency: u64,
     control_channel_hz: u64,
     running: Arc<AtomicBool>,
 ) -> Result<SampleSource> {
-    let sdrplay = live.sdrplay;
-    if let Some(input_path) = source.input {
-        sdrplay.reject_for("file input")?;
-        let path = Path::new(&input_path);
-        match format {
-            CliFormat::Cf32 => {
-                let reader = Cf32Reader::open(path, sample_rate)?;
-                Ok(SampleSource::Cf32(reader))
-            }
-            CliFormat::U8 => {
-                let reader = U8Reader::open(path, sample_rate)?;
-                Ok(SampleSource::U8(reader))
-            }
+    let device_args = match sdrplay_config::route_device(device_args, trunker::sdr::SDRPLAY_BUILT) {
+        DeviceRoute::Sdrplay { serial } => {
+            return open_sdrplay(
+                serial,
+                live,
+                sample_rate,
+                frequency,
+                control_channel_hz,
+                running,
+            );
         }
-    } else if let Some(device_args) = source.device {
-        let device_args =
-            match sdrplay_config::route_device(&device_args, trunker::sdr::SDRPLAY_BUILT) {
-                DeviceRoute::Sdrplay { serial } => {
-                    return open_sdrplay(
-                        serial,
-                        live,
-                        sample_rate,
-                        frequency,
-                        control_channel_hz,
-                        running,
-                    );
-                }
-                DeviceRoute::Soapy(device_args) => device_args,
-            };
-        sdrplay.reject_for(if trunker::sdr::SDRPLAY_BUILT {
-            "SoapySDR input"
-        } else {
-            "this build (rebuild with --features sdrplay)"
-        })?;
-        validate_device_args(frequency, live.gain_control)?;
-        let gain = resolve_gain(live.gain_control);
-        let soapy = SoapySource::open(
-            &device_args,
-            frequency,
-            sample_rate,
-            gain,
-            live.antenna,
-            live.settings,
-            live.buffer_ms,
-            running,
-        )?;
-        Ok(SampleSource::Soapy(soapy))
+        DeviceRoute::Soapy(device_args) => device_args,
+    };
+    live.sdrplay.reject_for(if trunker::sdr::SDRPLAY_BUILT {
+        "SoapySDR input"
     } else {
-        // clap's required group ensures we never reach here.
-        bail!("specify --input or --device")
-    }
+        "this build (rebuild with --features sdrplay)"
+    })?;
+    validate_device_args(frequency, live.gain_control)?;
+    let gain = resolve_gain(live.gain_control);
+    let soapy = SoapySource::open(
+        &device_args,
+        frequency,
+        sample_rate,
+        gain,
+        live.antenna,
+        live.settings,
+        live.buffer_ms,
+        running,
+    )?;
+    Ok(SampleSource::Soapy(soapy))
 }
 
 /// Open the native SDRplay source (`--device sdrplay`).
@@ -1180,9 +1311,131 @@ mod tests {
     }
 
     #[test]
-    fn cli_trunk_requires_center_freq() {
-        let cli = Cli::try_parse_from(["p25", "trunk", "--input", "wideband.iq"]);
-        assert!(cli.is_err(), "trunk should require --center-freq");
+    fn cli_trunk_center_freq_is_optional_for_parsing() {
+        // The file name may carry it; resolve_center_freq decides.
+        let cli = Cli::try_parse_from(["p25", "trunk", "--input", "x_852453125HZ.wav"]).unwrap();
+        let Command::Trunk { center_freq, .. } = cli.command else {
+            panic!("expected trunk");
+        };
+        assert_eq!(center_freq, None);
+    }
+
+    // -- WAV input: centre frequency, sample rate, format detection --
+
+    #[test]
+    fn center_freq_flag_beats_file_name() {
+        let wav = Some("/x/SDRconnect_IQ_20261217_101353_852453125HZ.wav");
+        assert_eq!(resolve_center_freq(None, wav), Some(852_453_125));
+        assert_eq!(
+            resolve_center_freq(Some(852_453_125), wav),
+            Some(852_453_125)
+        );
+        assert_eq!(
+            resolve_center_freq(Some(852_350_000), wav),
+            Some(852_350_000)
+        );
+    }
+
+    #[test]
+    fn center_freq_missing_everywhere_is_none() {
+        let raw = Some("samples/iq/srrcs_wideband_852350000_2400k_cf32.iq");
+        assert_eq!(resolve_center_freq(None, raw), None);
+        assert_eq!(resolve_center_freq(None, None), None);
+        assert_eq!(
+            resolve_center_freq(Some(852_350_000), raw),
+            Some(852_350_000)
+        );
+    }
+
+    #[test]
+    fn sample_rate_comes_from_wav_header() {
+        assert_eq!(
+            resolve_sample_rate(None, Some(6_000_000)).unwrap(),
+            6_000_000
+        );
+        assert_eq!(
+            resolve_sample_rate(Some(6_000_000), Some(6_000_000)).unwrap(),
+            6_000_000
+        );
+        let err = resolve_sample_rate(Some(2_400_000), Some(6_000_000)).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("6000000") && message.contains("-s 2400000"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn sample_rate_defaults_for_raw_iq() {
+        assert_eq!(resolve_sample_rate(None, None).unwrap(), 2_400_000);
+        assert_eq!(
+            resolve_sample_rate(Some(6_000_000), None).unwrap(),
+            6_000_000
+        );
+    }
+
+    /// A 16-bit stereo IQ WAV at 6 MS/s holding `samples` (I, Q).
+    fn write_test_wav(samples: &[(i16, i16)]) -> NamedTempFile {
+        let data: Vec<u8> = samples
+            .iter()
+            .flat_map(|&(i, q)| [i.to_le_bytes(), q.to_le_bytes()].concat())
+            .collect();
+        let mut bytes = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0".to_vec();
+        bytes.extend_from_slice(&6_000_000u32.to_le_bytes());
+        bytes.extend_from_slice(&24_000_000u32.to_le_bytes());
+        bytes.extend_from_slice(&[4, 0, 16, 0]);
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&data);
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+        file
+    }
+
+    #[test]
+    fn wav_file_is_detected_without_format() {
+        let wav = write_test_wav(&[(16384, -16384)]);
+        assert_eq!(detect_file_kind(wav.path(), None).unwrap(), FileKind::Wav);
+        let (source, rate) = open_file_source(wav.path(), None, None).unwrap();
+        assert_eq!(rate, 6_000_000);
+        assert!(matches!(source, SampleSource::Wav(_)));
+        assert_eq!(source.collect::<Vec<_>>(), [Complex::new(0.5, -0.5)]);
+    }
+
+    #[test]
+    fn explicit_format_overrides_wav_header() {
+        let wav = write_test_wav(&[(1, 2)]);
+        let kind = detect_file_kind(wav.path(), Some(CliFormat::U8)).unwrap();
+        assert_eq!(kind, FileKind::U8);
+        let (source, rate) = open_file_source(wav.path(), Some(CliFormat::Cf32), None).unwrap();
+        assert_eq!(rate, 2_400_000);
+        assert!(matches!(source, SampleSource::Cf32(_)));
+    }
+
+    #[test]
+    fn raw_file_without_format_is_cf32() {
+        let temp = write_test_cf32(&[Complex::new(0.25, 0.5)]);
+        assert_eq!(detect_file_kind(temp.path(), None).unwrap(), FileKind::Cf32);
+        let (source, rate) = open_file_source(temp.path(), None, Some(48_000)).unwrap();
+        assert_eq!(rate, 48_000);
+        assert_eq!(source.collect::<Vec<_>>(), [Complex::new(0.25, 0.5)]);
+    }
+
+    #[test]
+    fn wav_with_conflicting_sample_rate_is_rejected() {
+        let wav = write_test_wav(&[(1, 2)]);
+        let Err(err) = open_file_source(wav.path(), None, Some(2_400_000)) else {
+            panic!("a -s that contradicts the WAV header must be rejected");
+        };
+        assert!(err.to_string().contains("drop -s"), "{err}");
+    }
+
+    #[test]
+    fn missing_input_file_is_an_error() {
+        let Err(err) = open_file_source(Path::new("/nonexistent/x.wav"), None, None) else {
+            panic!("missing file must be an error");
+        };
+        assert!(err.to_string().contains("/nonexistent/x.wav"), "{err}");
     }
 
     #[test]
@@ -1337,18 +1590,24 @@ mod tests {
                 ..
             } => {
                 assert_eq!(frequency, 852_350_000);
-                assert_eq!(center_freq, 851_000_000);
+                assert_eq!(center_freq, Some(851_000_000));
             }
             _ => panic!("expected Cc command"),
         }
     }
 
     #[test]
-    fn cli_cc_center_freq_defaults_to_zero() {
+    fn cli_cc_center_freq_defaults_to_none() {
         let cli = Cli::try_parse_from(["p25", "cc", "--input", "test.iq"]).unwrap();
         match cli.command {
-            Command::Cc { center_freq, .. } => {
-                assert_eq!(center_freq, 0);
+            Command::Cc {
+                center_freq,
+                format,
+                sample_rate,
+                ..
+            } => {
+                assert_eq!(center_freq, None);
+                assert!(format.is_none() && sample_rate.is_none());
             }
             _ => panic!("expected Cc command"),
         }
@@ -1726,9 +1985,9 @@ mod tests {
         };
         let result = open_sample_source(
             source,
-            CliFormat::Cf32,
+            Some(CliFormat::Cf32),
             &live,
-            2_400_000,
+            Some(2_400_000),
             852_350_000,
             852_350_000,
             Arc::new(AtomicBool::new(true)),
