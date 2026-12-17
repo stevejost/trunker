@@ -13,6 +13,9 @@ pub const MAX_FRAME_LENGTH: u32 = 64 * 1024;
 /// Size of the big-endian length prefix in bytes.
 const LENGTH_PREFIX_BYTES: usize = 4;
 
+/// Size of the kind byte that follows the length prefix.
+const KIND_BYTES: usize = 1;
+
 /// What a frame's payload contains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameKind {
@@ -24,6 +27,14 @@ pub enum FrameKind {
     Audio,
     /// Client request such as a subscription change (JSON).
     Command,
+    /// Server keep-alive with an empty payload, sent when a connection has
+    /// been idle so that a client which vanished without closing is
+    /// noticed. Clients ignore it.
+    Heartbeat,
+    /// A kind added by a later revision of the protocol, carrying its raw
+    /// byte. Receivers skip these frames: the length prefix keeps the
+    /// stream in sync.
+    Unknown(u8),
 }
 
 impl FrameKind {
@@ -34,17 +45,21 @@ impl FrameKind {
             Self::Event => 2,
             Self::Audio => 3,
             Self::Command => 4,
+            Self::Heartbeat => 5,
+            Self::Unknown(byte) => byte,
         }
     }
 
-    /// Parse a kind byte read from the wire.
-    pub fn from_byte(byte: u8) -> Result<Self, WireError> {
+    /// Parse a kind byte read from the wire. Never fails: bytes this
+    /// version does not know become [`FrameKind::Unknown`].
+    pub fn from_byte(byte: u8) -> Self {
         match byte {
-            1 => Ok(Self::Hello),
-            2 => Ok(Self::Event),
-            3 => Ok(Self::Audio),
-            4 => Ok(Self::Command),
-            other => Err(WireError::UnknownKind(other)),
+            1 => Self::Hello,
+            2 => Self::Event,
+            3 => Self::Audio,
+            4 => Self::Command,
+            5 => Self::Heartbeat,
+            other => Self::Unknown(other),
         }
     }
 }
@@ -87,7 +102,9 @@ pub fn write_frame(
 /// Read one frame from `reader`, blocking until it is complete.
 ///
 /// A clean end of stream before the length prefix surfaces as an
-/// [`std::io::ErrorKind::UnexpectedEof`] I/O error.
+/// [`std::io::ErrorKind::UnexpectedEof`] I/O error. A frame of a kind this
+/// version does not know is returned as [`FrameKind::Unknown`] for the
+/// caller to skip.
 pub fn read_frame(reader: &mut impl Read) -> Result<Frame, WireError> {
     let mut prefix = [0u8; LENGTH_PREFIX_BYTES];
     reader.read_exact(&mut prefix)?;
@@ -102,13 +119,13 @@ pub fn read_frame(reader: &mut impl Read) -> Result<Frame, WireError> {
         });
     }
 
-    let mut body = vec![0u8; length as usize];
-    reader.read_exact(&mut body)?;
-    let kind = FrameKind::from_byte(body[0])?;
-    body.remove(0);
+    let mut kind = [0u8; KIND_BYTES];
+    reader.read_exact(&mut kind)?;
+    let mut payload = vec![0u8; length as usize - KIND_BYTES];
+    reader.read_exact(&mut payload)?;
     Ok(Frame {
-        kind,
-        payload: body,
+        kind: FrameKind::from_byte(kind[0]),
+        payload,
     })
 }
 
@@ -178,9 +195,33 @@ mod tests {
     }
 
     #[test]
-    fn unknown_kind_is_rejected() {
-        let result = read_frame(&mut Cursor::new(vec![0, 0, 0, 1, 0x7F]));
-        assert!(matches!(result, Err(WireError::UnknownKind(0x7F))));
+    fn unknown_kind_is_returned_and_stream_stays_in_sync() {
+        let mut bytes = vec![0, 0, 0, 1, 9];
+        write_frame(&mut bytes, FrameKind::Event, b"{}").unwrap();
+        let mut cursor = Cursor::new(bytes);
+
+        let unknown = read_frame(&mut cursor).unwrap();
+        assert_eq!(unknown.kind, FrameKind::Unknown(9));
+        assert!(unknown.payload.is_empty());
+        let next = read_frame(&mut cursor).unwrap();
+        assert_eq!(next.kind, FrameKind::Event);
+        assert_eq!(next.payload, b"{}");
+    }
+
+    #[test]
+    fn unknown_kind_with_payload_round_trips() {
+        let mut buffer = Vec::new();
+        write_frame(&mut buffer, FrameKind::Unknown(0x7F), &[1, 2]).unwrap();
+        assert_eq!(buffer, [0, 0, 0, 3, 0x7F, 1, 2]);
+        let frame = read_frame(&mut Cursor::new(buffer)).unwrap();
+        assert_eq!(frame.kind, FrameKind::Unknown(0x7F));
+        assert_eq!(frame.payload, [1, 2]);
+    }
+
+    #[test]
+    fn truncated_kind_byte_is_an_io_error() {
+        let result = read_frame(&mut Cursor::new(vec![0, 0, 0, 1]));
+        assert!(matches!(result, Err(WireError::Io(_))));
     }
 
     #[test]
@@ -196,8 +237,11 @@ mod tests {
             FrameKind::Event,
             FrameKind::Audio,
             FrameKind::Command,
+            FrameKind::Heartbeat,
+            FrameKind::Unknown(0),
+            FrameKind::Unknown(0xFF),
         ] {
-            assert_eq!(FrameKind::from_byte(kind.to_byte()).unwrap(), kind);
+            assert_eq!(FrameKind::from_byte(kind.to_byte()), kind);
         }
     }
 }
