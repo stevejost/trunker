@@ -1,95 +1,105 @@
-//! Frame sync detector for P25 data unit boundaries.
+//! Frame sync detection for P25 data unit boundaries.
 //!
-//! Detects the 48-bit (24-dibit) frame sync pattern in a stream of
-//! dibits using a sliding window with configurable error tolerance.
+//! [`SyncDetector`] finds the 48-bit frame sync (TIA-102.BAAA-B §7.3) in a
+//! stream of dibits by counting the bits that differ from it.
+//! [`SyncFlywheel`] knows where the next frame sync of a voice
+//! transmission is due, and says when to coast through a missed one.
 
-use crate::p25::consts::FRAME_SYNC;
+use crate::p25::consts::{FRAME_SYNC, FRAME_SYNC_BITS};
 use crate::p25::types::Dibit;
 
 /// Number of dibits in the frame sync pattern.
-const SYNC_DIBITS: usize = 24;
+const SYNC_DIBITS: usize = FRAME_SYNC_BITS / 2;
 
-/// Maximum number of dibit errors allowed for a valid sync detection.
-const MAX_SYNC_ERRORS: usize = 3;
+/// Mask of the 48 bits the detector's shift register holds.
+const SYNC_MASK: u64 = (1 << FRAME_SYNC_BITS) - 1;
 
-/// The frame sync pattern as an array of dibits.
+/// Most bit errors, of the 48 frame sync bits, for a CQPSK frame sync to
+/// be detected: 6 (#156).
 ///
-/// Derived from FRAME_SYNC (0x5575F5FF77FF):
-/// 01 01 01 01 01 11 01 01 11 11 01 01 11 11 11 11 01 11 01 11 11 11 11 11
-const SYNC_DIBITS_PATTERN: [u8; SYNC_DIBITS] = [
-    0b01, 0b01, 0b01, 0b01, 0b01, 0b11, 0b01, 0b01, 0b11, 0b11, 0b01, 0b01, 0b11, 0b11, 0b11, 0b11,
-    0b01, 0b11, 0b01, 0b11, 0b11, 0b11, 0b11, 0b11,
-];
-
-/// Frame sync detector using a dibit sliding window.
+/// The sync symbols are all ±135°, and the usual symbol error moves one
+/// to an adjacent point, one bit away (the dibits are Gray coded). So 6
+/// bits is about 6 symbol errors; fading brings them in bursts.
 ///
-/// Feeds dibits one at a time and reports when the frame sync pattern
-/// is detected (within the error tolerance).
+/// False alarms:
+/// - **Random data:** P(≤ 6 of 48 bits differ) = Σₖ₌₀⁶ C(48, k) / 2⁴⁸
+///   = 5.0e-8 per symbol, one false sync per 70 minutes of random data
+///   at 4800 symbols/s. A false sync starts a data unit only if its NID
+///   then decodes (BCH, about 0.5% of random words), so about one false
+///   data unit per 9 days per channel. The old rule, ≤ 3 of 24 dibits,
+///   was 2.0e-10. Once a data unit's NID is accepted, the pipeline
+///   ignores syncs until the unit ends, so a false one cannot cut it
+///   short.
+/// - **The sync itself, one or two dibits early or late:** at least 9
+///   bit errors, whatever the dibits next to it, so an error-free sync
+///   cannot be found at the wrong position. Shifts up to 13 dibits need
+///   at least 7.
+/// - **Miss rate:** at a 10% symbol error rate the old rule missed 21% of
+///   syncs; this one misses 0.75%.
+///
+/// The CQPSK demodulator recalibrates its slicer only from syncs with at
+/// most 3 bit errors; see `CALIBRATION_MAX_SYNC_BIT_ERRORS` there.
+pub const CQPSK_MAX_SYNC_BIT_ERRORS: u32 = 6;
+
+/// Most bit errors, of the 48 frame sync bits, for a C4FM frame sync to
+/// be detected: 3.
+///
+/// C4FM symbol timing (`SymbolTiming`) keeps the first of its five
+/// sampling phases whose frame sync is detected, so a loose rule lets a
+/// neighbouring phase win. With 6, the CC sample (CQPSK, read as C4FM)
+/// locked one sample early for 9 s and lost 29 of its 741 TSBK lines,
+/// though it gained 80; with 3 its output is unchanged (#156).
+pub const C4FM_MAX_SYNC_BIT_ERRORS: u32 = 3;
+
+/// Frame sync detector: a 48-bit shift register compared bit by bit with
+/// [`FRAME_SYNC`].
+///
+/// Feeds dibits one at a time and reports when the last 24 match the
+/// frame sync within the detector's bit error limit.
 #[derive(Debug)]
 pub struct SyncDetector {
-    window: [u8; SYNC_DIBITS],
-    position: usize,
-    filled: bool,
+    /// The last 24 dibits received, the newest in the low bits.
+    register: u64,
+    /// Dibits received since the last reset, counted up to 24.
+    received: usize,
+    /// Most bit errors for a detection.
+    max_bit_errors: u32,
 }
 
 impl SyncDetector {
-    /// Create a new sync detector with an empty window.
-    pub fn new() -> Self {
+    /// Create a detector that accepts at most `max_bit_errors` of the 48
+    /// frame sync bits in error.
+    pub fn new(max_bit_errors: u32) -> Self {
         Self {
-            window: [0; SYNC_DIBITS],
-            position: 0,
-            filled: false,
+            register: 0,
+            received: 0,
+            max_bit_errors,
         }
     }
 
     /// Feed one dibit into the detector.
     ///
-    /// Returns `true` if the sliding window now matches the frame
-    /// sync pattern within the error tolerance.
+    /// Returns `true` if the last 24 dibits match the frame sync within
+    /// the bit error limit.
     pub fn feed(&mut self, dibit: Dibit) -> bool {
-        self.window[self.position] = dibit.bits();
-        self.position = (self.position + 1) % SYNC_DIBITS;
-        if self.position == 0 {
-            self.filled = true;
-        }
-        if !self.filled {
-            return false;
-        }
-        self.check_sync()
+        self.register = ((self.register << 2) | u64::from(dibit.bits())) & SYNC_MASK;
+        self.received = (self.received + 1).min(SYNC_DIBITS);
+        self.received == SYNC_DIBITS && self.error_count() <= self.max_bit_errors
     }
 
-    /// Count mismatches between the current window and the sync pattern.
-    pub fn error_count(&self) -> usize {
-        SYNC_DIBITS_PATTERN
-            .iter()
-            .enumerate()
-            .filter(|(i, expected)| {
-                let window_idx = (self.position + i) % SYNC_DIBITS;
-                self.window[window_idx] != **expected
-            })
-            .count()
+    /// Number of bits of the last 24 dibits that differ from the frame
+    /// sync.
+    pub fn error_count(&self) -> u32 {
+        (self.register ^ FRAME_SYNC).count_ones()
     }
 
-    /// Check if the current window matches the sync pattern.
-    fn check_sync(&self) -> bool {
-        self.error_count() <= MAX_SYNC_ERRORS
-    }
-
-    /// Reset the detector state.
+    /// Reset the detector state, keeping its bit error limit.
     pub fn reset(&mut self) {
-        self.window = [0; SYNC_DIBITS];
-        self.position = 0;
-        self.filled = false;
+        *self = Self::new(self.max_bit_errors);
     }
 }
 
-impl Default for SyncDetector {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Convert the FRAME_SYNC constant to a dibit array for verification.
+/// Convert the FRAME_SYNC constant to a dibit array, first sent first.
 pub fn sync_pattern_to_dibits() -> [Dibit; SYNC_DIBITS] {
     let mut dibits = [Dibit::new(0); SYNC_DIBITS];
     for (i, dibit) in dibits.iter_mut().enumerate() {
@@ -100,167 +110,378 @@ pub fn sync_pattern_to_dibits() -> [Dibit; SYNC_DIBITS] {
     dibits
 }
 
+/// Symbols in a logical link data unit (LDU1 or LDU2), from the start of
+/// its frame sync to the start of the next: 1728 bits, 180 ms
+/// (TIA-102.BAAA-B §7.2.2).
+pub const LDU_SYMBOLS: u32 = 864;
+
+/// Symbols in a header data unit (HDU), from the start of its frame sync
+/// to the start of the next: 792 bits, 82.5 ms (TIA-102.BAAA-B §7.2.1).
+pub const HDU_SYMBOLS: u32 = 396;
+
+/// How late a frame sync may be detected, in symbols, before the
+/// flywheel coasts through it: 1.
+pub const SYNC_TOLERANCE_SYMBOLS: u32 = 1;
+
+/// Most consecutive frame syncs the flywheel coasts through: 2 (360 ms
+/// of LDUs).
+pub const MAX_COASTED_SYNCS: u32 = 2;
+
+/// Keeps count of where the next frame sync of a voice transmission is
+/// due, and says when it was missed (#156).
+///
+/// The data units of a voice transmission follow each other with no gap,
+/// so once one starts, the next frame sync is due exactly its length
+/// later. If no sync is detected there (within
+/// [`SYNC_TOLERANCE_SYMBOLS`]), the caller can coast: take that position
+/// as the sync and let the NID decide whether a data unit is there.
+#[derive(Debug, Default)]
+pub struct SyncFlywheel {
+    /// Symbols since the last frame sync's final symbol, detected or
+    /// coasted.
+    symbols_since_sync: u32,
+    /// Symbols from that sync to the next one, if one is due.
+    expected_length: Option<u32>,
+    /// Frame syncs coasted through since the last detected one.
+    coasted_syncs: u32,
+}
+
+impl SyncFlywheel {
+    /// A frame sync was detected: count from here, with no sync due yet.
+    pub fn on_sync(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The data unit begun at the last sync is `length` symbols long and
+    /// another follows it: expect the next frame sync `length` symbols
+    /// after the last.
+    pub fn expect_next_after(&mut self, length: u32) {
+        self.expected_length = Some(length);
+    }
+
+    /// Symbols since the last frame sync's final symbol, detected or
+    /// coasted.
+    pub fn symbols_since_sync(&self) -> u32 {
+        self.symbols_since_sync
+    }
+
+    /// No frame sync is due: stop coasting until the next
+    /// [`expect_next_after`](Self::expect_next_after).
+    pub fn disarm(&mut self) {
+        self.expected_length = None;
+    }
+
+    /// A symbol other than a frame sync's last arrived.
+    ///
+    /// Returns `true` if the expected frame sync was missed and the caller
+    /// should coast: take the sync as ending [`SYNC_TOLERANCE_SYMBOLS`]
+    /// before this symbol, so this symbol is the first after it. Never
+    /// more than [`MAX_COASTED_SYNCS`] times in a row.
+    pub fn on_symbol(&mut self) -> bool {
+        self.symbols_since_sync = self.symbols_since_sync.saturating_add(1);
+        let Some(length) = self.expected_length else {
+            return false;
+        };
+        if self.symbols_since_sync < length + SYNC_TOLERANCE_SYMBOLS {
+            return false;
+        }
+        self.expected_length = None;
+        if self.coasted_syncs >= MAX_COASTED_SYNCS {
+            return false;
+        }
+        self.coasted_syncs += 1;
+        self.symbols_since_sync = SYNC_TOLERANCE_SYMBOLS;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::rngs::SmallRng;
+    use rand::{Rng, SeedableRng};
 
     fn sync_dibits() -> Vec<Dibit> {
-        SYNC_DIBITS_PATTERN.iter().map(|&b| Dibit::new(b)).collect()
+        sync_pattern_to_dibits().to_vec()
+    }
+
+    /// The sync pattern with bit `bit` (0 = the first sent) of each of
+    /// `bits` flipped.
+    fn sync_with_bit_errors(bits: &[usize]) -> Vec<Dibit> {
+        let mut word = FRAME_SYNC;
+        for &bit in bits {
+            word ^= 1 << (FRAME_SYNC_BITS - 1 - bit);
+        }
+        (0..SYNC_DIBITS)
+            .map(|i| Dibit::new(((word >> (2 * (SYNC_DIBITS - 1 - i))) & 0x03) as u8))
+            .collect()
+    }
+
+    /// Whether a detector with limit `max_bit_errors` reports a sync on
+    /// the last of `dibits`.
+    fn detects_on_last_with(max_bit_errors: u32, dibits: &[Dibit]) -> bool {
+        let mut detector = SyncDetector::new(max_bit_errors);
+        dibits.iter().map(|&d| detector.feed(d)).last() == Some(true)
+    }
+
+    /// Whether the CQPSK detector reports a sync on the last of `dibits`.
+    fn detects_on_last(dibits: &[Dibit]) -> bool {
+        detects_on_last_with(CQPSK_MAX_SYNC_BIT_ERRORS, dibits)
     }
 
     #[test]
     fn sync_pattern_matches_hex_constant() {
-        let from_hex = sync_pattern_to_dibits();
-        for (i, (hex_dibit, &table_val)) in
-            from_hex.iter().zip(SYNC_DIBITS_PATTERN.iter()).enumerate()
-        {
-            assert_eq!(
-                hex_dibit.bits(),
-                table_val,
-                "mismatch at dibit {i}: hex={} table={}",
-                hex_dibit.bits(),
-                table_val
-            );
-        }
+        let expected = [
+            1, 1, 1, 1, 1, 3, 1, 1, 3, 3, 1, 1, 3, 3, 3, 3, 1, 3, 1, 3, 3, 3, 3, 3,
+        ];
+        let bits: Vec<u8> = sync_dibits().iter().map(|d| d.bits()).collect();
+        assert_eq!(bits, expected);
     }
 
     #[test]
     fn sync_pattern_contains_only_outer_dibits() {
-        for (i, &val) in SYNC_DIBITS_PATTERN.iter().enumerate() {
-            assert!(
-                val == 0b01 || val == 0b11,
-                "dibit {i} is {val:02b}, expected 01 or 11"
-            );
-        }
-    }
-
-    #[test]
-    fn sync_pattern_dibit_counts() {
-        let count_01 = SYNC_DIBITS_PATTERN.iter().filter(|&&v| v == 0b01).count();
-        let count_11 = SYNC_DIBITS_PATTERN.iter().filter(|&&v| v == 0b11).count();
+        let dibits = sync_dibits();
+        let count_01 = dibits.iter().filter(|d| d.bits() == 0b01).count();
+        let count_11 = dibits.iter().filter(|d| d.bits() == 0b11).count();
         assert_eq!(count_01, 11, "expected 11 dibit-01 (+3 dev)");
         assert_eq!(count_11, 13, "expected 13 dibit-11 (-3 dev)");
-        assert_eq!(count_01 + count_11, SYNC_DIBITS);
     }
 
     #[test]
-    fn exact_match_detects_sync() {
-        let mut detector = SyncDetector::new();
-        let pattern = sync_dibits();
-
-        for (i, &dibit) in pattern.iter().enumerate() {
+    fn exact_match_detects_sync_on_the_last_dibit_only() {
+        let mut detector = SyncDetector::new(CQPSK_MAX_SYNC_BIT_ERRORS);
+        for (i, dibit) in sync_dibits().into_iter().enumerate() {
             let found = detector.feed(dibit);
-            if i < SYNC_DIBITS - 1 {
-                assert!(!found, "false positive at dibit {i}");
-            } else {
-                assert!(found, "should detect sync after all 24 dibits");
-            }
+            assert_eq!(found, i == SYNC_DIBITS - 1, "dibit {i}");
         }
+        assert_eq!(detector.error_count(), 0);
     }
 
     #[test]
-    fn detect_with_1_error() {
-        let mut detector = SyncDetector::new();
-        let mut pattern = sync_dibits();
-        // Corrupt one dibit.
-        pattern[5] = Dibit::new(pattern[5].bits() ^ 0x02);
-
-        for &dibit in &pattern {
-            detector.feed(dibit);
-        }
-        assert!(detector.check_sync());
+    fn accepts_6_bit_errors() {
+        let dibits = sync_with_bit_errors(&[0, 9, 17, 25, 33, 47]);
+        assert!(detects_on_last(&dibits));
     }
 
     #[test]
-    fn detect_with_3_errors() {
-        let mut detector = SyncDetector::new();
-        let mut pattern = sync_dibits();
-        pattern[0] = Dibit::new(pattern[0].bits() ^ 0x02);
-        pattern[10] = Dibit::new(pattern[10].bits() ^ 0x02);
-        pattern[20] = Dibit::new(pattern[20].bits() ^ 0x02);
-
-        for &dibit in &pattern {
-            detector.feed(dibit);
-        }
-        assert!(detector.check_sync());
+    fn rejects_7_bit_errors() {
+        let dibits = sync_with_bit_errors(&[0, 9, 17, 25, 33, 40, 47]);
+        let mut detector = SyncDetector::new(CQPSK_MAX_SYNC_BIT_ERRORS);
+        dibits.iter().for_each(|&d| {
+            detector.feed(d);
+        });
+        assert_eq!(detector.error_count(), 7);
+        assert!(!detects_on_last(&dibits));
     }
 
     #[test]
-    fn reject_with_4_errors() {
-        let mut detector = SyncDetector::new();
-        let mut pattern = sync_dibits();
-        pattern[0] = Dibit::new(pattern[0].bits() ^ 0x02);
-        pattern[5] = Dibit::new(pattern[5].bits() ^ 0x02);
-        pattern[10] = Dibit::new(pattern[10].bits() ^ 0x02);
-        pattern[15] = Dibit::new(pattern[15].bits() ^ 0x02);
+    fn c4fm_limit_accepts_3_and_rejects_4_bit_errors() {
+        let detects = |bits: &[usize]| {
+            detects_on_last_with(C4FM_MAX_SYNC_BIT_ERRORS, &sync_with_bit_errors(bits))
+        };
+        assert!(detects(&[2, 20, 40]));
+        assert!(!detects(&[2, 20, 30, 40]));
+    }
 
-        for &dibit in &pattern {
-            detector.feed(dibit);
-        }
-        assert!(!detector.check_sync());
+    #[test]
+    fn reset_keeps_the_bit_error_limit() {
+        let mut detector = SyncDetector::new(C4FM_MAX_SYNC_BIT_ERRORS);
+        detector.reset();
+        let found = sync_with_bit_errors(&[2, 20, 30, 40])
+            .into_iter()
+            .map(|d| detector.feed(d))
+            .last();
+        assert_eq!(found, Some(false));
+    }
+
+    #[test]
+    fn a_dibit_error_on_both_bits_counts_two() {
+        // An outer point read as the opposite outer point (01 <-> 11 is
+        // one bit; 01 <-> 10 is two).
+        let mut dibits = sync_dibits();
+        dibits[3] = Dibit::new(0b10);
+        let mut detector = SyncDetector::new(CQPSK_MAX_SYNC_BIT_ERRORS);
+        dibits.iter().for_each(|&d| {
+            detector.feed(d);
+        });
+        assert_eq!(detector.error_count(), 2);
+    }
+
+    #[test]
+    fn does_not_match_a_partly_filled_register() {
+        // The last 21 sync dibits alone: the empty register's zeros differ
+        // from the first three sync dibits (010101) in only 3 bits.
+        let tail = &sync_dibits()[3..];
+        assert!(!detects_on_last(tail));
     }
 
     #[test]
     fn detect_after_garbage_prefix() {
-        let mut detector = SyncDetector::new();
-
-        // Feed 50 garbage dibits first.
-        for i in 0..50 {
-            detector.feed(Dibit::new((i % 4) as u8));
-        }
-
-        // Now feed the real sync pattern.
-        let pattern = sync_dibits();
-        let mut detected = false;
-        for &dibit in &pattern {
-            if detector.feed(dibit) {
-                detected = true;
-            }
-        }
-        assert!(detected, "should detect sync after garbage prefix");
+        let mut dibits: Vec<Dibit> = (0..50).map(|i| Dibit::new((i % 4) as u8)).collect();
+        dibits.extend(sync_dibits());
+        assert!(detects_on_last(&dibits));
     }
 
     #[test]
     fn reset_clears_state() {
-        let mut detector = SyncDetector::new();
-        let pattern = sync_dibits();
-
-        // Feed half the pattern.
-        for &dibit in &pattern[..12] {
-            detector.feed(dibit);
+        let mut detector = SyncDetector::new(CQPSK_MAX_SYNC_BIT_ERRORS);
+        for dibit in &sync_dibits()[..12] {
+            detector.feed(*dibit);
         }
-
         detector.reset();
+        let found: Vec<bool> = sync_dibits()
+            .into_iter()
+            .map(|d| detector.feed(d))
+            .collect();
+        assert_eq!(found.iter().filter(|&&f| f).count(), 1);
+        assert!(found[SYNC_DIBITS - 1]);
+    }
 
-        // Now feed full pattern from scratch — should detect.
-        let mut detected = false;
-        for &dibit in &pattern {
-            if detector.feed(dibit) {
-                detected = true;
-            }
-        }
-        assert!(detected);
+    /// Fewest bit errors the sync scores when the register holds it
+    /// shifted by `shift` dibits (positive: late), whatever the other
+    /// dibits are.
+    fn shifted_sync_min_errors(shift: i32) -> u32 {
+        let bits = 2 * shift.unsigned_abs();
+        let fill = (1 << bits) - 1;
+        let (shifted, compared) = if shift > 0 {
+            ((FRAME_SYNC << bits) & SYNC_MASK, SYNC_MASK & !fill)
+        } else {
+            (FRAME_SYNC >> bits, SYNC_MASK >> bits)
+        };
+        ((shifted ^ FRAME_SYNC) & compared).count_ones()
     }
 
     #[test]
-    fn error_count_reports_mismatches() {
-        let mut detector = SyncDetector::new();
-
-        // Feed exact sync pattern — zero errors.
-        for &dibit in &sync_dibits() {
-            detector.feed(dibit);
+    fn sync_shifted_by_one_or_two_dibits_scores_at_least_9_bit_errors() {
+        for shift in [-2, -1, 1, 2] {
+            let errors = shifted_sync_min_errors(shift);
+            assert!(errors >= 9, "shift {shift}: {errors} bit errors");
         }
-        assert_eq!(detector.error_count(), 0);
-
-        // Corrupt 2 dibits and re-feed.
-        let mut corrupted = sync_dibits();
-        corrupted[3] = Dibit::new(corrupted[3].bits() ^ 0x02);
-        corrupted[17] = Dibit::new(corrupted[17].bits() ^ 0x02);
-
-        let mut detector2 = SyncDetector::new();
-        for &dibit in &corrupted {
-            detector2.feed(dibit);
+        for shift in (-13..=13).filter(|&s| s != 0) {
+            let errors = shifted_sync_min_errors(shift);
+            assert!(
+                errors > CQPSK_MAX_SYNC_BIT_ERRORS,
+                "shift {shift}: {errors}"
+            );
         }
-        assert_eq!(detector2.error_count(), 2);
+    }
+
+    /// P(at most `errors` of 48 random bits differ from the sync).
+    fn false_alarm_probability(errors: u32) -> f64 {
+        let binomial = |k: u32| (0..k).fold(1.0, |c, i| c * f64::from(48 - i) / f64::from(i + 1));
+        (0..=errors).map(binomial).sum::<f64>() / 2f64.powi(48)
+    }
+
+    #[test]
+    fn false_alarm_probability_is_as_documented() {
+        let p = false_alarm_probability(CQPSK_MAX_SYNC_BIT_ERRORS);
+        assert!((p - 5.04e-8).abs() < 0.01e-8, "{p:e}");
+    }
+
+    #[test]
+    fn random_data_gives_no_false_syncs() {
+        // 4 M random dibits: 0.2 false syncs expected at 5.0e-8.
+        const DIBITS: usize = 4_000_000;
+        let mut rng = SmallRng::seed_from_u64(156);
+        let mut detector = SyncDetector::new(CQPSK_MAX_SYNC_BIT_ERRORS);
+        let syncs = (0..DIBITS)
+            .filter(|_| detector.feed(Dibit::new(rng.random_range(0..4))))
+            .count();
+        assert_eq!(syncs, 0);
+    }
+
+    #[test]
+    fn random_data_error_counts_follow_the_binomial() {
+        // At a looser threshold the rate is measurable: P(<= 14) = 1.6e-3.
+        const DIBITS: usize = 1_000_000;
+        const LOOSE_ERRORS: u32 = 14;
+        let mut rng = SmallRng::seed_from_u64(48);
+        let mut detector = SyncDetector::new(CQPSK_MAX_SYNC_BIT_ERRORS);
+        let matches = (0..DIBITS)
+            .filter(|_| {
+                detector.feed(Dibit::new(rng.random_range(0..4)));
+                detector.error_count() <= LOOSE_ERRORS
+            })
+            .count();
+        let expected = false_alarm_probability(LOOSE_ERRORS) * DIBITS as f64;
+        let ratio = matches as f64 / expected;
+        assert!((0.9..1.1).contains(&ratio), "{matches} vs {expected:.0}");
+    }
+
+    // -- Flywheel --
+
+    /// Feed `count` symbols; return the 1-based indices at which the
+    /// flywheel says to coast.
+    fn coasts_within(flywheel: &mut SyncFlywheel, count: u32) -> Vec<u32> {
+        (1..=count).filter(|_| flywheel.on_symbol()).collect()
+    }
+
+    #[test]
+    fn unarmed_flywheel_never_coasts() {
+        let mut flywheel = SyncFlywheel::default();
+        flywheel.on_sync();
+        assert!(coasts_within(&mut flywheel, 10 * LDU_SYMBOLS).is_empty());
+    }
+
+    #[test]
+    fn missed_sync_is_coasted_one_symbol_after_it_was_due() {
+        let mut flywheel = SyncFlywheel::default();
+        flywheel.on_sync();
+        flywheel.expect_next_after(LDU_SYMBOLS);
+        assert_eq!(
+            coasts_within(&mut flywheel, 2 * LDU_SYMBOLS),
+            vec![LDU_SYMBOLS + SYNC_TOLERANCE_SYMBOLS]
+        );
+    }
+
+    #[test]
+    fn detected_sync_cancels_the_coast() {
+        let mut flywheel = SyncFlywheel::default();
+        flywheel.on_sync();
+        flywheel.expect_next_after(LDU_SYMBOLS);
+        // The sync arrives late by the tolerance, in place of a symbol.
+        assert!(coasts_within(&mut flywheel, LDU_SYMBOLS).is_empty());
+        flywheel.on_sync();
+        assert!(coasts_within(&mut flywheel, 2 * LDU_SYMBOLS).is_empty());
+    }
+
+    #[test]
+    fn next_sync_after_a_coast_is_due_from_the_coasted_position() {
+        let mut flywheel = SyncFlywheel::default();
+        flywheel.on_sync();
+        flywheel.expect_next_after(HDU_SYMBOLS);
+        assert_eq!(
+            coasts_within(&mut flywheel, HDU_SYMBOLS + 1),
+            vec![HDU_SYMBOLS + 1]
+        );
+        // The coasted LDU1's NID decodes: the next sync is due an LDU
+        // after the coasted one, which this symbol follows by one.
+        flywheel.expect_next_after(LDU_SYMBOLS);
+        assert_eq!(coasts_within(&mut flywheel, LDU_SYMBOLS), vec![LDU_SYMBOLS]);
+    }
+
+    #[test]
+    fn coasting_stops_after_the_bound() {
+        let mut flywheel = SyncFlywheel::default();
+        flywheel.on_sync();
+        for _ in 0..MAX_COASTED_SYNCS {
+            flywheel.expect_next_after(LDU_SYMBOLS);
+            assert_eq!(coasts_within(&mut flywheel, LDU_SYMBOLS + 1).len(), 1);
+        }
+        flywheel.expect_next_after(LDU_SYMBOLS);
+        assert!(coasts_within(&mut flywheel, 2 * LDU_SYMBOLS).is_empty());
+        // A detected sync restarts the count.
+        flywheel.on_sync();
+        flywheel.expect_next_after(LDU_SYMBOLS);
+        assert_eq!(coasts_within(&mut flywheel, 2 * LDU_SYMBOLS).len(), 1);
+    }
+
+    #[test]
+    fn disarm_cancels_the_expected_sync() {
+        let mut flywheel = SyncFlywheel::default();
+        flywheel.on_sync();
+        flywheel.expect_next_after(LDU_SYMBOLS);
+        flywheel.disarm();
+        assert!(coasts_within(&mut flywheel, 2 * LDU_SYMBOLS).is_empty());
     }
 }

@@ -81,7 +81,11 @@ const MAX_ACQUISITION_SECONDS: u32 = 4;
 /// blocks). That TSDU is never framed (no CRC fails in either run, and a
 /// permissive NID does not bring it back), so its frame sync or NID was
 /// marginal; the prototype's identical filter lost it too.
-const BASELINE_TSBKS: usize = 9_900;
+///
+/// Re-measured for #156: 9,900 -> 9,903. The frame sync now tolerates 6
+/// of 48 bit errors, and that TSDU at about 151 s (3 TSBKs) is back. No
+/// other TSBK changes.
+const BASELINE_TSBKS: usize = 9_903;
 
 /// TSBKs the probes may cost (about 40 per second).
 ///
@@ -100,7 +104,12 @@ const MAX_TSBKS_LOST: usize = 140;
 /// (11,205 -> 11,475 in `p25 trunk --json-output`): 851.85 MHz +252
 /// (234 lost frames recovered, 18 more at a call edge) and 853.1625 MHz
 /// +18 (lost frames recovered). Every other channel and call is unchanged.
-const BASELINE_VOICE_FRAMES: usize = 11_475;
+///
+/// Re-measured for #156 (frame sync tolerance and the LDU flywheel):
+/// 11,475 -> 11,592, all on 851.85 MHz (+117: 99 lost frames recovered,
+/// 18 more at a call edge; LDUs missed 16 -> 5). Every other channel and
+/// call is unchanged.
+const BASELINE_VOICE_FRAMES: usize = 11_592;
 
 /// Largest fraction of voice frames the probe may cost (one call is
 /// granted in the first 1.25 s).
