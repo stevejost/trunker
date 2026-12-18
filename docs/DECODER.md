@@ -678,21 +678,22 @@ and SRRCS traffic (#118):
 
 | Opcode | JSON name | Key Fields |
 |---|---|---|
-| 0x00 | GRP_V_CH_GRANT | channel, talkgroup, source |
+| 0x00 | GRP_V_CH_GRANT | service options, channel, talkgroup, source |
 | 0x02 | GRP_V_CH_GRANT_UPDT | channel_a, talkgroup_a, channel_b, talkgroup_b |
-| 0x03 | GRP_V_CH_GRANT_UPDT_EXP | transmit_channel, receive_channel, talkgroup |
-| 0x05 | UNT_TO_UNT_ANS_REQ | target, source |
-| 0x09 | TELE_INT_CH_GRANT_UPDT | channel, call_timer_ms, target |
-| 0x14 | SNDCP_DATA_CH_GRANT | transmit_channel, receive_channel, target |
+| 0x03 | GRP_V_CH_GRANT_UPDT_EXP | service options, transmit_channel (T), receive_channel (R), talkgroup |
+| 0x05 | UNT_TO_UNT_ANS_REQ | service options, target, source |
+| 0x09 | TELE_INT_CH_GRANT_UPDT | service options, channel, call_timer_ms, target |
+| 0x14 | SNDCP_DATA_CH_GRANT | data service options (with NSAPI), transmit_channel, receive_channel, target |
 | 0x16 | SNDCP_DATA_CH_ANN_EXP | autonomous_access, requested_access, transmit_channel, receive_channel, data_access_control |
-| 0x20 | ACK_RSP_FNE | service_type, source or wacn/system_id, target |
+| 0x20 | ACK_RSP_FNE | service_type (emergency_alarm when $27), source or wacn/system_id, target |
 | 0x27 | DENY_RSP | service_type, reason, additional, target |
 | 0x28 | GRP_AFF_RSP | local_global, group_affiliation_value, group, target |
 | 0x2C | U_REG_RSP | response, system_id, source_id, source_address |
 | 0x2F | U_DE_REG_ACK | wacn, system_id, source |
-| 0x30 | SYNC_BCST | system_time, microslot, flags |
-| 0x33 | IDEN_UP_TDMA | identifier, offset, spacing, base_freq |
-| 0x34 | IDEN_UP_VU | identifier, offset, spacing, base_freq |
+| 0x30 | SYNC_BCST | system_time (no zone: the time base need not be UTC), microslot, flags (US, IST, MMU, MC, VL, LTO) |
+| 0x33 | IDEN_UP_TDMA | identifier, channel type (bandwidth, slots per carrier), offset, spacing, base_freq |
+| 0x34 | IDEN_UP_VU | identifier, BW VU (6.25 or 12.5 kHz), offset, spacing, base_freq |
+| 0x35 | TIME_DATE_ANN | UTC date, UTC time, local time offset (each only when valid) |
 | 0x39 | SCCB | rfss_id, site_id, channel_1/2, service_class_1/2 (alternate CCs) |
 | 0x3A | RFSS_STS_BCST | system_id, rfss_id, site_id, channel (current CC) |
 | 0x3B | NET_STS_BCST | wacn, system_id, channel, service_class |
@@ -702,6 +703,22 @@ and SRRCS traffic (#118):
 Under the Motorola MFID ($90), 0x00, 0x02 and 0x03 are MOT_GRG_ADD_CMD,
 MOT_GRG_CN_GRANT and MOT_GRG_CN_GRANT_UPDT. Every other (MFID, opcode)
 pair is emitted as UNKNOWN with the raw payload.
+
+A TSBK with the protected bit set (P = 1) has its opcode and arguments
+encrypted; only LB, P, MFID and the CRC are clear (TIA-102.AABB-B §5.2).
+It is emitted as PROTECTED with the raw opcode bits and argument bytes, and
+never field-decoded, whatever the MFID.
+
+**Service options** (AABC-E §2.3.24) are decoded on every grant that
+carries them: emergency (b7), protected, i.e. encrypted (b6), duplex (b5),
+packet mode (b4) and priority (b2-0). The SNDCP grant's data service
+options (§2.3.12) carry the NSAPI in b3-0 instead of a priority.
+
+**Time.** SYNC_BCST (§6.2.33) carries the system time to the 7.5 ms
+microslot, but the standard does not make it UTC, and IST = 1 says the
+system time may be unreliable (SRRCS sends IST = 1). TIME_DATE_ANN
+(§6.2.27) is UTC, with validity flags per field: prefer it when a system
+sends both.
 
 ### 7. Voice Frame Decode (DUID 0x5, 0xA)
 
@@ -769,11 +786,24 @@ Overlap-Add ─────► Window and combine voiced + unvoiced
 
 **File:** `p25/ident.rs` — `IdentTable`
 
-Channel numbers in TSBKs are 16-bit values encoding an identifier (4 bits) and channel index (12 bits). The `IdentTable` maps identifiers to frequency parameters from `IDEN_UP_TDMA` / `IDEN_UP_VU` / `IDEN_UP` messages:
+Channel numbers in TSBKs are 16-bit values encoding an identifier (4 bits) and channel number (12 bits). The `IdentTable` maps identifiers to frequency parameters from `IDEN_UP_TDMA` / `IDEN_UP_VU` / `IDEN_UP` messages (TIA-102.AABC-E §2.3.9):
 
 ```
-frequency = base_frequency + (channel_spacing × channel_index) + transmit_offset
+frequency = base_frequency + channel_spacing × ⌊channel_number / slots_per_carrier⌋
+slot      = channel_number mod slots_per_carrier
 ```
+
+`slots_per_carrier` is 1 for `IDEN_UP` and `IDEN_UP_VU`, and comes from the
+Channel Type of an `IDEN_UP_TDMA` (§2.3.40: 1, 2 or 4; a reserved type makes
+the identifier unusable). This is the downlink, the frequency we listen to.
+The transmit offset gives only the subscriber's uplink
+(`frequency + transmit_offset`); we never tune it.
+
+In an explicit channel pair, Channel (T) is the FNE transmit, the channel
+to follow, and Channel (R) is the FNE receive (the uplink). Channel (R) =
+$FFFF means implicit pairing: the uplink is Channel (T)'s frequency plus
+its identifier's transmit offset. Voice grants on TDMA identifiers are not
+followed, as Phase 2 voice is not decoded.
 
 ### 10. JSON Serialization
 
@@ -987,6 +1017,18 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   (CQPSK and C4FM); the change shows only on receivers more than 2.4 kHz
   off (the table under carrier recovery). User CPU on OLD, four ABBA
   pairs: main 44.6 s, this round 32.9 s (−26%), system 12 s → 3 s.
+- **#180, #181 (AABC-E protocol fields):** the decode is unchanged
+  (voice frames, calls, TSBK lines and lines are the same, and every TSBK
+  is in its old place); 3,624 TSBK lines gain or correct fields. IDEN_UP_TDMA
+  gains its Channel Type (all %0011, 2-slot); SNDCP grants and
+  announcements resolve Channel (R) = $FFFF to the implicit uplink
+  instead of null; grants gain the named service options (22
+  GRP_V_CH_GRANT encrypted, all TG 947, none emergency); SYNC_BCST drops
+  the "Z" and gains its flags (all IST = 1); ACK_RSP_FNE gains
+  emergency_alarm (none). No TSBK is protected. The grant's encrypted
+  bit matches the frames' encryption vote on every call (11 of 11).
+  RUSH1M, OLD and the control channel recording (CQPSK and C4FM) change
+  the same way, with no voice frame or TSBK gained or lost.
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 

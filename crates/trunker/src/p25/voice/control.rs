@@ -12,6 +12,7 @@
 //! - Octets 2-8: opcode-specific payload
 
 use crate::p25::consts::{MFID_MOTOROLA, MFID_STANDARD, MFID_STANDARD_ALT};
+use crate::p25::service_options::ServiceOptions;
 use crate::p25::types::{SourceId, TalkgroupId};
 use serde::Serialize;
 use std::fmt;
@@ -286,7 +287,7 @@ impl GroupVoiceTraffic {
 
     /// Service options byte.
     pub fn service_options(&self) -> ServiceOptions {
-        ServiceOptions(self.0.0[2])
+        ServiceOptions::new(self.0.0[2])
     }
 
     /// Talkgroup on the traffic channel.
@@ -298,72 +299,6 @@ impl GroupVoiceTraffic {
     pub fn source_unit(&self) -> SourceId {
         let bytes = &self.0.0;
         SourceId::new(((bytes[6] as u32) << 16) | ((bytes[7] as u32) << 8) | (bytes[8] as u32))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Service Options
-// ---------------------------------------------------------------------------
-
-/// Service options byte from Link Control payloads.
-///
-/// Bit layout:
-/// - Bit 7: Emergency
-/// - Bit 6: Protected (encrypted voice)
-/// - Bit 5: Full duplex
-/// - Bit 4: Packet switched
-/// - Bits 0-2: Priority (0-7)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ServiceOptions(u8);
-
-impl ServiceOptions {
-    /// Create from a raw byte.
-    pub fn new(byte: u8) -> Self {
-        Self(byte)
-    }
-
-    /// Whether this is an emergency transmission.
-    pub fn emergency(&self) -> bool {
-        self.0 & 0x80 != 0
-    }
-
-    /// Whether voice is encrypted.
-    pub fn protected(&self) -> bool {
-        self.0 & 0x40 != 0
-    }
-
-    /// Whether the channel is full duplex.
-    pub fn full_duplex(&self) -> bool {
-        self.0 & 0x20 != 0
-    }
-
-    /// Whether the channel is packet switched.
-    pub fn packet_switched(&self) -> bool {
-        self.0 & 0x10 != 0
-    }
-
-    /// Priority level (0-7).
-    pub fn priority(&self) -> u8 {
-        self.0 & 0x07
-    }
-}
-
-impl fmt::Display for ServiceOptions {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut flags = Vec::new();
-        if self.emergency() {
-            flags.push("EMERG");
-        }
-        if self.protected() {
-            flags.push("ENCR");
-        }
-        if self.full_duplex() {
-            flags.push("DUPLEX");
-        }
-        if self.packet_switched() {
-            flags.push("PKT");
-        }
-        write!(f, "{} pri={}", flags.join("+"), self.priority())
     }
 }
 
@@ -427,26 +362,6 @@ mod tests {
     }
 
     #[test]
-    fn service_options_all_set() {
-        let opts = ServiceOptions::new(0xFF);
-        assert!(opts.emergency());
-        assert!(opts.protected());
-        assert!(opts.full_duplex());
-        assert!(opts.packet_switched());
-        assert_eq!(opts.priority(), 7);
-    }
-
-    #[test]
-    fn service_options_none_set() {
-        let opts = ServiceOptions::new(0x00);
-        assert!(!opts.emergency());
-        assert!(!opts.protected());
-        assert!(!opts.full_duplex());
-        assert!(!opts.packet_switched());
-        assert_eq!(opts.priority(), 0);
-    }
-
-    #[test]
     fn opcode_all_known_values() {
         let cases = [
             (0x00, LinkControlOpcode::GroupVoiceTraffic),
@@ -504,12 +419,6 @@ mod tests {
     fn link_control_display() {
         let lc = LinkControlFields::new([0; 9]);
         assert_eq!(format!("{lc}"), "opcode=GRP_V_CH_USR, protected=false");
-    }
-
-    #[test]
-    fn service_options_display() {
-        let opts = ServiceOptions::new(0b10110101);
-        assert_eq!(format!("{opts}"), "EMERG+DUPLEX+PKT pri=5");
     }
 
     // -- Group Voice Channel User acceptance (TIA-102.AABF-D §7.3.1) --

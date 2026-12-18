@@ -530,10 +530,11 @@ mod tests {
             TsbkOpcode::IdentifierUpdate,
             TsbkPayload::IdentifierUpdate {
                 identifier: 6,
-                bandwidth: 12_500,
-                transmit_offset: -45_000_000,
+                bandwidth: Some(12_500),
+                transmit_offset: Some(-45_000_000),
                 channel_spacing: IDENT_SPACING_HZ as u32,
                 base_frequency: IDENT_BASE_HZ,
+                channel_type: None,
             },
         ));
         table
@@ -543,6 +544,7 @@ mod tests {
         tsbk(
             TsbkOpcode::GroupVoiceChannelGrant,
             TsbkPayload::GroupVoiceChannelGrant {
+                service_options: crate::p25::service_options::ServiceOptions::new(0x04),
                 channel: channel(851_800_000),
                 talkgroup: TalkgroupId::new(3605),
                 source: SourceId::new(1234),

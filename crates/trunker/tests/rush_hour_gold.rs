@@ -83,29 +83,31 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// Last change (#162, #163, #108: the receiver round. The AFC with the
-// global LO error from the control channel, the normalised Gardner loop
-// seeded with the clock error that LO error implies, the AGC cold start
-// and timing gear-shift, a first-order Costas loop with its detector
-// clipped, and rotated frame syncs ignored while a pipeline settles).
-// Voice frames 59,278 -> 59,296 (+18), all on weak channels: 851.825 +9
-// (LDUs missed 1 -> 0) and 853.1625 +9 (2 -> 1). The weak four's impaired
-// share fell 3.45% -> 2.03% (851.625 2.43 -> 0.99, 851.825 5.05 -> 2.64,
-// 852.7375 4.62 -> 3.20, 853.1625 2.81 -> 2.43), and 853.6125's 1.84% ->
-// 1.34%. Every other channel decodes the same frames with the same
-// impaired share; RMS phase error fell 0.1-0.9 degrees on all but 852.25
-// (unchanged). No channel lost a frame. The two recovered LDUs and better
-// link control on the weak channels add 38 link_control, 12
-// crypto_control, 2 data_fragment and 1 voice_header line. The control
-// channel gains 3 TSBKs at the start of the recording (12,148 -> 12,151;
-// the AGC cold start and timing gear-shift settle within the first TSDU,
-// #163) and loses
-// none: every baseline TSBK is in the new decode, in order and unchanged.
-// Calls (331), talkgroups and voice frequencies are unchanged. Lines
-// 94,283 -> 94,357.
+// Last change (#180, #181: AABC-E protocol fields). The decode is the
+// same; only TSBK fields change, so voice frames (59,296), calls (331),
+// talkgroups, voice frequencies, TSBK lines (12,151) and lines (94,357)
+// are unchanged, and every TSBK is in its old place. Of the 94,357
+// default lines, 3,624 change, all on TSBKs and each one of these:
+// - 785 IDEN_UP_TDMA gain channel_type 3 and slots_per_carrier 2
+//   (identifiers 2, 3 and 5; bandwidth stays 12,500 Hz, now from the
+//   Channel Type instead of the spacing);
+// - 735 SNDCP_DATA_CH_GRANT gain the data service options (raw 0 or 1:
+//   NSAPI 0 or 1, no flag set) and their Channel (R) = $FFFF
+//   receive_frequency, null before, is now the implicit uplink (806.x);
+// - 649 SNDCP_DATA_CH_ANN_EXP likewise fill receive_frequency;
+// - 568 GRP_V_CH_GRANT gain service_options and its named flags (546
+//   raw 0x04, 22 raw 0x44 = encrypted, all TG 947; no emergency);
+// - 524 SYNC_BCST lose the "Z" from system_time and gain the decoded
+//   flags (all 0x00042A: system_time_unreliable, as IST = 1);
+// - 283 ACK_RSP_FNE gain emergency_alarm (all false);
+// - 80 MOT_GRG_CN_GRANT gain the named flags (all raw 0).
+// No TSBK is protected. The call_quality lines (not in the digest) gain
+// grant_options: 11 encrypted, exactly the 11 calls whose frames are
+// encrypted; 11 null (calls set up by grant updates only).
+// docs/DECODER.md ("Gold Baseline History") has the receiver round before.
 
 /// FNV-1a digest of the default JSON output (every line).
-const EXPECTED_DECODE_DIGEST: u64 = 0x037a_ec29_8682_c1c2;
+const EXPECTED_DECODE_DIGEST: u64 = 0xb722_ca1d_49c0_4176;
 /// JSON lines in the default output.
 const EXPECTED_LINES: usize = 94_357;
 

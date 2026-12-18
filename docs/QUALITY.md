@@ -40,7 +40,7 @@ A dash means there was nothing to measure.
 ## `call_quality`
 
 ```jsonl
-{"type":"call_quality","call_id":12,"frequency":851.625,"talkgroup":3277,"source":9025055,"encrypted":false,"frames_expected":640,"clean":300,"corrected":250,"repeated":40,"muted":0,"silence":2,"lost":48,"clean_pct":46.88,"corrected_pct":39.06,"repeated_pct":6.25,"muted_pct":0.0,"lost_pct":7.5,"impaired_pct":13.75,"corrected_bits_mean":1.66,"fec_ber_pct":1.21,"symbols":1000,"evm_pct":23.56,"evm_db":-12.6,"phase_error_rms_deg":13.5,"deviation_error_rms_hz":null,"snr_est_db":14.1,"power_dbfs":-40.0,"sync_losses":4,"ldus_missed":5}
+{"type":"call_quality","call_id":12,"frequency":851.625,"talkgroup":3277,"source":9025055,"encrypted":false,"grant_options":{"service_options":4,"emergency":false,"encrypted":false,"duplex":false,"packet":false,"priority":4},"frames_expected":640,"clean":300,"corrected":250,"repeated":40,"muted":0,"silence":2,"lost":48,"clean_pct":46.88,"corrected_pct":39.06,"repeated_pct":6.25,"muted_pct":0.0,"lost_pct":7.5,"impaired_pct":13.75,"corrected_bits_mean":1.66,"fec_ber_pct":1.21,"symbols":1000,"evm_pct":23.56,"evm_db":-12.6,"phase_error_rms_deg":13.5,"deviation_error_rms_hz":null,"snr_est_db":14.1,"power_dbfs":-40.0,"sync_losses":4,"ldus_missed":5}
 ```
 
 | Field | Unit | Meaning |
@@ -50,6 +50,7 @@ A dash means there was nothing to measure.
 | `talkgroup` | | Talkgroup of the call. |
 | `source` | | Radio ID of the talker, or null if it was never known. |
 | `encrypted` | | True if most frames came from encrypted transmissions. The vote uses the header's ALGID, the LDU2 ALGID and the link control's encryption bit. Encrypted frames are never classed as repeated or silence by their content. On late entry (no header), the frames of the first LDU are classified before any vote arrives and count as clear, so an encrypted call joined late shows some repeated or silence frames from its ciphertext. |
+| `grant_options` | | The service options of the call's latest grant (TIA-102.AABC-E §2.3.24): the raw `service_options` octet and its `emergency`, `encrypted` (protected), `duplex`, `packet` and `priority` fields. Null when the call was set up only by grant updates, which carry no service options. `encrypted` here is what the grant announced; the top-level `encrypted` is what the frames showed. |
 | `frames_expected` | frames | Decoded plus lost. One frame is 20 ms of audio. |
 | `clean` | frames | Decoded with no bit errors corrected. |
 | `corrected` | frames | FEC corrected some bit errors, and the vocoder played the frame. |

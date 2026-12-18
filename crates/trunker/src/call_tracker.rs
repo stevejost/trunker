@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use crate::p25::service_options::ServiceOptions;
 use crate::p25::types::{Frequency, SourceId, TalkgroupId};
 
 /// Lifecycle state of an open voice call.
@@ -68,6 +69,9 @@ pub struct Call {
     /// Kept when link control corrects `source`, so repeats of that grant
     /// are still recognised as refreshes.
     pub granted_source: Option<SourceId>,
+    /// Service options from the latest grant for this call that carried
+    /// them (TIA-102.AABC-E §2.3.24); `None` when no grant did.
+    pub service_options: Option<ServiceOptions>,
     /// Number of decoded voice frames in this call.
     pub frame_count: u32,
     /// Number of voice frames that carried decoded audio.
@@ -114,6 +118,7 @@ impl CallTracker {
             source,
             source_confirmed: false,
             granted_source: None,
+            service_options: None,
             frame_count: 0,
             audio_frame_count: 0,
             state: CallState::Pending,

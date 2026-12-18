@@ -73,6 +73,8 @@ pub struct IdentifierEntry {
     pub channel_spacing: u32,
     /// Transmit offset in hertz.
     pub transmit_offset: i64,
+    /// Slots per carrier: 1 for FDMA, 2 or 4 for TDMA.
+    pub slots_per_carrier: u8,
 }
 
 /// A logged activity event for display in the TUI.
@@ -137,12 +139,14 @@ impl MonitorState {
     /// Resolve a channel number to a frequency in MHz using the identifier table.
     ///
     /// Channel format: upper 4 bits = identifier, lower 12 bits = channel index.
-    /// Frequency = base_frequency + channel_spacing * channel_index, converted to MHz.
+    /// Frequency = base_frequency + channel_spacing * (channel_index /
+    /// slots_per_carrier), converted to MHz (TIA-102.AABC-E §2.3.9.2).
     pub fn resolve_frequency(&self, channel: u16) -> Option<f64> {
         let identifier = (channel >> 12) as usize;
         let channel_index = channel & 0x0FFF;
         let entry = self.identifiers.get(identifier)?.as_ref()?;
-        let hz = entry.base_frequency + entry.channel_spacing as u64 * channel_index as u64;
+        let carrier = channel_index / u16::from(entry.slots_per_carrier.max(1));
+        let hz = entry.base_frequency + entry.channel_spacing as u64 * carrier as u64;
         Some(hz as f64 / 1_000_000.0)
     }
 
@@ -202,26 +206,38 @@ impl MonitorState {
                 *talkgroup_b,
             ),
             ParsedMessage::GroupVoiceGrantUpdateExplicit {
-                receive_channel,
-                receive_frequency,
+                transmit_channel,
+                transmit_frequency,
                 talkgroup,
-            } => self.apply_grant_explicit(*receive_channel, *receive_frequency, *talkgroup),
+            } => self.apply_grant_explicit(*transmit_channel, *transmit_frequency, *talkgroup),
             ParsedMessage::IdentifierUpdate {
-                identifier,
-                base_frequency,
-                channel_spacing,
-                transmit_offset,
-            }
-            | ParsedMessage::IdentifierUpdateTdma {
                 identifier,
                 base_frequency,
                 channel_spacing,
                 transmit_offset,
             } => self.update_identifier(
                 *identifier,
-                *base_frequency,
-                *channel_spacing,
-                *transmit_offset,
+                Some(IdentifierEntry {
+                    base_frequency: *base_frequency,
+                    channel_spacing: *channel_spacing,
+                    transmit_offset: *transmit_offset,
+                    slots_per_carrier: 1,
+                }),
+            ),
+            ParsedMessage::IdentifierUpdateTdma {
+                identifier,
+                base_frequency,
+                channel_spacing,
+                transmit_offset,
+                slots_per_carrier,
+            } => self.update_identifier(
+                *identifier,
+                slots_per_carrier.map(|slots_per_carrier| IdentifierEntry {
+                    base_frequency: *base_frequency,
+                    channel_spacing: *channel_spacing,
+                    transmit_offset: *transmit_offset,
+                    slots_per_carrier,
+                }),
             ),
             ParsedMessage::NetworkStatusBroadcast {
                 wacn,
@@ -267,7 +283,7 @@ impl MonitorState {
         );
     }
 
-    /// Apply an explicit grant update.
+    /// Apply an explicit grant update on its Channel (T).
     fn apply_grant_explicit(&mut self, channel: u16, frequency: Option<f64>, talkgroup: u16) {
         self.upsert_grant(channel, frequency, talkgroup, None);
         self.add_activity(
@@ -346,20 +362,11 @@ impl MonitorState {
         }
     }
 
-    /// Update the identifier table entry.
-    fn update_identifier(
-        &mut self,
-        identifier: u8,
-        base_frequency: u64,
-        channel_spacing: u32,
-        transmit_offset: i64,
-    ) {
-        if (identifier as usize) < self.identifiers.len() {
-            self.identifiers[identifier as usize] = Some(IdentifierEntry {
-                base_frequency,
-                channel_spacing,
-                transmit_offset,
-            });
+    /// Update the identifier table entry; `None` clears it (an
+    /// identifier whose channels cannot be resolved).
+    fn update_identifier(&mut self, identifier: u8, entry: Option<IdentifierEntry>) {
+        if let Some(slot) = self.identifiers.get_mut(identifier as usize) {
+            *slot = entry;
         }
     }
 
@@ -481,12 +488,27 @@ mod tests {
     #[test]
     fn identifier_table_populated_from_iden_up_tdma() {
         let mut state = default_state();
-        let json = r#"{"name":"IDEN_UP_TDMA","identifier":4,"bandwidth":12500,"transmit_offset":-39000000,"channel_spacing":12500,"base_frequency":935012500}"#;
+        let json = r#"{"name":"IDEN_UP_TDMA","identifier":4,"bandwidth":12500,"transmit_offset":-39000000,"channel_spacing":12500,"base_frequency":935012500,"channel_type":3,"slots_per_carrier":2}"#;
         state.process_message(json);
 
         let entry = state.identifiers[4].unwrap();
         assert_eq!(entry.base_frequency, 935012500);
         assert_eq!(entry.channel_spacing, 12500);
+        assert_eq!(entry.slots_per_carrier, 2);
+        // Channel number 11 is slot 1 of carrier 5 (TIA-102.AABC-E §2.3.9.2).
+        let freq = state.resolve_frequency(0x400B).unwrap();
+        assert!((freq - 935.075).abs() < 0.000_001, "{freq}");
+    }
+
+    #[test]
+    fn iden_up_tdma_without_slots_is_not_resolvable() {
+        // A reserved Channel Type, or a line from before the slots were
+        // decoded: the channels cannot be resolved.
+        let mut state = default_state();
+        let json = r#"{"name":"IDEN_UP_TDMA","identifier":4,"bandwidth":null,"transmit_offset":-39000000,"channel_spacing":12500,"base_frequency":935012500,"channel_type":9,"slots_per_carrier":null}"#;
+        state.process_message(json);
+        assert!(state.identifiers[4].is_none());
+        assert!(state.resolve_frequency(0x400B).is_none());
     }
 
     #[test]
@@ -542,6 +564,7 @@ mod tests {
             base_frequency: 851_000_000,
             channel_spacing: 12_500,
             transmit_offset: 0,
+            slots_per_carrier: 1,
         });
 
         // Add grants on different channels (higher channel index = higher freq)
@@ -577,6 +600,7 @@ mod tests {
             base_frequency: 851_000_000,
             channel_spacing: 12_500,
             transmit_offset: 0,
+            slots_per_carrier: 1,
         });
 
         let grant1 = r#"{"name":"GRP_V_CH_GRANT","channel":500,"frequency":null,"talkgroup":100,"source":1}"#;
@@ -667,7 +691,7 @@ mod tests {
     #[test]
     fn grant_update_explicit_creates_grant() {
         let mut state = default_state();
-        let json = r#"{"name":"GRP_V_CH_GRANT_UPDT_EXP","receive_channel":500,"receive_frequency":852.5,"talkgroup":100}"#;
+        let json = r#"{"name":"GRP_V_CH_GRANT_UPDT_EXP","transmit_channel":500,"transmit_frequency":852.5,"receive_channel":65535,"receive_frequency":807.5,"talkgroup":100}"#;
         state.process_message(json);
 
         assert!(state.active_grants.contains_key(&500));

@@ -906,6 +906,7 @@ mod tests {
             frequency: Frequency::from_hz(frequency_hz),
             talkgroup: TalkgroupId::new(100),
             source: None,
+            service_options: None,
             quality,
         }
     }

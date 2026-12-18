@@ -283,7 +283,9 @@ fn parse_real_iden_up_tdma() {
             base_frequency,
             channel_spacing,
             transmit_offset,
+            slots_per_carrier,
         } => {
+            assert_eq!(slots_per_carrier, None, "a line from before #180");
             assert_eq!(identifier, 4);
             assert_eq!(base_frequency, 935012500);
             assert_eq!(channel_spacing, 12500);

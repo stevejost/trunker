@@ -39,7 +39,7 @@ p25 cc --device "driver=rtlsdr" -f 852350000 --gain 40 \
 **Output (one JSON object per line):**
 
 ```jsonl
-{"nac":"0x5FC","opcode":"0x00","name":"GRP_V_CH_GRANT","last_block":true,"manufacturer_id":0,"channel":24841,"frequency":851.0625,"talkgroup":3769,"source":12345}
+{"nac":"0x5FC","opcode":"0x00","name":"GRP_V_CH_GRANT","last_block":true,"manufacturer_id":0,"service_options":4,"emergency":false,"encrypted":false,"duplex":false,"packet":false,"priority":4,"channel":24841,"frequency":851.0625,"talkgroup":3769,"source":12345}
 {"nac":"0x5FC","opcode":"0x3A","name":"RFSS_STS_BCST","last_block":true,"manufacturer_id":0,"system_id":"0x5F2","rfss_id":1,"site_id":1,"channel":56691,"frequency":852.35}
 {"nac":"0x5FC","opcode":"0x3D","name":"IDEN_UP","last_block":true,"manufacturer_id":0,"identifier":6,"bandwidth":12500,"transmit_offset":-45000000,"channel_spacing":6250,"base_frequency":851006250}
 ```
@@ -108,7 +108,9 @@ and why. With `--json-output` it adds a `call_quality` line as each call
 ends, and a `channel_quality` line per channel at the end. The lines show
 what the listener hears (frames clean, corrected, repeated, muted or lost)
 and what caused it (EVM, phase error, SNR estimate, received power, and the
-idle power between calls). In stats mode it adds a `quality:` part to each
+idle power between calls). A `call_quality` line also has `grant_options`:
+the service options (emergency, encrypted, priority) of the call's latest
+grant, or `null` when only grant updates, which carry none, set it up. In stats mode it adds a `quality:` part to each
 stats line and prints a per-channel table on stderr. `p25 cc --quality`
 prints the control channel's figures. Without the flag the output is
 unchanged. See [docs/QUALITY.md](docs/QUALITY.md) for every field.
@@ -265,7 +267,16 @@ All messages include fields suitable for filtering with `jq` or any JSON-aware t
 | `talkgroup` | `GRP_V_CH_GRANT`, `GRP_V_CH_GRANT_UPDT_EXP` |
 | `source` | `GRP_V_CH_GRANT`, `UNT_TO_UNT_ANS_REQ`, `U_DE_REG_ACK`, `ACK_RSP_FNE` |
 | `frequency_1`, `frequency_2` | `SCCB` (the site's alternate control channels, MHz) |
-| `system_time` | `SYNC_BCST` (UTC, e.g. `"2026-02-17T04:17:53.700Z"`) |
+| `service_options`, `emergency`, `encrypted`, `duplex`, `packet`, `priority` | Every grant that carries service options: `GRP_V_CH_GRANT`, `GRP_V_CH_GRANT_UPDT_EXP`, `UNT_TO_UNT_ANS_REQ`, `TELE_INT_CH_GRANT_UPDT`, `MOT_GRG_CN_GRANT`. `service_options` is the raw octet; `encrypted` is its protected bit |
+| `nsapi` | `SNDCP_DATA_CH_GRANT` (with `service_options`, `emergency`, `encrypted`, `duplex`, `packet`) |
+| `slot` (`slot_a`, `slot_b`) | Grants on a TDMA channel only: the slot, whose carrier `frequency` gives |
+| `transmit_frequency`, `receive_frequency` | Explicit channel pairs. `transmit_frequency` is the frequency to listen to; `receive_frequency` is the subscriber uplink (with `receive_channel` 65535 it is the implicit pair of the transmit channel) |
+| `bandwidth`, `transmit_offset` | `IDEN_UP`, `IDEN_UP_VU`, `IDEN_UP_TDMA`. `null` for a reserved bandwidth, or for an identifier with no transmit offset |
+| `channel_type`, `slots_per_carrier` | `IDEN_UP_TDMA` |
+| `emergency_alarm` | `ACK_RSP_FNE` (the acknowledged service is an emergency alarm) |
+| `system_time` | `SYNC_BCST`, in the system's own time base, which need not be UTC, so it carries no zone (e.g. `"2026-02-17T04:17:53.700"`). `system_time_unreliable` is `true` when the system says its time may be wrong. Also `tdma_unsynced`, `microslot_unlocked`, `minute_correction_us`, `local_time_offset_minutes` |
+| `utc_date`, `utc_time`, `local_time_offset_minutes` | `TIME_DATE_ANN`: UTC, each `null` unless the system marks it valid. Prefer it to `SYNC_BCST` when a system sends both |
+| `protected`, `data` | `PROTECTED`: a TSBK whose opcode and arguments are encrypted. Its `opcode` is shown raw; nothing else is decoded |
 
 **Fields present on every voice event:**
 
@@ -294,6 +305,9 @@ p25 cc ... | jq 'select(.name == "NET_STS_BCST" or .name == "RFSS_STS_BCST")'
 
 # The site's alternate control channels
 p25 cc ... | jq 'select(.name == "SCCB") | [.frequency_1, .frequency_2]'
+
+# Emergency grants
+p25 cc ... | jq 'select(.emergency == true)'
 
 # Voice frames from trunk mode
 p25 trunk ... | jq 'select(.type == "voice_frame")'
