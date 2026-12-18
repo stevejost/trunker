@@ -115,7 +115,10 @@ pub fn decode_control_channel(
             if matches!(event, ReceiverEvent::Nid(_)) {
                 heartbeat.record_cc_sync();
             }
-            heartbeat.record_carrier(carrier_estimate(&pipeline, config.channel_frequency));
+            heartbeat.record_carrier(carrier_estimate(
+                pipeline.carrier_offset_hz(),
+                config.channel_frequency,
+            ));
             let nac = pipeline.current_nac();
             event_handler::handle_receiver_event(
                 nac,
@@ -153,16 +156,17 @@ pub fn decode_control_channel(
     Ok(())
 }
 
-/// The carrier offset `pipeline` measures on the channel at `frequency`
-/// (zero when unknown: no ppm), once it knows it.
+/// The carrier estimate of a control channel at `frequency` (zero when
+/// unknown: no ppm) whose whole carrier offset, NCO correction included,
+/// is `offset_hz` hertz, once it is known.
 pub(crate) fn carrier_estimate(
-    pipeline: &ChannelPipeline,
+    offset_hz: Option<f64>,
     frequency: Frequency,
 ) -> Option<CarrierEstimate> {
-    let offset_hz = pipeline.carrier_offset_hz()?;
+    let offset_hz = offset_hz?;
     Some(CarrierEstimate {
         offset_hz,
-        lo_ppm: LoError::from_offset(offset_hz, frequency).map(LoError::ppm),
+        lo_ppm: LoError::ppm_at(offset_hz, frequency),
     })
 }
 
@@ -289,20 +293,12 @@ mod tests {
 
     #[test]
     fn carrier_estimate_needs_a_known_offset_and_frequency_for_ppm() {
-        let mut pipeline = ChannelPipeline::new(PipelineConfig {
-            sample_rate: 48_000,
-            modulation: pipeline::Modulation::Cqpsk,
-            nid_integrity: NidIntegrityPolicy::Strict,
-            sync_timeout_samples: None,
-        })
-        .unwrap();
         let frequency = Frequency::from_hz(853_450_000);
-        assert_eq!(carrier_estimate(&pipeline, frequency), None);
-        pipeline.seed_carrier_offset(446.0);
-        let estimate = carrier_estimate(&pipeline, frequency).unwrap();
+        assert_eq!(carrier_estimate(None, frequency), None);
+        let estimate = carrier_estimate(Some(446.0), frequency).unwrap();
         assert_eq!(estimate.offset_hz, 446.0);
         assert!((estimate.lo_ppm.unwrap() - 0.5226).abs() < 1e-4);
-        let unknown = carrier_estimate(&pipeline, Frequency::from_hz(0)).unwrap();
+        let unknown = carrier_estimate(Some(446.0), Frequency::from_hz(0)).unwrap();
         assert_eq!(unknown.lo_ppm, None);
     }
 

@@ -1247,8 +1247,7 @@ pub fn channel_quality_line(channel: &ChannelQuality, modulation: Modulation) ->
         lo_ppm: rounded(
             channel
                 .carrier_offset_hz
-                .and_then(|offset| LoError::from_offset(offset, channel.frequency))
-                .map(LoError::ppm),
+                .and_then(|offset| LoError::ppm_at(offset, channel.frequency)),
             4,
         ),
     };

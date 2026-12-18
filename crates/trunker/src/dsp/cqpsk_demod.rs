@@ -13,7 +13,7 @@ use std::f32::consts::FRAC_PI_4;
 
 use num_complex::Complex;
 
-use super::afc::{Afc, costas_offset_hz};
+use super::afc::Afc;
 use super::agc::Agc;
 use super::costas::CostasLoop;
 use super::cqpsk_rx_filter::{CqpskRxFilter, nominal_symbol_power, rx_filter_coefficients};
@@ -23,7 +23,7 @@ use super::probe::{NoProbe, Probe};
 use super::quality::level_error;
 use super::rrc_filter::ComplexRrcFilter;
 use super::slicer::DibitSlicer;
-use super::sync::{QuadrantRotation, SyncDetector};
+use super::sync::{LDU_SYMBOLS, QuadrantRotation, SyncDetector};
 use super::timing::SymbolEvent;
 use crate::params::ReceiverParams;
 
@@ -71,6 +71,17 @@ pub const COSTAS_BETA: f32 = 0.0;
 /// TDULCs, HDU and first LDU were lost.
 pub const ROTATED_SYNC_SETTLE_SYMBOLS: u32 = 72;
 
+/// Symbols after a frame sync during which a rotated frame sync is not
+/// acted on: 3456, 0.72 s, four LDUs (TIA-102.BAAA-B §7.2.2: an LDU is
+/// 864 symbols, [`LDU_SYMBOLS`]).
+///
+/// A pipeline that found a true sync within the last four LDUs is in the
+/// right quadrant; a rotated pattern there is a false match, and stepping
+/// on it would throw a locked loop off by a quadrant or two. A loop that
+/// really is off a quadrant finds no true sync at all, so the guard
+/// delays its correction by at most four LDUs.
+pub const ROTATED_SYNC_GUARD_SYMBOLS: u32 = 4 * LDU_SYMBOLS;
+
 /// Rescale factor: converts arg() output (radians) to 4-level deviation.
 /// At +/-pi/4 and +/-3pi/4, this maps to +/-1 and +/-3.
 const RESCALE: f32 = 1.0 / FRAC_PI_4;
@@ -103,6 +114,9 @@ pub struct CqpskDemodulator {
     sync_samples: Vec<f32>,
     /// Symbols since the demodulator was built or reset (saturating).
     symbols: u32,
+    /// Symbols since the last frame sync, true or rotated (saturating);
+    /// kept across resets.
+    symbols_since_sync: u32,
     /// Sample clock error the timing loop was seeded with, in ppm; kept
     /// across resets (the clock does not change when tracking is lost).
     clock_error_ppm: Option<f32>,
@@ -152,6 +166,7 @@ impl CqpskDemodulator {
             locked: false,
             sync_samples: Vec::with_capacity(SYNC_DIBITS * 2),
             symbols: 0,
+            symbols_since_sync: u32::MAX,
             clock_error_ppm: None,
             last_level_error: 0.0,
         }
@@ -207,8 +222,9 @@ impl CqpskDemodulator {
     /// The whole carrier estimate at this symbol, in hertz: the rotator's
     /// offset plus what the Costas loop holds (which jitters by tens of
     /// hertz from symbol to symbol).
-    pub fn carrier_estimate_hz(&self) -> f64 {
-        self.afc.offset_hz() + costas_offset_hz(&self.costas)
+    #[cfg(test)]
+    pub(crate) fn carrier_estimate_hz(&self) -> f64 {
+        self.afc.offset_hz() + super::afc::rotation_offset_hz(f64::from(self.costas.phase()))
     }
 
     /// Whether the rotator's offset is settled (see [`Afc::is_settled`]).
@@ -258,22 +274,17 @@ impl CqpskDemodulator {
     /// clock-error seed if one was given).
     ///
     /// The AFC is kept (see [`Afc::restart`]): the oscillator did not
-    /// jump.
+    /// jump. So is the count of symbols since the last frame sync, which
+    /// guards against rotated syncs.
     pub fn reset_tracking(&mut self) {
-        let clock_error_ppm = self.clock_error_ppm;
-        let afc = self.take_afc();
-        *self = Self::with_params(&self.params);
-        self.afc = afc;
-        if let Some(ppm) = clock_error_ppm {
+        let fresh = Self::with_params(&self.params);
+        let old = std::mem::replace(self, fresh);
+        self.afc = old.afc;
+        self.afc.restart();
+        self.symbols_since_sync = old.symbols_since_sync;
+        if let Some(ppm) = old.clock_error_ppm {
             self.seed_clock_error_ppm(ppm);
         }
-    }
-
-    /// The AFC, restarted for a reset, leaving a fresh one in its place.
-    fn take_afc(&mut self) -> Afc {
-        let mut afc = std::mem::replace(&mut self.afc, Afc::new(&self.params.afc));
-        afc.restart();
-        afc
     }
 
     /// Like [`reset_tracking`](Self::reset_tracking), but keep the AGC
@@ -334,6 +345,7 @@ impl CqpskDemodulator {
     fn process_level<P: Probe>(&mut self, level: f32, probe: &mut P) -> Option<SymbolEvent> {
         self.last_level_error = level_error(level);
         self.symbols = self.symbols.saturating_add(1);
+        self.symbols_since_sync = self.symbols_since_sync.saturating_add(1);
         let dibit = self.slicer.slice(level);
         probe.slicer(level, dibit);
         self.sync_samples.push(level);
@@ -374,19 +386,27 @@ impl CqpskDemodulator {
         self.gardner.on_lock();
         self.afc.on_sync();
         self.costas.mark_sync();
+        self.symbols_since_sync = 0;
     }
 
     /// The quadrant rotation of a frame sync just received rotated, if
-    /// one was, outside a data unit (#108), once the receiver has settled
-    /// ([`ROTATED_SYNC_SETTLE_SYMBOLS`]).
+    /// one was and may be acted on (see
+    /// [`accepts_rotated_sync`](Self::accepts_rotated_sync)).
     fn rotated_sync(&self) -> Option<QuadrantRotation> {
-        if self.in_data_unit
-            || self.symbols < ROTATED_SYNC_SETTLE_SYMBOLS
-            || !self.afc.accepts_rotated_sync()
-        {
+        if !self.accepts_rotated_sync() {
             return None;
         }
         self.sync_detector.rotated_match()
+    }
+
+    /// Whether a rotated frame sync may step the Costas loop (#108): only
+    /// outside a data unit, once the receiver has settled
+    /// ([`ROTATED_SYNC_SETTLE_SYMBOLS`]), and when no frame sync came in
+    /// the last [`ROTATED_SYNC_GUARD_SYMBOLS`].
+    fn accepts_rotated_sync(&self) -> bool {
+        !self.in_data_unit
+            && self.symbols >= ROTATED_SYNC_SETTLE_SYMBOLS
+            && self.symbols_since_sync >= ROTATED_SYNC_GUARD_SYMBOLS
     }
 
     /// A frame sync arrived rotated by `rotation`: the Costas loop locked
@@ -493,7 +513,7 @@ mod tests {
     fn reset_tracking_keep_agc_keeps_gain_and_resets_loops() {
         let mut demod = CqpskDemodulator::new();
         run_on_weak_tone(&mut demod);
-        demod.costas.seed(0.5, 0.01);
+        demod.costas.step(0.5);
         let (gain_before, ..) = demod.diagnostics();
         assert!(gain_before > 10.0, "weak tone gain: {gain_before}");
 
@@ -816,6 +836,37 @@ mod tests {
             cold.afc.is_acquiring(),
             "an unconfirmed estimate is acquired again"
         );
+    }
+
+    #[test]
+    fn rotated_syncs_wait_for_the_settle_and_four_ldus_after_a_sync() {
+        let mut demod = CqpskDemodulator::new();
+        assert!(!demod.accepts_rotated_sync(), "still settling");
+        demod.symbols = ROTATED_SYNC_SETTLE_SYMBOLS;
+        assert!(demod.accepts_rotated_sync(), "settled, no sync yet");
+        demod.set_in_data_unit(true);
+        assert!(!demod.accepts_rotated_sync(), "inside a data unit");
+        demod.set_in_data_unit(false);
+
+        demod.on_sync();
+        demod.symbols_since_sync = ROTATED_SYNC_GUARD_SYMBOLS - 1;
+        assert!(
+            !demod.accepts_rotated_sync(),
+            "a sync came within four LDUs"
+        );
+        demod.symbols_since_sync = ROTATED_SYNC_GUARD_SYMBOLS;
+        assert!(demod.accepts_rotated_sync());
+    }
+
+    #[test]
+    fn resets_keep_the_symbols_since_the_last_sync() {
+        let mut demod = CqpskDemodulator::new();
+        demod.on_sync();
+        demod.symbols_since_sync = 100;
+        demod.reset_tracking();
+        assert_eq!((demod.symbols, demod.symbols_since_sync), (0, 100));
+        demod.reset_tracking_keep_agc();
+        assert_eq!((demod.symbols, demod.symbols_since_sync), (0, 100));
     }
 
     #[test]

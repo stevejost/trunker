@@ -95,25 +95,19 @@ pub const TRACKING_GAIN: f32 = 1.0 / 2_400.0;
 /// gaps between the data units of a call: the next frame sync arrives
 /// within a few dozen symbols of the last data unit's end, and its
 /// symbols are tracked. (Counting from the last sync instead would hold
-/// the loop on every sync of a call, since LDUs are 1728 symbols apart;
+/// the loop on every sync of a call, since LDUs are 864 symbols apart;
 /// measured on RUSH1M 852.7375 that costs 0.4 points of impairment.)
 pub const COSTAS_HOLD_SYMBOLS: u32 = 360;
 
-/// Symbols after a frame sync during which a rotated frame sync is not
-/// acted on: 3456, two LDUs (TIA-102.BAAA-B §8.2: an LDU is 1728
-/// symbols).
-///
-/// A pipeline that found a true sync within the last two frames is in the
-/// right quadrant; a rotated pattern there is a false match, and stepping
-/// on it would throw a locked loop off by a quadrant or two. A loop that
-/// really is off a quadrant finds no true sync at all, so the guard
-/// delays its correction by at most two frames.
-pub const ROTATED_SYNC_GUARD_SYMBOLS: u32 = 2 * 1_728;
-
 /// Time constants of tracking after which a synced estimate counts as
 /// settled: 3. The rotator then carries all but e⁻³ (5%) of what the
-/// Costas loop held when the sync confirmed it (at most the coarse
-/// acquisition's ±150 Hz, so under 8 Hz, 0.01 ppm at 850 MHz).
+/// Costas loop held when the sync confirmed it. A fresh pipeline does not
+/// acquire, so its Costas loop may hold the whole offset at that sync (up
+/// to its ±600 Hz basin; about 446 Hz on RUSH): the residual is then up
+/// to about 30 Hz, 0.035 ppm at 850 MHz, far inside the basin of the
+/// voice channels it seeds. The control channel's LO error is refreshed
+/// on every event while it is locked, so later voice channels get the
+/// converged value.
 const SETTLING_TIME_CONSTANTS: f32 = 3.0;
 
 /// IF sample rate in hertz, as f64.
@@ -153,6 +147,12 @@ impl LoError {
         self.ppm
     }
 
+    /// The error in parts per million that puts a carrier at `frequency`
+    /// `offset_hz` hertz off; `None` for a zero frequency (unknown).
+    pub fn ppm_at(offset_hz: f64, frequency: Frequency) -> Option<f64> {
+        Self::from_offset(offset_hz, frequency).map(Self::ppm)
+    }
+
     /// The offset of a carrier at `frequency`, in hertz.
     pub fn offset_hz(self, frequency: Frequency) -> f64 {
         self.ppm * PER_MILLION * frequency.hz() as f64
@@ -188,8 +188,6 @@ pub struct Afc {
     /// Consecutive symbols outside any data unit since the last frame
     /// sync (saturating).
     idle_symbols: u32,
-    /// Symbols since the last frame sync (saturating).
-    symbols_since_sync: u32,
     /// Symbols tracked inside data units since the offset was confirmed
     /// (saturating; seeded offsets start settled).
     tracked_symbols: u32,
@@ -219,7 +217,6 @@ impl Afc {
             coarse: None,
             confirmed: false,
             idle_symbols: u32::MAX,
-            symbols_since_sync: u32::MAX,
             tracked_symbols: 0,
             params: *params,
         }
@@ -243,11 +240,6 @@ impl Afc {
     /// be held meanwhile: the rotator still moves.
     pub fn is_acquiring(&self) -> bool {
         self.coarse.is_some()
-    }
-
-    /// Whether the offset is known (seeded, or confirmed by a sync).
-    pub fn is_confirmed(&self) -> bool {
-        self.confirmed
     }
 
     /// Whether the rotator's offset is a settled estimate of the carrier:
@@ -294,8 +286,7 @@ impl Afc {
             return;
         };
         coarse.blocks += 1;
-        let gain = 1.0 / f64::from(coarse.blocks.saturating_sub(PULL_IN_BLOCKS).max(1));
-        let step_hz = gain * coarse.sum.arg() * IF_RATE_HZ / TAU;
+        let step_hz = coarse_block_gain(coarse.blocks) * coarse.sum.arg() * IF_RATE_HZ / TAU;
         coarse.samples = 0;
         coarse.sum = Complex::new(0.0, 0.0);
         if coarse.blocks >= self.params.coarse_blocks {
@@ -319,7 +310,6 @@ impl Afc {
     /// After the Costas loop updated on a symbol: inside a data unit, move
     /// a share of its phase into the rotator.
     pub fn on_symbol(&mut self, costas: &mut CostasLoop, in_data_unit: bool) {
-        self.symbols_since_sync = self.symbols_since_sync.saturating_add(1);
         if !in_data_unit {
             self.idle_symbols = self.idle_symbols.saturating_add(1);
             return;
@@ -334,7 +324,7 @@ impl Afc {
         let share = self.params.tracking_gain * costas.phase();
         if share != 0.0 {
             costas.step(-share);
-            self.retune(self.offset_hz + f64::from(share) * HZ_PER_RADIAN_PER_SYMBOL);
+            self.retune(self.offset_hz + rotation_offset_hz(f64::from(share)));
         }
     }
 
@@ -344,13 +334,6 @@ impl Afc {
         self.confirmed = true;
         self.coarse = None;
         self.idle_symbols = 0;
-        self.symbols_since_sync = 0;
-    }
-
-    /// Whether a rotated frame sync may step the Costas loop: only when
-    /// no true sync came in the last [`ROTATED_SYNC_GUARD_SYMBOLS`].
-    pub fn accepts_rotated_sync(&self) -> bool {
-        self.symbols_since_sync >= ROTATED_SYNC_GUARD_SYMBOLS
     }
 
     /// The pipeline restarted its tracking after a sync timeout. A
@@ -371,10 +354,23 @@ impl Afc {
     }
 }
 
-/// The carrier offset `costas` holds, in hertz: its phase is a rotation
-/// per symbol.
-pub fn costas_offset_hz(costas: &CostasLoop) -> f64 {
-    f64::from(costas.phase()) * HZ_PER_RADIAN_PER_SYMBOL
+/// The share of coarse block `block`'s (from 1) estimate the rotator
+/// takes: all of it for the first [`PULL_IN_BLOCKS`], then 1/2, 1/3, ...,
+/// so the later blocks are averaged.
+fn coarse_block_gain(block: u32) -> f64 {
+    1.0 / f64::from(block.saturating_sub(PULL_IN_BLOCKS) + 1)
+}
+
+/// The rotation of every differential product, in radians per symbol, by
+/// a carrier `offset_hz` hertz off.
+pub(crate) fn rotation_per_symbol(offset_hz: f64) -> f64 {
+    offset_hz / HZ_PER_RADIAN_PER_SYMBOL
+}
+
+/// The carrier offset in hertz that rotates every differential product by
+/// `radians` per symbol (the Costas loop's phase is such a rotation).
+pub(crate) fn rotation_offset_hz(radians: f64) -> f64 {
+    radians * HZ_PER_RADIAN_PER_SYMBOL
 }
 
 #[cfg(test)]
@@ -443,9 +439,13 @@ mod tests {
     const CLEAN_ACQUISITION_ERROR_HZ: f64 = 150.0;
 
     #[test]
-    fn coarse_acquisition_finds_offsets_up_to_3_khz_in_75_ms() {
+    fn coarse_acquisition_finds_offsets_up_to_10_khz_in_75_ms() {
+        // Rotated syncs are shown to reach about 2.7 kHz
+        // (tests/cold_start_wideband.rs); beyond that only coarse
+        // acquisition finds the carrier. It is unambiguous to ±12 kHz.
         for offset_hz in [
-            -3_000.0, -1_150.0, -760.0, 0.0, 446.0, 760.0, 1_150.0, 3_000.0,
+            -10_000.0, -6_000.0, -3_000.0, -1_150.0, -760.0, 0.0, 446.0, 760.0, 1_150.0, 3_000.0,
+            6_000.0, 10_000.0,
         ] {
             let (afc, used) = acquire(&offset_signal(offset_hz, 1_000));
             assert!(!afc.is_acquiring());
@@ -467,7 +467,7 @@ mod tests {
     #[test]
     fn a_fresh_afc_leaves_the_costas_loop_free_until_a_restart() {
         let mut afc = Afc::new(&AfcParams::default());
-        assert!(!afc.is_acquiring() && !afc.is_confirmed());
+        assert!(!afc.is_acquiring() && !afc.confirmed);
         assert!(!afc.holds_costas(false), "the Costas loop acquires alone");
         afc.restart();
         assert!(afc.is_acquiring(), "no sync within the timeout: acquire");
@@ -478,7 +478,7 @@ mod tests {
     fn seeded_afc_does_not_acquire_and_is_confirmed() {
         let mut afc = Afc::new(&AfcParams::default());
         afc.seed(-250.0);
-        assert!(!afc.is_acquiring() && afc.is_confirmed());
+        assert!(!afc.is_acquiring() && afc.confirmed);
         assert_eq!(afc.offset_hz(), -250.0);
         afc.restart();
         assert!(!afc.is_acquiring(), "a known offset is kept on restart");
@@ -489,7 +489,7 @@ mod tests {
         let mut afc = Afc::new(&AfcParams::default());
         afc.restart();
         afc.on_sync();
-        assert!(!afc.is_acquiring() && afc.is_confirmed());
+        assert!(!afc.is_acquiring() && afc.confirmed);
         afc.restart();
         assert!(!afc.is_acquiring(), "a confirmed offset is kept");
         let mut cold = Afc::new(&AfcParams::default());
@@ -532,7 +532,7 @@ mod tests {
         let mut afc = Afc::new(&AfcParams::default());
         afc.seed(0.0);
         let mut costas = CostasLoop::default();
-        costas.seed(0.1, 0.0);
+        costas.step(0.1);
         let total = |afc: &Afc, costas: &CostasLoop| {
             afc.offset_hz() + f64::from(costas.phase()) * HZ_PER_RADIAN_PER_SYMBOL
         };
@@ -556,11 +556,12 @@ mod tests {
         let mut afc = Afc::new(&AfcParams::default());
         afc.seed(0.0);
         let mut costas = CostasLoop::default();
-        costas.seed(0.1, 0.0);
+        costas.step(0.1);
+        let phase = costas.phase();
         for _ in 0..1_000 {
             afc.on_symbol(&mut costas, false);
         }
-        assert_eq!((afc.offset_hz(), costas.phase()), (0.0, 0.1));
+        assert_eq!((afc.offset_hz(), costas.phase()), (0.0, phase));
     }
 
     #[test]
@@ -583,7 +584,7 @@ mod tests {
         let mut afc = Afc::new(&AfcParams::default());
         let mut costas = CostasLoop::default();
         afc.on_sync();
-        assert!(afc.is_confirmed() && !afc.is_settled());
+        assert!(afc.confirmed && !afc.is_settled());
         for _ in 0..1_000 {
             afc.on_symbol(&mut costas, false);
         }
@@ -600,17 +601,9 @@ mod tests {
     }
 
     #[test]
-    fn rotated_syncs_are_ignored_for_two_ldus_after_a_sync() {
-        let mut afc = Afc::new(&AfcParams::default());
-        let mut costas = CostasLoop::default();
-        assert!(afc.accepts_rotated_sync(), "no sync yet");
-        afc.on_sync();
-        for _ in 1..ROTATED_SYNC_GUARD_SYMBOLS {
-            afc.on_symbol(&mut costas, true);
-        }
-        assert!(!afc.accepts_rotated_sync(), "a sync came within two LDUs");
-        afc.on_symbol(&mut costas, false);
-        assert!(afc.accepts_rotated_sync());
+    fn coarse_blocks_pull_in_three_times_then_average() {
+        let gains: Vec<f64> = (1..=6).map(coarse_block_gain).collect();
+        assert_eq!(gains, [1.0, 1.0, 1.0, 1.0 / 2.0, 1.0 / 3.0, 1.0 / 4.0]);
     }
 
     #[test]
@@ -618,8 +611,8 @@ mod tests {
         let mut afc = Afc::new(&AfcParams::default());
         let mut costas = CostasLoop::default();
         afc.on_sync();
-        // An LDU: 1728 symbols, far more than the hold, inside a data unit.
-        for _ in 0..1_728 {
+        // An LDU: 864 symbols, more than the hold, inside a data unit.
+        for _ in 0..crate::dsp::sync::LDU_SYMBOLS {
             afc.on_symbol(&mut costas, true);
         }
         // The next frame sync's symbols, after the LDU closed.

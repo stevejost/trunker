@@ -264,7 +264,9 @@ Differential ──────► Decodes phase transitions (not absolute phase
     │
     ▼
 Costas PLL ────────► Carrier recovery loop at symbol rate
-    │                 α = 0.008, β = α²/4, |z|-weighted detector
+    │                 α = 0.008, β = 0 (first order: the AFC rotator
+    │                 integrates), |z|-weighted detector clipped to ±1
+    │                 nominal |product|
     │                 Tracks the residual rotation per symbol, limited
     │                 to ±π/4 around its reference (#108)
     ▼
@@ -287,18 +289,31 @@ lock point every π/2 (order 4), so on its own it pulls in only within
 ±π/4, ±600 Hz; beyond that it locks a quadrant off and no sync ever
 matches. `dsp/afc.rs` puts an AFC ahead of it:
 
-- **Coarse acquisition.** A cold pipeline (nothing known about its
-  carrier) holds the Costas loop and estimates the offset from the lag-one
-  autocorrelation of the receive filter's output, R(1) = Σ y[n]·y*[n−1],
-  whose angle is 2π·Δf/24000: unambiguous to ±12 kHz. Each 15 ms block
-  retunes the rotator by its estimate; the filter's skirt biases a block
-  low, so the residual shrinks block by block, and after three the later
-  blocks are averaged in. Five blocks (75 ms) bring 3 kHz to within about
-  ±150 Hz, the data's own scatter, well inside the Costas basin; 100 ms
-  after a cold start the whole estimate is within 20 Hz of the carrier.
-  The first frame sync ends acquisition early. (A fourth-power estimator
+- **Cold start.** A fresh pipeline with nothing known about its carrier
+  relies on the Costas loop, which pulls in ±600 Hz alone, and on the
+  rotated frame syncs below, which correct a lock a quadrant off. Every
+  SRRCS receiver is within that (+346 to +600 Hz), and
+  `tests/cold_start_wideband.rs` acquires 640 of 640 cold starts this
+  way (median 0.08 s). Acquiring first would hold the Costas loop for
+  75 ms; on OLD that lost the control channel's first TSDU.
+- **Coarse acquisition.** Only a cold start that found no frame sync
+  within its sync timeout acquires, when the pipeline restarts its
+  tracking. It holds the Costas loop and estimates the offset from the
+  lag-one autocorrelation of the receive filter's output,
+  R(1) = Σ y[n]·y*[n−1], whose angle is 2π·Δf/24000: unambiguous to
+  ±12 kHz. Each 15 ms block retunes the rotator by its estimate; the
+  filter's skirt biases a block low, so the residual shrinks block by
+  block. The first three blocks take their whole estimate and the last
+  two are averaged in (gains 1/2, 1/3). Five blocks (75 ms) bring 3 kHz
+  to within about ±150 Hz, the data's own scatter, well inside the Costas
+  basin. A frame sync ends acquisition early. (A fourth-power estimator
   on the symbol-rate products would alias at ±600 Hz, the problem itself;
-  an eighth power on the IF samples at ±1.5 kHz.)
+  an eighth power on the IF samples at ±1.5 kHz.) Coarse acquisition
+  never runs on the gold recordings, whose receivers are within
+  ±600 Hz. It is kept for receivers further off than the rotated syncs
+  are shown to reach (about 2.7 kHz in `tests/cold_start_wideband.rs`):
+  its unit test acquires offsets up to ±10 kHz (12 ppm at 850 MHz), at
+  the cost of one sync timeout.
 - **Tracking.** Inside a data unit, each symbol moves 1/2400 of the
   Costas phase into the rotator (time constant 0.5 s), so the rotator
   carries the carrier offset and the Costas loop only the jitter. The
@@ -314,8 +329,13 @@ matches. `dsp/afc.rs` puts an AFC ahead of it:
   dibit moved one, two or three places along the BAAA-B Table 20 order
   00, 01, 11, 10) means the loop did lock a quadrant off: the Costas
   phase steps by that rotation (wrapped into (−π, π]) and the data unit
-  is framed. A rotated match is not acted on within two LDUs of a true
-  sync, where it can only be a false match.
+  is framed. A rotated match is not acted on within four LDUs (3456
+  symbols, 0.72 s) of a frame sync, where it can only be a false match,
+  nor in a demodulator's first 72 symbols, while the receive filter and
+  the timing loop settle. The hold measured neutral on the clips, RUSH1M
+  and OLD, where voice channels idle only briefly between calls; it is
+  kept as the #108 safeguard for long idle gaps, on which an unheld loop
+  random-walks.
 
 C4FM has no AFC: its discriminator does not care which quadrant.
 
@@ -330,9 +350,13 @@ the same way. Before the control channel has settled (its first 1.5 s),
 voice channels start cold and acquire on their own. The offset and ppm
 are reported in the control channel's `channel_quality` line
 (`carrier_offset_hz`, `lo_ppm`) and in the heartbeat (`cc_offset_hz`,
-`lo_ppm`). `--ppm` stays a static coarse trim of the tuner. The ppm is
-exposed for a later seed of the Gardner loop's symbol rate; Gardner does
-not use it yet.
+`lo_ppm`). `--ppm` stays a static coarse trim of the tuner. The same
+pipelines are seeded with the sample clock error
+(`LoError::clock_error_ppm`): the tuner and the ADC share one
+reference, so the clock error is the LO error negated, and the Gardner
+loop's omega is centred at 5·(1 − ppm·10⁻⁶) samples per symbol with
+that ppm. On RUSH the LO error is +0.52 ppm and the control channel's
+measured symbol period 4.9999974 IF samples, −0.51 ppm.
 
 TIA-102.BAAA-B §8.3 and §8.5 shape CQPSK with the *full* Nyquist raised
 cosine (flat to 1920 Hz, zero from 2880 Hz), which has no intersymbol
@@ -403,13 +427,18 @@ not depend on that level:
   Es/N0 the loop now holds 100 000 symbols without a slip, its jitter
   at 12 dB is 0.03 sample, and it follows a 50 ppm clock to the right
   omega (tests in `dsp/gardner.rs`).
-- **Costas** (unchanged here). The detector sgn(I)·Q − sgn(Q)·I is about
-  √2·|z|·φ for a small phase error φ, so its slope is √2 times the mean
-  |z|, about 4.3 per radian at the nominal level. With α = 0.008 and
-  β = 1.6e-5 that is a proportional gain of about 0.035 and an integral
-  gain of about 6.9e-5 per symbol: damping about 2.1 and a noise
-  bandwidth of about 44 Hz. The detector is not normalised by default,
-  so these figures scale with the level the AGC delivers.
+- **Costas.** The detector sgn(I)·Q − sgn(Q)·I is about √2·|z|·φ for a
+  small phase error φ, so its slope is √2 times the mean |z|, about 4.3
+  per radian at the nominal level. With α = 0.008 that is a proportional
+  gain of about 0.035 per symbol. The loop is first order (β = 0, no
+  integrator): its phase is already a rotation per symbol, a frequency,
+  and the AFC rotator integrates it, taking 1/2400 of the phase per
+  symbol inside a data unit. The detector is clipped to ±1 nominal
+  |product| (`costas.error_clip`); the nominal is that of the BAAA-B
+  pulse (1.96), so on the measured pulse (3.05) a nominal-level symbol
+  is clipped beyond about 27° of phase error. Clips 0, 1 and 2 measured
+  neutral. The detector is not normalised by default, so the gain scales
+  with the level the AGC delivers.
 
 The hidden option `--cqpsk-rx-filter rrc` brings the RRC back, for live
 A/B comparison only. It reverts the receive filter alone: the sync
@@ -885,6 +914,17 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   Calls, talkgroups and voice frequencies are unchanged. Lines 94,283 →
   94,357. 851.625 now measures 0.99% impaired, so the test tells the
   weak channels from the good ones by phase error and SNR only.
+  On RUSH1M (no gold test) against main: voice frames 15,964 → 16,027
+  (+63), the weak four's impaired share 8.48% → 2.84% (LDUs missed
+  8 → 2), the good channels' 0.75% → 0.34% (1 → 0), and 2,415 → 2,418
+  TSBKs (one TSDU more at the start), none missing, moved or changed.
+  The loops alone (Track T, before the AFC was merged) decoded 16,036:
+  the integrated receiver misses one LDU of a call on 852.7375 MHz
+  (TG 3975, 9 frames) at a sync loss, where every other channel and
+  call keeps its frames. The round's A/B build with AFC tracking off
+  decodes that LDU (16,036 frames), so the loss is the AFC's tracking on
+  this weak simulcast channel, as the AFC track alone already showed
+  there (two LDUs lost to NID-failed coasts).
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 

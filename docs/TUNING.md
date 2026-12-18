@@ -767,7 +767,7 @@ voice pipelines, so the default stays 1/2400 until full decodes show a
 difference. The joint retune of the integrated receiver round (AFC,
 normalised Gardner and the clock seed together) swept the same 16 clips
 again: `afc.coarse_blocks`, `afc.costas_hold_symbols` and
-`afc.max_phase` made no difference, tracking gain 0 lost on the
+`costas.max_phase` made no difference, tracking gain 0 lost on the
 holdouts, `agc.alpha` and `gardner.gain_omega` were flat, and
 `gardner.gain_mu` from 0.005 to 0.014 scored 2.11 to 2.31% pooled with
 no consistent winner per clip (0.018 was worse), so the defaults stay

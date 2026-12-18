@@ -143,6 +143,14 @@ pub fn rx_filter_coefficients(params: &RxFilterParams) -> Vec<f32> {
 /// spec filter passes the BAAA-B signal band with 4.3 dB of gain (6.1 dB
 /// with the narrower #155 edges, when the CC-sample clip measured 3.26
 /// against 2.94, as noise inside the band adds to it).
+///
+/// This stays the BAAA-B pulse, although the SRRCS transmitters send a
+/// wider one (#164, about 3.05 here): it is the scale the Costas
+/// detector's clip and optional normalisation were measured against
+/// (`costas.error_clip` 0, 1 and 2 were neutral on the clips, RUSH1M and
+/// OLD), and a nominal from the measured pulse would move that clip
+/// without a measurement behind the move. Changing it is an RF decision
+/// with a gold re-measurement.
 pub fn nominal_symbol_power(agc_reference: f32, rx_coefficients: &[f32]) -> f32 {
     let transmit = nyquist_raised_cosine(SAMPLES_PER_SYMBOL, TX_ROLLOFF);
     let peak = (0..transmit.len() + rx_coefficients.len() - 1)

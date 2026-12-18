@@ -106,11 +106,29 @@ impl SyncDetector {
         if self.received < SYNC_DIBITS {
             return None;
         }
-        QuadrantRotation::ALL.into_iter().find(|&rotation| {
-            (self.register ^ rotated_frame_sync(rotation)).count_ones() <= self.max_bit_errors
-        })
+        ROTATED_FRAME_SYNCS
+            .iter()
+            .find(|(_, sync)| (self.register ^ sync).count_ones() <= self.max_bit_errors)
+            .map(|&(rotation, _)| rotation)
     }
 }
+
+/// Each quadrant rotation with the frame sync as it is received under it
+/// ([`rotated_frame_sync`]), computed once at compile time.
+const ROTATED_FRAME_SYNCS: [(QuadrantRotation, u64); 3] = [
+    (
+        QuadrantRotation::Plus90,
+        rotated_frame_sync(QuadrantRotation::Plus90),
+    ),
+    (
+        QuadrantRotation::Half,
+        rotated_frame_sync(QuadrantRotation::Half),
+    ),
+    (
+        QuadrantRotation::Minus90,
+        rotated_frame_sync(QuadrantRotation::Minus90),
+    ),
+];
 
 /// A rotation of every received CQPSK symbol by whole quadrants: what a
 /// Costas loop locked one of its other stable points produces (#108).

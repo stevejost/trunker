@@ -769,13 +769,6 @@ impl ChannelPipeline {
         }
     }
 
-    /// Return the Costas loop frequency from a CQPSK pipeline.
-    ///
-    /// Returns `0.0` for C4FM pipelines (no Costas loop).
-    pub fn costas_frequency(&self) -> f32 {
-        self.costas_state().map_or(0.0, |(_, freq)| freq)
-    }
-
     /// The carrier is known to lie `offset_hz` hertz from the channel
     /// centre, usually 0 because the caller's NCO already corrects the
     /// receiver's LO error (see [`LoError`](crate::dsp::afc::LoError)):
@@ -815,7 +808,7 @@ impl ChannelPipeline {
     /// Seed the CQPSK timing loop with the receiver's sample clock error,
     /// in parts per million (positive: the clock runs fast). The seed
     /// survives sync-timeout resets. No-op for C4FM pipelines.
-    pub fn seed_clock_error_ppm(&mut self, ppm: f32) {
+    fn seed_clock_error_ppm(&mut self, ppm: f32) {
         if let DemodPath::Cqpsk { demod } = &mut self.demod_path {
             demod.seed_clock_error_ppm(ppm);
         }
@@ -1368,10 +1361,11 @@ mod tests {
         // Keep the carrier before the call short. On an unmodulated
         // carrier the differential products sit at 0°, midway between two
         // π/4-DQPSK points, and given 0.5 s the Costas loop drifts to its
-        // ±π/2 phase clamp and false-locks there (#108); which way it
-        // drifts depends on rounding (the #165 filter tipped it). Since the
-        // AGC has its gain from the first sample (#116), 50 ms of carrier
-        // is already enough for the drift, so keep it to 10 ms.
+        // limit, ±π/4 around its reference, and false-locks there (#108);
+        // which way it drifts depends on rounding (the #165 filter tipped
+        // it). Since the AGC has its gain from the first sample (#116),
+        // 50 ms of carrier is already enough for the drift, so keep it to
+        // 10 ms.
         for sample in carrier(0.01) {
             pipeline.process_sample(sample);
         }

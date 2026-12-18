@@ -17,6 +17,7 @@ use std::f64::consts::PI;
 use num_complex::Complex;
 
 use super::cqpsk_rx_filter::{normalize_energy, raised_cosine};
+use crate::p25::consts::SYMBOL_RATE;
 use crate::p25::types::Dibit;
 
 /// Span of the transmit filter on each side of its centre, in symbols.
@@ -24,9 +25,6 @@ use crate::p25::types::Dibit;
 /// ±5 symbols would itself limit the symbol SIR after the spec receive
 /// filter to about 39 dB, where ±8 gives the untruncated 44 dB.
 const TX_SPAN_SYMBOLS: usize = 8;
-
-/// P25 symbol rate, in symbols per second (TIA-102.BAAA-B §8.2).
-const SYMBOL_RATE_HZ: f64 = 4800.0;
 
 /// Standard deviation of the measured SRRCS pulse's Gaussian amplitude
 /// response, in hertz (#164): |P(f)| = exp(−f²/2σ²), which is −3 dB at
@@ -183,7 +181,7 @@ pub fn measured_pulse_response(hz: f64) -> f64 {
 fn measured_pulse(samples_per_symbol: usize) -> Vec<f32> {
     let num_taps = 2 * TX_SPAN_SYMBOLS * samples_per_symbol + 1;
     let centre = (num_taps - 1) as f64 / 2.0;
-    let sample_rate = SYMBOL_RATE_HZ * samples_per_symbol as f64;
+    let sample_rate = f64::from(SYMBOL_RATE) * samples_per_symbol as f64;
     let steps = (MEASURED_PULSE_CLIFF_END_HZ / PULSE_INTEGRATION_STEP_HZ) as usize;
     let mut coefficients: Vec<f32> = (0..num_taps)
         .map(|i| {
@@ -501,7 +499,7 @@ mod tests {
         }
         // The taps' own response, relative to DC, is the model's.
         let response = |hz: f64| -> f64 {
-            let w = 2.0 * std::f64::consts::PI * hz / (SYMBOL_RATE_HZ * sps as f64);
+            let w = 2.0 * std::f64::consts::PI * hz / (f64::from(SYMBOL_RATE) * sps as f64);
             taps.iter()
                 .enumerate()
                 .map(|(n, &c)| f64::from(c) * (w * (n as f64 - centre as f64)).cos())
