@@ -8,6 +8,7 @@
 
 use num_complex::Complex;
 
+use crate::dsp::afc::LoError;
 use crate::dsp::cqpsk_demod::CqpskDemodulator;
 use crate::dsp::dc_block::DcBlocker;
 use crate::dsp::filter::{self, DecimatingFilter};
@@ -789,6 +790,16 @@ impl ChannelPipeline {
         }
     }
 
+    /// The receiver's LO error is known and the caller's NCO corrects it:
+    /// the carrier starts at 0 Hz ([`seed_carrier_offset`](Self::seed_carrier_offset))
+    /// and the timing loop is centred on the sample clock error the same
+    /// reference implies ([`LoError::clock_error_ppm`]). No-op for C4FM
+    /// pipelines.
+    pub fn seed_lo_error(&mut self, lo_error: LoError) {
+        self.seed_carrier_offset(0.0);
+        self.seed_clock_error_ppm(lo_error.clock_error_ppm());
+    }
+
     /// The carrier offset a CQPSK pipeline's AFC removes, in hertz,
     /// once it is settled (seeded, or confirmed by a frame sync and then
     /// tracked for 1.5 s). `None` before, and for C4FM.
@@ -807,6 +818,15 @@ impl ChannelPipeline {
     pub fn seed_clock_error_ppm(&mut self, ppm: f32) {
         if let DemodPath::Cqpsk { demod } = &mut self.demod_path {
             demod.seed_clock_error_ppm(ppm);
+        }
+    }
+
+    /// The sample clock error a CQPSK pipeline's timing loop was seeded
+    /// with, in ppm; `None` if unseeded, and for C4FM.
+    pub fn clock_error_ppm(&self) -> Option<f32> {
+        match &self.demod_path {
+            DemodPath::Cqpsk { demod } => demod.clock_error_ppm(),
+            DemodPath::C4fm { .. } => None,
         }
     }
 
@@ -1587,6 +1607,42 @@ mod tests {
         }
     }
 
+    /// A cold pipeline 2.6 kHz off, beyond what the Costas loop and the
+    /// rotated syncs reach, finds no sync until its sync timeout; the
+    /// reset then acquires the offset (#162), and the next frames decode.
+    #[test]
+    fn cold_pipeline_far_off_acquires_after_its_sync_timeout() {
+        const OFFSET_HZ: f64 = 2_600.0;
+        const TIMEOUT_SAMPLES: u32 = 12_000;
+        let timeout_symbols = TIMEOUT_SAMPLES as usize / 5;
+        let signal = with_lo_offset(
+            synthetic_frames_after(timeout_symbols / 2),
+            (std::f64::consts::TAU * OFFSET_HZ / SYMBOL_RATE as f64) as f32,
+        );
+        let mut pipeline = cqpsk_pipeline(Some(TIMEOUT_SAMPLES));
+        let mut samples = signal.iter();
+        let first = samples
+            .position(|&sample| {
+                matches!(pipeline.process_sample(sample),
+                    Some(ReceiverEvent::Nid(nid)) if nid.access_code == Nac::new(TEST_NAC))
+            })
+            .map(|index| index / SAMPLES_PER_SYMBOL);
+        assert_eq!(pipeline.sync_timeout_resets(), 1);
+        let latest = timeout_symbols + MAX_COLD_NID_SYMBOL;
+        assert!(
+            first.is_some_and(|symbol| symbol > timeout_symbols && symbol <= latest),
+            "first NID at symbol {first:?}, want after {timeout_symbols} and by {latest}"
+        );
+        for &sample in samples {
+            pipeline.process_sample(sample);
+        }
+        let estimate = carrier_estimate_hz(&pipeline);
+        assert!(
+            (estimate - OFFSET_HZ).abs() < 20.0,
+            "estimated as {estimate:.1} Hz"
+        );
+    }
+
     /// The whole carrier estimate of a CQPSK pipeline, in hertz.
     fn carrier_estimate_hz(pipeline: &ChannelPipeline) -> f64 {
         match &pipeline.demod_path {
@@ -1609,6 +1665,31 @@ mod tests {
         pipeline.seed_carrier_offset(-12.5);
         assert_eq!(pipeline.carrier_offset_hz(), Some(-12.5));
         assert_eq!(c4fm_pipeline().carrier_offset_hz(), None);
+    }
+
+    /// A rotated frame sync among a pipeline's first symbols, while its
+    /// receive filter and timing loop still settle, is not acted on: on
+    /// RUSH such a match 27 symbols after a seeded voice pipeline spawned
+    /// stepped its Costas loop by π, and the clean call's TDULCs, HDU and
+    /// first LDU were lost.
+    #[test]
+    fn a_rotated_sync_as_a_pipeline_starts_does_not_step_the_carrier_loop() {
+        use crate::dsp::sync::{QuadrantRotation, rotated_frame_sync};
+        let mut dibits: Vec<Dibit> =
+            word_dibits(rotated_frame_sync(QuadrantRotation::Half), 24).collect();
+        dibits.extend(synthetic_dibits(SHORT_WARMUP_SYMBOLS));
+        let signal = with_lo_offset(
+            crate::dsp::cqpsk_mod::cqpsk_modulate(&dibits, SAMPLES_PER_SYMBOL, 0.2),
+            LO_ROTATION,
+        );
+        let mut pipeline = cqpsk_pipeline(None);
+        pipeline.seed_carrier_offset(LO_OFFSET_HZ);
+        let first = first_nid_symbol(&mut pipeline, &signal);
+        let latest = 24 + MAX_SEEDED_NID_SYMBOL;
+        assert!(
+            first.is_some_and(|symbol| symbol <= latest),
+            "first NID at symbol {first:?}, want <= {latest}"
+        );
     }
 
     /// A seed a quadrant off (1200 Hz, π/2 per symbol) is undone by the

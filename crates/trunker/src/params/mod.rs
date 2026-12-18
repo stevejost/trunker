@@ -183,6 +183,10 @@ pub struct CostasParams {
     /// so the loop gain stays as it is at the nominal level but no longer
     /// follows the level. Off by default.
     pub normalize_detector: bool,
+    /// The detector output is clipped to ± this many nominal product
+    /// magnitudes (0: no clip), so an AGC overshoot at a keyup cannot
+    /// kick the phase across a quadrant (#116).
+    pub error_clip: f32,
 }
 
 impl Default for CostasParams {
@@ -194,6 +198,7 @@ impl Default for CostasParams {
             max_frequency: costas::MAX_FREQUENCY,
             clamp_wall_symbols: costas::CLAMP_WALL_THRESHOLD,
             normalize_detector: false,
+            error_clip: costas::ERROR_CLIP,
         }
     }
 }
@@ -205,7 +210,8 @@ impl Default for CostasParams {
 pub struct AfcParams {
     /// IF samples per coarse acquisition block.
     pub coarse_block_samples: u32,
-    /// Coarse acquisition blocks of a cold pipeline (0: no acquisition).
+    /// Coarse acquisition blocks after a cold start finds no sync within
+    /// its timeout (0: no acquisition).
     pub coarse_blocks: u32,
     /// Share of the Costas phase moved into the rotator per symbol inside
     /// a data unit (0: no tracking).
@@ -342,7 +348,8 @@ mod tests {
             (0.1, 0.01)
         );
         assert_eq!(params.costas.alpha, 0.008);
-        assert_eq!(params.costas.beta, 0.008 * 0.008 / 4.0);
+        assert_eq!(params.costas.beta, 0.0);
+        assert_eq!(params.costas.error_clip, 1.0);
         assert_eq!(params.costas.max_phase, std::f32::consts::FRAC_PI_4);
         let afc = params.afc;
         assert_eq!((afc.coarse_block_samples, afc.coarse_blocks), (360, 5));

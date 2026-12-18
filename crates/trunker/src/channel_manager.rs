@@ -1358,12 +1358,14 @@ impl ChannelManager {
     /// [`channel_offset_hz`](Self::channel_offset_hz)), so the pipeline
     /// is seeded on frequency: no coarse acquisition, and its Costas loop
     /// starts at the centre of the right quadrant's basin, where a loop
-    /// left with the LO error could lock 90 degrees off (#116, #162).
+    /// left with the LO error could lock 90 degrees off (#116, #162). Its
+    /// timing loop is centred on the sample clock error the same reference
+    /// implies (#163).
     fn new_voice_pipeline(&self, frequency: Frequency) -> Result<ChannelPipeline, DecimationError> {
         let mut pipeline = ChannelPipeline::new(self.pipeline_config)?;
         pipeline.set_voice_frequency(frequency);
-        if self.lo_error.is_some() {
-            pipeline.seed_carrier_offset(0.0);
+        if let Some(lo_error) = self.lo_error {
+            pipeline.seed_lo_error(lo_error);
         }
         Ok(pipeline)
     }
@@ -1924,6 +1926,11 @@ mod tests {
             "seeded on frequency"
         );
         assert_eq!(pipeline.costas_state(), Some((0.0, 0.0)));
+        assert_eq!(
+            pipeline.clock_error_ppm(),
+            Some(lo_error.clock_error_ppm()),
+            "timing loop centred on the clock error"
+        );
 
         let grant = make_grant_tsbk(0x6009, 100, 12345);
         manager.handle_grants(&voice_grants(&grant, &ident_table));
@@ -1943,6 +1950,7 @@ mod tests {
             .expect("2.4 MS/s is a valid rate");
         assert_eq!(pipeline.costas_state(), Some((0.0, 0.0)));
         assert_eq!(pipeline.carrier_offset_hz(), None, "acquires on its own");
+        assert_eq!(pipeline.clock_error_ppm(), None);
     }
 
     #[test]

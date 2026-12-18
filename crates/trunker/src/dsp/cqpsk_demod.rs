@@ -46,11 +46,30 @@ const SYNC_NEGATIVE_INDICES: [usize; 13] = [5, 8, 9, 12, 13, 14, 15, 17, 19, 20,
 /// from them made RUSH's weak four channels repeat 11% more frames.
 pub const CALIBRATION_MAX_SYNC_BIT_ERRORS: u32 = 3;
 
-/// Costas loop alpha for CQPSK, matching OP25 default.
+/// Costas loop alpha for CQPSK: 0.008, OP25's loop bandwidth figure.
+/// Re-swept with the AFC (#108, #162): 0.004 and 0.012 are equal within
+/// the noise on the bench's clips.
 pub const COSTAS_ALPHA: f32 = 0.008;
 
-/// Costas loop beta derived from alpha (alpha^2 / 4).
-pub const COSTAS_BETA: f32 = COSTAS_ALPHA * COSTAS_ALPHA / 4.0;
+/// Costas loop beta for CQPSK: 0, a first-order loop (#108).
+///
+/// The loop's "phase" is already a frequency (a rotation per symbol), and
+/// the AFC's rotator integrates it (#162), so an integral path adds
+/// nothing: alpha²/4 and 0 decoded the same on the clips and on RUSH1M
+/// and OLD (one frame of 16,027 on RUSH1M).
+pub const COSTAS_BETA: f32 = 0.0;
+
+/// Symbols after a (re)start during which a rotated frame sync is not
+/// acted on: 72.
+///
+/// The first symbols come from a receive filter, timing loop and slicer
+/// that are still settling: the filter's 51 taps (10 symbols), the timing
+/// loop's acquisition (within 48 symbols, #163), and a whole sync's 24
+/// symbols must then pass through the sync detector. A rotated match among
+/// them is junk. On RUSH one, 27 symbols after a seeded 852.25 MHz voice
+/// pipeline spawned, stepped its Costas loop by π, and the clean call's
+/// TDULCs, HDU and first LDU were lost.
+pub const ROTATED_SYNC_SETTLE_SYMBOLS: u32 = 72;
 
 /// Rescale factor: converts arg() output (radians) to 4-level deviation.
 /// At +/-pi/4 and +/-3pi/4, this maps to +/-1 and +/-3.
@@ -82,6 +101,8 @@ pub struct CqpskDemodulator {
     locked: bool,
     /// Symbol-rate samples (rescaled to 4-level) for sync calibration.
     sync_samples: Vec<f32>,
+    /// Symbols since the demodulator was built or reset (saturating).
+    symbols: u32,
     /// Sample clock error the timing loop was seeded with, in ppm; kept
     /// across resets (the clock does not change when tracking is lost).
     clock_error_ppm: Option<f32>,
@@ -130,6 +151,7 @@ impl CqpskDemodulator {
             sync_detector: SyncDetector::new(params.sync.cqpsk_max_bit_errors),
             locked: false,
             sync_samples: Vec::with_capacity(SYNC_DIBITS * 2),
+            symbols: 0,
             clock_error_ppm: None,
             last_level_error: 0.0,
         }
@@ -209,6 +231,12 @@ impl CqpskDemodulator {
     pub fn seed_clock_error_ppm(&mut self, ppm: f32) {
         self.clock_error_ppm = Some(ppm);
         self.gardner.seed_clock_error_ppm(ppm);
+    }
+
+    /// The sample clock error the timing loop was seeded with, in ppm,
+    /// if it was.
+    pub fn clock_error_ppm(&self) -> Option<f32> {
+        self.clock_error_ppm
     }
 
     /// Return diagnostic state for logging before a reset.
@@ -305,6 +333,7 @@ impl CqpskDemodulator {
     /// a dibit, look for the frame sync and calibrate the slicer from it.
     fn process_level<P: Probe>(&mut self, level: f32, probe: &mut P) -> Option<SymbolEvent> {
         self.last_level_error = level_error(level);
+        self.symbols = self.symbols.saturating_add(1);
         let dibit = self.slicer.slice(level);
         probe.slicer(level, dibit);
         self.sync_samples.push(level);
@@ -348,9 +377,13 @@ impl CqpskDemodulator {
     }
 
     /// The quadrant rotation of a frame sync just received rotated, if
-    /// one was, outside a data unit (#108).
+    /// one was, outside a data unit (#108), once the receiver has settled
+    /// ([`ROTATED_SYNC_SETTLE_SYMBOLS`]).
     fn rotated_sync(&self) -> Option<QuadrantRotation> {
-        if self.in_data_unit || !self.afc.accepts_rotated_sync() {
+        if self.in_data_unit
+            || self.symbols < ROTATED_SYNC_SETTLE_SYMBOLS
+            || !self.afc.accepts_rotated_sync()
+        {
             return None;
         }
         self.sync_detector.rotated_match()
@@ -743,16 +776,17 @@ mod tests {
     /// (#162), in hertz.
     const COLD_START_RESIDUAL_HZ: f64 = 20.0;
 
-    /// A cold demodulator acquires any carrier offset up to ±3 kHz, five
-    /// times the Costas loop's own ±600 Hz, and holds it within 20 Hz
-    /// 100 ms after it starts: 75 ms of coarse acquisition, then the
-    /// Costas loop takes the residual.
+    /// After a cold start's sync timeout, the demodulator acquires any
+    /// carrier offset up to ±3 kHz, five times the Costas loop's own
+    /// ±600 Hz, and holds it within 20 Hz 100 ms after the reset: 75 ms of
+    /// coarse acquisition, then the Costas loop takes the residual.
     #[test]
-    fn cold_start_acquires_offsets_to_3_khz_within_100_ms() {
+    fn restart_acquires_offsets_to_3_khz_within_100_ms() {
         for step in -12..=12 {
             let offset_hz = f64::from(step) * 250.0;
             for seed in 0..4 {
                 let mut demod = CqpskDemodulator::new();
+                demod.reset_tracking();
                 let signal = offset_signal(offset_hz, IF_SAMPLES_100_MS / 5, seed);
                 for sample in signal {
                     demod.process(sample);
@@ -785,10 +819,8 @@ mod tests {
     }
 
     #[test]
-    fn costas_constants_match_op25() {
-        // OP25 default: costas_alpha = 0.008
+    fn costas_is_a_first_order_loop_at_op25s_bandwidth() {
         assert!((COSTAS_ALPHA - 0.008).abs() < 1e-6);
-        // beta = alpha^2 / 4
-        assert!((COSTAS_BETA - 0.000016).abs() < 1e-7);
+        assert_eq!(COSTAS_BETA, 0.0);
     }
 }

@@ -83,25 +83,34 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// Last change (#165, the CQPSK receive filter matched to the measured
-// on-air pulse: flat to 4000 Hz, zero at 6000 Hz, instead of 2880/3840).
-// Voice frames 59,143 -> 59,278 (+135), all on channels that were
-// impaired: 851.625 +54, 851.825 +27, 852.7375 +27, 853.1625 +9 (the weak
-// four: impaired 6.64% -> 3.45%, LDUs missed 18 -> 5) and 853.6125 +18
-// (2.93% -> 1.84%; one more LDU found, so 9 more frames expected). No
-// channel lost a frame. The recovered LDUs add 73 link_control, 6
-// crypto_control and 16 data_fragment lines. The control channel gains
-// one TSBK (an RFSS_STS_BCST, 12,147 -> 12,148) and loses none: every
-// baseline TSBK is in the new decode, in order and unchanged. Calls (331),
-// talkgroups and voice frequencies are unchanged. Lines 94,052 -> 94,283.
+// Last change (#162, #163, #108: the receiver round. The AFC with the
+// global LO error from the control channel, the normalised Gardner loop
+// seeded with the clock error that LO error implies, the AGC cold start
+// and timing gear-shift, a first-order Costas loop with its detector
+// clipped, and rotated frame syncs ignored while a pipeline settles).
+// Voice frames 59,278 -> 59,296 (+18), all on weak channels: 851.825 +9
+// (LDUs missed 1 -> 0) and 853.1625 +9 (2 -> 1). The weak four's impaired
+// share fell 3.45% -> 2.03% (851.625 2.43 -> 0.99, 851.825 5.05 -> 2.64,
+// 852.7375 4.62 -> 3.20, 853.1625 2.81 -> 2.43), and 853.6125's 1.84% ->
+// 1.34%. Every other channel decodes the same frames with the same
+// impaired share; RMS phase error fell 0.1-0.9 degrees on all but 852.25
+// (unchanged). No channel lost a frame. The two recovered LDUs and better
+// link control on the weak channels add 38 link_control, 12
+// crypto_control, 2 data_fragment and 1 voice_header line. The control
+// channel gains 3 TSBKs at the start of the recording (12,148 -> 12,151;
+// the AGC cold start and timing gear-shift settle within the first TSDU,
+// #163) and loses
+// none: every baseline TSBK is in the new decode, in order and unchanged.
+// Calls (331), talkgroups and voice frequencies are unchanged. Lines
+// 94,283 -> 94,357.
 
 /// FNV-1a digest of the default JSON output (every line).
-const EXPECTED_DECODE_DIGEST: u64 = 0xfbcd_6ec2_abe8_651c;
+const EXPECTED_DECODE_DIGEST: u64 = 0x037a_ec29_8682_c1c2;
 /// JSON lines in the default output.
-const EXPECTED_LINES: usize = 94_283;
+const EXPECTED_LINES: usize = 94_357;
 
 /// `voice_frame` lines in the decode.
-const EXPECTED_VOICE_FRAMES: usize = 59_278;
+const EXPECTED_VOICE_FRAMES: usize = 59_296;
 /// Distinct voice channel frequencies carrying voice frames.
 const EXPECTED_VOICE_FREQUENCIES: usize = 23;
 /// Distinct talkgroups carrying voice frames.
@@ -127,17 +136,19 @@ const GOOD_CHANNELS_MHZ: [f64; 3] = [851.05, 853.9, 853.2625];
 
 // Quality thresholds sit in the gaps between the two groups, with margin
 // on both sides. Measured on the current decode: the weak channels
-// 8.1-11.4 degrees, 14.8-17.8 dB, 2.4-5.1 % impaired; the good ones
-// 1.9-3.4 degrees, 25.6-32.2 dB, 0.0-0.96 % impaired. (#165 moved both
+// 7.2-11.0 degrees, 15.1-18.8 dB, 0.99-3.2 % impaired; the good ones
+// 1.8-3.2 degrees, 26.5-32.9 dB, 0.0-0.96 % impaired. (#165 moved both
 // groups: the weak channels from 11.3-13.4 degrees and 5.1-9.2 %, the good
-// ones from 4.1-6.3 degrees.)
+// ones from 4.1-6.3 degrees.) The receiver round decodes 851.625 with
+// only 0.99 % impaired, as clean as 851.05, so the impaired share no
+// longer tells the groups apart: the weak channels are told by phase error
+// and SNR, which measure the signal, and the good channels must still stay
+// under GOOD_MAX_IMPAIRED_PCT.
 
 /// A weak channel's RMS phase error is at least this, in degrees.
 const WEAK_MIN_PHASE_ERROR_DEG: f64 = 6.0;
 /// A weak channel's SNR estimate is at most this, in dB.
 const WEAK_MAX_SNR_DB: f64 = 21.0;
-/// At least this percentage of a weak channel's frames is impaired.
-const WEAK_MIN_IMPAIRED_PCT: f64 = 1.8;
 
 /// A good channel's RMS phase error is at most this, in degrees.
 const GOOD_MAX_PHASE_ERROR_DEG: f64 = 5.0;
@@ -454,8 +465,7 @@ fn channel(channels: &BTreeMap<u64, ChannelFigures>, megahertz: f64) -> &Channel
 fn assert_weak(megahertz: f64, figures: &ChannelFigures) {
     assert!(
         figures.phase_error_rms_deg >= WEAK_MIN_PHASE_ERROR_DEG
-            && figures.snr_est_db <= WEAK_MAX_SNR_DB
-            && figures.impaired_pct >= WEAK_MIN_IMPAIRED_PCT,
+            && figures.snr_est_db <= WEAK_MAX_SNR_DB,
         "{megahertz} MHz should measure weak: {figures:?}"
     );
 }

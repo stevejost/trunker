@@ -173,13 +173,14 @@ test fails when it no longer matches the registry.
 | `gardner.acquisition_gain_mu` | 0.1 | 0 to 1 | Timing loop proportional gain until the first sync (omega held until then) |
 | `gardner.power_alpha` | 0.01 | 0.000001 to 1 | Smoothing per symbol of the symbol power that normalises the timing error |
 | `costas.alpha` | 0.008 | 0 to 1 | Costas proportional gain, rad per unit of detector output |
-| `costas.beta` | 0.000016000002 | 0 to 0.1 | Costas integral gain, rad/symbol per unit of detector output |
+| `costas.beta` | 0 | 0 to 0.1 | Costas integral gain, rad/symbol per unit of detector output |
 | `costas.max_phase` | 0.7853982 | 0.01 to 3.1415927 | Costas phase limit around its reference (seed or last sync), +/- rad |
 | `costas.max_frequency` | 0.01 | 0.000001 to 1 | Costas frequency clamp, +/- rad/symbol |
 | `costas.clamp_wall_symbols` | 100 | 1 to 1000000 | Symbols at the frequency clamp before the loop resets |
 | `costas.normalize_detector` | 0 | 0 or 1 | Costas detector over abs(product), times the nominal abs(product) (gain-neutral) |
+| `costas.error_clip` | 1 | 0 to 100 | Costas detector clipped to +/- this many nominal abs(product); 0 = no clip |
 | `afc.coarse_block_samples` | 360 | 24 to 24000 | AFC coarse acquisition: IF samples per block |
-| `afc.coarse_blocks` | 5 | 0 to 100 | AFC coarse acquisition blocks of a cold pipeline; 0 = none |
+| `afc.coarse_blocks` | 5 | 0 to 100 | AFC coarse acquisition blocks after a cold start finds no sync within its timeout; 0 = none |
 | `afc.tracking_gain` | 0.00041666668 | 0 to 1 | AFC: share of the Costas phase moved into the rotator per symbol in a data unit; 0 = off |
 | `afc.costas_hold_symbols` | 360 | 0 to 1000000 | Consecutive symbols outside a data unit before a confirmed Costas loop is held; 0 = never |
 | `sync.cqpsk_max_bit_errors` | 6 | 0 to 24 | Most bit errors (of 48) in a CQPSK frame sync |
@@ -222,7 +223,20 @@ receive filter's taps; `costas.normalize_detector` uses it.
   after it, it tracks at `gardner.gain_mu` and `gardner.gain_omega`.
   Omega's centre is 5 samples per symbol, or a clock-error seed
   (`ChannelPipeline::seed_clock_error_ppm`), and `gardner.omega_limit`
-  (100 ppm) bounds it around that centre.
+  (100 ppm) bounds it around that centre. Every trunk pipeline after the
+  control channel settles is seeded from the LO error
+  (`ChannelPipeline::seed_lo_error`): the symbol clock and the LO share
+  one reference, so the clock error is the LO error negated
+  (`LoError::clock_error_ppm`). On RUSH the control channel's LO error is
+  +0.52 ppm and its measured symbol period 4.9999974 IF samples, -0.51
+  ppm, as the sign predicts.
+- **Carrier loop.** The Costas loop is first order (`costas.beta` 0):
+  the AFC carries the frequency, so the loop's own frequency integrator
+  only added noise, and at `costas.alpha` 0.004, 0.008 and 0.012 with
+  beta 0 or alpha²/4 the 16 clips scored within 0.03 points of each
+  other. Its detector is clipped to ±1 nominal |product|
+  (`costas.error_clip`), which bounds what one impulse or fade can do and
+  measured neutral on the clips and on RUSH1M and OLD.
 
 Before #163 the error was not normalised: the old proportional gain
 0.025 was 0.076 in normalised units at the nominal level (six times
@@ -306,9 +320,10 @@ p25 debug probe --clip DIR/tp1_if.cf32 [same options]
   `framing.voice_sync_timeout_samples` (12,000, production's voice
   timeout). Two differences stay: a voice channel is decoded continuously
   rather than from each grant, and it is not tuned by the control
-  channel's LO error, so its AFC acquires the carrier cold (coarse
-  acquisition, #162), where a trunk voice pipeline starts settled on
-  frequency. The probe's voice framing is not the trunk
+  channel's LO error, so its Costas loop pulls in the carrier cold
+  (with the AFC's coarse acquisition only after a start that found no
+  sync, #162), where a trunk voice pipeline starts settled on frequency
+  and timing. The probe's voice framing is not the trunk
   voice pipeline's, so per channel `frames_expected` can differ by whole
   LDUs at call acquisition; score trunk-level acceptance (frames, calls,
   gold) on full decodes.
@@ -701,7 +716,8 @@ and 1,220). The voice differences:
   decode has none until the first grant about 3 s in; the same accounts
   for 853.1625, 852.575 and 853.6125.
 - **Acquisition: fewer frames on the clip.** The clip's pipeline starts
-  cold (unity-gain AGC, the AFC's coarse acquisition). A voice pipeline
+  cold (no LO-error seed: the Costas loop pulls in the carrier alone,
+  and omega starts at its nominal centre). A voice pipeline
   in `p25 trunk` starts on frequency, tuned by the control channel's LO
   error (#162). So on 851.825 and OLD 851.85 the clip misses an LDU or
   two at call starts.
@@ -720,15 +736,24 @@ Before the AFC (#162) the Costas loop sometimes locked at start-up to
 the wrong side (about -554 Hz); sync-timeout resets in seconds 1 to 3
 followed, and OLD's TSBK count moved (9,903 against 9,825, 9,780, 9,702
 or 9,621) for reasons that had nothing to do with the point being
-scored. The AFC's coarse acquisition removes the offset before the
-Costas loop starts, and `tests/cold_start_wideband.rs` checks 640 cold
-starts. If a TSBK difference on OLD still looks like start-up, check
+scored. Now a rotated frame sync steps a loop that locked a quadrant
+off, a start that still finds no sync runs the AFC's coarse acquisition
+before it retries, and `tests/cold_start_wideband.rs` checks 640 cold
+starts. (Coarse acquisition at every start was tried and dropped: its
+estimate on OLD's control channel came out about 390 Hz against a true
+600 Hz, and holding the Costas loop for its 75 ms lost the first TSDU,
+three TSBKs.) A rotated sync in a pipeline's first 72 symbols
+(`ROTATED_SYNC_SETTLE_SYMBOLS`, while the filter and the timing loop
+settle) is ignored: on RUSH one such match, 27 symbols after a voice
+pipeline spawned, stepped its loop by π and lost a clean call's HDU and
+first LDU. If a TSBK difference on OLD still looks like start-up, check
 for sync-timeout resets in the first seconds (TP9's
 `sync_timeout_reset` events, or the `framing` stats of second 0 to 3).
 
 **The AFC keys (#162, #108).** `afc.coarse_block_samples` and
-`afc.coarse_blocks` set the coarse acquisition of a cold pipeline (0
-blocks: none, the Costas loop pulls in alone, ±600 Hz).
+`afc.coarse_blocks` set the coarse acquisition that runs after a cold
+start found no sync within its timeout (0 blocks: none, the Costas loop
+pulls in alone, ±600 Hz; a fresh pipeline never acquires first).
 `afc.tracking_gain` is the share of the Costas phase moved into the
 rotator per symbol inside a data unit (0: the rotator stays where
 acquisition or the seed put it). `afc.costas_hold_symbols` is how long a
@@ -739,7 +764,15 @@ impairment 3.81% at 0 and 3.99 to 4.01% for the others: gain 0 wins on
 the RUSH clips (852.7375 4.36 against 5.16%) and loses on RUSH1M and
 OLD (OLD 851.85 10.88 against 8.37%). Clips start cold, unlike trunk
 voice pipelines, so the default stays 1/2400 until full decodes show a
-difference.
+difference. The joint retune of the integrated receiver round (AFC,
+normalised Gardner and the clock seed together) swept the same 16 clips
+again: `afc.coarse_blocks`, `afc.costas_hold_symbols` and
+`afc.max_phase` made no difference, tracking gain 0 lost on the
+holdouts, `agc.alpha` and `gardner.gain_omega` were flat, and
+`gardner.gain_mu` from 0.005 to 0.014 scored 2.11 to 2.31% pooled with
+no consistent winner per clip (0.018 was worse), so the defaults stay
+(`agc.alpha` 0.005, `gardner.gain_mu` 0.012, `gardner.gain_omega` 2e-6,
+`costas.alpha` 0.008).
 
 ## Workflow: from a sweep to a default
 

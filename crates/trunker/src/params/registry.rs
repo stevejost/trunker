@@ -344,6 +344,13 @@ static REGISTRY: &[ParamSpec] = &[
         costas.normalize_detector,
         "Costas detector over abs(product), times the nominal abs(product) (gain-neutral)"
     ),
+    real!(
+        "costas.error_clip",
+        costas.error_clip,
+        0.0,
+        100.0,
+        "Costas detector clipped to +/- this many nominal abs(product); 0 = no clip"
+    ),
     integer!(
         "afc.coarse_block_samples",
         afc.coarse_block_samples,
@@ -356,7 +363,7 @@ static REGISTRY: &[ParamSpec] = &[
         afc.coarse_blocks,
         0.0,
         100.0,
-        "AFC coarse acquisition blocks of a cold pipeline; 0 = none"
+        "AFC coarse acquisition blocks after a cold start finds no sync within its timeout; 0 = none"
     ),
     real!(
         "afc.tracking_gain",

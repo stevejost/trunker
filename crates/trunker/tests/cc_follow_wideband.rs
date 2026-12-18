@@ -65,18 +65,22 @@ const HEARTBEAT_SECONDS: u64 = 1;
 /// the differential product by about pi/4, half-way between two Costas
 /// lock points, so a cold start could lock a quadrant off and find no
 /// sync until the next probe (9 of 160 cold starts failed within 1.5 s).
-/// Restored to 3 by #162/#108: the AFC's coarse acquisition takes the
-/// offset out before the Costas loop starts, and a rotated frame sync
-/// steps a loop that did lock a quadrant off. `tests/cold_start_wideband.rs`
-/// checks 640 cold starts at offsets up to 2.1 kHz.
+/// Restored to 3 by #162/#108: a rotated frame sync steps a Costas loop
+/// that locked a quadrant off into the right one, and a start that still
+/// finds no sync runs the AFC's coarse acquisition before it retries.
+/// `tests/cold_start_wideband.rs` checks 640 cold starts at offsets up to
+/// 2.1 kHz.
 const MAX_ACQUISITION_SECONDS: u32 = 3;
 
 /// TSBKs in a single-frequency run of the whole capture.
 ///
-/// Last changed by #156 (9,900 -> 9,903): the frame sync's tolerance
-/// brings back a TSDU at about 151 s; #165 left it unchanged.
-/// docs/DECODER.md ("Gold Baseline History") has the earlier changes.
-const BASELINE_TSBKS: usize = 9_903;
+/// Last changed by the receiver round (#162, #163, #108; 9,903 -> 9,906):
+/// three TSBKs in the first TSDU of the capture, which the cold receiver
+/// used to miss while its AGC and timing loop settled (#163). Every earlier
+/// TSBK is kept, in order and unchanged. #156 (9,900 -> 9,903) brought
+/// back a TSDU at about 151 s. docs/DECODER.md ("Gold Baseline History")
+/// has the earlier changes.
+const BASELINE_TSBKS: usize = 9_906;
 
 /// TSBKs the probes may cost (about 40 per second).
 ///
@@ -92,8 +96,9 @@ const MAX_TSBKS_LOST: usize = 60;
 /// only, 851.85 MHz +18 (impaired 12.48% -> 8.30%, LDUs missed 4 -> 2)
 /// and 853.1625 MHz +9 (one more LDU found; 3.21% -> 1.45%). No other
 /// channel changes, and the single-frequency run keeps all 9,903 TSBKs,
-/// in order and unchanged. docs/DECODER.md ("Gold Baseline History") has
-/// the earlier changes.
+/// in order and unchanged. The receiver round (#162, #163, #108) leaves
+/// the count unchanged and lowers 851.85 MHz's impaired share to 7.43%.
+/// docs/DECODER.md ("Gold Baseline History") has the earlier changes.
 const BASELINE_VOICE_FRAMES: usize = 11_628;
 
 /// Largest fraction of voice frames the probe may cost (one call is

@@ -871,6 +871,20 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   RFSS_STS_BCST) and loses none: 12,147 → 12,148. Calls (331),
   talkgroups (42) and voice frequencies (23) are unchanged. Phase error
   drops by 1.3 to 3.2° on every channel. Lines 94,052 → 94,283.
+- **Receiver round (#162, #163, #108: AFC and LO error, normalised
+  Gardner with the clock seed, AGC cold start and timing gear-shift,
+  first-order Costas with a clipped detector):** voice frames 59,278 →
+  59,296 (+18), all on weak channels: 851.825 +9 (LDUs missed 1 → 0) and
+  853.1625 +9 (2 → 1). The weak four's impaired share falls 3.45% →
+  2.03% (851.625 2.43 → 0.99, 851.825 5.05 → 2.64, 852.7375 4.62 → 3.20,
+  853.1625 2.81 → 2.43) and 853.6125's 1.84% → 1.34%. Every other channel
+  keeps its frames and impaired share; phase error falls 0.1 to 0.9° on
+  all but 852.25. No channel loses a frame. The new lines are 38 link
+  control, 12 encryption sync, 2 low-speed data and 1 header. The control
+  channel gains 3 TSBKs at the start (12,148 → 12,151) and loses none.
+  Calls, talkgroups and voice frequencies are unchanged. Lines 94,283 →
+  94,357. 851.625 now measures 0.99% impaired, so the test tells the
+  weak channels from the good ones by phase error and SNR only.
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 
@@ -884,6 +898,9 @@ TSBKs:
 - **#156:** 9,900 → 9,903. The frame sync now tolerates 6 of 48 bit
   errors, and the TSDU at about 151 s (3 TSBKs) is back. No other TSBK
   changes.
+- **Receiver round (#162, #163, #108):** 9,903 → 9,906: the capture's
+  first TSDU (3 TSBKs), which the cold receiver missed while its AGC and
+  timing loop settled. No other TSBK changes.
 
 Voice frames:
 
@@ -905,3 +922,5 @@ Voice frames:
   (one more LDU found; 3.21% → 1.45%). TSBKs unchanged (9,903, every line
   identical). With the candidate list the first probe of 852.350 MHz now
   acquires (at 1 s, against 3 s).
+- **Receiver round (#162, #163, #108):** unchanged (11,628); 851.85 MHz
+  impaired 8.30% → 7.43%.

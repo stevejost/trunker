@@ -10,8 +10,9 @@
 //! the Costas loop only sees a residual near 0. It estimates the offset
 //! two ways:
 //!
-//! - **Coarse acquisition** (a cold pipeline, before it has seen a frame
-//!   sync): the lag-one autocorrelation of the receive filter's output,
+//! - **Coarse acquisition** (a cold pipeline that found no frame sync
+//!   within its sync timeout): the lag-one autocorrelation of the receive
+//!   filter's output,
 //!   R(1) = Σ y[n]·y*[n-1], over blocks of [`COARSE_BLOCK_SAMPLES`]. For
 //!   a spectrum symmetric about its carrier Δf (π/4-DQPSK with random
 //!   data, any real symmetric pulse), R(1) = e^{j2πΔf/fs}·r with r real
@@ -23,6 +24,15 @@
 //!   that strips the eight π/4-DQPSK phases puts 8·Δf on the 24 kHz IF
 //!   (unambiguous only to ±1.5 kHz), and the fourth power of the
 //!   symbol-rate differential leaves the Costas loop's own ±600 Hz.
+//!
+//!   A fresh pipeline does not acquire: the Costas loop alone takes
+//!   ±600 Hz, and a lock a whole quadrant off is caught by the rotated
+//!   frame syncs, so a receiver as close as the SRRCS ones (±600 Hz) syncs
+//!   on its first frames. Acquiring at once would hold the Costas loop
+//!   for 75 ms, and on OLD the control channel's first TSDU was lost to
+//!   that. Only a start that found no sync acquires, after its sync
+//!   timeout ([`Afc::restart`]): a receiver 1 to 3 kHz off loses one
+//!   timeout.
 //! - **Tracking** (once a frame sync confirms the estimate, or the caller
 //!   seeded it): inside data units, a small share of the Costas phase is
 //!   moved into the rotator each symbol, so the rotator follows the
@@ -53,7 +63,8 @@ use crate::pipeline::CHANNEL_RATE;
 /// is within 20 Hz of the carrier 100 ms after it begins.
 pub const COARSE_BLOCK_SAMPLES: u32 = 360;
 
-/// Coarse acquisition blocks of a cold pipeline: 5 (75 ms).
+/// Coarse acquisition blocks after a cold start found no sync within its
+/// timeout: 5 (75 ms).
 ///
 /// The receive filter's skirt makes a block's estimate low by a share
 /// that grows with the offset (a fifth at 3 kHz), so three blocks take
@@ -146,6 +157,20 @@ impl LoError {
     pub fn offset_hz(self, frequency: Frequency) -> f64 {
         self.ppm * PER_MILLION * frequency.hz() as f64
     }
+
+    /// The sample clock error this LO error implies, in parts per million
+    /// as [`GardnerTed::seed_clock_error_ppm`](super::gardner::GardnerTed::seed_clock_error_ppm)
+    /// takes it (positive: the clock runs fast, more samples per symbol).
+    ///
+    /// The tuner and the ADC share one reference. A reference δ fast tunes
+    /// the LO δ·f high, so every carrier arrives δ·f low (an LO error of
+    /// -δ), and it takes samples δ fast (a clock error of +δ): the clock
+    /// error is the LO error negated. Measured on RUSH: LO error
+    /// +0.52 ppm, symbol instants on the control channel 4.9999974 IF
+    /// samples apart (-0.51 ppm).
+    pub fn clock_error_ppm(self) -> f32 {
+        -self.ppm as f32
+    }
 }
 
 /// Automatic frequency control at the 24 kHz IF: a rotator, its coarse
@@ -185,13 +210,13 @@ struct CoarseAcquisition {
 }
 
 impl Afc {
-    /// A cold AFC: offset 0, coarse acquisition pending (unless
-    /// `params.coarse_blocks` is 0).
+    /// A cold AFC: offset 0, the Costas loop free, no coarse acquisition
+    /// until a [`restart`](Self::restart) finds the offset still unknown.
     pub fn new(params: &AfcParams) -> Self {
         Self {
             rotator: Nco::new(0.0, IF_RATE_HZ),
             offset_hz: 0.0,
-            coarse: (params.coarse_blocks > 0).then(CoarseAcquisition::default),
+            coarse: None,
             confirmed: false,
             idle_symbols: u32::MAX,
             symbols_since_sync: u32::MAX,
@@ -330,7 +355,8 @@ impl Afc {
 
     /// The pipeline restarted its tracking after a sync timeout. A
     /// confirmed offset is kept (the oscillator did not jump); an
-    /// unconfirmed one is acquired again, from where it is.
+    /// unconfirmed one is acquired (coarse acquisition, unless
+    /// `params.coarse_blocks` is 0), from where it is.
     pub fn restart(&mut self) {
         self.idle_symbols = u32::MAX;
         if !self.confirmed && self.params.coarse_blocks > 0 {
@@ -390,10 +416,12 @@ mod tests {
             .collect()
     }
 
-    /// Run coarse acquisition on `signal` (rotator, receive filter, AFC)
-    /// and return the offset estimate after it ends.
+    /// Run coarse acquisition on `signal` (rotator, receive filter, AFC),
+    /// as after a cold start's sync timeout, and return the offset
+    /// estimate after it ends.
     fn acquire(signal: &[Complex<f32>]) -> (Afc, usize) {
         let mut afc = Afc::new(&AfcParams::default());
+        afc.restart();
         let mut filter =
             ComplexRrcFilter::from_coefficients(rx_filter_coefficients(&RxFilterParams::default()));
         let mut used = 0;
@@ -437,9 +465,18 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_afc_leaves_the_costas_loop_free_until_a_restart() {
+        let mut afc = Afc::new(&AfcParams::default());
+        assert!(!afc.is_acquiring() && !afc.is_confirmed());
+        assert!(!afc.holds_costas(false), "the Costas loop acquires alone");
+        afc.restart();
+        assert!(afc.is_acquiring(), "no sync within the timeout: acquire");
+        assert!(afc.holds_costas(false));
+    }
+
+    #[test]
     fn seeded_afc_does_not_acquire_and_is_confirmed() {
         let mut afc = Afc::new(&AfcParams::default());
-        assert!(afc.is_acquiring() && !afc.is_confirmed());
         afc.seed(-250.0);
         assert!(!afc.is_acquiring() && afc.is_confirmed());
         assert_eq!(afc.offset_hz(), -250.0);
@@ -450,12 +487,16 @@ mod tests {
     #[test]
     fn unconfirmed_restart_acquires_again_and_sync_ends_acquisition() {
         let mut afc = Afc::new(&AfcParams::default());
+        afc.restart();
         afc.on_sync();
         assert!(!afc.is_acquiring() && afc.is_confirmed());
+        afc.restart();
+        assert!(!afc.is_acquiring(), "a confirmed offset is kept");
         let mut cold = Afc::new(&AfcParams::default());
+        cold.restart();
         cold.coarse = None;
         cold.restart();
-        assert!(cold.is_acquiring());
+        assert!(cold.is_acquiring(), "acquired again");
     }
 
     #[test]
@@ -526,6 +567,7 @@ mod tests {
     fn costas_is_held_while_acquiring_and_when_idle_after_a_sync() {
         let mut afc = Afc::new(&AfcParams::default());
         let mut costas = CostasLoop::default();
+        afc.restart();
         assert!(afc.holds_costas(false), "acquiring");
         afc.on_sync();
         assert!(!afc.holds_costas(false), "just synced");
@@ -595,6 +637,35 @@ mod tests {
         };
         let afc = Afc::new(&params);
         assert!(!afc.holds_costas(false));
+    }
+
+    /// A receiver whose one reference runs `reference_ppm` fast, tuned to
+    /// `tuned`: the offset at which a carrier on `tuned` arrives, and the
+    /// IF samples it takes per symbol.
+    fn shared_reference_receiver(reference_ppm: f64, tuned: Frequency) -> (f64, f64) {
+        let lo_hz = tuned.hz() as f64 * (1.0 + reference_ppm * PER_MILLION);
+        let offset_hz = tuned.hz() as f64 - lo_hz;
+        let samples_per_symbol =
+            IF_RATE_HZ * (1.0 + reference_ppm * PER_MILLION) / f64::from(SYMBOL_RATE);
+        (offset_hz, samples_per_symbol)
+    }
+
+    #[test]
+    fn clock_error_is_the_lo_error_negated() {
+        use crate::dsp::gardner::GardnerTed;
+        let cc = Frequency::from_hz(853_450_000);
+        for reference_ppm in [-40.0, -0.52, 0.0, 0.52, 40.0] {
+            let (offset_hz, samples_per_symbol) = shared_reference_receiver(reference_ppm, cc);
+            let lo = LoError::from_offset(offset_hz, cc).unwrap();
+            assert!((lo.ppm() + reference_ppm).abs() < 1e-6, "{reference_ppm}");
+            let mut gardner = GardnerTed::new();
+            gardner.seed_clock_error_ppm(lo.clock_error_ppm());
+            let omega = f64::from(gardner.omega());
+            assert!(
+                (omega - samples_per_symbol).abs() < 1e-6,
+                "{reference_ppm} ppm: omega {omega}, want {samples_per_symbol}"
+            );
+        }
     }
 
     #[test]

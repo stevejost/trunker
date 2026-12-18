@@ -167,8 +167,8 @@ fn control_channel_receiver(
         sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
     })?;
     let lo_correction_hz = lo_error.map_or(0.0, |lo| lo.offset_hz(frequency));
-    if lo_error.is_some() {
-        pipeline.seed_carrier_offset(0.0);
+    if let Some(lo_error) = lo_error {
+        pipeline.seed_lo_error(lo_error);
     }
     let offset_hz = frequency.hz() as f64 - config.center_frequency as f64 + lo_correction_hz;
     let nco = (offset_hz.abs() > 0.1).then(|| Nco::new(offset_hz, f64::from(config.sample_rate)));

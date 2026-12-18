@@ -6,8 +6,10 @@
 //! between two lock points of the Costas loop. Before the AFC, a cold
 //! start locked a quadrant off at random and found no frame sync; 9 of
 //! 160 cold starts spread across this capture failed to decode a TSBK
-//! within 1.5 s. The AFC's coarse acquisition takes the offset out before
-//! the Costas loop starts, so every start must acquire.
+//! within 1.5 s. Now a rotated frame sync steps a loop that locked a
+//! quadrant off into the right one, and a start that still finds no sync
+//! runs the AFC's coarse acquisition before it retries, so every start
+//! must acquire.
 //!
 //! Each start is a fresh CQPSK control channel pipeline, as `p25 trunk`
 //! builds one, fed from a different point of the capture. Acquisition is
@@ -19,7 +21,9 @@
 //! Measured when written: all 640 starts acquire, median 0.09 s, slowest
 //! 0.89 s. With coarse acquisition turned off (`afc.coarse_blocks` 0)
 //! all 640 still acquire, through the rotated frame syncs, in about the
-//! same time.
+//! same time. With the receiver round's loops (#163: the AGC cold start
+//! and the timing gear-shift) and coarse acquisition deferred to a start
+//! that timed out, all 640 acquire, median 0.08 s, slowest 0.12 s.
 //!
 //! The capture is git-ignored (4.5 GB), so the test is `#[ignore]`. A
 //! missing capture fails the test unless `TRUNKER_ALLOW_MISSING_SAMPLES=1`

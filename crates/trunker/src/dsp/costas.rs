@@ -51,6 +51,14 @@ pub const MAX_PHASE: f32 = FRAC_PI_4;
 /// grow until the phase is permanently pegged at its clamp limit.
 pub const MAX_FREQUENCY: f32 = 0.01;
 
+/// The detector output is clipped to ± this many nominal product
+/// magnitudes: 1 (#116). A symbol at the nominal level gives at most one
+/// nominal magnitude (√2·sin(π/4)) anywhere in the right quadrant, so
+/// only a symbol above the nominal level, as in an AGC overshoot at a
+/// keyup, is clipped; OP25 clips its error to ±1 at its unit level. It
+/// measured neutral on the clips (0, 1 and 2) and on RUSH1M and OLD.
+pub const ERROR_CLIP: f32 = 1.0;
+
 /// Number of consecutive updates at the frequency clamp limit before
 /// the loop resets to allow re-acquisition. When the frequency
 /// accumulator is pinned at ±MAX_FREQUENCY for this many updates,
@@ -91,6 +99,9 @@ pub struct CostasLoop {
     /// scaled to: the detector is divided by the sample's magnitude and
     /// multiplied by this.
     detector_reference: Option<f32>,
+    /// The detector output is clipped to ± this (`None`: no clip): the
+    /// error clip times the nominal product magnitude.
+    error_limit: Option<f32>,
     /// Detector output of the latest update. Measurement only.
     last_error: f32,
 }
@@ -123,6 +134,7 @@ impl CostasLoop {
             max_frequency: params.max_frequency,
             clamp_wall: params.clamp_wall_symbols,
             detector_reference: params.normalize_detector.then_some(nominal_magnitude),
+            error_limit: (params.error_clip > 0.0).then_some(params.error_clip * nominal_magnitude),
             last_error: 0.0,
         }
     }
@@ -207,7 +219,17 @@ impl CostasLoop {
     /// The detector output for `corrected`: the phase error, normalised
     /// if the loop is set to.
     fn detect(&self, corrected: Complex<f32>) -> f32 {
-        let error = Self::phase_error(corrected);
+        let error = self.scale(Self::phase_error(corrected), corrected);
+        match self.error_limit {
+            Some(limit) => error.clamp(-limit, limit),
+            None => error,
+        }
+    }
+
+    /// The detector output `error` of `corrected`, normalised if the
+    /// detector is.
+    #[inline]
+    fn scale(&self, error: f32, corrected: Complex<f32>) -> f32 {
         let Some(reference) = self.detector_reference else {
             return error;
         };
@@ -701,6 +723,36 @@ mod tests {
             let sample = Complex::from_polar(1.0, 0.3 + 0.01 * n as f32);
             assert_eq!(from_params.process(sample), from_gains.process(sample));
         }
+    }
+
+    #[test]
+    fn error_clip_bounds_the_detector_at_a_multiple_of_the_nominal() {
+        const NOMINAL: f32 = 3.0;
+        let clipped = CostasParams {
+            error_clip: 1.0,
+            ..CostasParams::default()
+        };
+        let detector = |params: &CostasParams, level: f32, phase_error: f32| {
+            let mut costas = CostasLoop::with_params(params, NOMINAL);
+            costas.process(Complex::from_polar(
+                level,
+                std::f32::consts::FRAC_PI_4 + phase_error,
+            ));
+            costas.last_error()
+        };
+        let plain = CostasParams {
+            error_clip: 0.0,
+            ..CostasParams::default()
+        };
+        // A symbol at the nominal level 0.2 rad off is inside the clip.
+        assert_eq!(
+            detector(&clipped, NOMINAL, 0.2),
+            detector(&plain, NOMINAL, 0.2)
+        );
+        // An overshoot of twice the level, as after a keyup, is clipped.
+        assert!(detector(&plain, 2.0 * NOMINAL, 0.6) > NOMINAL);
+        assert_eq!(detector(&clipped, 2.0 * NOMINAL, 0.6), NOMINAL);
+        assert_eq!(detector(&clipped, 2.0 * NOMINAL, -0.6), -NOMINAL);
     }
 
     #[test]
