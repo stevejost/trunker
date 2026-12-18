@@ -91,14 +91,30 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // gains two whole TSDUs (6 TSBKs): one at the start, where it acquires
 // earlier (an IDEN_UP that also resolves the frequency of 23 earlier
 // TSBKs), and one mid-run. Lines 91,026 -> 93,495.
+//
+// Re-measured on feat/sync-flywheel (#156): the CQPSK frame sync accepts
+// 6 of 48 bit errors (3 of 24 dibits before), a missed sync inside a
+// voice transmission is coasted, and the slicer recalibrates only from
+// clean syncs. Voice frames 58,720 -> 59,071 (+351): 306 frames lost
+// inside calls now decode and 45 more sit at call edges. By channel:
+// 853.1625 +126, 852.7375 +90, 851.825 +72, 851.625 +45, 851.85 +9 and
+// 853.6125 +9; no other channel's voice frames change. The weak four's
+// missed LDUs fall 55 -> 23. The new lines are those frames plus the link
+// control (+44), low-speed data (+38), encryption sync (+19) and one
+// header word of the recovered LDUs and HDU. One of the link control
+// words is a TDULC on 853.8 between two calls (MFID 0x90, opcode 0x05).
+// No line is removed, and no recovered GRP_V_CH_USR names another
+// talkgroup than its call's. The
+// control channel is unchanged (12,147 TSBK lines). Lines 93,495 ->
+// 93,948.
 
 /// FNV-1a digest of the default JSON output (every line).
-const EXPECTED_DECODE_DIGEST: u64 = 0x3ea9_ffb6_8b4c_0472;
+const EXPECTED_DECODE_DIGEST: u64 = 0xb7ba_ac68_a08e_3f87;
 /// JSON lines in the default output.
-const EXPECTED_LINES: usize = 93_495;
+const EXPECTED_LINES: usize = 93_948;
 
 /// `voice_frame` lines in the decode.
-const EXPECTED_VOICE_FRAMES: usize = 58_720;
+const EXPECTED_VOICE_FRAMES: usize = 59_071;
 /// Distinct voice channel frequencies carrying voice frames.
 const EXPECTED_VOICE_FREQUENCIES: usize = 23;
 /// Distinct talkgroups carrying voice frames.
@@ -130,7 +146,9 @@ const GOOD_CHANNELS_MHZ: [f64; 3] = [851.05, 853.9, 853.2625];
 // channels 11.3-13.4 degrees, 14.1-15.8 dB, 6.4-12.8 % impaired; the good
 // ones 4.1-6.3 degrees, 22.6-40.0 dB, 0.0-0.96 % impaired. (With the RRC
 // before #155: weak 17.0-18.1 degrees, 10.6-11.2 dB, 20.8-32.4 %; good
-// 10.2-12.3 degrees, 14.7-17.0 dB, 0.0-0.96 %.)
+// 10.2-12.3 degrees, 14.7-17.0 dB, 0.0-0.96 %.) With the frame sync
+// flywheel (#156) the weak channels lose fewer frames: 5.9-9.8 %
+// impaired; the other figures are unchanged.
 
 /// A weak channel's RMS phase error is at least this, in degrees.
 const WEAK_MIN_PHASE_ERROR_DEG: f64 = 9.0;

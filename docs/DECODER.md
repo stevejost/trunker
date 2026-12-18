@@ -228,8 +228,8 @@ Symbol Timing ─────► Mueller & Müller clock recovery
 4-Level Slicer ────► Maps baseband level to dibit {0, 1, 2, 3}
     │                 Adaptive thresholds from sync pattern
     ▼
-Frame Sync ────────► Correlates 48-bit sync word (24 dibits)
-                      Threshold: ≤ 4 dibit errors
+Frame Sync ────────► Compares the 48-bit sync word bit by bit
+                      Threshold: ≤ 3 of 48 bits differ
 ```
 
 #### 3b. CQPSK Path
@@ -262,9 +262,11 @@ arg() + Rescale ───► Converts complex point to angle (radians)
     │                 Rescale: 1/(π/4) maps ±π/4, ±3π/4 to ±1, ±3
     ▼
 4-Level Slicer ────► Maps to dibit {0, 1, 2, 3}
-    │                 Same adaptive slicer as C4FM path
+    │                 Same adaptive slicer as C4FM path, recalibrated
+    │                 only from syncs with ≤ 3 bit errors
     ▼
-Frame Sync ────────► Same 48-bit sync correlation as C4FM
+Frame Sync ────────► Same 48-bit comparison as C4FM
+                      Threshold: ≤ 6 of 48 bits differ (#156)
 ```
 
 The transmitter shapes CQPSK with the *full* Nyquist raised cosine of
@@ -279,6 +281,37 @@ signal-to-ISI ratio of only 22 dB (44 dB with the spec filter), which
 held even clean channels at about 11° of phase error. The hidden option
 `--cqpsk-rx-filter rrc` brings the old filter back, for live A/B
 comparison only.
+
+#### 3c. Frame Sync Tolerance and the Flywheel (#156)
+
+**Files:** `dsp/sync.rs`, `pipeline.rs`
+
+The frame sync detector counts the bits that differ from the 48-bit sync
+word. CQPSK accepts up to 6 (a fade typically costs a few adjacent-symbol
+errors, one bit each). On random data that is a false sync about once
+every 70 minutes, and a false sync only starts a data unit if its NID
+also decodes. The sync shifted by one or two dibits differs in at least 9
+bits, so it cannot be found at the wrong position. C4FM keeps 3: its
+fixed-phase symbol timing keeps the first of its five sampling phases to
+see a sync, and a looser rule let a neighbouring phase win.
+
+Once a data unit's NID is accepted, a sync detected before the unit ends
+is treated as data. Before that, a new sync replaces the unit (a sync is
+sometimes detected twice, one symbol apart, and the later one is right).
+
+Inside a voice transmission the next sync is due at a known position:
+396 symbols after an HDU's sync and 864 after an LDU's (TIA-102.BAAA-B
+§7.2). When no sync is detected there (±1 symbol), the pipeline *coasts*:
+it frames the next data unit as if the sync had been there. A coasted unit
+is kept only if its NID decodes, carries the transmission's NAC and is an
+LDU1, LDU2, TDU or TDULC; otherwise it is dropped and the pipeline waits
+for a real sync. At most 2 syncs in a row are coasted. A terminator, a
+NAC change, or any unit that is not voice ends the transmission, so the
+control channel never coasts. A failed NID inside a transmission is
+assumed to be an LDU, so the next sync is still expected.
+
+On the rush-hour capture the four weak channels missed 55 LDUs before
+#156 and 23 after; the control channel decodes the same TSBKs.
 
 ### 4. Status Symbol Deinterleaving
 
@@ -541,7 +574,8 @@ Each voice channel:
 | Channel bandwidth | 12.5 kHz | TIA-102 |
 | Filter cutoff | 6250 Hz | `pipeline.rs` |
 | Frame sync pattern | `0x5575F5FF77FF` (48 bits) | TIA-102.BAAA |
-| Sync threshold | ≤ 4 dibit errors | `dsp/sync.rs` |
+| Sync threshold | ≤ 6 of 48 bits (CQPSK), ≤ 3 (C4FM) | `dsp/sync.rs` |
+| Flywheel | coast ≤ 2 missed syncs, LDU 864 / HDU 396 symbols | `dsp/sync.rs` |
 | NID length | 32 dibits (64 bits) | TIA-102.BAAA |
 | BCH code | (63,16,23), t=11 | TIA-102.BAAA |
 | TSBK coded length | 96 dibits | TIA-102.AABF |

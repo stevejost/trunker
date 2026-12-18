@@ -21,7 +21,7 @@ use super::gardner::GardnerTed;
 use super::quality::level_error;
 use super::rrc_filter::ComplexRrcFilter;
 use super::slicer::DibitSlicer;
-use super::sync::SyncDetector;
+use super::sync::{CQPSK_MAX_SYNC_BIT_ERRORS, SyncDetector};
 use super::timing::SymbolEvent;
 
 /// Number of dibits in the frame sync pattern.
@@ -32,6 +32,15 @@ const SYNC_POSITIVE_INDICES: [usize; 11] = [0, 1, 2, 3, 4, 6, 7, 10, 11, 16, 18]
 
 /// Indices of dibit 11 (-3 deviation) positions in the sync pattern.
 const SYNC_NEGATIVE_INDICES: [usize; 13] = [5, 8, 9, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23];
+
+/// Most bit errors in a frame sync whose symbols recalibrate the slicer:
+/// 3, as strict as the frame sync rule before #156.
+///
+/// A sync with more errors (up to [`CQPSK_MAX_SYNC_BIT_ERRORS`]) still
+/// frames its data unit, but it was most likely received in a fade, and
+/// slicer levels taken from it are wrong for the whole unit. Calibrating
+/// from them made RUSH's weak four channels repeat 11% more frames.
+const CALIBRATION_MAX_SYNC_BIT_ERRORS: u32 = 3;
 
 /// Costas loop alpha for CQPSK, matching OP25 default.
 const COSTAS_ALPHA: f32 = 0.008;
@@ -89,7 +98,7 @@ impl CqpskDemodulator {
             diff_decoder: DifferentialDecoder::new(),
             costas: CostasLoop::new(COSTAS_ALPHA, COSTAS_BETA),
             slicer,
-            sync_detector: SyncDetector::new(),
+            sync_detector: SyncDetector::new(CQPSK_MAX_SYNC_BIT_ERRORS),
             locked: false,
             sync_samples: Vec::with_capacity(SYNC_DIBITS * 2),
             last_level_error: 0.0,
@@ -179,10 +188,13 @@ impl CqpskDemodulator {
         // DiffDecoder(complex) -> Costas -> arg -> rescale.
         let diff_complex = self.diff_decoder.process_complex(symbol);
         let corrected = self.costas.process(diff_complex);
-        let level = corrected.arg() * RESCALE;
-        self.last_level_error = level_error(level);
+        self.process_level(corrected.arg() * RESCALE)
+    }
 
-        // Slice the rescaled level to a dibit.
+    /// Slice one symbol's rescaled level (in levels, ±1 and ±3 ideal) to
+    /// a dibit, look for the frame sync and calibrate the slicer from it.
+    fn process_level(&mut self, level: f32) -> Option<SymbolEvent> {
+        self.last_level_error = level_error(level);
         let dibit = self.slicer.slice(level);
         self.sync_samples.push(level);
 
@@ -196,8 +208,10 @@ impl CqpskDemodulator {
         // Feed to sync detector.
         if self.sync_detector.feed(dibit) {
             self.locked = true;
-            self.calibrate_from_sync();
-            return Some(SymbolEvent::SyncDetected);
+            if self.sync_detector.error_count() <= CALIBRATION_MAX_SYNC_BIT_ERRORS {
+                self.calibrate_from_sync();
+            }
+            return Some(SymbolEvent::SyncDetected(dibit));
         }
 
         if self.locked {
@@ -443,6 +457,55 @@ mod tests {
     #[test]
     fn level_error_starts_at_zero() {
         assert_eq!(CqpskDemodulator::new().last_level_error(), 0.0);
+    }
+
+    /// Ideal rescaled level of each dibit of the frame sync.
+    fn sync_levels() -> Vec<f32> {
+        crate::dsp::sync::sync_pattern_to_dibits()
+            .iter()
+            .map(|dibit| if dibit.bits() == 0b01 { 3.0 } else { -3.0 })
+            .collect()
+    }
+
+    /// Feed `levels` to a fresh demodulator; return its slicer thresholds
+    /// and whether the last level ended a frame sync.
+    fn thresholds_after(levels: &[f32]) -> ((f32, f32, f32), bool) {
+        let mut demod = CqpskDemodulator::new();
+        let mut synced = false;
+        for &level in levels {
+            synced = matches!(
+                demod.process_level(level),
+                Some(SymbolEvent::SyncDetected(_))
+            );
+        }
+        (demod.slicer_thresholds(), synced)
+    }
+
+    /// The sync levels scaled by 0.8 (a weaker signal), with the levels
+    /// at `flipped` sent with the wrong sign (+3 and -3 are dibits 01 and
+    /// 11, so each costs 1 bit error).
+    fn scaled_sync_levels(flipped: &[usize]) -> Vec<f32> {
+        let mut levels: Vec<f32> = sync_levels().iter().map(|l| l * 0.8).collect();
+        for &i in flipped {
+            levels[i] = -levels[i];
+        }
+        levels
+    }
+
+    #[test]
+    fn clean_sync_calibrates_the_slicer() {
+        // Three flipped symbols: 3 bit errors, within the calibration limit.
+        let (thresholds, synced) = thresholds_after(&scaled_sync_levels(&[0, 5, 9]));
+        assert!(synced);
+        assert_ne!(thresholds, CqpskDemodulator::new().slicer_thresholds());
+    }
+
+    #[test]
+    fn sync_with_more_than_3_bit_errors_frames_but_does_not_calibrate() {
+        // Four flipped symbols: 4 bit errors, a sync but not a clean one.
+        let (thresholds, synced) = thresholds_after(&scaled_sync_levels(&[0, 5, 9, 12]));
+        assert!(synced);
+        assert_eq!(thresholds, CqpskDemodulator::new().slicer_thresholds());
     }
 
     #[test]
