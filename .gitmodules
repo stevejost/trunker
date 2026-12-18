@@ -1,0 +1,3 @@
+[submodule "docs/external-refs"]
+	path = docs/external-refs
+	url = https://github.com/stevejost/trunker-refs.git
