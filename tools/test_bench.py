@@ -13,6 +13,7 @@ import os
 import struct
 import sys
 import tempfile
+import time
 import unittest
 
 BENCH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench")
@@ -71,6 +72,11 @@ def trunker_grant(talkgroup=TALKGROUP):
             "manufacturer_id": 0, "service_options": 4, "emergency": False, "encrypted": False,
             "duplex": False, "packet": False, "priority": 4, "channel": CHANNEL, "frequency": None,
             "talkgroup": talkgroup, "source": SOURCE}
+
+
+def call_quality(megahertz):
+    return {"type": "call_quality", "frequency": megahertz, "talkgroup": TALKGROUP, "source": SOURCE,
+            "encrypted": False}
 
 
 def frame(megahertz, errors=0):
@@ -140,24 +146,29 @@ class TrunkerNormalizeTest(unittest.TestCase):
     def test_without_two_sync_broadcasts_there_is_no_clock(self):
         self.assertIsNone(trunker_normalize.line_times([sync_line(2, 0, 0.0), trunker_grant()]))
 
+    STEP = 0.02   # one line per 20 ms, the frame spacing
+
     def ldus(self, lines):
-        times = [float(n) for n in range(len(lines))]
+        times = [n * self.STEP for n in range(len(lines))]
         return trunker_normalize.voice_and_calls(lines, times)
+
+    def voice(self, lines):
+        return [o for o in self.ldus(lines) if o["kind"] == "voice"]
 
     def test_frames_group_into_typed_ldus_and_a_call(self):
         f = 851.0125
         lines = ([frame(f)] * 7 + [{"type": "link_control", "frequency": f}, frame(f),
                                    {"type": "data_fragment", "frequency": f}, frame(f, 2)]
                  + [frame(f)] * 7 + [{"type": "crypto_control", "frequency": f}] + [frame(f)] * 2
-                 + [{"type": "call_quality", "frequency": f, "talkgroup": TALKGROUP, "source": SOURCE,
-                     "encrypted": False}])
+                 + [call_quality(f)])
         out = self.ldus(lines)
         voice = [o for o in out if o["kind"] == "voice"]
         self.assertEqual([v["frame"] for v in voice], ["LDU1", "LDU2"])
         self.assertEqual(voice[0]["imbe_errors"], [0] * 8 + [2])
-        self.assertEqual(voice[0]["t"], 10.0)
+        self.assertAlmostEqual(voice[0]["t"], 10 * self.STEP)
         call = [o for o in out if o["kind"] == "call"][0]
-        self.assertEqual((call["start"], call["end"], call["talkgroup"]), (0.0, 20.0, TALKGROUP))
+        self.assertEqual((call["start"], call["talkgroup"]), (0.0, TALKGROUP))
+        self.assertAlmostEqual(call["end"], 20 * self.STEP)
 
     def test_markers_fix_ldu_boundaries(self):
         f = 851.0125
@@ -167,12 +178,42 @@ class TrunkerNormalizeTest(unittest.TestCase):
         # decode, an LDU1 cut after its eighth frame, a terminator's LC.
         lines = ([frame(f)] * 3 + [frame(f)] * 7 + [li] + [frame(f)] * 2 + [frame(f)] * 9
                  + [frame(f)] * 7 + [li, frame(f), li])
-        voice = [o for o in self.ldus(lines) if o["kind"] == "voice"]
+        voice = self.voice(lines)
         shapes = [(v["frame"], v["imbe_errors"] is not None) for v in voice]
         self.assertEqual(shapes, [(None, False), ("LDU1", True), (None, True), ("LDU1", False)])
-        self.assertEqual(voice[-1]["t"], float(len(lines) - 2))
-        self.assertEqual([o for o in self.ldus([frame(f)] * 7 + [es] + [frame(f)] * 2)
-                          if o["kind"] == "voice"][0]["frame"], "LDU2")
+        self.assertAlmostEqual(voice[-1]["t"], (len(lines) - 2) * self.STEP)
+        self.assertEqual(self.voice([frame(f)] * 7 + [es] + [frame(f)] * 2)[0]["frame"], "LDU2")
+
+    def test_a_call_closed_mid_ldu_does_not_split_it(self):
+        # trunker closes one call and opens the next inside an LDU (a re-grant).
+        f = 852.575
+        li = {"type": "link_control", "frequency": f}
+        lines = [frame(f)] * 7 + [li] + [frame(f)] * 2 + [frame(f)] * 3 + [call_quality(f)] + [frame(f)] * 4 \
+            + [li] + [frame(f)] * 2 + [call_quality(f)]
+        voice = self.voice(lines)
+        self.assertEqual([(v["frame"], v["imbe_errors"] is not None) for v in voice],
+                         [("LDU1", True), ("LDU1", True)])
+
+    def test_a_terminator_link_control_is_not_an_ldu_marker(self):
+        # An LDU2, then an LDU1 whose own LC did not decode, then the TDULC's LC.
+        f = 852.6875
+        es = {"type": "crypto_control", "frequency": f}
+        li = {"type": "link_control", "frequency": f}
+        voice = self.voice([frame(f)] * 7 + [es] + [frame(f)] * 2 + [frame(f)] * 9 + [call_quality(f), li, li])
+        self.assertEqual([(v["frame"], v["imbe_errors"] is not None) for v in voice],
+                         [("LDU2", True), (None, True)])
+
+    def test_a_gap_or_a_header_ends_a_stream(self):
+        f = 851.0125
+        li = {"type": "link_control", "frequency": f}
+        header = {"type": "voice_header", "frequency": f}
+        # Four frames cut short, then (after a header) a new transmission.
+        voice = self.voice([frame(f)] * 4 + [header] + [frame(f)] * 7 + [li] + [frame(f)] * 2)
+        self.assertEqual([(v["frame"], len(v["imbe_errors"] or [])) for v in voice], [(None, 0), ("LDU1", 9)])
+        times = [0.0, 0.02, 0.04, 0.5] + [0.5 + 0.02 * n for n in range(1, 10)]
+        lines = [frame(f)] * 3 + [frame(f)] * 7 + [li] + [frame(f)] * 2
+        out = trunker_normalize.voice_and_calls(lines, times)
+        self.assertEqual([v["frame"] for v in out if v["kind"] == "voice"], [None, "LDU1"])
 
 
 def run_objects(decoder, tsbks=(), voice=(), calls=(), clock="sample"):
@@ -195,7 +236,7 @@ class ControlChannelTest(unittest.TestCase):
                 scoreboard.Run(run_objects("op25", [a, c, d])),
                 scoreboard.Run(run_objects("sdrtrunk", [a, b, dict(d, t=4.2)]))]
         rows = {r["decoder"]: r for r in scoreboard.control(runs, "sdrtrunk")}
-        self.assertEqual(rows["op25"]["in_trunker_in_order"], 2)
+        self.assertEqual(rows["op25"]["in_trunker"], 2)
         self.assertEqual(rows["op25"]["missing_from_trunker"], 1)
         self.assertFalse(rows["op25"]["trunker_superset"])
         self.assertEqual(rows["op25"]["trunker_only_vs_this"], 1)
@@ -203,6 +244,36 @@ class ControlChannelTest(unittest.TestCase):
         self.assertEqual(rows["op25"]["only_this_decoder"], 0)
         self.assertEqual(rows["trunker"]["only_this_decoder"], 0)
         self.assertEqual(rows["sdrtrunk"]["time_error_p90_s"], 0)
+
+    def clocked(self, decoder, tsbks):
+        """A run whose clock is set by one SYNC_BCST at t = 1 s."""
+        sync = octet_tsbk(1.0, tsbk_octets(0x30, 0x00, sync_args(2, 400), last=True))
+        return scoreboard.Run(run_objects(decoder, [sync] + tsbks))
+
+    def test_a_swap_of_a_millisecond_is_not_a_loss(self):
+        x, y = status(1, 5.0), status(2, 5.010)
+        runs = [self.clocked("trunker", [x, y]),
+                self.clocked("sdrtrunk", [dict(y, t=5.009), dict(x, t=5.010)])]
+        row = scoreboard.control(runs, "sdrtrunk")[1]
+        self.assertEqual((row["in_trunker"], row["missing_from_trunker"], row["only_this_decoder"]), (3, 0, 0))
+        self.assertTrue(row["trunker_superset"])
+
+    def test_a_far_copy_of_a_repeated_message_is_not_the_same_message(self):
+        runs = [self.clocked("trunker", [status(1, 2.0)]),
+                self.clocked("op25", [status(1, 2.0), status(1, 3.0)])]
+        row = scoreboard.control(runs, "trunker")[1]
+        self.assertEqual((row["in_trunker"], row["missing_from_trunker"]), (2, 1))
+        self.assertFalse(row["trunker_superset"])
+
+    def test_window_matching_is_maximal(self):
+        # The greedy pass must not let b at 1.4 take a at 1.0 from b at 0.9.
+        pairs = scoreboard.window_pairs(["k", "k"], [1.0, 1.8], ["k", "k"], [0.9, 1.4], 0.5)
+        self.assertEqual(pairs, [(0, 0), (1, 1)])
+        self.assertEqual(scoreboard.window_pairs(["k"], [None], ["k"], [1.0], 0.5), [])
+
+    def test_one_decoder_has_no_only_this_decoder(self):
+        rows = scoreboard.control([self.clocked("trunker", [status(1, 2.0)])], "trunker")
+        self.assertIsNone(rows[0]["only_this_decoder"])
 
     def test_examples_leave_out_unit_ids(self):
         run = scoreboard.Run(run_objects("op25", [octet_tsbk(1.0, GRANT)]))
@@ -228,6 +299,19 @@ def ldu(t, errors=0):
     return {"kind": "voice", "t": t, "freq_hz": GRANT_HZ, "frame": "LDU1", "imbe_errors": [errors] * 9}
 
 
+class VoiceQualityTest(unittest.TestCase):
+    def test_quality_over_shared_ldus_ignores_ldus_one_decoder_alone_has(self):
+        sync = octet_tsbk(1.0, tsbk_octets(0x30, 0x00, sync_args(2, 400), last=True))
+        other = dict(ldu(20.0), freq_hz=GRANT_HZ + 12_500)
+        runs = [scoreboard.Run(run_objects("trunker", [sync], [ldu(10.0, errors=1), ldu(10.18)])),
+                scoreboard.Run(run_objects("sdrtrunk", [sync], [ldu(10.03, errors=1), ldu(10.21), other]))]
+        row = scoreboard.voice(runs)["quality"][1]
+        self.assertEqual(row["ldus"], 3)
+        self.assertEqual(row["clean_pct"], 66.67)                     # its own LDUs, the extra one included
+        self.assertEqual((row["paired_ldus"], row["paired_clean_pct"], row["paired_trunker_clean_pct"]),
+                         (2, 50.0, 50.0))
+
+
 class TransmissionTest(unittest.TestCase):
     def runs(self):
         cc = [octet_tsbk(0.5, IDEN), octet_tsbk(10.0, GRANT)]
@@ -246,6 +330,17 @@ class TransmissionTest(unittest.TestCase):
         self.assertEqual(rows["sdrtrunk"]["first_ldu_impaired_pct"], 100.0)
         self.assertEqual(rows["dsd-fme"]["captured"], 0)                  # outside the 2 s window
         self.assertEqual(rows["dsd-fme"]["first_ldu_lost_pct"], 100.0)
+
+    def test_a_coarse_clock_gives_no_timing_and_sets_no_earliest_ldu(self):
+        runs = self.runs()
+        objects = run_objects("dsd-fme", runs[0].tsbks, [ldu(10.42)], clock="wall")
+        objects[0]["time_resolution_s"] = 0.1
+        runs[3] = scoreboard.Run(objects)
+        rows = {r["decoder"]: r for r in scoreboard.transmissions(runs)["decoders"]}
+        self.assertEqual(rows["trunker"]["first_ldu_late_pct"], 0.0)   # not late against dsd-fme's 10.42
+        self.assertEqual(rows["dsd-fme"]["captured"], 1)
+        self.assertIsNone(rows["dsd-fme"]["latency_median_s"])
+        self.assertIsNone(rows["dsd-fme"]["first_ldu_lost_pct"])
 
     def test_a_grant_to_a_busy_channel_is_not_a_new_transmission(self):
         runs = self.runs()
@@ -286,22 +381,50 @@ TIME_V = """\tUser time (seconds): 2.50
 """
 
 
+LOG_UTC_OFFSET_S = -8 * 3600    # the log's local time is UTC-8
+
+
+@contextlib.contextmanager
+def time_zone(zone):
+    """Run the block with the process time zone set to `zone`."""
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = zone
+    time.tzset()
+    try:
+        yield
+    finally:
+        if old is None:
+            del os.environ["TZ"]
+        else:
+            os.environ["TZ"] = old
+        time.tzset()
+
+
 class Op25Test(unittest.TestCase):
-    def test_log_lines_normalise(self):
-        grant = " ".join("%02x" % b for b in GRANT)
-        imbe = "".join(IMBE_LINE.format(e=e) for e in [0] * 8 + [3])
-        text = OP25_LINES.format(grant=grant, tg=TALKGROUP, src=SOURCE, imbe=imbe)
+    def normalize(self, text, offset_known=True, duration=10.0):
+        """Normalise `text` as an OP25 log that started reading at its first stamp."""
         with tempfile.TemporaryDirectory() as run_dir:
             with open(os.path.join(run_dir, "stderr.log"), "w") as f:
                 f.write(text)
             with open(os.path.join(run_dir, "time.txt"), "w") as f:
                 f.write(TIME_V)
-            start = op25_normalize.wall("12/18/26 14:00:00.000000")
-            meta = {"recording": {"duration_s": 10.0}, "first_read_epoch": start, "eof_epoch": start + 10.0,
+            start = op25_normalize.stamp_seconds("12/18/26 14:00:00.000000") - LOG_UTC_OFFSET_S
+            meta = {"recording": {"duration_s": duration}, "first_read_epoch": start,
+                    "eof_epoch": start + duration, "launch_epoch": start - 0.2,
                     "args": {"app": "multi", "cc_hz": 853_450_000}, "cmd": ["multi_rx.py"], "config_text": ""}
+            if offset_known:
+                meta["log_utc_offset_s"] = LOG_UTC_OFFSET_S
             with open(os.path.join(run_dir, "run_meta.json"), "w") as f:
                 json.dump(meta, f)
-            objects = op25_normalize.normalize(run_dir, "test")
+            return op25_normalize.normalize(run_dir, "test")
+
+    def log(self, errors=None):
+        grant = " ".join("%02x" % b for b in GRANT)
+        imbe = "".join(IMBE_LINE.format(e=e) for e in (errors or [0] * 8 + [3]))
+        return OP25_LINES.format(grant=grant, tg=TALKGROUP, src=SOURCE, imbe=imbe)
+
+    def test_log_lines_normalise(self):
+        objects = self.normalize(self.log())
         run, rest = objects[0], objects[1:]
         self.assertEqual((run["cpu_user_s"], run["cpu_sys_s"], run["wall_s"], run["max_rss_kb"]),
                          (2.5, 1.25, 65.9, 2048))
@@ -311,6 +434,37 @@ class Op25Test(unittest.TestCase):
         self.assertEqual((voice[0]["freq_hz"], voice[0]["imbe_errors"][-1]), (851_206_250, 3))
         call = [o for o in rest if o["kind"] == "call"][0]
         self.assertEqual((call["talkgroup"], call["source"], call["encrypted"]), (TALKGROUP, SOURCE, False))
+        self.assertEqual(tsbks[0]["t"], 1.0)
+
+    def test_the_time_zone_does_not_matter(self):
+        outputs = []
+        for zone in ("UTC", "PST8PDT", "Asia/Kolkata"):
+            with time_zone(zone):
+                outputs.append([self.normalize(self.log()), self.normalize(self.log(), offset_known=False)])
+        self.assertTrue(all(o == outputs[0] for o in outputs))
+        self.assertEqual(outputs[0][0], outputs[0][1])   # the offset inferred from the launch time
+
+    def test_a_clock_that_maps_outside_the_recording_stops(self):
+        with self.assertRaises(SystemExit):
+            self.normalize(self.log(), duration=0.5)
+
+    def test_short_ldus_garbage_failed_tunes_and_duplicates(self):
+        text = self.log(errors=[0] * 5)   # an LDU with five of its nine IMBE lines
+        text += "12/18/26 14:00:04.000000 [2] garbage line \x00\n"
+        objects = self.normalize(text)
+        self.assertEqual([o for o in objects if o["kind"] == "voice"], [])
+        self.assertEqual(objects[0]["counts"]["incomplete_ldus"], 0)
+        # A call whose tune failed is dropped.
+        failed = self.log().replace("[1] Tuning to frequency 851.206250",
+                                    "[1] Unable to tune sdr0 to frequency 851.206250")
+        self.assertEqual([o for o in self.normalize(failed) if o["kind"] == "call"], [])
+        # The same LDU from a second receiver on the channel is counted once.
+        copy = [line.replace(" [1] ", " [2] ").replace("14:00:01.7", "14:00:01.8")
+                for line in self.log().splitlines(True) if " [1] " in line and ("LDU1" in line or "IMBE" in line)]
+        tune = "12/18/26 14:00:01.750000 [2] Tuning to frequency 851.206250\n"
+        objects = self.normalize(self.log() + tune + "".join(copy))
+        self.assertEqual(len([o for o in objects if o["kind"] == "voice"]), 1)
+        self.assertEqual(objects[0]["counts"]["duplicate_ldus_dropped"], 1)
 
     def test_only_the_lines_the_normaliser_reads_are_kept(self):
         self.assertTrue(op25_run.KEPT_LINES.search(b"[1] IMBE (CLEARTEXT) 00 errs 0"))
@@ -323,9 +477,11 @@ class SdrtrunkTest(unittest.TestCase):
         tap = [
             {"k": "anchor", "w": 1000, "loc": 65536 + header},
             {"k": "anchor", "w": 2000, "loc": 2 * 65536 + header},
-            {"k": "msg", "w": 2500, "freq": 853_450_000, "traffic": False, "cls": "GroupVoiceChannelGrant",
-             "valid": True, "bits": 96, "hex": GRANT.hex().upper()},
-            {"k": "msg", "w": 1600, "freq": 853_450_000, "traffic": False, "cls": "X", "valid": False,
+            {"k": "msg", "w": 2500, "freq": 853_450_000, "traffic": False, "valid": True, "bits": 96,
+             "hex": GRANT.hex().upper()},
+            {"k": "msg", "w": 2499, "freq": 853_450_000, "traffic": False, "valid": True, "bits": 96,
+             "hex": IDEN.hex().upper()},
+            {"k": "msg", "w": 1600, "freq": 853_450_000, "traffic": False, "valid": False,
              "bits": 96, "hex": GRANT.hex().upper()},
             {"k": "msg", "w": 1700, "freq": GRANT_HZ, "traffic": True, "cls": "LDU2Message", "valid": True,
              "imbe": [0] * 9},
@@ -349,28 +505,30 @@ class SdrtrunkTest(unittest.TestCase):
                 bench_sdrtrunk.cmd_normalize(args)
             objects = normalized.read_jsonl(out)
         kinds = [o["kind"] for o in objects]
-        self.assertEqual(kinds, ["run", "call", "voice", "tsbk"])   # invalid and data events dropped
-        self.assertEqual((objects[1]["talkgroup"], objects[1]["source"], objects[1]["start"]),
-                         (TALKGROUP, SOURCE, 0.5))
-        self.assertEqual(objects[2]["t"], 0.7)
+        self.assertEqual(kinds, ["run", "tsbk", "tsbk", "voice", "call"])   # invalid and data events dropped
         # The second buffer starts one second in (after the header); 0.5 s into it.
-        self.assertEqual((objects[3]["octets"], objects[3]["t"]), (GRANT[:10].hex(), 1.5))
+        self.assertEqual((objects[1]["octets"], objects[1]["t"]), (GRANT[:10].hex(), 1.5))
+        # Emission order is kept, though this TSBK's time is 1 ms earlier.
+        self.assertEqual((objects[2]["octets"], objects[2]["t"]), (IDEN[:10].hex(), 1.499))
+        self.assertEqual(objects[3]["t"], 0.7)
+        self.assertEqual((objects[4]["talkgroup"], objects[4]["source"], objects[4]["start"]),
+                         (TALKGROUP, SOURCE, 0.5))
 
 
 class DsdfmeTest(unittest.TestCase):
-    def write_run(self, d, lines):
-        label = "x"
+    def write_run(self, d, lines, label="x"):
         with open(os.path.join(d, label + ".err.tsv"), "w") as f:
             for n, text in enumerate(lines):
                 f.write(f"{100.0 + n * 0.1:.6f}\t{text}\n")
+            f.write("a line without its arrival time\n")
         with open(os.path.join(d, label + ".replay.log"), "w") as f:
-            f.write("L 99.0 listening 1\nT 100.0 0\nT 110.0 10000\nE 110.0 10000\n")
+            f.write("L 99.0 listening 1\n\nT 100.0 0\nT 110.0 10000\nE 110.0 10000\n")
         with open(os.path.join(d, label + ".meta.json"), "w") as f:
             json.dump({"fs": 1000, "cc_hz": 853_450_000, "version": "test", "dsdfme_cmd": ["dsd-fme"],
                        "replay_cmd": ["replay"]}, f)
         with open(os.path.join(d, label + ".time"), "w") as f:
             f.write(TIME_V)
-        out = os.path.join(d, "out.jsonl")
+        out = os.path.join(d, label + ".jsonl")
         with contextlib.redirect_stdout(io.StringIO()):
             dsdfme_bench.normalize(d, label, out)
         return normalized.read_jsonl(out)
@@ -394,6 +552,21 @@ class DsdfmeTest(unittest.TestCase):
         call = [o for o in objects if o["kind"] == "call"][0]
         self.assertEqual((call["talkgroup"], call["source"], call["encrypted"]), (TALKGROUP, SOURCE, False))
 
+    def test_the_two_configs_merge(self):
+        d = tempfile.mkdtemp(dir=self.tmp)
+        cc = self.write_run(d, [f"BENCHTSBK 1 0 0 {GRANT.hex().upper()}"], label="cc")
+        trunk = self.write_run(d, [f"BENCHTSBK 1 0 0 {GRANT.hex().upper()}", f"Tuning to {GRANT_HZ} Hz."],
+                               label="trunk")
+        self.assertIsInstance(cc[0]["config"], str)
+        out = os.path.join(d, "merged.jsonl")
+        dsdfme_bench.merge(os.path.join(d, "cc.jsonl"), os.path.join(d, "trunk.jsonl"), out)
+        merged = normalized.read_jsonl(out)
+        self.assertEqual([o["kind"] for o in merged], ["run", "tsbk"])   # TSBKs from cc only
+        self.assertEqual(merged[0]["cpu_user_s"], 5.0)                   # both runs' CPU
+        self.assertIsInstance(merged[0]["config"], str)
+        self.assertEqual(merged[0]["time_resolution_s"], dsdfme_bench.TIME_RESOLUTION_S)
+        self.assertEqual(len(trunk), 2)
+
     def test_unread_lines_are_blanked(self):
         self.assertEqual(dsdfme_bench.kept_text(" some decoded payload text"), "")
         self.assertTrue(dsdfme_bench.kept_text(" IMBE 00 err = [0] [0] "))
@@ -408,6 +581,9 @@ class DsdfmeTest(unittest.TestCase):
 
 class RunBenchTest(unittest.TestCase):
     def test_trunker_arguments_match_the_cached_decodes(self):
+        self.assertEqual(run_bench.trunker_args("rush", "x.wav"),
+                         ["trunk", "--input", "x.wav", "--frequency", "853450000", "--modulation", "cqpsk",
+                          "--json-output", "--quality"])
         self.assertEqual(run_bench.trunker_args("old", "x.iq"),
                          ["trunk", "--input", "x.iq", "--center-freq", "852350000", "--frequency", "852350000",
                           "--modulation", "cqpsk", "--json-output", "--quality"])
@@ -415,7 +591,7 @@ class RunBenchTest(unittest.TestCase):
                          ["cc", "--input", "x.iq", "--center-freq", "852350000", "--modulation", "cqpsk",
                           "--quality"])
 
-    def test_wav_length(self):
+    def test_wav_layout_and_length(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "x.wav")
             data = bytes(4 * 2400)
@@ -423,7 +599,71 @@ class RunBenchTest(unittest.TestCase):
             with open(path, "wb") as f:
                 f.write(b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVE")
                 f.write(b"fmt " + struct.pack("<I", 16) + fmt + b"data" + struct.pack("<I", len(data)) + data)
-            self.assertAlmostEqual(run_bench.wav_seconds(path), 0.1)
+            self.assertEqual(normalized.wav_layout(path), (44, len(data), 24000, 2, 16))
+            self.assertAlmostEqual(run_bench.seconds(path, 24000), 0.1)
+            raw = os.path.join(d, "x.iq")
+            with open(raw, "wb") as f:
+                f.write(bytes(8 * 2400))
+            self.assertIsNone(normalized.wav_layout(raw))
+            self.assertAlmostEqual(run_bench.seconds(raw, 24000), 0.1)
+
+    def test_a_missing_recording_stops_before_anything_is_written(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "board")
+            with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()):
+                run_bench.main(["--p25", "p25", "--work", d, "--out-dir", out, "--recordings", "cc",
+                                "--cc", os.path.join(d, "absent.iq")])
+            self.assertIn("absent.iq", str(stop.exception))
+            self.assertFalse(os.path.exists(out))
+
+    def test_competitors_without_paths_are_skipped_and_done_ones_reused(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIn("--dsdfme", run_bench.missing([("--dsdfme", None)]))
+            self.assertIn("nowhere", run_bench.missing([("--sdrtrunk", os.path.join(d, "nowhere"))]))
+            self.assertIsNone(run_bench.missing([("--work", d)]))
+            open(os.path.join(d, "op25_cc.jsonl"), "w").close()
+            self.assertEqual(run_bench.todo("op25", ["cc", "old"], d, rerun=False), ["old"])
+            self.assertEqual(run_bench.todo("op25", ["cc", "old"], d, rerun=True), ["cc", "old"])
+
+
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+class ScoreboardFilesTest(unittest.TestCase):
+    def write(self, d, name, objects):
+        with open(os.path.join(d, name), "w") as f:
+            f.write("".join(json.dumps(o) + "\n" for o in objects))
+
+    def test_a_file_without_a_run_line_is_skipped(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.write(d, "op25_cc.jsonl", [status(1, 1.0)])
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(scoreboard.load_dir(d), {})
+            self.assertIn("op25_cc.jsonl", err.getvalue())
+
+    def test_a_malformed_record_names_its_file_and_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.write(d, "op25_cc.jsonl", run_objects("op25", [status(1, 1.0), {"kind": "tsbk", "t": 2.0}]))
+            with self.assertRaises(SystemExit) as stop:
+                scoreboard.load_dir(d)
+            self.assertIn("op25_cc.jsonl:3", str(stop.exception))
+
+    def test_the_scoreboard_is_byte_identical_run_to_run(self):
+        cc = [octet_tsbk(0.5, IDEN), octet_tsbk(1.0, tsbk_octets(0x30, 0x00, sync_args(2, 400), last=True)),
+              octet_tsbk(10.0, GRANT)]
+        with tempfile.TemporaryDirectory() as d:
+            self.write(d, "trunker_old.jsonl", run_objects("trunker", cc, [ldu(10.6), ldu(10.78)]))
+            self.write(d, "sdrtrunk_old.jsonl", run_objects("sdrtrunk", cc, [ldu(10.61)]))
+            outputs = []
+            for n in range(2):
+                out = os.path.join(d, f"board{n}")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    scoreboard.main(["--in-dir", d, "--out-dir", out, "--seconds", "old=20"])
+                outputs.append({name: read_bytes(os.path.join(out, name)) for name in sorted(os.listdir(out))})
+        self.assertEqual(sorted(outputs[0]), ["old.json", "old.md", "summary.md"])
+        self.assertEqual(outputs[0], outputs[1])
 
 
 if __name__ == "__main__":

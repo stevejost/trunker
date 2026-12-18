@@ -6,6 +6,7 @@
    "decoder": "trunker",
    "only_by_message": {
     "MOT_GRG_ADD_CMD": 1,
+    "SCCB": 1,
     "SYNC_BCST": 1
    },
    "only_examples": [
@@ -16,7 +17,17 @@
      "mfid": 144,
      "name": "MOT_GRG_ADD_CMD",
      "opcode": 0,
-     "t": 0.0832
+     "t": 0.5647
+    },
+    {
+     "fields": {
+      "rfss_id": 1,
+      "site_id": 12
+     },
+     "mfid": 0,
+     "name": "SCCB",
+     "opcode": 57,
+     "t": 30.6661
     },
     {
      "fields": {
@@ -25,16 +36,16 @@
      "mfid": 0,
      "name": "SYNC_BCST",
      "opcode": 48,
-     "t": 30.6831
+     "t": 30.6897
     }
    ],
-   "only_this_decoder": 2,
-   "time_error_p90_s": 0.035,
+   "only_this_decoder": 3,
+   "time_error_p90_s": 0.032,
    "tsbks": 1226
   },
   {
    "decoder": "op25",
-   "in_trunker_in_order": 1221,
+   "in_trunker": 1221,
    "missing_from_trunker": 0,
    "only_by_message": {},
    "only_examples": [],
@@ -46,24 +57,24 @@
   },
   {
    "decoder": "sdrtrunk",
-   "in_trunker_in_order": 1219,
+   "in_trunker": 1221,
    "missing_from_trunker": 0,
    "only_by_message": {},
    "only_examples": [],
    "only_this_decoder": 0,
    "time_error_p90_s": 0.0,
-   "trunker_only_vs_this": 7,
+   "trunker_only_vs_this": 5,
    "trunker_superset": true,
-   "tsbks": 1219
+   "tsbks": 1221
   },
   {
    "decoder": "dsd-fme",
-   "in_trunker_in_order": 701,
+   "in_trunker": 701,
    "missing_from_trunker": 0,
    "only_by_message": {},
    "only_examples": [],
    "only_this_decoder": 0,
-   "time_error_p90_s": 0.066,
+   "time_error_p90_s": 0.069,
    "trunker_only_vs_this": 525,
    "trunker_superset": true,
    "tsbks": 701
@@ -73,7 +84,7 @@
   {
    "channels": 1,
    "clock": "broadcast",
-   "clock_shift_s": 0.083,
+   "clock_shift_s": 0.09,
    "cores": 0.016,
    "cpu_s": 0.48,
    "cpu_s_per_channel": 0.48,
@@ -89,7 +100,7 @@
   {
    "channels": 1,
    "clock": "wall",
-   "clock_shift_s": 0.013,
+   "clock_shift_s": 0.02,
    "cores": 0.289,
    "cpu_s": 8.86,
    "cpu_s_per_channel": 8.86,
@@ -106,22 +117,22 @@
    "channels": 1,
    "clock": "sample",
    "clock_shift_s": 0.0,
-   "cores": 0.184,
-   "cpu_s": 5.63,
-   "cpu_s_per_channel": 5.63,
+   "cores": 0.18,
+   "cpu_s": 5.52,
+   "cpu_s_per_channel": 5.52,
    "cpu_sys_known": true,
-   "cpu_sys_s": 0.55,
-   "cpu_user_s": 5.08,
+   "cpu_sys_s": 0.58,
+   "cpu_user_s": 4.94,
    "decoder": "sdrtrunk",
-   "max_rss_mb": 269.0,
-   "realtime_x_one_core": 5.4,
+   "max_rss_mb": 255.0,
+   "realtime_x_one_core": 5.6,
    "version": "v1.1.0",
-   "wall_s": 35.49
+   "wall_s": 35.37
   },
   {
    "channels": 4,
    "clock": "wall",
-   "clock_shift_s": -0.05,
+   "clock_shift_s": -0.043,
    "cores": 0.033,
    "cpu_s": 1.0,
    "cpu_s_per_channel": 0.25,
@@ -141,6 +152,7 @@
   "sdrtrunk",
   "dsd-fme"
  ],
+ "notes": [],
  "recording": "cc",
  "recording_s": 30.68,
  "transmissions": null,

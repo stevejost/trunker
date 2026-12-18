@@ -31,11 +31,22 @@ grants, LDU syncs, IMBE codewords, call link control and the algorithm ID)
 are written; every other line is written empty, keeping only its arrival
 time, so the normaliser's line counting still holds.
 
+A one-receiver decoder cannot watch the control channel and follow voice
+at the same time, so the benchmark runs two CONFIGS per recording: `cc`
+(parked on the control channel; its TSBKs) and `trunk` (-T; its voice and
+calls), and `merge` joins them into one normalised file.
+
 Usage:
-  dsdfme_bench.py run --dsdfme BIN --replay-src iq_rtltcp_replay.c \
-      --recording FILE [--centre HZ] --cc HZ --label NAME --out-dir DIR \
-      [--bw 12] [--mod q] [--ppm 0] [--frame 1] [--extra "..."]
+  dsdfme_bench.py run --dsdfme BIN --recording FILE --centre HZ --fs S/s \
+      --cc HZ --config cc|trunk --label NAME --out-dir DIR
+      [--bw N] [--mod q|a|c] [--frame 1|t|a] [--trunk] [--ppm N] [--vol N] [--extra "..."]
+      (the flags override the config's settings; the sweep used them)
   dsdfme_bench.py normalize --raw-dir DIR --label NAME --out FILE.jsonl
+  dsdfme_bench.py merge --cc CC.jsonl --trunk TRUNK.jsonl --out FILE.jsonl
+  dsdfme_bench.py capture --recording FILE --centre HZ --fs S/s --lo HZ \
+      --rate S/s --out FILE.u8 [--speed 20]
+      (the emulated dongle's U8 stream at one LO, to check that the
+      emulator is transparent by decoding it with trunker)
 
 Python 3 standard library only.
 """
@@ -48,7 +59,6 @@ import re
 import shlex
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import threading
@@ -58,46 +68,40 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import normalized  # noqa: E402
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-SDRCONNECT_FREQ = re.compile(r"_(\d+)HZ\.wav$", re.IGNORECASE)
 TAIL_WAIT_S = 8.0  # let DSD-FME finish after the recording ends
+REPLAY_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "iq_rtltcp_replay.c")
+IMBE_PER_LDU = 9
+# Console lines are stamped on arrival from a replay paced at 1x: about this good.
+TIME_RESOLUTION_S = 0.1
+
+# Chosen by the sweep (docs/BENCHMARK.md): RTL bandwidth 16 kHz and the QPSK
+# optimisations gave the most CRC-valid TSBKs; for trunk following, -f1 gave
+# more voice than -ft on RUSH1M. Gain 0 = tuner AGC, ppm 0, volume 2 and the
+# trunk hang time are DSD-FME's defaults.
+CONFIGS = {
+    "cc": {"bw": 16, "mod": "q", "frame": "t", "trunk": False},
+    "trunk": {"bw": 16, "mod": "q", "frame": "1", "trunk": True},
+}
+
+# rtl_tcp (a public protocol): a 12-byte greeting, then 5-byte commands.
+RTLTCP_GREETING = 12
+RTLTCP_SET_FREQ = 0x01
+RTLTCP_SET_RATE = 0x02
 
 
 # ----------------------------------------------------------------- recording
-def describe_recording(path, centre_hz, fs_hint):
-    """Return (format, data_offset, data_bytes, fs, centre_hz) for a recording.
-
-    WAV/RF64 (SDRconnect, int16 IQ) is parsed from its header; the centre
-    frequency comes from the file name. Anything else is raw CF32 and needs
-    --centre and --fs."""
-    with open(path, "rb") as f:
-        head = f.read(4096)
-    if head[:4] in (b"RIFF", b"RF64") and head[8:12] == b"WAVE":
-        pos, ds64_data, fs, data_off, data_len = 12, None, None, None, None
-        while pos + 8 <= len(head):
-            cid = head[pos:pos + 4]
-            size = struct.unpack("<I", head[pos + 4:pos + 8])[0]
-            if cid == b"ds64":
-                ds64_data = struct.unpack("<Q", head[pos + 16:pos + 24])[0]
-            elif cid == b"fmt ":
-                fmt, ch, fs, _, _, bits = struct.unpack("<HHIIHH", head[pos + 8:pos + 24])
-                if (fmt, ch, bits) != (1, 2, 16):
-                    sys.exit(f"unsupported WAV: format {fmt}, {ch} channels, {bits} bits")
-            elif cid == b"data":
-                data_off = pos + 8
-                data_len = ds64_data if size == 0xFFFFFFFF and ds64_data else size
-                break
-            pos += 8 + size + (size & 1)
-        if data_off is None:
-            sys.exit("no data chunk in WAV header")
-        if centre_hz is None:
-            m = SDRCONNECT_FREQ.search(path)
-            if not m:
-                sys.exit("WAV centre frequency not in file name; pass --centre")
-            centre_hz = int(m.group(1))
-        return "s16", data_off, data_len, fs, centre_hz
-    if centre_hz is None or fs_hint is None:
-        sys.exit("raw CF32 needs --centre and --fs")
-    return "cf32", 0, os.path.getsize(path), fs_hint, centre_hz
+def describe_recording(path, centre_hz, fs):
+    """Return (format, data_offset, data_bytes, fs, centre_hz) for a recording:
+    an int16 IQ WAV/RF64 (SDRconnect) or raw CF32."""
+    wav = normalized.wav_layout(path)
+    if wav is None:
+        return "cf32", 0, os.path.getsize(path), fs, centre_hz
+    data_off, data_len, wav_fs, channels, bits = wav
+    if (channels, bits) != (2, 16):
+        sys.exit(f"unsupported WAV: {channels} channels, {bits} bits")
+    if wav_fs != fs:
+        sys.exit(f"WAV rate {wav_fs} != --fs {fs}")
+    return "s16", data_off, data_len, fs, centre_hz
 
 
 def free_port():
@@ -132,7 +136,7 @@ def run(args):
     raw_dir = os.path.join(args.out_dir, "raw")
     os.makedirs(raw_dir, exist_ok=True)
     fmt, off, nbytes, fs, centre = describe_recording(args.recording, args.centre, args.fs)
-    replay = build_replay(args.replay_src, raw_dir)
+    replay = build_replay(REPLAY_SRC, raw_dir)
     port = free_port()
     base = os.path.join(raw_dir, args.label)
     replay_log = base + ".replay.log"
@@ -176,12 +180,12 @@ def run(args):
         time.sleep(0.2)
     if dsd.poll() is None:
         # /usr/bin/time forwards nothing; signal DSD-FME itself (our grandchild)
-        for pid in child_pids(dsd.pid):
+        for pid in normalized.child_pids(dsd.pid):
             os.kill(pid, signal.SIGINT)
         try:
             dsd.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            for pid in child_pids(dsd.pid):
+            for pid in normalized.child_pids(dsd.pid):
                 os.kill(pid, signal.SIGKILL)
             dsd.wait()
     th.join(timeout=10)
@@ -193,12 +197,30 @@ def run(args):
     print(f"{args.label}: {len(lines)} console lines, raw in {raw_dir}", file=sys.stderr)
 
 
-def child_pids(pid):
+def capture(args):
+    """Write the emulated dongle's U8 stream for one LO and rate to a file."""
+    fmt, off, nbytes, fs, centre = describe_recording(args.recording, args.centre, args.fs)
+    port = free_port()
+    log = args.out + ".replay.log"
+    server = subprocess.Popen([build_replay(REPLAY_SRC, os.path.dirname(os.path.abspath(args.out))),
+                               args.recording, fmt, str(off), str(nbytes), str(fs), str(centre), str(port),
+                               log, str(args.speed)])
     try:
-        with open(f"/proc/{pid}/task/{pid}/children") as f:
-            return [int(x) for x in f.read().split()]
-    except OSError:
-        return []
+        for _ in range(100):  # wait for the listening line
+            if os.path.exists(log) and os.path.getsize(log) > 0:
+                break
+            time.sleep(0.05)
+        with socket.create_connection(("127.0.0.1", port)) as sock, open(args.out, "wb") as out:
+            sock.sendall(bytes([RTLTCP_SET_RATE]) + args.rate.to_bytes(4, "big")
+                         + bytes([RTLTCP_SET_FREQ]) + args.lo.to_bytes(4, "big"))
+            skip = RTLTCP_GREETING
+            for chunk in iter(lambda: sock.recv(1 << 20), b""):
+                out.write(chunk[skip:])
+                skip = max(0, skip - len(chunk))
+    finally:
+        server.wait(timeout=60)
+        os.unlink(log)
+    print(f"{args.out}: {os.path.getsize(args.out)} bytes of U8 IQ at {args.rate} S/s, LO {args.lo} Hz")
 
 
 # ----------------------------------------------------------------- normalise
@@ -221,7 +243,7 @@ class Clock:
         with open(replay_log) as f:
             for ln in f:
                 p = ln.split()
-                if p[0] in ("T", "E"):
+                if len(p) >= 3 and p[0] in ("T", "E"):
                     self.wall.append(float(p[1]))
                     self.pos.append(int(p[2]) / fs)
         self.end = self.pos[-1] if self.pos else 0.0
@@ -268,10 +290,9 @@ def normalize(raw_dir, label, out_path):
     clock = Clock(base + ".replay.log", meta["fs"])
     timing = normalized.parse_time_v(base + ".time")
     run_line = {"kind": "run", "decoder": "dsd-fme", "version": meta["version"],
-                "config": {"dsdfme": " ".join(shlex.quote(a) for a in meta["dsdfme_cmd"]),
-                           "front_end": "emulated RTL-SDR over rtl_tcp: " +
-                           " ".join(shlex.quote(a) for a in meta["replay_cmd"])},
-                "clock": "wall",
+                "config": " ".join(shlex.quote(a) for a in meta["dsdfme_cmd"]) + "\nfront end, emulated RTL-SDR "
+                          "over rtl_tcp: " + " ".join(shlex.quote(a) for a in meta["replay_cmd"]),
+                "clock": "wall", "time_resolution_s": TIME_RESOLUTION_S,
                 "timestamps": "recording position streamed when the console line arrived (1x paced replay); "
                               "a voice LDU at its last IMBE codeword",
                 "imbe_errors": "per codeword: mbelib total corrected errors (DSD-FME 'err = [c0] [total]')"}
@@ -287,7 +308,10 @@ def normalize(raw_dir, label, out_path):
     with open(base + ".err.tsv") as f:
         for ln in f:
             w, _, text = ln.rstrip("\n").partition("\t")
-            rows.append((float(w), text))
+            try:
+                rows.append((float(w), text))
+            except ValueError:
+                continue  # a line without its arrival time
 
     def close_call(t_end):
         nonlocal call
@@ -303,7 +327,7 @@ def normalize(raw_dir, label, out_path):
             errs = pending_ldu["errs"]
             records.append({"kind": "voice", "t": pending_ldu["t"], "freq_hz": pending_ldu["freq"],
                             "frame": pending_ldu["frame"],
-                            "imbe_errors": errs if len(errs) == 9 else None})
+                            "imbe_errors": errs if len(errs) == IMBE_PER_LDU else None})
             if call is not None:
                 call["ldus"] += 1
         pending_ldu = None
@@ -334,7 +358,7 @@ def normalize(raw_dir, label, out_path):
         if m and pending_ldu is not None:
             pending_ldu["errs"].append(int(m.group(2), 16))
             pending_ldu["t"] = t  # an LDU is stamped when its last codeword arrives
-            if len(pending_ldu["errs"]) == 9:
+            if len(pending_ldu["errs"]) == IMBE_PER_LDU:
                 flush_ldu()
             continue
         if "Sync:" in text:
@@ -369,36 +393,72 @@ def normalize(raw_dir, label, out_path):
     print(json.dumps({"label": label, "tsbks": n_t, "voice_ldus": n_v, "calls": n_c, **timing}))
 
 
+def merge(cc_path, trunk_path, out_path):
+    """One normalised file from the two configs: TSBKs from `cc`, voice and
+    calls from `trunk`; CPU summed, wall time and memory the larger."""
+    cc, trunk = normalized.read_jsonl(cc_path), normalized.read_jsonl(trunk_path)
+    run_cc, run_tr = cc[0], trunk[0]
+    run = {"kind": "run", "decoder": "dsd-fme", "version": run_cc["version"],
+           "config": f"TSBKs from:\n{run_cc['config']}\nvoice and calls from:\n{run_tr['config']}",
+           "clock": "wall", "time_resolution_s": run_cc.get("time_resolution_s"),
+           "timestamps": run_cc["timestamps"], "imbe_errors": run_cc["imbe_errors"]}
+    for k in ("cpu_user_s", "cpu_sys_s"):
+        run[k] = round((run_cc.get(k) or 0) + (run_tr.get(k) or 0), 2)
+    for k in ("wall_s", "max_rss_kb"):
+        run[k] = max(run_cc.get(k) or 0, run_tr.get(k) or 0)
+    rows = [r for r in cc[1:] if r["kind"] == "tsbk"] + [r for r in trunk[1:] if r["kind"] in ("voice", "call")]
+    normalized.write_jsonl(out_path, [run] + rows)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--dsdfme", required=True)
-    r.add_argument("--replay-src", required=True)
     r.add_argument("--recording", required=True)
-    r.add_argument("--centre", type=int)
-    r.add_argument("--fs", type=int)
+    r.add_argument("--centre", type=int, required=True, help="recording centre, Hz")
+    r.add_argument("--fs", type=int, required=True, help="recording sample rate, S/s")
     r.add_argument("--cc", type=int, required=True)
+    r.add_argument("--config", choices=list(CONFIGS), required=True)
     r.add_argument("--label", required=True)
     r.add_argument("--out-dir", required=True)
-    r.add_argument("--bw", type=int, default=12)
-    r.add_argument("--mod", default="q")
-    r.add_argument("--frame", default="1")
+    r.add_argument("--bw", type=int, help="RTL bandwidth, kHz (default: the config's)")
+    r.add_argument("--mod", help="modulation optimisation (default: the config's)")
+    r.add_argument("--frame", help="frame type (default: the config's)")
+    r.add_argument("--trunk", action="store_true", default=None, help="trunk-follow (-T)")
     r.add_argument("--ppm", type=int, default=0)
     r.add_argument("--gain", type=int, default=0)
     r.add_argument("--vol", type=int, default=2)
     r.add_argument("--speed", type=float, default=1.0)
     r.add_argument("--extra", default="")
-    r.add_argument("--trunk", action="store_true", help="let DSD-FME trunk-follow (-T)")
     n = sub.add_parser("normalize")
     n.add_argument("--raw-dir", required=True)
     n.add_argument("--label", required=True)
     n.add_argument("--out", required=True)
+    m = sub.add_parser("merge")
+    m.add_argument("--cc", required=True, help="normalised output of the cc config")
+    m.add_argument("--trunk", required=True, help="normalised output of the trunk config")
+    m.add_argument("--out", required=True)
+    c = sub.add_parser("capture")
+    c.add_argument("--recording", required=True)
+    c.add_argument("--centre", type=int, required=True)
+    c.add_argument("--fs", type=int, required=True)
+    c.add_argument("--lo", type=int, required=True, help="dongle LO to request, Hz")
+    c.add_argument("--rate", type=int, required=True, help="dongle sample rate to request, S/s")
+    c.add_argument("--speed", type=float, default=20.0, help="replay speed (x real time)")
+    c.add_argument("--out", required=True)
     a = ap.parse_args()
     if a.cmd == "run":
+        for key, value in CONFIGS[a.config].items():
+            if getattr(a, key) is None:
+                setattr(a, key, value)
         run(a)
-    else:
+    elif a.cmd == "normalize":
         normalize(a.raw_dir, a.label, a.out)
+    elif a.cmd == "merge":
+        merge(a.cc, a.trunk, a.out)
+    else:
+        capture(a)
 
 
 if __name__ == "__main__":

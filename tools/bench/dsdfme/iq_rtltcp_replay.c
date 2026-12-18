@@ -10,8 +10,11 @@
  * The emulated dongle honours SET_CENTER_FREQ, SET_SAMPLE_RATE and
  * SET_FREQ_CORRECTION. For each request it mixes the recording so the
  * requested frequency is at DC, low-passes and rationally resamples to the
- * requested rate (Kaiser-windowed sinc, ~80 dB), applies a slow AGC (like a
- * tuner AGC) and quantises to unsigned 8 bit, centred on 127.5.
+ * requested rate (Kaiser-windowed sinc, ~80 dB), applies an AGC (like a
+ * tuner AGC: one gain per 32768-sample input block, smoothed 0.8/0.2, a time
+ * constant of about 25 ms at 6 MS/s and 60 ms at 2.4 MS/s) and quantises to
+ * unsigned 8 bit around 127.5 (floor, so a DC offset of -0.5 LSB, harmless
+ * because DC sits a quarter of the sample rate away from the channel).
  *
  * A channel the recording does not contain (outside its Nyquist band) is not
  * synthesised: the stream then carries only quantisation-level noise, so a

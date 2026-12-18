@@ -13,14 +13,18 @@ SDRTrunk forces every recording tuner to "disabled" at startup and only its GUI
 can enable one; BenchTap enables it, starts the control channel, and taps the
 decoded messages and call events.
 
-What is kept (CLAUDE.md, competitor outputs): normalize reads only the
-control channel's TSBKs, the traffic channels' voice LDUs and the voice call
-events from the tap. The playlist turns SDRTrunk's own event logs off, and
-the per-run home is deleted after the run.
+What is kept (CLAUDE.md, competitor outputs): BenchTap writes only the
+control channel's TSBKs (octets), the traffic channels' voice LDUs (IMBE
+error counts) and voice call events (type, times, frequency, talkgroup and
+source), plus replay anchors; normalize reads only those. The playlist sets
+ignore_data_calls, so SDRTrunk never follows a data channel, and turns
+SDRTrunk's own event logs off. The per-run home is deleted after the run.
 
 Subcommands:
   calibrate  one-off: let SDRTrunk run its vector calibration into a base home
-  run        decode one recording; writes <out>/<name>.tap.jsonl and .time
+  run        decode one recording with one of CONFIGS; writes
+             <out>/<name>.tap.jsonl, .meta.json and .time (and SDRTrunk's
+             own log, .stdout.log, only if the run failed)
   normalize  turn a tap file into the benchmark's normalised JSONL
 
 Input handling:
@@ -37,11 +41,11 @@ Input handling:
 import argparse
 import array
 import bisect
+import collections
 import json
 import os
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import time
@@ -64,6 +68,20 @@ SDRTRUNK_JVM_OPTS = [
 REPLAY_BUFFER_FRAMES = 65536
 BYTES_PER_FRAME = 4  # int16 I + int16 Q
 
+INT16_MAX, INT16_MIN = 32767, -32768
+
+# name -> (modulation, traffic channel pool, channelizer or None for the default).
+# "cqpsk" is the benchmark's configuration: SDRTrunk's defaults except the
+# modulation, which SRRCS (simulcast) needs; "cqpsk-cconly" is its control
+# channel only counterpart of `p25 cc`. The others are the sweep on RUSH1M.
+CONFIGS = {
+    "cqpsk": ("CQPSK", 20, None),
+    "cqpsk-cconly": ("CQPSK", 0, None),
+    "c4fm": ("C4FM", 20, None),
+    "cqpsk-het": ("CQPSK", 20, "HETERODYNE"),
+    "cqpsk-fc": ("CQPSK", 20, "FAST_CONVOLUTION"),
+}
+
 VOICE_CALL_TYPES = {
     "CALL", "CALL_ENCRYPTED", "CALL_GROUP", "CALL_GROUP_ENCRYPTED", "CALL_PATCH_GROUP",
     "CALL_PATCH_GROUP_ENCRYPTED", "CALL_UNIT_TO_UNIT", "CALL_UNIT_TO_UNIT_ENCRYPTED",
@@ -75,41 +93,15 @@ VOICE_CALL_TYPES = {
 # Input preparation
 # ----------------------------------------------------------------------------
 
-def wav_data_offset(path):
-    """Return (data_offset_bytes, sample_rate, channels, bits) for a RIFF/RF64 WAV."""
-    with open(path, "rb") as f:
-        head = f.read(12)
-        if head[:4] not in (b"RIFF", b"RF64") or head[8:12] != b"WAVE":
-            raise ValueError(f"{path}: not a RIFF/RF64 WAVE file")
-        rate = channels = bits = None
-        pos = 12
-        while True:
-            f.seek(pos)
-            chunk = f.read(8)
-            if len(chunk) < 8:
-                raise ValueError(f"{path}: no data chunk")
-            cid, size = chunk[:4], struct.unpack("<I", chunk[4:])[0]
-            if cid == b"fmt ":
-                fmt = f.read(16)
-                _, channels, rate, _, _, bits = struct.unpack("<HHIIHH", fmt)
-            if cid == b"data":
-                return pos + 8, rate, channels, bits
-            pos += 8 + size + (size & 1)
-
-
 def _convert_chunk(args):
     src, dst, float_offset, count = args
     with open(src, "rb") as f:
         f.seek(float_offset * 4)
         floats = array.array("f")
         floats.frombytes(f.read(count * 4))
-    try:
-        out = array.array("h", [round(x * 32767.0) for x in floats])
-        clipped = 0
-    except OverflowError:
-        vals = [round(x * 32767.0) for x in floats]
-        clipped = sum(1 for v in vals if v > 32767 or v < -32768)
-        out = array.array("h", [32767 if v > 32767 else (-32768 if v < -32768 else v) for v in vals])
+    values = [round(x * INT16_MAX) for x in floats]
+    clipped = sum(1 for v in values if not INT16_MIN <= v <= INT16_MAX)
+    out = array.array("h", (max(INT16_MIN, min(INT16_MAX, v)) for v in values))
     fd = os.open(dst, os.O_WRONLY)
     try:
         os.pwrite(fd, out.tobytes(), float_offset * 2)
@@ -123,7 +115,7 @@ def convert_cf32_to_int16(src, dst, workers):
     total_floats = os.path.getsize(src) // 4
     with open(dst, "wb") as f:
         f.truncate(total_floats * 2)
-    step = 8 * 1024 * 1024  # floats per job (even, so I/Q pairs stay together)
+    step = 1024 * 1024  # floats per job (even, so I/Q pairs stay together)
     jobs = [(src, dst, off, min(step, total_floats - off)) for off in range(0, total_floats, step)]
     with ProcessPoolExecutor(max_workers=workers) as pool:
         return sum(pool.map(_convert_chunk, jobs))
@@ -142,10 +134,9 @@ def prepare_input(recording, center_hz, rate, workdir, workers):
     name = os.path.join(workdir, sdrsharp_name(center_hz, rate))
     if os.path.lexists(name):
         os.unlink(name)
-    with open(recording, "rb") as f:
-        magic = f.read(4)
-    if magic in (b"RIFF", b"RF64"):
-        offset, wav_rate, channels, bits = wav_data_offset(recording)
+    wav = normalized.wav_layout(recording)
+    if wav:
+        offset, _, wav_rate, channels, bits = wav
         if channels != 2 or bits != 16:
             raise ValueError(f"{recording}: need 2-channel int16 WAV, got {channels} ch {bits} bit")
         if wav_rate != rate:
@@ -155,7 +146,11 @@ def prepare_input(recording, center_hz, rate, workdir, workers):
         os.symlink(os.path.abspath(recording), name)
         return name, offset // BYTES_PER_FRAME, None, {"input": "symlink to int16 WAV", "header_frames": offset // 4}
     t0 = time.time()
-    clipped = convert_cf32_to_int16(recording, name, workers)
+    try:
+        clipped = convert_cf32_to_int16(recording, name, workers)
+    except BaseException:
+        os.unlink(name)  # never leave a multi-GB half-converted file behind
+        raise
     return name, 0, name, {"input": "cf32 converted to int16 (x32767)", "clipped": clipped,
                            "convert_s": round(time.time() - t0, 1)}
 
@@ -184,7 +179,7 @@ def playlist_xml(cc_hz, modulation, pool_size):
     return f"""<playlist xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="4">
   <channel system="SRRCS" site="Countywide" name="SRRCS-CC" enabled="false" order="1">
     <alias_list_name>SRRCS</alias_list_name>
-    <decode_configuration xsi:type="decodeConfigP25Phase1" modulation="{modulation}" traffic_channel_pool_size="{pool_size}" ignore_data_calls="false" ignore_encrypted_calls="false"/>
+    <decode_configuration xsi:type="decodeConfigP25Phase1" modulation="{modulation}" traffic_channel_pool_size="{pool_size}" ignore_data_calls="true" ignore_encrypted_calls="false"/>
     <source_configuration xsi:type="sourceConfigTuner" source_type="TUNER" frequency="{cc_hz}"/>
   </channel>
 </playlist>
@@ -281,13 +276,14 @@ def cmd_run(args):
     os.makedirs(work, exist_ok=True)
     play_path, header_frames, temp_input, input_info = prepare_input(
         args.recording, args.center, args.rate, work, args.workers)
+    modulation, pool, channelizer = CONFIGS[args.config]
     try:
         home = os.path.join(work, "home")
         prefs = []
-        if args.channelizer:
-            prefs.append(("io/github/dsheirer/preference/source", "channelizer.type", args.channelizer))
-        tuner_json, xml = make_home(args.base_home, home, play_path, args.center, args.cc, args.modulation,
-                                    args.pool, prefs)
+        if channelizer:
+            prefs.append(("io/github/dsheirer/preference/source", "channelizer.type", channelizer))
+        tuner_json, xml = make_home(args.base_home, home, play_path, args.center, args.cc, modulation,
+                                    pool, prefs)
         tap = os.path.join(args.out, f"{args.name}.tap.jsonl")
         time_file = os.path.join(args.out, f"{args.name}.time")
         log_file = os.path.join(args.out, f"{args.name}.stdout.log")
@@ -297,13 +293,17 @@ def cmd_run(args):
         timeout = duration * 1.5 + 180
         t0 = time.time()
         with open(log_file, "w") as log:
-            subprocess.run(full, stdout=log, stderr=subprocess.STDOUT, timeout=timeout, check=False)
+            result = subprocess.run(full, stdout=log, stderr=subprocess.STDOUT, timeout=timeout, check=False)
+        # SDRTrunk's application log is kept only to debug a failed run.
+        if result.returncode == 0:
+            os.unlink(log_file)
         meta = {
-            "name": args.name, "recording": os.path.abspath(args.recording), "center_hz": args.center,
+            "name": args.name, "config": args.config, "recording": os.path.abspath(args.recording),
+            "center_hz": args.center,
             "rate": args.rate, "cc_hz": args.cc, "header_frames": header_frames, "input": input_info,
             "version": sdrtrunk_version(args.sdrtrunk), "command": cmd,
             "tuner_configuration.json": tuner_json, "playlist.xml": xml,
-            "preferences": prefs, "harness_wall_s": round(time.time() - t0, 1),
+            "preferences": prefs, "harness_wall_s": round(time.time() - t0, 1), "returncode": result.returncode,
             "time": normalized.parse_time_v(time_file),
         }
         # The per-run home holds nothing the benchmark keeps: remove it.
@@ -390,8 +390,9 @@ def cmd_normalize(args):
         "cpu_user_s": tm.get("cpu_user_s"), "cpu_sys_s": tm.get("cpu_sys_s"),
         "wall_s": tm.get("wall_s"), "max_rss_kb": tm.get("max_rss_kb"), "clock": "sample",
     }
-    out = [run]
-    rows = []
+    # TSBKs and LDUs stay in the order SDRTrunk emitted them: its message
+    # times are milliseconds and can run 1 ms backwards across replay buffers.
+    tsbks, voice, calls = [], [], []
     for m in msgs:
         t = clock.t(m["w"])
         if "hex" in m:
@@ -400,12 +401,12 @@ def cmd_normalize(args):
             hexstr = m["hex"]
             if m["bits"] < 80 or len(hexstr) < 20:
                 continue
-            rows.append((t, {"kind": "tsbk", "t": t, "octets": hexstr[:20].lower()}))
-        elif m["cls"] in ("LDU1Message", "LDU2Message"):
+            tsbks.append({"kind": "tsbk", "t": t, "octets": hexstr[:20].lower()})
+        elif m.get("cls") in ("LDU1Message", "LDU2Message"):
             if not m["traffic"]:
                 continue
-            rows.append((t, {"kind": "voice", "t": t, "freq_hz": m["freq"], "frame": m["cls"][:4],
-                             "imbe_errors": m.get("imbe")}))
+            voice.append({"kind": "voice", "t": t, "freq_hz": m["freq"], "frame": m["cls"][:4],
+                          "imbe_errors": m.get("imbe")})
     for e in events.values():
         if e["type"] not in VOICE_CALL_TYPES:
             continue
@@ -417,15 +418,13 @@ def cmd_normalize(args):
         end = clock.t(e["end"]) if e["end"] and e["end"] > 0 else clock.t(e["start"] + max(e["dur"], 0))
         tg = talkgroup_of(e["to"])
         src = int(e["from"]) if e["from"] and e["from"].isdigit() else None
-        rows.append((start, {"kind": "call", "start": start, "end": end, "freq_hz": e["freq"] or None,
-                             "talkgroup": tg, "source": src, "encrypted": "ENCRYPTED" in e["type"]}))
-    rows.sort(key=lambda r: (r[0] if r[0] is not None else -1))
-    out += [r[1] for r in rows]
+        calls.append({"kind": "call", "start": start, "end": end, "freq_hz": e["freq"] or None,
+                      "talkgroup": tg, "source": src, "encrypted": "ENCRYPTED" in e["type"]})
+    calls.sort(key=lambda c: c["start"] if c["start"] is not None else -1)
+    out = [run] + tsbks + voice + calls
     normalized.write_jsonl(args.output, out)
-    counts = {}
-    for obj in out[1:]:
-        counts[obj["kind"]] = counts.get(obj["kind"], 0) + 1
-    print(json.dumps({"output": args.output, "counts": counts, "anchors": len(anchors),
+    counts = collections.Counter(obj["kind"] for obj in out[1:])
+    print(json.dumps({"output": args.output, "counts": dict(sorted(counts.items())), "anchors": len(anchors),
                       "channels_started": len(chans)}))
 
 
@@ -446,9 +445,7 @@ def main():
     r.add_argument("--center", type=int, required=True, help="recording centre frequency, Hz")
     r.add_argument("--rate", type=int, required=True, help="sample rate, S/s")
     r.add_argument("--cc", type=int, required=True, help="control channel frequency, Hz")
-    r.add_argument("--modulation", default="CQPSK", choices=["CQPSK", "C4FM"])
-    r.add_argument("--pool", type=int, default=20, help="traffic channel pool size")
-    r.add_argument("--channelizer", choices=["POLYPHASE", "HETERODYNE", "FAST_CONVOLUTION"])
+    r.add_argument("--config", default="cqpsk", choices=list(CONFIGS), help="see CONFIGS")
     r.add_argument("--name", required=True)
     r.add_argument("--out", required=True)
     r.add_argument("--work", required=True)

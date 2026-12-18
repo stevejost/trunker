@@ -8,26 +8,34 @@ Recording 60.5 s. Decoders: trunker, op25, sdrtrunk, dsd-fme. Times on the clock
 |---|---|---|---|---|---|---|---|---|---|---|
 | trunker | main 808a962 (sha256 00f9c6d63fe7) | 6.56 | - | 0.108 | 9.2 | 23 | 0.29 | 6 | - | broadcast |
 | op25 | boatbod op25 87fb375 | 98.3 | 220.16 | 5.264 | 0.2 | 23 | 13.85 | 65.9 | 1610 | wall |
-| sdrtrunk | v1.1.0 | 14.48 | 1.03 | 0.256 | 3.9 | 23 | 0.67 | 60.46 | 592 | sample |
+| sdrtrunk | v1.1.0 | 17.2 | 1.21 | 0.304 | 3.3 | 23 | 0.8 | 60.54 | 542 | sample |
 | dsd-fme | d2b36f9a6478d3c58ec261278f0fb33e16de9f6f+bench-tsbk-print | 1.96 | 0.31 | 0.038 | 26.7 | 8 | 0.28 | 60.51 | 21 | wall |
 
 ## Control channel
 
-| Decoder | CRC-valid TSBKs | Found in trunker, in order | Not in trunker | trunker has them all | trunker has, this lacks | Only this decoder | Time vs sdrtrunk, p90 s |
+| Decoder | CRC-valid TSBKs | Found in trunker | Not in trunker | trunker has them all | trunker has, this lacks | Only this decoder | Time vs sdrtrunk, p90 s |
 |---|---|---|---|---|---|---|---|
 | trunker | 2418 | - | - | - | - | 0 | 0.029 |
 | op25 | 2412 | 2412 | 0 | yes | 6 | 0 | 0.052 |
-| sdrtrunk | 2414 | 2414 | 0 | yes | 4 | 0 | 0 |
+| sdrtrunk | 2413 | 2413 | 0 | yes | 5 | 0 | 0 |
 | dsd-fme | 2393 | 2393 | 0 | yes | 25 | 0 | 0.058 |
 
 ## Voice
 
 | Decoder | LDUs | Partial LDUs | Frequencies | IMBE codewords | Clean % | Mean corrected bits | Impaired % |
 |---|---|---|---|---|---|---|---|
-| trunker | 1775 | 10 | 22 | 15975 | 93.07 | 0.328 | 0.8 |
+| trunker | 1777 | 6 | 22 | 15993 | 93.08 | 0.327 | 0.8 |
 | op25 | 1622 | 0 | 22 | 14598 | 93.23 | 0.342 | 1 |
-| sdrtrunk | 1776 | 0 | 22 | 15984 | 92.61 | 0.322 | 0.64 |
+| sdrtrunk | 1776 | 0 | 22 | 15984 | 92.59 | 0.322 | 0.68 |
 | dsd-fme | 121 | 0 | 7 | 1089 | 39.76 | 3.175 | 2.11 |
+
+On the LDUs this decoder and trunker both recovered (same frequency, within 90 ms):
+
+| Decoder | Shared LDUs | trunker clean % | This clean % | trunker impaired % | This impaired % |
+|---|---|---|---|---|---|
+| op25 | 1617 | 93.65 | 93.25 | 0.67 | 1 |
+| sdrtrunk | 1775 | 93.1 | 92.62 | 0.8 | 0.67 |
+| dsd-fme | - | - | - | - | - |
 
 Complete LDUs per frequency:
 
@@ -46,7 +54,7 @@ Complete LDUs per frequency:
 | 852.25 | 70 | 69 | 70 | 0 |
 | 852.3 | 43 | 35 | 43 | 0 |
 | 852.462 | 72 | 70 | 72 | 0 |
-| 852.575 | 198 | 189 | 199 | 10 |
+| 852.575 | 199 | 189 | 199 | 10 |
 | 852.688 | 46 | 44 | 46 | 4 |
 | 852.737 | 239 | 199 | 240 | 1 |
 | 853.163 | 32 | 29 | 31 | 0 |
@@ -54,7 +62,7 @@ Complete LDUs per frequency:
 | 853.612 | 310 | 310 | 310 | 75 |
 | 853.712 | 42 | 39 | 42 | 0 |
 | 853.8 | 39 | 36 | 39 | 0 |
-| 853.9 | 81 | 80 | 82 | 0 |
+| 853.9 | 82 | 80 | 82 | 0 |
 
 ## Calls
 
@@ -62,7 +70,7 @@ Complete LDUs per frequency:
 |---|---|---|---|---|---|---|---|---|
 | trunker | 89 | 89 | 87 | 0 | - | - | - | - |
 | op25 | 483 | 483 | 165 | 0 | 352 | 100 | 163 | 100 |
-| sdrtrunk | 92 | 92 | 89 | 0 | 91 | 100 | 89 | 100 |
+| sdrtrunk | 93 | 93 | 90 | 0 | 92 | 100 | 90 | 100 |
 | dsd-fme | 8 | 8 | 7 | 0 | 8 | 100 | 7 | 100 |
 
 ## Transmissions
@@ -73,5 +81,5 @@ Complete LDUs per frequency:
 |---|---|---|---|---|---|---|---|
 | trunker | 72 | 100 | 0.624 | 0.675 | 0 | 12.5 | 12.5 |
 | op25 | 67 | 93.06 | 0.824 | 1.153 | 64.18 | 16.42 | 68.06 |
-| sdrtrunk | 71 | 98.61 | 0.626 | 0.667 | 0 | 7.04 | 8.33 |
-| dsd-fme | 5 | 6.94 | 0.65 | 1.688 | 40 | 20 | 95.83 |
+| sdrtrunk | 71 | 98.61 | 0.626 | 0.666 | 0 | 8.45 | 9.72 |
+| dsd-fme | 5 | 6.94 | - | - | - | 20 | - |

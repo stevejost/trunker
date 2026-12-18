@@ -17,7 +17,10 @@ One JSONL file per (decoder, recording), one object per line:
 was complete (a voice LDU at its end). The run line's `clock` says where
 the times come from: "sample" (sample position), "wall" (wall clock of a
 real-time replay, mapped to the recording) or "broadcast" (the system's
-SYNC_BCST time; see trunker_normalize.py).
+SYNC_BCST time; see trunker_normalize.py). An optional `time_resolution_s`
+says how coarse the times are; the scorer gives no timing figures for a
+decoder whose times are coarser than its jitter allowance. The records need
+not be in time order; TSBKs are kept in the order the decoder emitted them.
 
 TSBK identity. trunker prints decoded fields, the others raw octets, so
 TSBKs are compared by a key built from decoded fields: `tsbk_key` turns
@@ -33,6 +36,8 @@ Python 3 standard library only.
 
 import datetime
 import json
+import os
+import struct
 
 # TSBK octet 0 (TIA-102.AABB-B §2.1): last block, protected, 6-bit opcode.
 LAST_BLOCK_FLAG = 0x80
@@ -76,18 +81,20 @@ REPEAT_SLOPE = 40.0
 MUTE_RATE = 0.0875
 
 
-def read_jsonl(path):
-    """The objects of a JSONL file; a line cut short at the end is skipped."""
+def read_jsonl(path, numbered=False):
+    """The objects of a JSONL file; a line cut short at the end is skipped.
+    With `numbered`, (line number, object) pairs."""
     out = []
     with open(path) as f:
-        for line in f:
+        for number, line in enumerate(f, start=1):
             line = line.strip()
             if not line:
                 continue
             try:
-                out.append(json.loads(line))
+                obj = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            out.append((number, obj) if numbered else obj)
     return out
 
 
@@ -95,6 +102,48 @@ def write_jsonl(path, objects):
     with open(path, "w") as f:
         for obj in objects:
             f.write(json.dumps(obj, separators=(",", ":"), sort_keys=True) + "\n")
+
+
+# ------------------------------------------------------------- recordings, processes
+
+WAV_MAGIC = (b"RIFF", b"RF64")
+# The chunks before an SDRconnect WAV's data fit well inside this.
+WAV_HEADER_READ = 65536
+RF64_SIZE_IN_DS64 = 0xFFFFFFFF
+
+
+def wav_layout(path):
+    """(data offset, data bytes, sample rate, channels, bits per sample) of a
+    RIFF or RF64 WAV, or None if `path` is not a WAV. An RF64 file's data
+    size comes from its ds64 chunk; a size past the end of the file is cut
+    to the file."""
+    with open(path, "rb") as f:
+        head = f.read(WAV_HEADER_READ)
+    if head[:4] not in WAV_MAGIC or head[8:12] != b"WAVE":
+        return None
+    pos, rate, channels, bits, ds64_data = 12, None, None, None, None
+    while pos + 8 <= len(head):
+        chunk, size = head[pos:pos + 4], struct.unpack("<I", head[pos + 4:pos + 8])[0]
+        body = pos + 8
+        if chunk == b"ds64":
+            ds64_data = struct.unpack("<Q", head[body + 8:body + 16])[0]
+        elif chunk == b"fmt ":
+            _, channels, rate, _, _, bits = struct.unpack("<HHIIHH", head[body:body + 16])
+        elif chunk == b"data":
+            if size == RF64_SIZE_IN_DS64 and ds64_data is not None:
+                size = ds64_data
+            return body, min(size, os.path.getsize(path) - body), rate, channels, bits
+        pos = body + size + (size & 1)
+    raise ValueError(f"{path}: no data chunk in the WAV header")
+
+
+def child_pids(pid):
+    """The PIDs of `pid`'s child processes (empty if it has gone)."""
+    try:
+        with open(f"/proc/{pid}/task/{pid}/children") as f:
+            return [int(x) for x in f.read().split()]
+    except OSError:
+        return []
 
 
 def parse_time_v(path):

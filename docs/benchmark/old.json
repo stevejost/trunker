@@ -26,7 +26,7 @@
    "source_agrees_pct": 98.46,
    "source_both_known": 65,
    "talkgroup_agrees_pct": 100.0,
-   "with_source": 99,
+   "with_source": 98,
    "with_talkgroup": 99
   },
   {
@@ -48,75 +48,41 @@
    "only_by_message": {},
    "only_examples": [],
    "only_this_decoder": 0,
-   "time_error_p90_s": 0.033,
+   "time_error_p90_s": 0.034,
    "tsbks": 9906
   },
   {
    "decoder": "op25",
-   "in_trunker_in_order": 9900,
+   "in_trunker": 9900,
    "missing_from_trunker": 0,
    "only_by_message": {},
    "only_examples": [],
    "only_this_decoder": 0,
-   "time_error_p90_s": 0.029,
+   "time_error_p90_s": 0.028,
    "trunker_only_vs_this": 6,
    "trunker_superset": true,
    "tsbks": 9900
   },
   {
    "decoder": "sdrtrunk",
-   "in_trunker_in_order": 9888,
-   "missing_from_trunker": 3,
-   "only_by_message": {
-    "IDEN_UP_TDMA": 2,
-    "RFSS_STS_BCST": 1
-   },
-   "only_examples": [
-    {
-     "fields": {
-      "channel": 215,
-      "rfss_id": 1,
-      "site_id": 12,
-      "system_id": "0x5F2"
-     },
-     "mfid": 0,
-     "name": "RFSS_STS_BCST",
-     "opcode": 58,
-     "t": 16.9684
-    },
-    {
-     "fields": {
-      "identifier": 2
-     },
-     "mfid": 0,
-     "name": "IDEN_UP_TDMA",
-     "opcode": 51,
-     "t": 74.719
-    },
-    {
-     "fields": {
-      "identifier": 5
-     },
-     "mfid": 0,
-     "name": "IDEN_UP_TDMA",
-     "opcode": 51,
-     "t": 238.0685
-    }
-   ],
-   "only_this_decoder": 3,
-   "time_error_p90_s": 0.0,
-   "trunker_only_vs_this": 18,
-   "trunker_superset": false,
-   "tsbks": 9891
-  },
-  {
-   "decoder": "dsd-fme",
-   "in_trunker_in_order": 8863,
+   "in_trunker": 9878,
    "missing_from_trunker": 0,
    "only_by_message": {},
    "only_examples": [],
    "only_this_decoder": 0,
-   "time_error_p90_s": 0.06,
+   "time_error_p90_s": 0.0,
+   "trunker_only_vs_this": 28,
+   "trunker_superset": true,
+   "tsbks": 9878
+  },
+  {
+   "decoder": "dsd-fme",
+   "in_trunker": 8863,
+   "missing_from_trunker": 0,
+   "only_by_message": {},
+   "only_examples": [],
+   "only_this_decoder": 0,
+   "time_error_p90_s": 0.062,
    "trunker_only_vs_this": 1043,
    "trunker_superset": true,
    "tsbks": 8863
@@ -142,7 +108,7 @@
   {
    "channels": 19,
    "clock": "wall",
-   "clock_shift_s": 0.043,
+   "clock_shift_s": 0.044,
    "cores": 1.301,
    "cpu_s": 322.1,
    "cpu_s_per_channel": 16.95,
@@ -159,17 +125,17 @@
    "channels": 19,
    "clock": "sample",
    "clock_shift_s": 0.0,
-   "cores": 0.082,
-   "cpu_s": 20.3,
-   "cpu_s_per_channel": 1.07,
+   "cores": 0.091,
+   "cpu_s": 22.42,
+   "cpu_s_per_channel": 1.18,
    "cpu_sys_known": true,
-   "cpu_sys_s": 1.74,
-   "cpu_user_s": 18.56,
+   "cpu_sys_s": 2.59,
+   "cpu_user_s": 19.83,
    "decoder": "sdrtrunk",
-   "max_rss_mb": 302.0,
-   "realtime_x_one_core": 12.2,
+   "max_rss_mb": 270.0,
+   "realtime_x_one_core": 11.0,
    "version": "v1.1.0",
-   "wall_s": 249.83
+   "wall_s": 249.87
   },
   {
    "channels": 18,
@@ -193,6 +159,9 @@
   "op25",
   "sdrtrunk",
   "dsd-fme"
+ ],
+ "notes": [
+  "OP25's voice and transmission figures here are dominated by a capture artefact. Two OP25 voice receivers are sent to grants outside this 2.4 MHz recording; the tune fails and each receiver and its talkgroup stay stuck for the rest of the run, so OP25 never follows those talkgroups (3769 and 3577) again. They carry about a third of the voice. trunker misses the three band-edge channels outside the 80% of the band it uses. See docs/BENCHMARK.md."
  ],
  "recording": "old",
  "recording_s": 247.67,
@@ -224,11 +193,11 @@
     "captured": 71,
     "captured_pct": 100.0,
     "decoder": "sdrtrunk",
-    "first_ldu_impaired_pct": 1.41,
-    "first_ldu_late_pct": 2.82,
-    "first_ldu_lost_pct": 4.23,
-    "latency_median_s": 0.617,
-    "latency_p90_s": 0.674,
+    "first_ldu_impaired_pct": 0.0,
+    "first_ldu_late_pct": 5.63,
+    "first_ldu_lost_pct": 5.63,
+    "latency_median_s": 0.624,
+    "latency_p90_s": 0.685,
     "transmissions": 71
    },
    {
@@ -236,10 +205,10 @@
     "captured_pct": 29.58,
     "decoder": "dsd-fme",
     "first_ldu_impaired_pct": 9.52,
-    "first_ldu_late_pct": 23.81,
-    "first_ldu_lost_pct": 77.46,
-    "latency_median_s": 0.568,
-    "latency_p90_s": 1.2,
+    "first_ldu_late_pct": null,
+    "first_ldu_lost_pct": null,
+    "latency_median_s": null,
+    "latency_p90_s": null,
     "transmissions": 71
    }
   ],
@@ -314,7 +283,7 @@
     "dsd-fme": 27,
     "freq_mhz": 851.8,
     "op25": 32,
-    "sdrtrunk": 50,
+    "sdrtrunk": 49,
     "trunker": 50
    },
    {
@@ -328,7 +297,7 @@
     "dsd-fme": 1,
     "freq_mhz": 851.85,
     "op25": 97,
-    "sdrtrunk": 150,
+    "sdrtrunk": 147,
     "trunker": 152
    },
    {
@@ -400,16 +369,26 @@
     "impaired_pct": 1.28,
     "ldus": 941,
     "mean_corrected_bits": 0.356,
+    "paired_clean_pct": 93.4,
+    "paired_impaired_pct": 1.44,
+    "paired_ldus": 785,
+    "paired_trunker_clean_pct": 94.17,
+    "paired_trunker_impaired_pct": 1.27,
     "partial_ldus": 0
    },
    {
-    "clean_pct": 94.56,
-    "codewords": 13707,
+    "clean_pct": 94.7,
+    "codewords": 13671,
     "decoder": "sdrtrunk",
     "frequencies": 18,
-    "impaired_pct": 1.28,
-    "ldus": 1523,
-    "mean_corrected_bits": 0.344,
+    "impaired_pct": 1.21,
+    "ldus": 1519,
+    "mean_corrected_bits": 0.333,
+    "paired_clean_pct": 93.85,
+    "paired_impaired_pct": 1.36,
+    "paired_ldus": 1283,
+    "paired_trunker_clean_pct": 94.43,
+    "paired_trunker_impaired_pct": 1.35,
     "partial_ldus": 0
    },
    {

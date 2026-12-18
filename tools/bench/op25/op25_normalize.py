@@ -28,16 +28,21 @@ timestamp and the receiver id [n]):
 Timestamps: OP25 plays the file through a throttle and logs wall-clock time.
 t = (wall - first_read) * duration / (eof - first_read), using the times the
 runner saw OP25 start and finish reading the file. Timestamp source is
-therefore "wall clock, linearly mapped to recording time".
+therefore "wall clock, linearly mapped to recording time". OP25's log stamps
+are local time: the runner records the UTC offset (log_utc_offset_s); for an
+older run without it, the offset is the whole number of quarter hours between
+the first log stamp and the launch time. So the result does not depend on the
+time zone the normaliser runs in. A TSBK or LDU that maps outside the
+recording (by more than OUTSIDE_S) stops the normaliser with an error.
 """
 
 import argparse
+import calendar
 import datetime
 import json
 import os
 import re
 import sys
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import normalized  # noqa: E402
@@ -55,11 +60,28 @@ RE_LCSRC = re.compile(TS + r" \[(\d+)\] lcw\(0x00\) grp_v_ch_usr: .*ga: (\d+) s:
 RE_RX = re.compile(r"\[rx_ctl\] post initialize receiver\[(\d+)\]")
 
 DUP_WINDOW_S = 0.5
+# UTC offsets are whole quarter hours.
+QUARTER_HOUR_S = 900
+# A TSBK or LDU mapped further than this outside the recording means a bad clock.
+OUTSIDE_S = 1.0
+IMBE_PER_LDU = 9
 
 
-def wall(ts):
-    return time.mktime(datetime.datetime.strptime(ts, "%m/%d/%y %H:%M:%S.%f").timetuple()) + \
-        int(ts[-6:]) / 1e6
+def stamp_seconds(ts):
+    """An OP25 log stamp read as if it were UTC, in seconds since the epoch."""
+    moment = datetime.datetime.strptime(ts, "%m/%d/%y %H:%M:%S.%f")
+    return calendar.timegm(moment.timetuple()) + moment.microsecond / 1e6
+
+
+def log_utc_offset(meta, text):
+    """Seconds the log's local time is ahead of UTC."""
+    if meta.get("log_utc_offset_s") is not None:
+        return meta["log_utc_offset_s"]
+    first = re.search(TS, text)
+    if first is None or meta.get("launch_epoch") is None:
+        return 0
+    ahead = stamp_seconds(first.group(1)) - meta["launch_epoch"]
+    return round(ahead / QUARTER_HOUR_S) * QUARTER_HOUR_S
 
 
 def mhz_to_hz(s):
@@ -87,15 +109,27 @@ def normalize(run_dir, version):
     t0 = meta["first_read_epoch"]
     t1 = meta["eof_epoch"]
     scale = rec["duration_s"] / (t1 - t0) if (t0 and t1 and t1 > t0) else 1.0
+    utc_offset = log_utc_offset(meta, text)
+
+    def raw_t(ts):
+        return (stamp_seconds(ts) - utc_offset - t0) * scale
 
     def rt(ts):
-        return round(max(0.0, (wall(ts) - t0) * scale), 4)
+        return round(max(0.0, raw_t(ts)), 4)
+
+    def checked_t(ts):
+        """rt() of a decoded TSBK or LDU, which must fall inside the recording."""
+        t = raw_t(ts)
+        if not -OUTSIDE_S <= t <= rec["duration_s"] + OUTSIDE_S:
+            raise SystemExit("%s: log stamp %s maps to %.1f s, outside the %.1f s recording: "
+                             "wrong clock or time zone" % (run_dir, ts, t, rec["duration_s"]))
+        return round(max(0.0, t), 4)
 
     app = meta["args"]["app"]
     default_freq = meta["args"]["cc_hz"]
     freq = {}                  # receiver id -> tuned frequency (Hz)
     cc_holder = 0 if app == "rx" else None
-    pending_ldu = {}           # id -> [t, type, freq, [errs], [labels], [hex]]
+    pending_ldu = {}           # receiver id -> the LDU whose IMBE lines are still arriving
     open_call = {}             # id -> call dict
     lines, calls, dropped_calls = [], [], 0
     recent = []                # (t, freq, type, hex tuple, receiver) for dedupe
@@ -142,33 +176,34 @@ def normalize(run_dir, version):
         elif kind == "tsbk":
             if app == "rx" or rid == cc_holder:
                 octets = m.group(4).split()
-                lines.append({"kind": "tsbk", "t": rt(ts), "octets": "".join(octets[:10])})
+                lines.append({"kind": "tsbk", "t": checked_t(ts), "octets": "".join(octets[:10])})
                 stats["tsbk"] += 1
         elif kind == "ldu":
             if rid in pending_ldu:
                 stats["partial_ldus"] += 1
-            pending_ldu[rid] = [rt(ts), m.group(4), freq.get(rid, default_freq), [], [], []]
+            pending_ldu[rid] = {"t": checked_t(ts), "frame": m.group(4), "freq": freq.get(rid, default_freq),
+                                "errors": [], "labels": [], "codewords": []}
         elif kind == "imbe":
             p = pending_ldu.get(rid)
             if p is None:
                 continue
-            p[3].append(int(m.group(5)))
-            p[4].append(m.group(3))
-            p[5].append(m.group(4))
-            if len(p[3]) == 9:
+            p["errors"].append(int(m.group(5)))
+            p["labels"].append(m.group(3))
+            p["codewords"].append(m.group(4))
+            if len(p["errors"]) == IMBE_PER_LDU:
                 del pending_ldu[rid]
-                key = (p[2], p[1], tuple(p[5]))
-                recent[:] = [r for r in recent if p[0] - r[0] <= DUP_WINDOW_S]
+                key = (p["freq"], p["frame"], tuple(p["codewords"]))
+                recent[:] = [r for r in recent if p["t"] - r[0] <= DUP_WINDOW_S]
                 if any(r[1:4] == key and r[4] != rid for r in recent):
                     dup_ldus += 1
                     continue
-                recent.append((p[0],) + key + (rid,))
-                lines.append({"kind": "voice", "t": p[0], "freq_hz": p[2],
-                              "frame": p[1], "imbe_errors": p[3]})
+                recent.append((p["t"],) + key + (rid,))
+                lines.append({"kind": "voice", "t": p["t"], "freq_hz": p["freq"],
+                              "frame": p["frame"], "imbe_errors": p["errors"]})
                 stats["voice"] += 1
                 c = open_call.get(rid)
                 if c is not None:
-                    c["labels"].update(p[4])
+                    c["labels"].update(p["labels"])
     for rid in list(open_call):
         open_call[rid]["end_hint"] = round(rec["duration_s"], 4)
         close_call(rid, None)

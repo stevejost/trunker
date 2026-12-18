@@ -34,11 +34,13 @@ import json
 import os
 import re
 import signal
-import struct
 import subprocess
 import sys
 import threading
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import normalized  # noqa: E402
 
 POLL_S = 0.05            # how often to sample OP25's read position
 DRAIN_S = 5.0            # time allowed after EOF for OP25's buffers to empty
@@ -58,9 +60,8 @@ def parse_args():
                    help="OP25 install prefix (for PYTHONPATH and LD_LIBRARY_PATH)")
     p.add_argument("--recording", required=True)
     p.add_argument("--format", choices=["auto", "wav", "cf32", "u8"], default="auto")
-    p.add_argument("--rate", type=int, default=0, help="sample rate (WAV: from header)")
-    p.add_argument("--center-hz", type=int, default=0,
-                   help="recording centre frequency (default: parsed from file name)")
+    p.add_argument("--rate", type=int, required=True, help="sample rate, S/s")
+    p.add_argument("--center-hz", type=int, required=True, help="recording centre frequency, Hz")
     p.add_argument("--cc-hz", type=int, required=True, help="control channel frequency")
     p.add_argument("--app", choices=["multi", "rx"], default="multi")
     p.add_argument("--voice-receivers", type=int, default=12,
@@ -81,66 +82,25 @@ def parse_args():
     return p.parse_args()
 
 
-def wav_layout(path):
-    """Return (data_offset_bytes, data_bytes, rate, channels, bits) of a
-    RIFF or RF64 WAV."""
-    with open(path, "rb") as f:
-        head = f.read(65536)
-    magic = head[:4]
-    if magic not in (b"RIFF", b"RF64") or head[8:12] != b"WAVE":
-        raise ValueError("not a WAV file: %s" % path)
-    pos, rate, channels, bits, ds64_data = 12, 0, 0, 0, None
-    while pos + 8 <= len(head):
-        cid = head[pos:pos + 4]
-        size = struct.unpack("<I", head[pos + 4:pos + 8])[0]
-        body = pos + 8
-        if cid == b"ds64":
-            ds64_data = struct.unpack("<Q", head[body + 8:body + 16])[0]
-        elif cid == b"fmt ":
-            _, channels, rate, _, _, bits = struct.unpack("<HHIIHH", head[body:body + 16])
-        elif cid == b"data":
-            if size == 0xFFFFFFFF and ds64_data is not None:
-                size = ds64_data
-            file_size = os.path.getsize(path)
-            size = min(size, file_size - body)
-            return body, size, rate, channels, bits
-        pos = body + size + (size & 1)
-    raise ValueError("no data chunk in %s" % path)
-
-
 def detect(args):
-    """Fill in format, rate, centre and duration for the recording."""
-    rec = {"path": os.path.abspath(args.recording)}
-    fmt = args.format
-    with open(rec["path"], "rb") as f:
-        magic = f.read(4)
-    if fmt == "auto":
-        if magic in (b"RIFF", b"RF64"):
-            fmt = "wav"
-        elif rec["path"].endswith((".u8", "_u8.iq", ".cu8")):
-            fmt = "u8"
-        else:
-            fmt = "cf32"
-    rec["format"] = fmt
+    """Format, data offset and size, rate, centre and duration of the recording."""
+    rec = {"path": os.path.abspath(args.recording), "rate": args.rate, "center_hz": args.center_hz}
     size = os.path.getsize(rec["path"])
+    wav = normalized.wav_layout(rec["path"])
+    fmt = args.format
+    if fmt == "auto":
+        fmt = "wav" if wav else "u8" if rec["path"].endswith((".u8", "_u8.iq", ".cu8")) else "cf32"
+    rec["format"] = fmt
     if fmt == "wav":
-        off, nbytes, rate, ch, bits = wav_layout(rec["path"])
-        if ch != 2 or bits != 16:
-            raise ValueError("expected 16-bit stereo IQ WAV, got %d ch %d bit" % (ch, bits))
-        rec.update(data_offset=off, data_bytes=nbytes, rate=rate,
-                   samples=nbytes // 4)
+        off, nbytes, rate, channels, bits = wav
+        if channels != 2 or bits != 16:
+            raise ValueError("expected 16-bit stereo IQ WAV, got %d ch %d bit" % (channels, bits))
+        if rate != args.rate:
+            raise ValueError("WAV rate %d != --rate %d" % (rate, args.rate))
+        rec.update(data_offset=off, data_bytes=nbytes, samples=nbytes // 4)
     else:
-        if not args.rate:
-            raise ValueError("--rate is required for raw %s files" % fmt)
-        bps = 8 if fmt == "cf32" else 2
-        rec.update(data_offset=0, data_bytes=size, rate=args.rate, samples=size // bps)
-    centre = args.center_hz
-    if not centre:
-        m = re.search(r"_(\d{9})HZ", rec["path"]) or re.search(r"_(\d{9})_", rec["path"])
-        if not m:
-            raise ValueError("cannot parse the centre frequency from the file name; use --center-hz")
-        centre = int(m.group(1))
-    rec["center_hz"] = centre
+        bytes_per_sample = 8 if fmt == "cf32" else 2
+        rec.update(data_offset=0, data_bytes=size, samples=size // bytes_per_sample)
     rec["duration_s"] = rec["samples"] / float(rec["rate"])
     return rec
 
@@ -243,13 +203,9 @@ def copy_kept_lines(stream, out):
 def find_python_child(time_pid):
     """PID of the python process /usr/bin/time started."""
     for _ in range(200):
-        try:
-            with open("/proc/%d/task/%d/children" % (time_pid, time_pid)) as f:
-                kids = f.read().split()
-            if kids:
-                return int(kids[0])
-        except OSError:
-            pass
+        kids = normalized.child_pids(time_pid)
+        if kids:
+            return kids[0]
         time.sleep(0.05)
     return None
 
@@ -308,8 +264,10 @@ def main():
     cmd = ["/usr/bin/time", "-v", "-o", os.path.join(run_dir, "time.txt"),
            args.python] + app_cmd
 
+    # OP25 stamps its log in local time; the normaliser needs the offset.
     meta = {"cmd": cmd, "cwd": os.path.abspath(args.op25_apps), "recording": rec,
             "args": vars(args), "config_text": config_text,
+            "log_utc_offset_s": time.localtime().tm_gmtoff,
             "env": {k: env[k] for k in ("PYTHONPATH", "LD_LIBRARY_PATH")}}
     stderr_f = open(os.path.join(run_dir, "stderr.log"), "wb")
     meta["launch_epoch"] = time.time()

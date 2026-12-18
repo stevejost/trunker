@@ -7,11 +7,17 @@ and writes, per recording, <out-dir>/<recording>.md and .json, plus
 
 Sections (definitions in docs/BENCHMARK.md):
   cost          CPU, wall time, memory, CPU per decoded channel
-  control       TSBK counts, the in-order superset check against trunker,
-                and the messages only one decoder found
-  voice         LDUs per frequency, IMBE codeword quality
+  control       TSBK counts, the superset check against trunker (same
+                message within SAME_MESSAGE_S on the shared clock), and the
+                messages only one decoder found
+  voice         LDUs per frequency, IMBE codeword quality over each
+                decoder's own LDUs and over the LDUs it shares with trunker
   calls         calls, and their talkgroup and source against trunker's
   transmissions grant-to-first-voice latency and first-LDU loss
+
+A decoder whose run line gives a time_resolution_s coarser than
+LOSS_JITTER_S gets no timing figures (latency, late or lost first LDU,
+paired quality) and does not set the earliest first LDU of a transmission.
 
 Clocks: every decoder decodes SYNC_BCST, which carries the system time.
 Each decoder's offset from it (the median of system time minus t) puts all
@@ -44,6 +50,9 @@ REFERENCE = "trunker"
 DECODER_ORDER = ["trunker", "op25", "sdrtrunk", "dsd-fme"]
 # Two decoders' copies of one TSBK, off the shared clock by at most this.
 SAME_MESSAGE_S = 0.5
+# Two decoders' copies of one LDU on a frequency, off the shared clock by less
+# than this: half an LDU, three times the trunker-SDRTrunk p05-p95 spread.
+SAME_LDU_S = 0.09
 # Grants for one (frequency, talkgroup, source) this close are one transmission.
 GRANT_MERGE_S = 2.0
 # A transmission's first LDU must end within this long after its grant.
@@ -71,17 +80,37 @@ def decoder_rank(name):
     return (DECODER_ORDER.index(name) if name in DECODER_ORDER else len(DECODER_ORDER), name)
 
 
+# Fields every record of a kind must have.
+REQUIRED = {"tsbk": ("t",), "voice": ("t", "freq_hz", "imbe_errors"), "call": ("start", "freq_hz")}
+TSBK_FIELDS = ("mfid", "opcode", "last_block", "fields")
+
+
+def check_record(path, number, obj):
+    """Stop with the file and line of a record the scorer cannot read."""
+    kind = obj.get("kind")
+    missing = [k for k in REQUIRED.get(kind, ()) if k not in obj]
+    if kind == "tsbk" and "octets" not in obj:
+        missing += [k for k in TSBK_FIELDS if k not in obj]
+    if (kind not in REQUIRED and kind != "run") or missing:
+        raise SystemExit(f"{path}:{number}: bad {kind!r} record, missing {', '.join(missing) or 'a known kind'}")
+
+
 def load_dir(in_dir):
-    """{recording: {decoder: objects}} from <decoder>_<recording>.jsonl files."""
+    """{recording: {decoder: objects}} from <decoder>_<recording>.jsonl files.
+    A file without a run line first is skipped; a malformed record stops."""
     out = collections.defaultdict(dict)
     for name in sorted(os.listdir(in_dir)):
         if not name.endswith(".jsonl") or "_" not in name:
             continue
-        objects = normalized.read_jsonl(os.path.join(in_dir, name))
-        if not objects or objects[0].get("kind") != "run":
+        path = os.path.join(in_dir, name)
+        numbered = normalized.read_jsonl(path, numbered=True)
+        if not numbered or numbered[0][1].get("kind") != "run":
+            print(f"skip {path}: no run line first", file=sys.stderr)
             continue
+        for number, obj in numbered:
+            check_record(path, number, obj)
         recording = name[:-len(".jsonl")].rsplit("_", 1)[1]
-        out[recording][objects[0]["decoder"]] = objects
+        out[recording][numbered[0][1]["decoder"]] = [obj for _, obj in numbered]
     return out
 
 
@@ -98,6 +127,8 @@ class Run:
         self.parts = [normalized.tsbk_parts(o) for o in self.tsbks]
         self.offset = clock_offset(self.tsbks, self.parts)
         self.shift = 0.0
+        resolution = self.run.get("time_resolution_s")
+        self.coarse = resolution is not None and resolution > LOSS_JITTER_S
 
     def align(self, shift):
         """Move every time by `shift` seconds."""
@@ -184,13 +215,47 @@ def cost(runs, seconds):
 
 # ------------------------------------------------------------------ control channel
 
-def matched_pairs(keys_a, keys_b):
+def ordered_pairs(keys_a, keys_b):
     """(index in a, index in b) of a longest in-order matching of two key lists."""
     matcher = difflib.SequenceMatcher(None, keys_a, keys_b, autojunk=False)
     pairs = []
     for block in matcher.get_matching_blocks():
         pairs.extend((block.a + k, block.b + k) for k in range(block.size))
     return pairs
+
+
+def window_pairs(keys_a, times_a, keys_b, times_b, window):
+    """(index in a, index in b) of a largest matching of equal keys whose
+    times differ by at most `window`. Each b, in time order, takes the
+    earliest unmatched a in its window, which is a maximum matching for
+    windows of equal width. Repeats of a message pair with their nearest
+    copies, and messages a few ms apart may swap order. Untimed items
+    never match."""
+    by_key = collections.defaultdict(list)
+    for i, (key, t) in enumerate(zip(keys_a, times_a)):
+        if t is not None:
+            by_key[key].append((t, i))
+    for candidates in by_key.values():
+        candidates.sort()
+    used, pairs = set(), []
+    for t, j in sorted((t, j) for j, t in enumerate(times_b) if t is not None):
+        for ta, i in by_key.get(keys_b[j], ()):
+            if ta > t + window:
+                break
+            if ta >= t - window and i not in used:
+                used.add(i)
+                pairs.append((i, j))
+                break
+    return sorted(pairs)
+
+
+def matched_pairs(a, b):
+    """The TSBKs runs a and b share: the same key within SAME_MESSAGE_S on
+    the shared clock, or in order when either run has no clock."""
+    if a.offset is None or b.offset is None:
+        return ordered_pairs(a.keys, b.keys)
+    return window_pairs(a.keys, [o.get("t") for o in a.tsbks], b.keys, [o.get("t") for o in b.tsbks],
+                        SAME_MESSAGE_S)
 
 
 def example(run, index):
@@ -249,19 +314,21 @@ def only_found_by(runs, pairs_by_name):
 
 def control(runs, clock_name):
     ref = runs[0]
-    pairs_by_name = {r.name: matched_pairs(ref.keys, r.keys) for r in runs[1:]}
-    only = only_found_by(runs, pairs_by_name)
+    pairs_by_name = {r.name: matched_pairs(ref, r) for r in runs[1:]}
+    # With one decoder there is nothing to compare: no "only this decoder".
+    only = only_found_by(runs, pairs_by_name) if len(runs) > 1 else {ref.name: None}
     errors = time_errors(runs, pairs_by_name, clock_name)
     rows = []
     for r in runs:
-        row = {"decoder": r.name, "tsbks": len(r.tsbks), "only_this_decoder": len(only[r.name]),
+        mine = only[r.name] or []
+        row = {"decoder": r.name, "tsbks": len(r.tsbks),
+               "only_this_decoder": None if only[r.name] is None else len(mine),
                "time_error_p90_s": rounded(errors.get(r.name), 3),
-               "only_examples": [example(r, i) for i in only[r.name][:EXAMPLES]],
-               "only_by_message": dict(sorted(collections.Counter(
-                   example(r, i)["name"] for i in only[r.name]).items()))}
+               "only_examples": [example(r, i) for i in mine[:EXAMPLES]],
+               "only_by_message": dict(sorted(collections.Counter(example(r, i)["name"] for i in mine).items()))}
         if r is not ref:
             pairs = pairs_by_name[r.name]
-            row["in_trunker_in_order"] = len(pairs)
+            row["in_trunker"] = len(pairs)
             row["missing_from_trunker"] = len(r.tsbks) - len(pairs)
             row["trunker_superset"] = len(pairs) == len(r.tsbks)
             row["trunker_only_vs_this"] = len(ref.tsbks) - len(pairs)
@@ -288,6 +355,39 @@ def stream_impaired(voice):
     return flags
 
 
+def complete_ldus(run):
+    return [v for v in run.voice if v.get("imbe_errors")]
+
+
+def paired_ldus(ref, run):
+    """(trunker LDU, this LDU) pairs: complete LDUs on one frequency within
+    SAME_LDU_S on the shared clock."""
+    ldus_a, ldus_b = complete_ldus(ref), complete_ldus(run)
+    keys_a, keys_b = [v["freq_hz"] for v in ldus_a], [v["freq_hz"] for v in ldus_b]
+    pairs = window_pairs(keys_a, [v["t"] for v in ldus_a], keys_b, [v["t"] for v in ldus_b], SAME_LDU_S)
+    return [(ldus_a[i], ldus_b[j]) for i, j in pairs]
+
+
+def codeword_quality(ldus, flags):
+    """Clean % and impaired % of the codewords of `ldus` (impaired flags from
+    each decoder's own stream)."""
+    errors = [e for v in ldus for e in v["imbe_errors"]]
+    impaired = sum(sum(flags.get(id(v), ())) for v in ldus)
+    return pct(sum(1 for e in errors if e == 0), len(errors)), pct(impaired, len(errors))
+
+
+def paired_quality(ref, run, flags):
+    """Codeword quality of trunker and `run` over the LDUs both recovered:
+    the fair quality comparison, since each decoder's own LDUs differ."""
+    if run is ref or ref.offset is None or run.offset is None or run.coarse:
+        return {}
+    pairs = paired_ldus(ref, run)
+    ref_clean, ref_impaired = codeword_quality([a for a, _ in pairs], flags[ref.name])
+    clean, impaired = codeword_quality([b for _, b in pairs], flags[run.name])
+    return {"paired_ldus": len(pairs), "paired_trunker_clean_pct": ref_clean, "paired_clean_pct": clean,
+            "paired_trunker_impaired_pct": ref_impaired, "paired_impaired_pct": impaired}
+
+
 def voice(runs):
     with_voice = [r for r in runs if r.voice]
     if len(with_voice) < 2:
@@ -295,17 +395,19 @@ def voice(runs):
     freqs = sorted({v["freq_hz"] for r in with_voice for v in r.voice})
     per_freq = [{"freq_mhz": f / 1e6, **{r.name: sum(1 for v in r.voice if v["freq_hz"] == f and v.get("imbe_errors"))
                                          for r in with_voice}} for f in freqs]
+    flags = {r.name: stream_impaired(r.voice) for r in with_voice}
+    ref = runs[0] if runs[0].name == REFERENCE and runs[0].voice else None
     quality = []
     for r in with_voice:
-        flags = stream_impaired(r.voice)
-        errors = [e for v in r.voice for e in (v.get("imbe_errors") or [])]
-        impaired = sum(sum(f) for f in flags.values())
+        ldus = complete_ldus(r)
+        errors = [e for v in ldus for e in v["imbe_errors"]]
+        clean, impaired = codeword_quality(ldus, flags[r.name])
         quality.append({
-            "decoder": r.name, "ldus": sum(1 for v in r.voice if v.get("imbe_errors")),
-            "partial_ldus": sum(1 for v in r.voice if not v.get("imbe_errors")),
-            "codewords": len(errors), "clean_pct": pct(sum(1 for e in errors if e == 0), len(errors)),
+            "decoder": r.name, "ldus": len(ldus), "partial_ldus": len(r.voice) - len(ldus),
+            "codewords": len(errors), "clean_pct": clean,
             "mean_corrected_bits": rounded(statistics.fmean(errors), 3) if errors else None,
-            "impaired_pct": pct(impaired, len(errors)), "frequencies": len({v["freq_hz"] for v in r.voice}),
+            "impaired_pct": impaired, "frequencies": len({v["freq_hz"] for v in r.voice}),
+            **(paired_quality(ref, r, flags) if ref else {}),
         })
     return {"decoders": [r.name for r in with_voice], "per_frequency": per_freq, "quality": quality}
 
@@ -407,6 +509,7 @@ def transmissions(runs):
         firsts = {name: i.first_after(freq, t, t + FIRST_VOICE_WINDOW_S) for name, i in index.items()}
         if any(firsts.values()):
             heard.append((t, firsts))
+    fine = {r.name for r in with_voice if not r.coarse}
     rows = []
     for r in with_voice:
         latency, late, impaired, missed, lost = [], 0, 0, 0, 0
@@ -415,32 +518,37 @@ def transmissions(runs):
             if ldu is None:
                 missed += 1
                 continue
-            earliest = min(v["t"] for v in firsts.values() if v)
+            # The earliest first LDU, from decoders whose clock is fine enough.
+            earliest = min((v["t"] for name, v in firsts.items() if v and name in fine), default=ldu["t"])
             latency.append(ldu["t"] - t)
             is_late = (ldu["t"] - earliest + LOSS_JITTER_S) >= normalized.LDU_S
             is_impaired = first_ldu_impaired(ldu)
             late += is_late
             impaired += is_impaired
             lost += is_late or is_impaired
-        rows.append({"decoder": r.name, "transmissions": len(heard), "captured": len(heard) - missed,
-                     "captured_pct": pct(len(heard) - missed, len(heard)),
-                     "latency_median_s": rounded(statistics.median(latency)) if latency else None,
-                     "latency_p90_s": rounded(percentile(latency, 90)),
-                     "first_ldu_late_pct": pct(late, len(heard) - missed),
-                     "first_ldu_impaired_pct": pct(impaired, len(heard) - missed),
-                     "first_ldu_lost_pct": pct(missed + lost, len(heard))})
+        row = {"decoder": r.name, "transmissions": len(heard), "captured": len(heard) - missed,
+               "captured_pct": pct(len(heard) - missed, len(heard)),
+               "latency_median_s": rounded(statistics.median(latency)) if latency else None,
+               "latency_p90_s": rounded(percentile(latency, 90)),
+               "first_ldu_late_pct": pct(late, len(heard) - missed),
+               "first_ldu_impaired_pct": pct(impaired, len(heard) - missed),
+               "first_ldu_lost_pct": pct(missed + lost, len(heard))}
+        if r.coarse:
+            for key in ("latency_median_s", "latency_p90_s", "first_ldu_late_pct", "first_ldu_lost_pct"):
+                row[key] = None
+        rows.append(row)
     return {"transmissions": len(heard), "grants_on_busy_channel": busy, "decoders": rows}
 
 
 # ------------------------------------------------------------------ scoreboard
 
-def score(recording, objects_by_decoder, seconds=None):
+def score(recording, objects_by_decoder, seconds=None, notes=()):
     names = sorted(objects_by_decoder, key=decoder_rank)
     runs = [Run(objects_by_decoder[n]) for n in names]
     reference_clock = align_clocks(runs)
     seconds = recording_seconds(runs, seconds)
     return {
-        "recording": recording, "recording_s": rounded(seconds, 2), "decoders": names,
+        "recording": recording, "recording_s": rounded(seconds, 2), "decoders": names, "notes": list(notes),
         "clock_reference": reference_clock,
         "cost": cost(runs, seconds),
         "control": control(runs, reference_clock) if runs[0].name == REFERENCE else None,
@@ -472,8 +580,9 @@ def table(rows, columns):
 def markdown(board):
     md = [f"# Scoreboard: {board['recording'].upper()}", "",
           f"Recording {cell(board['recording_s'])} s. Decoders: {', '.join(board['decoders'])}. "
-          f"Times on the clock of {cell(board['clock_reference'])} (see docs/BENCHMARK.md).", "",
-          "## Cost", ""]
+          f"Times on the clock of {cell(board['clock_reference'])} (see docs/BENCHMARK.md).", ""]
+    md += [f"Note: {note}" for note in board.get("notes", [])] + ([""] if board.get("notes") else [])
+    md += ["## Cost", ""]
     md += table(board["cost"], [("Decoder", "decoder"), ("Version", "version"), ("CPU user s", "cpu_user_s"),
                                 ("CPU sys s", "cpu_sys_s"), ("Cores used", "cores"),
                                 ("x real time, one core", "realtime_x_one_core"), ("Channels", "channels"),
@@ -482,7 +591,7 @@ def markdown(board):
     if board["control"]:
         md += ["", "## Control channel", ""]
         md += table(board["control"], [("Decoder", "decoder"), ("CRC-valid TSBKs", "tsbks"),
-                                       ("Found in trunker, in order", "in_trunker_in_order"),
+                                       ("Found in trunker", "in_trunker"),
                                        ("Not in trunker", "missing_from_trunker"),
                                        ("trunker has them all", "trunker_superset"),
                                        ("trunker has, this lacks", "trunker_only_vs_this"),
@@ -501,6 +610,13 @@ def markdown(board):
                                    ("Frequencies", "frequencies"),
                                    ("IMBE codewords", "codewords"), ("Clean %", "clean_pct"),
                                    ("Mean corrected bits", "mean_corrected_bits"), ("Impaired %", "impaired_pct")])
+        md += ["", "On the LDUs this decoder and trunker both recovered (same frequency, within "
+               f"{SAME_LDU_S * 1000:g} ms):", ""]
+        md += table(v["quality"][1:], [("Decoder", "decoder"), ("Shared LDUs", "paired_ldus"),
+                                       ("trunker clean %", "paired_trunker_clean_pct"),
+                                       ("This clean %", "paired_clean_pct"),
+                                       ("trunker impaired %", "paired_trunker_impaired_pct"),
+                                       ("This impaired %", "paired_impaired_pct")])
         md += ["", "Complete LDUs per frequency:", ""]
         md += table(v["per_frequency"], [("MHz", "freq_mhz")] + [(n, n) for n in v["decoders"]])
     if board["calls"]:
@@ -524,6 +640,14 @@ def markdown(board):
     return "\n".join(md) + "\n"
 
 
+def pair_cell(quality, figure):
+    """'trunker / this' for a paired quality figure, or None."""
+    ref, mine = quality.get(f"paired_trunker_{figure}_pct"), quality.get(f"paired_{figure}_pct")
+    if ref is None or mine is None:
+        return None
+    return f"{cell(ref)} / {cell(mine)}"
+
+
 def summary(boards):
     md = ["# Benchmark summary", "",
           "Per recording; details in each recording's scoreboard and definitions in docs/BENCHMARK.md.", ""]
@@ -537,12 +661,15 @@ def summary(boards):
             rows.append({"recording": b["recording"].upper(), "decoder": name, "tsbks": cc.get("tsbks"),
                          "only": cc.get("only_this_decoder"), "ldus": q.get("ldus"),
                          "clean_pct": q.get("clean_pct"), "impaired_pct": q.get("impaired_pct"),
+                         "paired_clean": pair_cell(q, "clean"), "paired_impaired": pair_cell(q, "impaired"),
                          "captured_pct": t.get("captured_pct"), "latency": t.get("latency_median_s"),
                          "lost": t.get("first_ldu_lost_pct"), "cpu_s": c.get("cpu_s"),
                          "rt": c.get("realtime_x_one_core")})
     md += table(rows, [("Recording", "recording"), ("Decoder", "decoder"), ("TSBKs", "tsbks"),
                        ("Only this decoder", "only"), ("LDUs", "ldus"), ("Clean %", "clean_pct"),
-                       ("Impaired %", "impaired_pct"), ("Transmissions captured %", "captured_pct"),
+                       ("Impaired %", "impaired_pct"), ("Shared LDUs clean %, trunker / this", "paired_clean"),
+                       ("Shared LDUs impaired %, trunker / this", "paired_impaired"),
+                       ("Transmissions captured %", "captured_pct"),
                        ("Grant to voice, median s", "latency"), ("First LDU lost %", "lost"),
                        ("CPU s", "cpu_s"), ("x real time, one core", "rt")])
     return "\n".join(md) + "\n"
@@ -554,12 +681,17 @@ def main(argv=None):
     p.add_argument("--out-dir", required=True)
     p.add_argument("--seconds", action="append", default=[], metavar="REC=S",
                    help="recording length in seconds (repeatable); default: the last time seen")
+    p.add_argument("--note", action="append", default=[], metavar="REC=TEXT",
+                   help="a note printed at the top of a recording's scoreboard (repeatable)")
     args = p.parse_args(argv)
     seconds = {k: float(v) for k, v in (s.split("=", 1) for s in args.seconds)}
+    notes = collections.defaultdict(list)
+    for k, v in (n.split("=", 1) for n in args.note):
+        notes[k].append(v)
     os.makedirs(args.out_dir, exist_ok=True)
     boards = []
     for recording, objects in sorted(load_dir(args.in_dir).items()):
-        board = score(recording, objects, seconds.get(recording))
+        board = score(recording, objects, seconds.get(recording), notes[recording])
         boards.append(board)
         with open(os.path.join(args.out_dir, recording + ".json"), "w") as f:
             json.dump(board, f, indent=1, sort_keys=True)

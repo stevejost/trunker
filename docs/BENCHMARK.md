@@ -7,67 +7,113 @@ files. Its output is turned into one common format, and one script scores
 them all. The scoreboards are in [benchmark/](benchmark/). This page gives
 the method, the metrics, the limits and how to run it again.
 
-The benchmark is also a gate. A change that loses ground on any metric
-needs an explanation before it merges.
+## The benchmark as a gate
+
+A trunker change is scored by re-running trunker alone, which is cheap
+through the decode cache, against a frozen set of competitor outputs. The
+competitors are not re-run: they replay at real time and are not
+deterministic, so re-running them would move trunker's own figures (see
+Limits). The frozen set is the `normalized/` directory of a full run. It
+stays on the CI lab machines and is not committed, because its grants and
+calls carry unit IDs.
+
+A change that loses ground on one of these metrics needs an explanation
+before it merges:
+
+- CRC-valid TSBKs, and the superset check (trunker has every TSBK any
+  competitor found);
+- complete LDUs, per recording and per frequency;
+- clean % and impaired % over the LDUs trunker shares with each competitor
+  (not over each decoder's own LDUs, which a gain in weak LDUs would lower);
+- transmissions captured, and first LDU lost.
+
+CPU is not gated by these numbers: the competitor runs shared the machine.
+A CPU claim needs its own ABBA measurement (docs/TUNING.md).
 
 ## Scoreboard
 
 trunker is main 808a962. Each recording's full scoreboard is
-`benchmark/<recording>.md`, with the same figures in `.json`.
+`benchmark/<recording>.md`, with the same figures in `.json`. "Shared LDUs"
+are the LDUs trunker and that competitor both recovered.
 
-| Recording | Decoder | TSBKs | Only this decoder | LDUs | Clean % | Impaired % | Transmissions captured % | Grant to voice, median s | First LDU lost % | CPU s | x real time, one core |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| CC | trunker | 1226 | 2 | - | - | - | - | - | - | 0.48 | 64.2 |
-| CC | op25 | 1221 | 0 | - | - | - | - | - | - | 8.86 | 3.5 |
-| CC | sdrtrunk | 1219 | 0 | - | - | - | - | - | - | 5.63 | 5.4 |
-| CC | dsd-fme | 701 | 0 | - | - | - | - | - | - | 1 | 30.7 |
-| OLD | trunker | 9906 | 0 | 1292 | 94.21 | 1.41 | 84.51 | 0.617 | 16.9 | 10.85 | 22.8 |
-| OLD | op25 | 9900 | 0 | 941 | 94.43 | 1.28 | 66.2 | 0.81 | 84.51 | 322.1 | 0.8 |
-| OLD | sdrtrunk | 9891 | 3 | 1523 | 94.56 | 1.28 | 100 | 0.617 | 4.23 | 20.3 | 12.2 |
-| OLD | dsd-fme | 8863 | 0 | 634 | 74.48 | 0.77 | 29.58 | 0.568 | 77.46 | 9.34 | 26.5 |
-| RUSH | trunker | 12151 | 0 | 6582 | 95.58 | 0.85 | 100 | 0.636 | 2.05 | 30.04 | 10.1 |
-| RUSH | op25 | 12150 | 0 | 6066 | 95.78 | 1 | 95.89 | 0.815 | 66.1 | 1171.45 | 0.3 |
-| RUSH | sdrtrunk | 12148 | 0 | 6590 | 95.22 | 0.79 | 100 | 0.634 | 3.08 | 55.21 | 5.5 |
-| RUSH | dsd-fme | 11302 | 0 | 860 | 68.66 | 1.07 | 6.85 | 0.65 | 95.55 | 11.93 | 25.5 |
-| RUSH1M | trunker | 2418 | 0 | 1775 | 93.07 | 0.8 | 100 | 0.624 | 12.5 | 6.56 | 9.2 |
-| RUSH1M | op25 | 2412 | 0 | 1622 | 93.23 | 1 | 93.06 | 0.824 | 68.06 | 318.46 | 0.2 |
-| RUSH1M | sdrtrunk | 2414 | 0 | 1776 | 92.61 | 0.64 | 98.61 | 0.626 | 8.33 | 15.51 | 3.9 |
-| RUSH1M | dsd-fme | 2393 | 0 | 121 | 39.76 | 2.11 | 6.94 | 0.65 | 95.83 | 2.27 | 26.7 |
+| Recording | Decoder | TSBKs | Only this decoder | LDUs | Clean % | Impaired % | Shared LDUs clean %, trunker / this | Shared LDUs impaired %, trunker / this | Transmissions captured % | Grant to voice, median s | First LDU lost % | CPU s | x real time, one core |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| CC | trunker | 1226 | 3 | - | - | - | - | - | - | - | - | 0.48 | 64.2 |
+| CC | op25 | 1221 | 0 | - | - | - | - | - | - | - | - | 8.86 | 3.5 |
+| CC | sdrtrunk | 1221 | 0 | - | - | - | - | - | - | - | - | 5.52 | 5.6 |
+| CC | dsd-fme | 701 | 0 | - | - | - | - | - | - | - | - | 1 | 30.7 |
+| OLD | trunker | 9906 | 0 | 1292 | 94.21 | 1.41 | - | - | 84.51 | 0.617 | 16.9 | 10.85 | 22.8 |
+| OLD | op25 | 9900 | 0 | 941 | 94.43 | 1.28 | 94.17 / 93.4 | 1.27 / 1.44 | 66.2 | 0.81 | 84.51 | 322.1 | 0.8 |
+| OLD | sdrtrunk | 9878 | 0 | 1519 | 94.7 | 1.21 | 94.43 / 93.85 | 1.35 / 1.36 | 100 | 0.624 | 5.63 | 22.42 | 11 |
+| OLD | dsd-fme | 8863 | 0 | 634 | 74.48 | 0.77 | - | - | 29.58 | - | - | 9.34 | 26.5 |
+| RUSH | trunker | 12151 | 0 | 6588 | 95.57 | 0.86 | - | - | 100 | 0.636 | 2.05 | 30.04 | 10.1 |
+| RUSH | op25 | 12150 | 0 | 6066 | 95.78 | 1 | 95.75 / 95.8 | 0.82 / 1 | 95.89 | 0.815 | 66.78 | 1171.45 | 0.3 |
+| RUSH | sdrtrunk | 12148 | 0 | 6588 | 95.28 | 0.76 | 95.58 / 95.3 | 0.86 / 0.74 | 100 | 0.633 | 3.08 | 61.1 | 5 |
+| RUSH | dsd-fme | 11302 | 0 | 860 | 68.66 | 1.07 | - | - | 6.85 | - | - | 11.93 | 25.5 |
+| RUSH1M | trunker | 2418 | 0 | 1777 | 93.08 | 0.8 | - | - | 100 | 0.624 | 12.5 | 6.56 | 9.2 |
+| RUSH1M | op25 | 2412 | 0 | 1622 | 93.23 | 1 | 93.65 / 93.25 | 0.67 / 1 | 93.06 | 0.824 | 68.06 | 318.46 | 0.2 |
+| RUSH1M | sdrtrunk | 2413 | 0 | 1776 | 92.59 | 0.68 | 93.1 / 92.62 | 0.8 / 0.67 | 98.61 | 0.626 | 9.72 | 18.41 | 3.3 |
+| RUSH1M | dsd-fme | 2393 | 0 | 121 | 39.76 | 2.11 | - | - | 6.94 | - | - | 2.27 | 26.7 |
+
+DSD-FME's timing columns are blank: its times are good to about 0.1 s
+only (see Metrics).
 
 What it shows:
 
-- **Control channel.** On CC, RUSH1M and RUSH, trunker has every
-  CRC-valid TSBK that any other decoder found, in the same order. On OLD,
-  SDRTrunk found 3 that trunker lacks: an RFSS_STS_BCST and two
-  IDEN_UP_TDMA. OP25 and SDRTrunk come within 1 to 18 TSBKs of trunker.
-  DSD-FME misses 1% to 43%; it does worst on the weak CC recording.
-- **Voice.** trunker and SDRTrunk recover the same voice to within one LDU
-  per channel. On RUSH, SDRTrunk has 8 more complete LDUs, spread one each
-  over 8 channels, and trunker has 14 LDUs it decoded only in part. Their
-  codeword quality is close: trunker has more clean codewords, SDRTrunk
-  fewer impaired ones.
-  - OP25 decodes as cleanly but loses voice at the start of each
-    transmission.
+- **Control channel.** On all four recordings, trunker has every CRC-valid
+  TSBK that any other decoder found. OP25 and SDRTrunk come within 1 to 28
+  TSBKs of trunker. DSD-FME misses 1% to 43%; it does worst on the weak CC
+  recording. trunker's 3 TSBKs on CC that no other decoder has sit at the
+  two ends of the file.
+- **Voice.** trunker and SDRTrunk recover the same voice. On RUSH both
+  have 6588 complete LDUs, and on RUSH and RUSH1M no channel differs by
+  more than one LDU.
+  - On the LDUs both decoded, trunker has more clean codewords than
+    SDRTrunk on all three trunked recordings. SDRTrunk has fewer impaired
+    codewords on RUSH (0.74% against 0.86%) and RUSH1M (0.67% against
+    0.80%); on OLD the two are level.
+  - Against OP25, on the LDUs both decoded, trunker has fewer impaired
+    codewords on all three recordings. Clean codewords are level on RUSH
+    and higher for trunker on OLD and RUSH1M.
+  - Over each decoder's own LDUs, OP25 has the highest clean % on RUSH and
+    RUSH1M, and SDRTrunk on OLD. Those figures favour a decoder that drops
+    weak LDUs (OP25 loses many first LDUs) or decodes extra clean ones
+    (SDRTrunk's band-edge channels on OLD), so the shared-LDU columns are
+    the comparison.
+  - OP25 loses voice at the start of most transmissions (see Grant to
+    voice).
   - DSD-FME follows only a few calls, and its CQPSK voice is poor.
 - **Coverage on OLD.** trunker misses 11 of 71 transmissions, all on
   851.2625, 851.325 and 851.3875 MHz. Those channels sit outside the 80% of
   the 2.4 MHz band that trunker uses. SDRTrunk uses the whole band and
   catches them.
+- **OP25 on OLD.** Two of OP25's voice receivers are sent, early in the
+  run, to grants outside the 2.4 MHz recording (853.900 and 853.800 MHz).
+  The tune fails, and each receiver and its talkgroup (3769 and 3577) stay
+  stuck for the rest of the run: OP25 never follows those talkgroups again,
+  although they carry 415 of trunker's 1292 LDUs. They account for 22 of
+  OP25's 24 missed transmissions. Without them, OP25 captures 95.9% of
+  the other 49 transmissions. OP25's OLD voice and transmission rows
+  therefore mostly measure this narrow-capture artefact; a live,
+  tunable SDR would not hit it.
 - **Grant to voice.** trunker and SDRTrunk get the first LDU equally fast.
   The median from grant to the end of the first LDU is 0.62 to 0.64 s,
   which is the system's own delay plus one LDU.
-  - OP25 is about 0.2 s later, and its first LDU is late on 63% to 77% of
-    transmissions. It releases a voice receiver at the end of every
-    transmission and re-follows on the next grant update.
-  - On RUSH1M, trunker's first LDU is impaired more often than SDRTrunk's
-    (12.5% against 7.0% of 72 transmissions). On RUSH the two are level
-    (2.1% against 2.7%). The voice-channel acquisition work in #116 and
-    #162/#163 targets this.
+  - OP25 is about 0.2 s later, and its first LDU is late on 64% to 77% of
+    the transmissions it captured. The delays fall on whole LDUs, so they
+    are lost LDUs, not clock error. In OP25's log, the receiver often
+    tunes on a later repeat of the grant rather than the first one (about
+    0.14 s later at the median, 0.6 s at the 90th percentile), and its
+    first LDU is logged about 0.28 s after the tune.
+  - On RUSH1M, trunker's first LDU is impaired more often than SDRTrunk's:
+    9 of 72 transmissions (12.5%) against 6 of the 71 SDRTrunk captured
+    (8.5%). On RUSH the two are close (2.1% against 2.7%). The
+    voice-channel acquisition work in #116 and #162/#163 targets this.
 - **Cost.** trunker uses the least CPU of the three decoders that follow
-  every channel: 0.04 to 0.11 core for the whole band. SDRTrunk uses 0.08 to
-  0.26 core and OP25 1.3 to 5.3 cores. trunker's figure is user time only
-  (see Limits). DSD-FME uses about 0.04 core, but it follows one channel at
-  a time.
+  every channel: 0.04 to 0.11 core for the whole band. SDRTrunk uses 0.09
+  to 0.30 core and OP25 1.3 to 5.3 cores. trunker's figure is user time
+  only (see Limits). DSD-FME uses about 0.04 core, but it follows one
+  channel at a time.
 
 ## Recordings
 
@@ -80,7 +126,8 @@ What it shows:
 
 All four recordings are of SRRCS (Sacramento): P25 Phase 1 with CQPSK
 simulcast (LSM), NAC 0x5FC, WACN 0xBEE00, system 0x5F2. The recordings live
-in `samples/iq/`, which git ignores.
+in `samples/iq/`, which git ignores. `tools/bench/run_bench.py` holds the
+one table of these facts and passes them to every harness.
 
 ## How each decoder runs
 
@@ -101,7 +148,8 @@ LO correction or ppm for any decoder. trunker itself has no RF settings.
 
 `p25 trunk --input <file> [--center-freq <hz>] --frequency <cc> --modulation cqpsk --json-output --quality`.
 The CC recording uses `p25 cc --input <file> --center-freq 852350000 --modulation cqpsk --quality`.
-Decodes go through the `tools/decode.py` cache.
+Decodes go through the `tools/decode.py` cache. Without `--decode-audio`,
+`--output-dir` or `--serve`, trunker does not synthesise audio.
 
 ### OP25
 
@@ -117,7 +165,11 @@ The harness runs `multi_rx.py -v 10` with:
 - 16 CQPSK voice receivers that follow grants, driven by tk_p25.
   Receiver 16 was never needed;
 - OP25's demodulator defaults: gain_mu 0.025, costas_alpha 0.008, FLL on,
-  `rc` filter with excess_bw 0.2, 24 kHz IF.
+  24 kHz IF. OP25's CQPSK demodulator is a cutoff low-pass filter, the FLL
+  with its band-edge filter, Gardner timing recovery and a Costas loop. The
+  harness passes OP25's defaults `excess_bw` 0.2 and `filter_type` rc;
+  in the CQPSK path `excess_bw` only shapes the FLL's band-edge filter, and
+  `filter_type` does not apply (it selects the FM path's symbol filter).
 
 The CC recording uses the control-channel receiver alone, to match
 `p25 cc`.
@@ -131,8 +183,9 @@ covered:
 - 12 or 16 voice receivers.
 
 Every setting landed within noise of the defaults, except gain_mu 0.05,
-which was clearly worse. OP25 reads the SDRconnect WAV directly ("iqsrc")
-and the CF32 files through gr-osmosdr.
+which was clearly worse. `excess_bw` was not swept. OP25 reads the
+SDRconnect WAV directly ("iqsrc") and the CF32 files through gr-osmosdr.
+It decodes IMBE to audio, sent over UDP to a port nothing listens on.
 
 ### SDRTrunk
 
@@ -144,26 +197,33 @@ The configuration is:
 
 - one P25 Phase 1 channel on the control channel;
 - modulation CQPSK ("Simulcast (LSM)");
+- data calls ignored (`ignore_data_calls`), so SDRTrunk never follows a
+  data channel;
 - SDRTrunk's defaults otherwise: the polyphase channelizer and 20 traffic
   channels.
 
 The C4FM demodulator decodes nothing on this simulcast system. The
 heterodyne and fast-convolution channelizers matched the polyphase one
 within noise. The CC recording runs with no traffic channels, to match
-`p25 cc`.
+`p25 cc`. These configurations are `CONFIGS` in
+`tools/bench/sdrtrunk/bench_sdrtrunk.py`. The JMBE codec is not bundled,
+so SDRTrunk synthesises no audio.
 
 SDRTrunk disables every recording tuner at startup, and only its GUI can
 enable one. So a small Java launcher, BenchTap, is needed. It:
 
 - starts SDRTrunk and enables the recording tuner;
 - starts the channel;
-- writes the decoded TSBKs, LDUs and call events, with the replay's sample
-  positions, to a JSONL file.
+- writes the control channel's TSBKs, the traffic channels' LDUs and the
+  voice call events, with the replay's sample positions, to a JSONL file.
+  It drops every other message and event, and every free-text field,
+  before writing.
 
 BenchTap links against SDRTrunk, so it stays outside this repository.
 `tools/bench/sdrtrunk/bench_sdrtrunk.py` writes the tuner configuration
-and playlist, runs BenchTap, and normalises its output. SDRTrunk replays
-files at real time.
+and playlist, runs BenchTap, and normalises its output. SDRTrunk's own
+application log is deleted after a successful run. SDRTrunk replays files
+at real time.
 
 ### DSD-FME
 
@@ -178,8 +238,27 @@ that speaks only the public rtl_tcp protocol. It:
 
 - honours DSD-FME's retunes and sample-rate requests;
 - mixes and resamples the recording to the requested rate;
-- applies a slow AGC and quantises to 8 bits;
+- applies an AGC like a tuner's: one gain per input block, with a time
+  constant of about 25 ms at 6 MS/s and 60 ms at 2.4 MS/s;
+- quantises to 8 bits;
 - paces the output at real time.
+
+The emulator is transparent: trunker decodes its output as well as the
+recording itself. `dsdfme_bench.py capture` records the emulator's U8
+stream at the rate and LO DSD-FME asks for (1.008 MS/s, 252 kHz above the
+channel). trunker 808a962 decoded those captures through the decode cache:
+
+- CC: 1226 of 1226 TSBKs, control-channel EVM −20.5 dB against −21.0 dB
+  from the recording (cache entries 6ec03e74fa229893b37b0fc4 and
+  1fe8853f78bb7331545c32eb).
+- RUSH1M, LO 853.1 MHz: 2418 of 2418 TSBKs. The three voice channels inside
+  the emulated band (852.7375, 853.1625 and 853.2625 MHz) give the same
+  voice frames as the recording, 2155, 288 and 279, with 70.1%, 75.3% and
+  98.9% clean against 70.3%, 75.0% and 98.9% (cache entry
+  d85514301fa8e2e326889960).
+
+So DSD-FME's results reflect DSD-FME's own front end on an 8-bit RTL
+stream, not the emulation.
 
 Stock DSD-FME prints standard TSBKs only after interpreting them. The
 benchmark build therefore adds a 7-line patch that only prints each TSBK
@@ -189,7 +268,8 @@ output are identical line for line. The patch stays outside this
 repository.
 
 A one-receiver decoder cannot watch the control channel and follow voice at
-the same time, so each recording runs twice:
+the same time, so each recording runs twice (`CONFIGS` in
+`tools/bench/dsdfme/dsdfme_bench.py`):
 
 - `cc` runs `-ft -mq`, with a 16 kHz RTL bandwidth, parked on the control
   channel. This run gives the TSBKs.
@@ -204,7 +284,9 @@ The two runs are merged, with their CPU times added. The sweep covered:
 - ±1 ppm;
 - volume 1 to 3.
 
-The settings above were the best of these. On the 2.4 MS/s recordings,
+The settings above were the best of these. The trunk hang time (`-t`) was
+left at DSD-FME's default and not swept. DSD-FME decodes IMBE through
+mbelib with its audio output set to null. On the 2.4 MS/s recordings,
 DSD-FME sometimes tunes to channels outside the recording, and the emulator
 sends noise for those.
 
@@ -221,26 +303,32 @@ documented in `tools/bench/normalized.py`. The record kinds are:
 - `call`: one per call.
 
 Only control-channel messages, voice and calls are kept (CLAUDE.md,
-competitor outputs). The harnesses filter each competitor's log as it is
-written:
+competitor outputs). The harnesses filter each competitor's output before
+it reaches the disk:
 
 - OP25 and DSD-FME keep only the log lines the normaliser reads. DSD-FME's
   other lines are blanked, keeping only their arrival time.
-- SDRTrunk runs with its event logs off.
+- SDRTrunk ignores data calls, BenchTap writes only TSBKs, LDUs and voice
+  call events, and SDRTrunk's own event logs are off.
 
 **TSBK identity.** trunker prints decoded fields, while the competitors
 give the raw octets 0-9. The scorer parses octets the way trunker does
 (AABC-E, the same layouts as `p25/tsbk.rs`). It compares messages by MFID,
 opcode, last-block flag and the message's own fields. Frequencies are left
-out, because they depend on the band plan. Every competitor TSBK on all
-four recordings maps to a trunker message with the same key.
+out, because they depend on the band plan. Every TSBK a competitor
+decoded, on all four recordings, parses to a message type trunker decodes.
 
 **Times.** Each record's time is when the decoder had the message
 complete; for an LDU, that is its end.
 
-- SDRTrunk's times come from the replay's sample position.
+- SDRTrunk's times come from the replay's sample position, to the
+  millisecond. They can run 1 ms backwards across replay buffers, so its
+  TSBKs are kept in the order SDRTrunk emitted them.
 - OP25's and DSD-FME's times are the wall clock of their real-time replay,
-  mapped to the recording.
+  mapped to the recording. OP25's log stamps are local time; the harness
+  records the UTC offset, so the result does not depend on the time zone
+  the normaliser runs in. DSD-FME's lines are stamped on arrival, which is
+  good to about 0.1 s.
 - trunker prints no times, so `tools/bench/trunker_normalize.py` takes them
   from the system's own clock. SYNC_BCST carries the system time to 7.5 ms
   (AABC-E). TSBKs between SYNC_BCSTs are placed by count, and every
@@ -249,8 +337,16 @@ complete; for an LDU, that is its end.
 The scorer then puts every decoder on one clock. Each decoder decodes
 SYNC_BCST, so the median of (system time − t) aligns it with SDRTrunk's
 sample clock. The "Time vs sdrtrunk" column measures what is left, over
-the TSBKs both decoders share: at the 90th percentile it is 29 to 35 ms for
-trunker, 28 to 58 ms for OP25 and 58 to 66 ms for DSD-FME.
+the TSBKs both decoders share: at the 90th percentile it is 29 to 34 ms for
+trunker, 28 to 58 ms for OP25 and 58 to 69 ms for DSD-FME.
+
+**trunker's LDUs.** trunker prints one line per IMBE frame, plus each
+LDU's link control or encryption sync right after its seventh frame. The
+normaliser treats each frequency's frames as one stream, cut only by a
+voice header or a gap of 0.1 s, and the markers set the LDU boundaries. It
+does not cut at trunker's call boundaries, because trunker can close one
+call and open the next inside an LDU. A link control with no frame after
+it belongs to the terminator, not to an LDU.
 
 ## Metrics
 
@@ -269,13 +365,16 @@ time.
 
 - **CRC-valid TSBKs.** Each decoder applies its own CRC check. The DSD-FME
   harness checks the CRC again itself.
-- **In-order superset.** Each competitor's TSBK sequence is aligned with
-  trunker's by key (difflib's matcher, as in `tools/score.py`).
-  - "Found in trunker, in order" counts the competitor's TSBKs that align.
-  - "trunker has them all" means every one of them aligned.
-- **Only this decoder.** These are messages no other decoder found. Two
-  copies of a message count as the same if their keys match and they are
-  within 0.5 s on the shared clock.
+- **Superset.** A competitor's TSBK is found in trunker when trunker has a
+  message with the same key within 0.5 s of it on the shared clock. Each
+  trunker message pairs with at most one competitor message, and the
+  pairing is the largest possible. So a repeated broadcast pairs only with
+  its own nearby copy, and two messages a few milliseconds apart may swap
+  order.
+  - "Found in trunker" counts the competitor's TSBKs that pair.
+  - "trunker has them all" means every one of them paired.
+- **Only this decoder.** These are messages no other decoder found within
+  0.5 s. With one decoder there is no comparison, and the column is blank.
 - **Examples.** These show the message name, its talkgroup and channel
   fields, and the system's own IDs. Unit IDs and undecoded octets are left
   out.
@@ -301,12 +400,21 @@ time.
   frequency's codewords form one stream in time order, which restarts
   after a gap of 1 s. This is not trunker's `--quality` figure, which also
   uses u0 and counts lost frames.
+- **Shared LDUs.** Each decoder's clean % and impaired % cover its own
+  LDUs, and those sets differ: a decoder that drops weak LDUs looks
+  cleaner. The shared columns compare the LDUs trunker and the competitor
+  both recovered: the same frequency, and ends within 90 ms on the shared
+  clock (trunker's and SDRTrunk's LDU times agree to ±30 ms from the 5th
+  to the 95th percentile). Impaired flags come from each decoder's own
+  stream. These are the quality figures to compare.
 
 **Calls.**
 
 - Call counts are not comparable, because each decoder defines a call
   differently:
-  - trunker counts one call per call on a channel;
+  - trunker counts one call per voice grant it follows on a channel, from
+    its first voice to the terminator or the call timeout. A re-grant of
+    the same talkgroup can start a new call;
   - OP25 counts one per transmission. It also counts a patched talkgroup
     and its supergroup separately;
   - SDRTrunk splits a call at a new grant.
@@ -331,16 +439,25 @@ GRP_V_CH_GRANT, or the Motorola patch-group grant.
 - The first LDU is **impaired** if any of its codewords is impaired.
 - **First LDU lost** counts transmissions that were missed, late or
   impaired.
+- A decoder whose times are coarser than the 45 ms jitter allowance
+  (DSD-FME, about 0.1 s) gets no latency, late, lost or shared-LDU figures,
+  and its LDUs do not set the earliest first LDU.
 
 Only transmissions at least one decoder followed to voice are counted, so
-TDMA grants and channels outside every recording drop out.
+TDMA grants and channels outside every recording drop out. The list
+therefore depends on the competitors' outputs too, which is why the gate
+uses a frozen competitor set.
 
 ## Limits
 
 - **Competitors are not deterministic.** OP25 and SDRTrunk replay at real
   time, and their trunking timers run on the wall clock.
   - Repeat runs differ by a few TSBKs (RUSH1M: OP25 2412 every time;
-    SDRTrunk 2412 and 2414) and by a few LDUs (OP25 1611 to 1622).
+    SDRTrunk 2412, 2414 and 2413; OLD: SDRTrunk 9891 and 9878) and by a
+    few LDUs (OP25 1611 to 1622).
+  - A competitor's run-to-run change also moves trunker's transmission
+    figures: re-scoring RUSH1M with another OP25 run turned 72
+    transmissions into 71. Hence the frozen set for the gate.
   - DSD-FME repeats exactly under equal load. Its trunk-following results
     shift with machine load.
 - **The scorer is deterministic.** Its outputs are byte-identical for the
@@ -349,13 +466,22 @@ TDMA grants and channels outside every recording drop out.
   with each other.
 - **trunker's system time is missing.** The trunker decodes in the cache
   were made before `tools/decode.py` recorded system CPU and peak memory,
-  so trunker's CPU here is user time only.
+  so trunker's CPU here is user time only, while the competitors' is user
+  plus system.
+- **Audio synthesis differs.** OP25 and DSD-FME decode IMBE to audio;
+  SDRTrunk (without JMBE) and trunker (without `--decode-audio`) do not.
+  Their CPU figures include or leave out that work accordingly.
 - **OP25's memory for the WAV recordings** (1.6 GB on RUSH1M, 7.2 GB on
   RUSH) comes from its iqsrc file reader, which grows with the bytes read.
   Through gr-osmosdr on CF32 input, the same RUSH1M decode used 230 MB.
-- **The DSD-FME emulator is not part of its cost.** DSD-FME's figures
-  leave out the emulator's own CPU, which stands in for an RTL dongle.
-  DSD-FME's times have a resolution of about 0.1 s.
+- **OP25 on OLD** loses two receivers and two talkgroups to grants outside
+  the 2.4 MHz recording (see the scoreboard notes above). A tunable SDR
+  would not.
+- **DSD-FME's results depend on the emulated 8-bit RTL front end.** The
+  emulator is transparent to trunker (see DSD-FME above), but DSD-FME is
+  tested only as an RTL-SDR user would run it. Its figures leave out the
+  emulator's own CPU, which stands in for the dongle. Its times have a
+  resolution of about 0.1 s, so its timing figures are blank.
 - **SDRTrunk can lose the first 10 to 30 ms of a file.** The replay starts
   a moment before the channel does.
 - **trunker uses 80% of the captured band.** That is why it misses the
@@ -374,7 +500,8 @@ Install the competitors outside the repository:
    lists them).
 2. **SDRTrunk.**
    1. Unzip the v1.1.0 release.
-   2. Build a BenchTap launcher against it with JDK 27 or later.
+   2. Build a BenchTap launcher against it with JDK 27 or later. It must
+      write only the records listed above.
    3. Run SDRTrunk's vector calibration once:
       `tools/bench/sdrtrunk/bench_sdrtrunk.py calibrate --sdrtrunk <release> --base-home <dir>`.
 3. **DSD-FME.** Build dsd-fme d2b36f9a and mbelib 30dc7907 with the TSBK
@@ -384,7 +511,7 @@ Then run everything that is installed, and the scorer:
 
 ```text
 python3 tools/bench/run_bench.py --p25 <p25 binary> --p25-version "main <commit>" \
-    --cache <decode cache> --work <work dir> \
+    --cache <decode cache> --work <work dir> --out-dir docs/benchmark \
     --op25-apps <op25>/src/op25/gr-op25_repeater/apps --op25-prefix <op25>/install \
     --sdrtrunk <release dir> --sdrtrunk-glue <BenchTap dir> --sdrtrunk-base-home <calibrated home> \
     --dsdfme <dsd-fme binary>
@@ -392,11 +519,17 @@ python3 tools/bench/run_bench.py --p25 <p25 binary> --p25-version "main <commit>
 
 - A competitor whose paths are missing is skipped, with a message.
 - The recordings default to `samples/iq/`; `--rush` and the others override
-  them. Use absolute paths in a worktree.
-- Competitor outputs are kept in `<work>/normalized` and reused, because
-  each run takes as long as the recording. `--rerun` runs them again.
-- The scoreboard is written to `docs/benchmark/`.
-- Each harness can also run alone; see the docstrings in `tools/bench/`.
+  them. Use absolute paths in a worktree. A requested recording that is
+  missing stops the run before anything is written; `--recordings` picks a
+  subset.
+- Each competitor runs once per recording: its harness's `run`, then its
+  `normalize` (and for DSD-FME, `merge`). Competitor outputs are kept in
+  `<work>/normalized` and reused, because each run takes as long as the
+  recording. `--rerun` runs them again.
+- To score a trunker change, point `--work` at a copy of the frozen set and
+  leave the competitor paths out.
+- Each harness can also run alone, including the sweep configurations; see
+  the docstrings in `tools/bench/`.
 
 The scorer needs only the normalised files:
 
