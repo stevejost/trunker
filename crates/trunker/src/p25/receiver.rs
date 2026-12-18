@@ -7,10 +7,13 @@
 use crate::p25::consts::{CODING_DIBITS, NID_DIBITS};
 use crate::p25::error::P25Error;
 use crate::p25::interleave;
-use crate::p25::nid::{self, DataUnit, NetworkId, NidIntegrityPolicy};
+use crate::p25::nid::{
+    DataUnit, NAC_RECEIVE_ANY, NAC_REPEAT_ANY, NetworkId, NidCandidates, NidIntegrityPolicy,
+    NidWord,
+};
 use crate::p25::trellis;
 use crate::p25::tsbk::{self, Tsbk};
-use crate::p25::types::Dibit;
+use crate::p25::types::{Dibit, Nac};
 use crate::p25::voice::control::LinkControlFields;
 use crate::p25::voice::crypto::CryptoControlFields;
 use crate::p25::voice::frame::VoiceFrame;
@@ -37,6 +40,31 @@ pub enum ReceiverEvent {
     DataFragment(u16),
     /// A decode error occurred (logged, not fatal).
     Error(P25Error),
+}
+
+/// Most bit errors, the P bit included, that a NID may carry and still
+/// settle what the channel is (#157).
+///
+/// BCH brings a random word to within 4 bits of some codeword with
+/// probability 4.5e-9 (2^16 x the sum of C(63,k) for k <= 4, over
+/// 2^63), against 5.5e-3 within its full 11, so a miscorrection does
+/// not lock a wrong NAC.
+const CHANNEL_NID_MAX_BIT_ERRORS: u32 = 4;
+
+/// What the receiver has learned about its channel from its first clean
+/// NID (see [`CHANNEL_NID_MAX_BIT_ERRORS`]). Kept across data units and
+/// only used with the strict policy (#157).
+#[derive(Debug)]
+enum ChannelKind {
+    /// No clean voice or TSDU NID yet: NIDs are decoded with BCH alone.
+    Unknown,
+    /// A voice channel locked to the NAC of its first clean voice NID. A
+    /// decoded NID with another NAC is rejected, and a NID that BCH
+    /// cannot correct is matched against the call NIDs with that NAC.
+    Voice(NidCandidates),
+    /// A control channel (its first clean NID was a TSDU): NIDs are
+    /// decoded with BCH alone, for good.
+    Control,
 }
 
 /// Internal state of the data unit receiver.
@@ -80,6 +108,8 @@ pub struct DataUnitReceiver {
     terminator_receiver: Option<VoiceLcTerminatorReceiver>,
     /// Policy for accepting/rejecting NIDs with failed integrity checks.
     integrity_policy: NidIntegrityPolicy,
+    /// Voice channel (with its NAC) or control channel, once known.
+    channel: ChannelKind,
 }
 
 impl DataUnitReceiver {
@@ -94,10 +124,12 @@ impl DataUnitReceiver {
             header_receiver: None,
             terminator_receiver: None,
             integrity_policy,
+            channel: ChannelKind::Unknown,
         }
     }
 
-    /// Reset the receiver to await a new NID after frame sync.
+    /// Reset the receiver to await a new NID after frame sync. What it has
+    /// learned about the channel (its NAC) is kept.
     pub fn reset(&mut self) {
         self.state = State::CollectNid;
         self.buffer.clear();
@@ -162,21 +194,65 @@ impl DataUnitReceiver {
     /// Process a complete NID.
     fn process_nid(&mut self) -> Option<ReceiverEvent> {
         let dibits: Vec<Dibit> = self.buffer.drain(..).collect();
-
-        match nid::decode_nid(&dibits) {
-            Ok(nid) => {
-                if let Some(rejection) = self.check_nid_integrity(&nid) {
-                    return Some(rejection);
-                }
-
-                self.current_nid = Some(nid);
-                self.route_data_unit(nid.data_unit);
-                Some(ReceiverEvent::Nid(nid))
-            }
+        let received = match NidWord::from_dibits(&dibits) {
+            Ok(received) => received,
             Err(err) => {
                 self.state = State::Skip;
-                Some(ReceiverEvent::Error(err))
+                return Some(ReceiverEvent::Error(err));
             }
+        };
+
+        let nid = self.decode_nid(received);
+        let rejection = self
+            .check_nid_integrity(&nid)
+            .or_else(|| self.check_nac(&nid));
+        if rejection.is_some() {
+            return rejection;
+        }
+
+        self.current_nid = Some(nid);
+        self.route_data_unit(nid.data_unit);
+        Some(ReceiverEvent::Nid(nid))
+    }
+
+    /// Decode a received NID with BCH. With the strict policy, a clean NID
+    /// settles what the channel is; and on a voice channel, a NID that BCH
+    /// cannot correct is matched against the channel's call NIDs.
+    ///
+    /// A NID that BCH corrects to another NAC is not matched: it is nearer
+    /// that codeword (at most 11 bits) than any of the channel's (at least
+    /// 12), and on the rush-hour capture such NIDs were read one dibit
+    /// late, so taking them as call NIDs gave LDUs of misaligned frames.
+    fn decode_nid(&mut self, received: NidWord) -> NetworkId {
+        let nid = received.decode();
+        if self.integrity_policy == NidIntegrityPolicy::Permissive {
+            return nid;
+        }
+        if nid.integrity_ok {
+            self.learn_channel(received, &nid);
+            return nid;
+        }
+        match &self.channel {
+            ChannelKind::Voice(candidates) => candidates.decode(received).unwrap_or(nid),
+            ChannelKind::Unknown | ChannelKind::Control => nid,
+        }
+    }
+
+    /// Settle what the channel is from its first clean NID: a TSDU makes
+    /// it a control channel; a voice data unit makes it a voice channel
+    /// and locks its NAC (never one of the reserved receive-side NACs,
+    /// which are not transmitted).
+    fn learn_channel(&mut self, received: NidWord, nid: &NetworkId) {
+        if !matches!(self.channel, ChannelKind::Unknown)
+            || received.distance(nid.access_code, nid.data_unit) > CHANNEL_NID_MAX_BIT_ERRORS
+        {
+            return;
+        }
+        if nid.data_unit.is_trunking_signaling() {
+            self.channel = ChannelKind::Control;
+        } else if nid.data_unit.is_voice() && !is_reserved_nac(nid.access_code) {
+            tracing::debug!(nac = %nid.access_code, "voice channel NAC locked");
+            self.channel = ChannelKind::Voice(NidCandidates::new(nid.access_code));
         }
     }
 
@@ -184,14 +260,14 @@ impl DataUnitReceiver {
     ///
     /// Returns `Some(error_event)` if rejected, `None` if accepted.
     fn check_nid_integrity(&mut self, nid: &NetworkId) -> Option<ReceiverEvent> {
-        if nid.parity_ok {
+        if nid.integrity_ok {
             return None;
         }
         match self.integrity_policy {
             NidIntegrityPolicy::Strict => {
                 self.state = State::Skip;
                 Some(ReceiverEvent::Error(P25Error::NidRejected {
-                    reason: "parity check failed",
+                    reason: "BCH cannot correct it",
                     nac: nid.access_code.value(),
                     duid: nid.data_unit.to_bits(),
                 }))
@@ -200,11 +276,37 @@ impl DataUnitReceiver {
                 tracing::warn!(
                     nac = %nid.access_code,
                     duid = ?nid.data_unit,
-                    "NID parity failed, continuing (permissive mode)"
+                    "NID failed BCH, continuing (permissive mode)"
                 );
                 None
             }
         }
+    }
+
+    /// On a voice channel, reject a decoded NID that carries another NAC
+    /// than the channel's: a NID read one dibit late (the code is cyclic,
+    /// so it decodes to a shifted codeword), another miscorrection, or
+    /// another system's transmission.
+    fn check_nac(&mut self, nid: &NetworkId) -> Option<ReceiverEvent> {
+        let ChannelKind::Voice(candidates) = &self.channel else {
+            return None;
+        };
+        let locked_nac = candidates.access_code();
+        if !nid.integrity_ok || nid.access_code == locked_nac {
+            return None;
+        }
+        tracing::debug!(
+            nac = %nid.access_code,
+            locked_nac = %locked_nac,
+            duid = ?nid.data_unit,
+            "NID rejected: not the voice channel's NAC"
+        );
+        self.state = State::Skip;
+        Some(ReceiverEvent::Error(P25Error::NidRejected {
+            reason: "NAC differs from the voice channel's locked NAC",
+            nac: nid.access_code.value(),
+            duid: nid.data_unit.to_bits(),
+        }))
     }
 
     /// Transition receiver state based on the data unit type.
@@ -373,6 +475,12 @@ impl DataUnitReceiver {
     }
 }
 
+/// Whether `access_code` is one of the NACs reserved for receivers and
+/// repeaters, which subscribers never transmit (TIA-102.BAAD-B §2.5).
+fn is_reserved_nac(access_code: Nac) -> bool {
+    matches!(access_code.value(), NAC_RECEIVE_ANY | NAC_REPEAT_ANY)
+}
+
 impl Default for DataUnitReceiver {
     fn default() -> Self {
         Self::new(NidIntegrityPolicy::default())
@@ -385,7 +493,8 @@ mod tests {
     use crate::p25::crc;
     use crate::p25::trellis::TrellisEncoder;
     use crate::p25::tsbk::TsbkOpcode;
-    use crate::p25::types::Nac;
+    use rand::SeedableRng;
+    use rand::rngs::SmallRng;
 
     /// Interleave permutation table (from p25.rs reference).
     /// `transmitted[i] = original[INTERLEAVE_TABLE[i]]` — output position i
@@ -417,17 +526,10 @@ mod tests {
             .collect()
     }
 
-    /// Build a NID word with given NAC and DUID, properly BCH-encoded.
+    /// Build a NID word with given NAC and DUID, as transmitted: BCH
+    /// codeword and Table 18 P bit.
     fn make_nid_word(nac: u16, duid: u8) -> u64 {
-        let data = ((nac & 0x0FFF) << 4) | u16::from(duid & 0x0F);
-        let bch_word = crate::p25::bch::encode(data);
-        let shifted = bch_word << 1;
-        // Set overall parity bit so the 64-bit word has even popcount.
-        if !shifted.count_ones().is_multiple_of(2) {
-            shifted | 1
-        } else {
-            shifted
-        }
+        NidWord::encode(Nac::new(nac), DataUnit::from_bits(duid)).value()
     }
 
     /// Build NID dibits for a TSDU with the given NAC.
@@ -785,7 +887,7 @@ mod tests {
     /// codeword's parity area. This exceeds BCH(63,16,23)'s correction
     /// capability of 11 bits. Data bits (NAC/DUID in dibits 0-7) are
     /// preserved so fallback extraction still returns the correct values.
-    fn make_bad_parity_nid_dibits(nac: u16, duid: u8) -> Vec<Dibit> {
+    fn make_uncorrectable_nid_dibits(nac: u16, duid: u8) -> Vec<Dibit> {
         let word = make_nid_word(nac, duid);
         let mut dibits = u64_to_dibits(word);
         for dibit in &mut dibits[16..22] {
@@ -795,9 +897,9 @@ mod tests {
     }
 
     #[test]
-    fn strict_policy_rejects_bad_parity_nid() {
+    fn strict_policy_rejects_uncorrectable_nid() {
         let mut receiver = DataUnitReceiver::new(NidIntegrityPolicy::Strict);
-        let nid_dibits = make_bad_parity_nid_dibits(0x293, 0x7);
+        let nid_dibits = make_uncorrectable_nid_dibits(0x293, 0x7);
 
         let mut events = Vec::new();
         for dibit in &nid_dibits {
@@ -812,7 +914,7 @@ mod tests {
                 &events[0],
                 ReceiverEvent::Error(P25Error::NidRejected { .. })
             ),
-            "strict mode should reject bad-parity NID, got {:?}",
+            "strict mode should reject an uncorrectable NID, got {:?}",
             events[0]
         );
         assert!(
@@ -822,9 +924,9 @@ mod tests {
     }
 
     #[test]
-    fn permissive_policy_accepts_bad_parity_nid() {
+    fn permissive_policy_accepts_uncorrectable_nid() {
         let mut receiver = DataUnitReceiver::new(NidIntegrityPolicy::Permissive);
-        let nid_dibits = make_bad_parity_nid_dibits(0x293, 0x7);
+        let nid_dibits = make_uncorrectable_nid_dibits(0x293, 0x7);
 
         let mut events = Vec::new();
         for dibit in &nid_dibits {
@@ -836,7 +938,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         match &events[0] {
             ReceiverEvent::Nid(nid) => {
-                assert!(!nid.parity_ok, "parity should be flagged as bad");
+                assert!(!nid.integrity_ok, "the failed NID should be flagged");
             }
             other => panic!("permissive mode should emit Nid event, got {other:?}"),
         }
@@ -846,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_policy_accepts_good_parity_nid() {
+    fn strict_policy_accepts_correctable_nid() {
         let mut receiver = DataUnitReceiver::new(NidIntegrityPolicy::Strict);
         let nid_dibits = make_tsdu_nid_dibits(0x293);
 
@@ -860,7 +962,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         match &events[0] {
             ReceiverEvent::Nid(nid) => {
-                assert!(nid.parity_ok);
+                assert!(nid.integrity_ok);
                 assert!(nid.data_unit.is_trunking_signaling());
             }
             other => panic!("expected Nid event, got {other:?}"),
@@ -871,7 +973,7 @@ mod tests {
     #[test]
     fn strict_rejection_includes_nac_and_duid() {
         let mut receiver = DataUnitReceiver::new(NidIntegrityPolicy::Strict);
-        let nid_dibits = make_bad_parity_nid_dibits(0x5FC, 0x5);
+        let nid_dibits = make_uncorrectable_nid_dibits(0x5FC, 0x5);
 
         let mut events = Vec::new();
         for dibit in &nid_dibits {
@@ -895,5 +997,242 @@ mod tests {
     #[test]
     fn default_policy_is_strict() {
         assert_eq!(NidIntegrityPolicy::default(), NidIntegrityPolicy::Strict);
+    }
+
+    // -- Voice channel NAC lock, NAC gate and candidate decoding (#157) --
+
+    /// The NAC of the gold samples' system (SRRCS).
+    const LOCKED_NAC: u16 = 0x5FC;
+
+    const LDU1: u8 = 0x5;
+    const LDU2: u8 = 0xA;
+    const TSDU: u8 = 0x7;
+    const HDU: u8 = 0x0;
+
+    /// Start a new data unit and feed it a NID word; collect the events.
+    fn feed_nid(receiver: &mut DataUnitReceiver, word: u64) -> Vec<ReceiverEvent> {
+        receiver.reset();
+        u64_to_dibits(word)
+            .iter()
+            .filter_map(|&dibit| receiver.feed(dibit))
+            .collect()
+    }
+
+    /// The `nac`/`duid` NID word with exactly `errors` bit errors, chosen
+    /// so that BCH cannot correct it and every other codeword with the NAC
+    /// is at least `errors + CANDIDATE_MARGIN` bits away.
+    fn uncorrectable_word(nac: u16, duid: u8, errors: usize) -> u64 {
+        let nac = Nac::new(nac);
+        let data_unit = DataUnit::from_bits(duid);
+        let transmitted = make_nid_word(nac.value(), duid);
+        let mut rng = SmallRng::seed_from_u64(errors as u64);
+        loop {
+            let pattern = rand::seq::index::sample(&mut rng, 64, errors)
+                .iter()
+                .fold(0u64, |pattern, bit| pattern | 1u64 << bit);
+            let received = NidWord::from_dibits(&u64_to_dibits(transmitted ^ pattern)).unwrap();
+            let nearest_other = (0..16)
+                .map(DataUnit::from_bits)
+                .filter(|&other| other != data_unit)
+                .map(|other| received.distance(nac, other))
+                .min()
+                .unwrap();
+            if !received.decode().integrity_ok
+                && nearest_other >= errors as u32 + crate::p25::nid::CANDIDATE_MARGIN
+            {
+                return received.value();
+            }
+        }
+    }
+
+    /// The `nac`/`duid` NID word with its first `errors` bits flipped;
+    /// BCH corrects up to 11.
+    fn correctable_word(nac: u16, duid: u8, errors: u32) -> u64 {
+        make_nid_word(nac, duid) ^ (u64::MAX << (64 - errors))
+    }
+
+    /// A strict receiver locked to `LOCKED_NAC` by a clean LDU1.
+    fn locked_receiver() -> DataUnitReceiver {
+        let mut receiver = DataUnitReceiver::new(NidIntegrityPolicy::Strict);
+        feed_nid(&mut receiver, make_nid_word(LOCKED_NAC, LDU1));
+        receiver
+    }
+
+    /// The accepted NID among `events`, if any.
+    fn accepted_nid(events: &[ReceiverEvent]) -> Option<NetworkId> {
+        events.iter().find_map(|event| match event {
+            ReceiverEvent::Nid(nid) => Some(*nid),
+            _ => None,
+        })
+    }
+
+    /// Whether `events` hold a NID rejection.
+    fn rejected(events: &[ReceiverEvent]) -> bool {
+        events
+            .iter()
+            .any(|event| matches!(event, ReceiverEvent::Error(P25Error::NidRejected { .. })))
+    }
+
+    #[test]
+    fn voice_channel_recovers_call_nids_beyond_the_bch_radius() {
+        let mut receiver = locked_receiver();
+
+        for (duid, errors) in [(LDU2, 12), (LDU1, 14), (LDU2, 16)] {
+            let events = feed_nid(&mut receiver, uncorrectable_word(LOCKED_NAC, duid, errors));
+
+            let nid = accepted_nid(&events).expect("candidate decoding recovers the NID");
+            assert_eq!(nid.access_code, Nac::new(LOCKED_NAC));
+            assert_eq!(nid.data_unit, DataUnit::from_bits(duid));
+            assert!(nid.integrity_ok);
+        }
+        assert!(matches!(receiver.state, State::DecodeCcFrameGroup));
+    }
+
+    #[test]
+    fn a_clean_header_also_locks_the_nac() {
+        let mut receiver = DataUnitReceiver::new(NidIntegrityPolicy::Strict);
+        feed_nid(&mut receiver, make_nid_word(LOCKED_NAC, HDU));
+
+        let events = feed_nid(&mut receiver, uncorrectable_word(LOCKED_NAC, LDU1, 14));
+
+        assert!(accepted_nid(&events).is_some());
+    }
+
+    #[test]
+    fn voice_channel_rejects_words_beyond_the_candidate_distance() {
+        let mut receiver = locked_receiver();
+
+        let events = feed_nid(&mut receiver, uncorrectable_word(LOCKED_NAC, LDU1, 18));
+
+        assert!(rejected(&events));
+        assert!(receiver.is_done());
+    }
+
+    #[test]
+    fn no_candidate_decoding_before_a_nac_lock() {
+        let mut receiver = DataUnitReceiver::new(NidIntegrityPolicy::Strict);
+
+        let events = feed_nid(&mut receiver, uncorrectable_word(LOCKED_NAC, LDU1, 14));
+
+        assert!(rejected(&events));
+    }
+
+    #[test]
+    fn a_noisy_first_nid_does_not_lock_the_nac() {
+        let mut receiver = DataUnitReceiver::new(NidIntegrityPolicy::Strict);
+        let first = feed_nid(&mut receiver, correctable_word(LOCKED_NAC, LDU1, 6));
+        assert!(accepted_nid(&first).is_some(), "BCH corrects it");
+
+        let other_nac = feed_nid(&mut receiver, make_nid_word(0x293, LDU1));
+        let beyond_bch = feed_nid(&mut receiver, uncorrectable_word(LOCKED_NAC, LDU1, 14));
+
+        assert!(
+            accepted_nid(&other_nac).is_some(),
+            "no NAC gate without a lock"
+        );
+        assert!(rejected(&beyond_bch), "no candidates without a lock");
+    }
+
+    #[test]
+    fn a_reserved_nac_does_not_lock() {
+        let mut receiver = DataUnitReceiver::new(NidIntegrityPolicy::Strict);
+        feed_nid(&mut receiver, make_nid_word(NAC_RECEIVE_ANY, LDU1));
+
+        let events = feed_nid(&mut receiver, uncorrectable_word(NAC_RECEIVE_ANY, LDU1, 14));
+
+        assert!(rejected(&events));
+        assert!(matches!(receiver.channel, ChannelKind::Unknown));
+    }
+
+    #[test]
+    fn control_channel_never_locks_or_uses_candidates() {
+        let mut receiver = DataUnitReceiver::new(NidIntegrityPolicy::Strict);
+        feed_nid(&mut receiver, make_nid_word(LOCKED_NAC, TSDU));
+        feed_nid(&mut receiver, make_nid_word(LOCKED_NAC, LDU1));
+
+        let beyond_bch = feed_nid(&mut receiver, uncorrectable_word(LOCKED_NAC, LDU2, 14));
+        let other_nac = feed_nid(&mut receiver, make_nid_word(0x293, TSDU));
+
+        assert!(matches!(receiver.channel, ChannelKind::Control));
+        assert!(rejected(&beyond_bch));
+        assert!(
+            accepted_nid(&other_nac).is_some(),
+            "no NAC gate on a control channel"
+        );
+    }
+
+    #[test]
+    fn voice_channel_rejects_a_decoded_nid_with_another_nac() {
+        let mut receiver = locked_receiver();
+
+        for word in [
+            make_nid_word(0x293, LDU1),
+            correctable_word(0xFFF, LDU2, 10),
+            make_nid_word(0x7F0, TSDU),
+        ] {
+            let events = feed_nid(&mut receiver, word);
+
+            match &events[..] {
+                [ReceiverEvent::Error(err @ P25Error::NidRejected { nac, .. })] => {
+                    assert_ne!(*nac, LOCKED_NAC);
+                    assert!(format!("{err}").contains("locked NAC"), "{err}");
+                }
+                other => panic!("expected a NAC rejection, got {other:?}"),
+            }
+            assert!(receiver.is_done());
+        }
+    }
+
+    #[test]
+    fn voice_channel_rejects_a_nid_that_bch_corrects_to_another_nac() {
+        // A 14-error LDU2 that BCH miscorrects to a codeword with another
+        // NAC, though the candidates alone would take it for the LDU2: BCH's
+        // codeword is nearer, so it is not a call NID.
+        let nac = Nac::new(LOCKED_NAC);
+        let transmitted = make_nid_word(LOCKED_NAC, LDU2);
+        let mut rng = SmallRng::seed_from_u64(157);
+        let received = std::iter::repeat_with(|| {
+            let pattern = rand::seq::index::sample(&mut rng, 64, 14)
+                .iter()
+                .fold(0u64, |pattern, bit| pattern | 1u64 << bit);
+            NidWord::from_dibits(&u64_to_dibits(transmitted ^ pattern)).unwrap()
+        })
+        .find(|received| {
+            let bch = received.decode();
+            bch.integrity_ok
+                && bch.access_code != nac
+                && NidCandidates::new(nac).decode(*received).is_some()
+        })
+        .unwrap();
+        let mut receiver = locked_receiver();
+
+        let events = feed_nid(&mut receiver, received.value());
+
+        assert!(rejected(&events));
+        assert!(receiver.is_done());
+    }
+
+    #[test]
+    fn voice_channel_accepts_corrected_nids_with_its_nac() {
+        let mut receiver = locked_receiver();
+
+        let events = feed_nid(&mut receiver, correctable_word(LOCKED_NAC, LDU2, 11));
+
+        let nid = accepted_nid(&events).expect("BCH corrects 11 errors");
+        assert_eq!(nid.data_unit, DataUnit::VoiceCcFrameGroup);
+    }
+
+    #[test]
+    fn permissive_policy_never_locks_gates_or_recovers() {
+        let mut receiver = DataUnitReceiver::new(NidIntegrityPolicy::Permissive);
+        feed_nid(&mut receiver, make_nid_word(LOCKED_NAC, LDU1));
+
+        let other_nac = feed_nid(&mut receiver, make_nid_word(0x293, LDU1));
+        let beyond_bch = feed_nid(&mut receiver, uncorrectable_word(LOCKED_NAC, LDU2, 14));
+
+        assert!(matches!(receiver.channel, ChannelKind::Unknown));
+        assert!(accepted_nid(&other_nac).is_some());
+        let raw = accepted_nid(&beyond_bch).expect("permissive passes it on");
+        assert!(!raw.integrity_ok, "as the received bits, not a candidate");
     }
 }

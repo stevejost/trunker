@@ -109,7 +109,12 @@ const MAX_TSBKS_LOST: usize = 140;
 /// 11,475 -> 11,592, all on 851.85 MHz (+117: 99 lost frames recovered,
 /// 18 more at a call edge; LDUs missed 16 -> 5). Every other channel and
 /// call is unchanged.
-const BASELINE_VOICE_FRAMES: usize = 11_592;
+///
+/// Re-measured for #157 (NID candidates on a voice channel locked to a
+/// NAC): 11,592 -> 11,601, one LDU2 on 851.85 MHz whose NID BCH could not
+/// correct (LDUs missed 5 -> 4). The LSD fix changes 21 voice frame 9s in
+/// place (4 now decode with fewer than 10 errors) and adds none.
+const BASELINE_VOICE_FRAMES: usize = 11_601;
 
 /// Largest fraction of voice frames the probe may cost (one call is
 /// granted in the first 1.25 s).

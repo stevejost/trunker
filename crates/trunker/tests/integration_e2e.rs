@@ -15,10 +15,10 @@ use std::f32::consts::PI;
 use trunker::dsp::cqpsk_mod::cqpsk_modulate;
 use trunker::p25::consts::{CODING_DIBITS, SYNC_SYMBOLS};
 use trunker::p25::crc;
-use trunker::p25::nid::NidIntegrityPolicy;
+use trunker::p25::nid::{DataUnit, NidIntegrityPolicy, NidWord};
 use trunker::p25::receiver::ReceiverEvent;
 use trunker::p25::tsbk::{TsbkOpcode, TsbkPayload};
-use trunker::p25::types::Dibit;
+use trunker::p25::types::{Dibit, Nac};
 use trunker::pipeline::{ChannelPipeline, Modulation, PipelineConfig};
 
 // ---------------------------------------------------------------------------
@@ -120,16 +120,10 @@ fn interleave(original: &[Dibit; CODING_DIBITS]) -> [Dibit; CODING_DIBITS] {
 // Signal construction helpers
 // ---------------------------------------------------------------------------
 
-/// Build a BCH-encoded NID word for the given NAC and DUID.
+/// Build a NID word for the given NAC and DUID, as transmitted: BCH
+/// codeword and TIA-102.BAAA-B Table 18 P bit.
 fn make_nid_word(nac: u16, duid: u8) -> u64 {
-    let data = ((nac & 0x0FFF) << 4) | u16::from(duid & 0x0F);
-    let bch_word = trunker::p25::bch::encode(data);
-    let shifted = bch_word << 1;
-    if !shifted.count_ones().is_multiple_of(2) {
-        shifted | 1
-    } else {
-        shifted
-    }
+    NidWord::encode(Nac::new(nac), DataUnit::from_bits(duid)).value()
 }
 
 /// Convert a 64-bit word to 32 dibits (MSB first).

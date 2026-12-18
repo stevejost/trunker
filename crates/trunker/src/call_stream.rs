@@ -733,7 +733,7 @@ mod tests {
             ReceiverEvent::Nid(NetworkId {
                 access_code: Nac::new(0x5FC),
                 data_unit,
-                parity_ok: true,
+                integrity_ok: true,
             }),
             None,
         )

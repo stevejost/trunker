@@ -78,6 +78,7 @@ IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
 │  1. NID Decode (32 dibits)                                               │
 │     ├── BCH(63,16,23) error correction — up to 11 bit errors (bch.rs)    │
 │     ├── Extract NAC (12-bit) and DUID (4-bit)                            │
+│     ├── Voice channel: NAC gate, known-NAC candidates (nid.rs)           │
 │     └── Route to data-unit-specific handler based on DUID                │
 │                                                                          │
 │  2. Data Unit Handlers (by DUID):                                        │
@@ -352,11 +353,64 @@ The BCH code protects the 16 data bits (NAC + DUID) with 47 parity bits, correct
 
 GF(2⁶) uses primitive polynomial x⁶ + x + 1. Lookup tables (EXP[126], LOG[64]) are computed at compile time.
 
-**NID Integrity Policy** (`NidIntegrityPolicy`):
-- **Strict** (default): Reject NIDs where BCH fails (> 11 errors). Receiver skips the data unit.
-- **Permissive**: Accept NIDs with BCH failure, log a warning. For debugging noisy channels.
+**The P bit** (bit 0) is not a parity over the word: TIA-102.BAAA-B
+§7.5.1 Table 18 fixes it per DUID (0 for HDU, TDU, PDU and TDULC; 1 for
+LDU1 and LDU2; the TSDU is not in Table 18). BCH decoding ignores it. It
+counts as one more bit in the distances below, where Table 18 defines it.
 
-With BCH correction, strict mode achieves 100% NID recovery on real-world CQPSK signals.
+**Voice channel NAC lock and candidate decoding (#157):**
+
+The receiver learns what its channel is from the first *clean* NID: one
+BCH decodes with at most 4 bit errors, P included (BCH brings a random
+word that close to a codeword with probability 4.5e-9, against 5.5e-3
+within its full 11). A clean TSDU makes it a control channel, and nothing
+below ever applies to it. A clean HDU, LDU1, LDU2, TDU or TDULC makes it a
+voice channel locked to that NAC (never to $F7E or $F7F, which are
+receiver settings and never transmitted; TIA-102.BAAD-B §2.5). Then:
+
+- **NAC gate.** A NID that BCH decodes to another NAC is rejected. On
+  the rush-hour capture such NIDs are 0x7F0 to 0x7F3: the BCH code is
+  cyclic, and a NID read one dibit late decodes to the locked NAC's
+  codeword shifted by two bits (LDU1 → 0x7F1, LDU2 → 0x7F2, TDULC →
+  0x7F3, TDU → 0x7F0 as a PDU). The data unit behind such a NID is
+  misaligned by a symbol: its voice frames decoded with 12 to 15 errors
+  each, and were emitted under NAC 0x7F1 or 0x7F2.
+- **Candidates.** A NID that BCH cannot correct is compared with the
+  words for the locked NAC and the DUIDs a call can continue with: LDU1,
+  LDU2, TDU and TDULC. The nearest is taken if it is within 16 bits and
+  every other codeword with that NAC (all 16 DUIDs) is at least 4 bits
+  further away; otherwise the NID is rejected. A NID that BCH decodes to
+  another NAC is not compared: it is nearer that codeword (at most 11
+  bits) than any of the channel's (at least 12), and when it was tried,
+  it turned a one-dibit-late LDU2 into an LDU of misaligned frames.
+
+A random word passes the candidate test with probability about 1.4e-4;
+on a locked channel, BCH alone accepted 5.5e-3 of random words (any NAC)
+before the gate. A transmitted NID is taken for the wrong DUID only if 14
+or more of its errors fall where two codewords differ; in simulation
+none was, from 12 to 17 errors, and 94% of NIDs with 16 errors were
+recovered. Words BCH corrects with the locked NAC are accepted as
+before (t = 11 is kept on purpose: d419cc7).
+
+On the rush-hour capture (304 s) the candidates recover 15 LDUs and 16
+TDULCs, at 12 to 16 bits. In 14 of the LDUs the link control or
+encryption sync and the low-speed data decode, so the DUID is right, and
+the frames are mostly clean (the fade that broke the NID often costs
+frame 1 too); every recovered GRP_V_CH_USR names its call's talkgroup.
+The 15th, the last LDU1 before a call's TDULCs, decodes as garbage
+(frames, link control and low-speed data), most likely because the
+transmitter cut it short; BCH-decoded LDUs at call ends do the same. 12 of the 16 TDULCs carry a link
+control word that passes Reed-Solomon; the other 4 emit no line. The gate
+drops 7 LDUs read one dibit late (63 frames of 12 to 15 errors). Voice
+frames 59,071 → 59,143; the weak four's impaired frames 7.34% → 6.64%,
+their missed LDUs 23 → 18; the control channel is unchanged.
+
+**NID Integrity Policy** (`NidIntegrityPolicy`):
+- **Strict** (default): Reject NIDs that neither BCH nor the candidates
+  decode, and (on a voice channel) NIDs with another NAC. The receiver
+  skips the data unit.
+- **Permissive**: Accept NIDs with BCH failure, log a warning. No NAC
+  lock, gate or candidates. For debugging noisy channels.
 
 ### 6. TSBK Decode (DUID 0x7)
 

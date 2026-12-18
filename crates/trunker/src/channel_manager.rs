@@ -103,7 +103,7 @@ struct VoiceChannel {
     pipeline: ChannelPipeline,
     /// IMBE vocoder decoder (present when `--decode-audio` is enabled).
     decoder: Option<ImbeDecoder>,
-    /// Whether a parity-OK NID has been decoded; audio is decoded only
+    /// Whether an integrity-OK NID has been decoded; audio is decoded only
     /// after that.
     carrier_acquired: bool,
     /// Frame classification and lost-frame counting for this channel.
@@ -120,7 +120,7 @@ struct VoiceThreadHandle {
     iq_sender: crossbeam_channel::Sender<IqBatch>,
     /// Thread join handle for cleanup.
     join_handle: Option<thread::JoinHandle<()>>,
-    /// NAC of the channel's first parity-OK NID; `None` until carrier is
+    /// NAC of the channel's first integrity-OK NID; `None` until carrier is
     /// acquired.
     locked_nac: Option<Nac>,
     /// Receive frequency of this channel.
@@ -153,7 +153,7 @@ struct VoiceThreadHandle {
 /// Why a voice channel is torn down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Expiry {
-    /// No parity-OK NID within the acquisition timeout of the last grant.
+    /// No integrity-OK NID within the acquisition timeout of the last grant.
     NoCarrier,
     /// Neither a grant nor voice activity within the call timeout.
     Timeout,
@@ -176,8 +176,8 @@ impl VoiceThreadHandle {
     /// Update carrier and activity state from an event the thread
     /// produced at wideband sample `sample_index`.
     ///
-    /// The first parity-OK NID acquires carrier and locks the channel's
-    /// NAC. Activity is a parity-OK voice NID (see [`is_voice_data_unit`])
+    /// The first integrity-OK NID acquires carrier and locks the channel's
+    /// NAC. Activity is an integrity-OK voice NID (see [`is_voice_data_unit`])
     /// carrying the locked NAC; voice frames are covered by their LDU's
     /// NID every 180 ms.
     ///
@@ -187,7 +187,7 @@ impl VoiceThreadHandle {
         let ReceiverEvent::Nid(nid) = event else {
             return;
         };
-        if !nid.parity_ok {
+        if !nid.integrity_ok {
             return;
         }
         let locked_nac = *self.locked_nac.get_or_insert(nid.access_code);
@@ -425,7 +425,7 @@ impl VoiceChannel {
     fn with_context(&mut self, event: ReceiverEvent, sample_index: u64) -> VoiceChannelEvent {
         // Mark carrier acquired on first valid NID decode.
         if let ReceiverEvent::Nid(nid) = &event
-            && nid.parity_ok
+            && nid.integrity_ok
             && !self.carrier_acquired
         {
             self.carrier_acquired = true;
@@ -763,8 +763,8 @@ impl DropWarnings {
     }
 }
 
-/// Seconds after a grant within which a new voice channel must decode a
-/// parity-OK NID, or be torn down as having no carrier.
+/// Seconds after a grant within which a new voice channel must decode an
+/// integrity-OK NID, or be torn down as having no carrier.
 const ACQUISITION_TIMEOUT_SECONDS: f64 = 1.0;
 
 /// Fraction of sample rate considered usable bandwidth.
@@ -2973,11 +2973,11 @@ mod tests {
     /// Call timeout of the fake manager in samples (3 s at 24 kHz).
     const FAKE_CALL_TIMEOUT: u64 = 72_000;
 
-    fn nid(nac: u16, data_unit: DataUnit, parity_ok: bool) -> ReceiverEvent {
+    fn nid(nac: u16, data_unit: DataUnit, integrity_ok: bool) -> ReceiverEvent {
         ReceiverEvent::Nid(crate::p25::nid::NetworkId {
             access_code: Nac::new(nac),
             data_unit,
-            parity_ok,
+            integrity_ok,
         })
     }
 
@@ -3071,7 +3071,7 @@ mod tests {
                     nid(TEST_NAC_VALUE, DataUnit::TrunkingSignaling, true)
                 }),
             ),
-            // Failed parity: carrier is never acquired.
+            // Failed NID: carrier is never acquired.
             (
                 852_012_500,
                 nids_every_ldu(100, end, || {
@@ -3103,7 +3103,7 @@ mod tests {
 
     #[test]
     fn activity_does_not_rescue_a_channel_without_carrier_lock() {
-        // Before any parity-OK NID there is no carrier, and the
+        // Before any integrity-OK NID there is no carrier, and the
         // acquisition timeout applies whatever else the thread decodes.
         let mut manager = fake_manager();
         let frequency = Frequency::from_hz(852_000_000);
@@ -3133,11 +3133,11 @@ mod tests {
     }
 
     #[test]
-    fn note_event_locks_the_first_parity_ok_nac() {
+    fn note_event_locks_the_first_integrity_ok_nac() {
         let (mut handle, _iq_receiver) = one_slot_handle();
 
         handle.note_event(10, &nid(0x111, DataUnit::VoiceHeader, false));
-        assert_eq!(handle.locked_nac, None, "failed parity does not lock");
+        assert_eq!(handle.locked_nac, None, "a failed NID does not lock");
         handle.note_event(20, &nid(0x222, DataUnit::TrunkingSignaling, true));
         handle.note_event(30, &nid(0x333, DataUnit::VoiceHeader, true));
         handle.note_event(40, &frame(0));

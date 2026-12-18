@@ -241,8 +241,8 @@ enum Command {
         #[arg(short, long, default_value = "c4fm")]
         modulation: CliModulation,
 
-        /// NID integrity policy: strict (default) rejects data units with
-        /// failed parity; permissive continues with a warning.
+        /// NID integrity policy: strict (default) rejects data units whose
+        /// NID does not decode; permissive continues with a warning.
         #[arg(long, default_value = "strict")]
         nid_integrity: CliNidIntegrity,
 
@@ -335,8 +335,8 @@ enum Command {
         #[arg(long, default_value_t = 3.0)]
         call_timeout: f64,
 
-        /// NID integrity policy: strict (default) rejects data units with
-        /// failed parity; permissive continues with a warning.
+        /// NID integrity policy: strict (default) rejects data units whose
+        /// NID does not decode; permissive continues with a warning.
         #[arg(long, default_value = "strict")]
         nid_integrity: CliNidIntegrity,
 

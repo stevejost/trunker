@@ -533,7 +533,7 @@ impl ChannelPipeline {
     /// Open the idle power window 100 ms after a voice terminator, and
     /// close it at the next voice header or LDU.
     fn update_idle_window(&mut self, nid: &NetworkId) {
-        if !nid.parity_ok {
+        if !nid.integrity_ok {
             return;
         }
         match nid.data_unit {
@@ -784,7 +784,7 @@ impl ChannelPipeline {
     /// voice or terminator data unit.
     fn track_voice_framing(&mut self, event: Option<ReceiverEvent>) -> Option<ReceiverEvent> {
         let nid = match &event {
-            Some(ReceiverEvent::Nid(nid)) if nid.parity_ok => *nid,
+            Some(ReceiverEvent::Nid(nid)) if nid.integrity_ok => *nid,
             Some(ReceiverEvent::Nid(_) | ReceiverEvent::Error(P25Error::NidRejected { .. })) => {
                 return self.on_nid_failure(event);
             }
@@ -858,6 +858,7 @@ impl ChannelPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::p25::nid::NidWord;
 
     #[test]
     fn pipeline_constructs_c4fm() {
@@ -1023,8 +1024,7 @@ mod tests {
 
     /// `warmup_symbols` idle dibits, then frames of sync plus a TDU NID.
     fn synthetic_dibits(warmup_symbols: usize) -> Vec<Dibit> {
-        let codeword = crate::p25::bch::encode((TEST_NAC << 4) | TDU_DUID) << 1;
-        let nid = codeword | u64::from(!codeword.count_ones().is_multiple_of(2));
+        let nid = NidWord::encode(Nac::new(TEST_NAC), DataUnit::from_bits(TDU_DUID as u8)).value();
         let mut dibits: Vec<Dibit> = (0..warmup_symbols).map(idle).collect();
         for _ in 0..FRAMES {
             let mut data = word_dibits(FRAME_SYNC, 24).chain(word_dibits(nid, 32));
@@ -1456,11 +1456,13 @@ mod tests {
             use rand::{Rng, SeedableRng};
             let mut rng = SmallRng::seed_from_u64(seed);
             let sync_mask = if self.sync_lost { 0xFFFF_FFFF_FFFF } else { 0 };
-            let codeword = crate::p25::bch::encode((self.nac << 4) | self.duid) << 1;
-            let mut nid = codeword | u64::from(!codeword.count_ones().is_multiple_of(2));
+            let mut nid =
+                NidWord::encode(Nac::new(self.nac), DataUnit::from_bits(self.duid as u8)).value();
             if self.nid_lost {
-                // Both bits of dibits 16-21: the parity part of the code.
-                nid ^= 0xFFF << 20;
+                // Both bits of dibits 12-23, in the parity part of the
+                // code: 24 errors, beyond both BCH (11) and the voice
+                // channel's NID candidates (16).
+                nid ^= 0xFF_FFFF << 16;
             }
             let mut data = word_dibits(FRAME_SYNC ^ sync_mask, 24).chain(word_dibits(nid, 32));
             (0..self.symbols)
@@ -1597,7 +1599,7 @@ mod tests {
             .map(|(_, &d)| d)
             .collect();
         let decoded = crate::p25::nid::decode_nid(&nid_dibits).unwrap();
-        assert!(!decoded.parity_ok, "the corrupted NID must fail BCH");
+        assert!(!decoded.integrity_ok, "the corrupted NID must fail BCH");
 
         let mut units = voice_transmission(6);
         units[3].sync_lost = true;
