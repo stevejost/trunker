@@ -122,33 +122,28 @@ impl Default for RxFilterParams {
     }
 }
 
-/// CQPSK Gardner timing loop. By default its error is not normalised, so
-/// its gain depends on the level at its input (the AGC reference times
-/// the receive filter's gain).
+/// CQPSK Gardner timing loop. Its error is divided by the mean symbol
+/// power, so the gains are in units of a unit-power signal whatever the
+/// level at the loop's input (#163).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GardnerParams {
-    /// Proportional gain: samples of timing correction per unit of error.
+    /// Proportional gain after the first frame sync: samples of timing
+    /// correction per unit of normalised error.
     pub gain_mu: f32,
-    /// Integral gain: samples per symbol of rate correction per unit of
-    /// error times symbol magnitude.
+    /// Integral gain after the first frame sync: samples per symbol of
+    /// rate correction per unit of normalised error.
     pub gain_omega: f32,
-    /// Largest deviation of samples per symbol from 5, in samples.
+    /// Largest deviation of samples per symbol from its centre (5, or the
+    /// clock-error seed), in samples.
     pub omega_limit: f32,
-    /// The timing error is clipped to ± this.
+    /// The normalised timing error is clipped to ± this.
     pub error_clip: f32,
-    /// Proportional gain until the first frame sync, then `gain_mu`;
-    /// `None` keeps `gain_mu` throughout.
-    pub acquisition_gain_mu: Option<f32>,
-    /// Smoothing factor, per symbol, of the symbol power estimate that
-    /// normalises the timing error to `ted_power_reference`; `None` does
-    /// not normalise.
-    pub ted_power_alpha: Option<f32>,
-    /// Symbol power (|symbol|²) the normalised timing error is scaled
-    /// to; `None` is the nominal symbol power of the pipeline's AGC
-    /// reference and receive filter
-    /// ([`nominal_symbol_power`](cqpsk_rx_filter::nominal_symbol_power)),
-    /// so normalising leaves the loop gain unchanged at the nominal level.
-    pub ted_power_reference: Option<f32>,
+    /// Proportional gain until the first frame sync; omega is held at its
+    /// centre until then.
+    pub acquisition_gain_mu: f32,
+    /// Smoothing factor, per symbol, of the symbol power that normalises
+    /// the timing error.
+    pub power_alpha: f32,
 }
 
 impl Default for GardnerParams {
@@ -156,11 +151,10 @@ impl Default for GardnerParams {
         Self {
             gain_mu: gardner::GAIN_MU,
             gain_omega: gardner::GAIN_OMEGA,
-            omega_limit: gardner::OMEGA_RELATIVE_LIMIT,
+            omega_limit: gardner::OMEGA_LIMIT_SAMPLES,
             error_clip: gardner::ERROR_CLIP,
-            acquisition_gain_mu: None,
-            ted_power_alpha: None,
-            ted_power_reference: None,
+            acquisition_gain_mu: gardner::ACQUISITION_GAIN_MU,
+            power_alpha: gardner::POWER_ALPHA,
         }
     }
 }
@@ -309,8 +303,13 @@ mod tests {
             (4000.0, 6000.0)
         );
         assert_eq!(rx_filter.taps, 51);
-        assert_eq!(params.gardner.gain_mu, 0.025);
-        assert_eq!(params.gardner.gain_omega, 0.1 * 0.025 * 0.025);
+        let gardner = params.gardner;
+        assert_eq!((gardner.gain_mu, gardner.gain_omega), (0.012, 2e-6));
+        assert_eq!((gardner.omega_limit, gardner.error_clip), (5e-4, 1.0));
+        assert_eq!(
+            (gardner.acquisition_gain_mu, gardner.power_alpha),
+            (0.1, 0.01)
+        );
         assert_eq!(params.costas.alpha, 0.008);
         assert_eq!(params.costas.beta, 0.008 * 0.008 / 4.0);
         assert_eq!(params.sync.cqpsk_max_bit_errors, 6);
@@ -323,10 +322,6 @@ mod tests {
     #[test]
     fn the_experiments_are_off_by_default() {
         let params = ReceiverParams::default();
-        assert_eq!(params.gardner.acquisition_gain_mu, None);
-        assert_eq!(params.gardner.ted_power_alpha, None);
-        assert_eq!(params.gardner.ted_power_reference, None);
-        assert_eq!(params.gardner.error_clip, 1.0);
         assert!(!params.costas.normalize_detector);
         assert!(params.sync.calibrate_slicer);
     }

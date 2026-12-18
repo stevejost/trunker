@@ -244,14 +244,17 @@ IQ @ 24 kHz
     │
     ▼
 AGC ───────────────► Automatic gain control (normalizes power)
-    │
+    │                 Running mean from the first sample, then an EMA
+    │                 (α = 0.005 per sample)
     ▼
 Receive Filter ────► Flat to 4000 Hz, cosine taper to zero at 6000 Hz
     │                 51 taps, Blackman window, operates on I+jQ
     ▼
 Gardner TED ───────► Gardner timing error detector
     │                 Interpolates between samples to find symbol center
-    │                 Uses cubic polynomial interpolation
+    │                 Uses 4-point Lagrange (cubic) interpolation
+    │                 Error normalised by symbol power; acquisition
+    │                 gain 0.1 until the first sync, then 0.012
     ▼
 Differential ──────► Decodes phase transitions (not absolute phase)
     Decoder            π/4 DQPSK differential mapping
@@ -312,6 +315,42 @@ falls inside a band the filter passes flat; the test keeps that case
 documented. On the clip bench the on-air optimum is flat between edges
 of 4000 and 5500 Hz; 4000/6000 ranks first over every SRRCS clip, and
 the old edges fail two holdout clips.
+
+##### Level plan and loop gains (#163, #116)
+
+The receive filter has gain in the signal band, so the loops after it
+see a mean |symbol|² of about 3.05 at the nominal level (`agc.reference`
+0.85) on the measured pulse. Each loop's gain is defined so that it does
+not depend on that level:
+
+- **AGC.** Its power estimate weights sample n (from 0) by
+  max(α, 1/(n+1)): the running mean until that would weight a sample
+  less than α, then the EMA. A channel at −44 dBFS gets its gain from
+  the first sample, where the old EMA, seeded at full scale, took about
+  80 ms to forget the seed (most of a header data unit).
+- **Gardner.** The error Re{(last − on) · conj(mid)} is divided by an
+  EMA of |on|² (0.01 per symbol) and clipped to ±1, so its slope is
+  about 0.68 per sample of timing error at any level. The proportional
+  gain 0.012 corrects 0.8% of a timing error per symbol (time constant
+  about 25 ms, noise bandwidth about 10 Hz); the integral gain 2e-6
+  gives the integrator a time constant of 1.25 s. Until the first frame
+  sync the loop acquires at 0.1 (within 0.25 sample in about 35 symbols
+  from half a symbol off) with omega held at its centre. Omega is
+  bounded to ±100 ppm of that centre, which is 5 samples per symbol or
+  a clock-error seed (`ChannelPipeline::seed_clock_error_ppm`). Before
+  #163 the error was not normalised and the effective gains were 6 and
+  about 170 times these: on weak channels omega swung across its whole
+  clamp and the loop slipped symbols. On the measured pulse at 8 dB
+  Es/N0 the loop now holds 100 000 symbols without a slip, its jitter
+  at 12 dB is 0.03 sample, and it follows a 50 ppm clock to the right
+  omega (tests in `dsp/gardner.rs`).
+- **Costas** (unchanged here). The detector sgn(I)·Q − sgn(Q)·I is about
+  √2·|z|·φ for a small phase error φ, so its slope is √2 times the mean
+  |z|, about 4.3 per radian at the nominal level. With α = 0.008 and
+  β = 1.6e-5 that is a proportional gain of about 0.035 and an integral
+  gain of about 6.9e-5 per symbol: damping about 2.1 and a noise
+  bandwidth of about 44 Hz. The detector is not normalised by default,
+  so these figures scale with the level the AGC delivers.
 
 The hidden option `--cqpsk-rx-filter rrc` brings the RRC back, for live
 A/B comparison only. It reverts the receive filter alone: the sync

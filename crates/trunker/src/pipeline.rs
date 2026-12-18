@@ -790,6 +790,15 @@ impl ChannelPipeline {
         }
     }
 
+    /// Seed the CQPSK timing loop with the receiver's sample clock error,
+    /// in parts per million (positive: the clock runs fast). The seed
+    /// survives sync-timeout resets. No-op for C4FM pipelines.
+    pub fn seed_clock_error_ppm(&mut self, ppm: f32) {
+        if let DemodPath::Cqpsk { demod } = &mut self.demod_path {
+            demod.seed_clock_error_ppm(ppm);
+        }
+    }
+
     /// Reset FIR delay lines after a gap in IQ samples.
     ///
     /// Called by voice threads when dropped batches are detected. Clears
@@ -1327,8 +1336,10 @@ mod tests {
         // carrier the differential products sit at 0°, midway between two
         // π/4-DQPSK points, and given 0.5 s the Costas loop drifts to its
         // ±π/2 phase clamp and false-locks there (#108); which way it
-        // drifts depends on rounding (the #165 filter tipped it).
-        for sample in carrier(0.05) {
+        // drifts depends on rounding (the #165 filter tipped it). Since the
+        // AGC has its gain from the first sample (#116), 50 ms of carrier
+        // is already enough for the drift, so keep it to 10 ms.
+        for sample in carrier(0.01) {
             pipeline.process_sample(sample);
         }
         assert_eq!(pipeline.idle_power().samples(), 0, "no terminator yet");
@@ -1568,6 +1579,87 @@ mod tests {
             first.is_some_and(|symbol| symbol <= MAX_SEEDED_NID_SYMBOL),
             "first NID at symbol {first:?}, want <= {MAX_SEEDED_NID_SYMBOL}"
         );
+    }
+
+    // -- Acquisition of a keyed-up channel (#116, #163) --
+
+    /// RMS amplitude of a real SRRCS voice channel at the IF: -44 dBFS.
+    const CHANNEL_AMPLITUDE: f32 = 0.0063;
+    /// Noise below the channel: the +30 dB of a keyup.
+    const KEYUP_STEP_DB: f32 = 30.0;
+
+    /// A transmission at -44 dBFS sent with the measured SRRCS pulse:
+    /// `lead_symbols` idle symbols, then the synthetic frames.
+    fn burst(lead_symbols: usize) -> Vec<Complex<f32>> {
+        use crate::dsp::cqpsk_mod::{TransmitPulse, cqpsk_modulate_with};
+        let signal = cqpsk_modulate_with(
+            &synthetic_dibits(lead_symbols),
+            SAMPLES_PER_SYMBOL,
+            TransmitPulse::MeasuredSrrcs,
+        );
+        let rms = (signal.iter().map(|s| s.norm_sqr()).sum::<f32>() / signal.len() as f32).sqrt();
+        signal
+            .into_iter()
+            .map(|s| s * (CHANNEL_AMPLITUDE / rms))
+            .collect()
+    }
+
+    /// `signal` plus white Gaussian noise `KEYUP_STEP_DB` below the
+    /// channel, preceded by `noise_seconds` of the noise alone.
+    fn after_noise(signal: Vec<Complex<f32>>, noise_seconds: f64) -> Vec<Complex<f32>> {
+        use rand::SeedableRng;
+        use rand::rngs::SmallRng;
+        use rand_distr::{Distribution, Normal};
+        let mut rng = SmallRng::seed_from_u64(116);
+        let noise_rms = CHANNEL_AMPLITUDE * 10f32.powf(-KEYUP_STEP_DB / 20.0);
+        let normal = Normal::new(0.0, noise_rms / 2f32.sqrt()).unwrap();
+        let lead = (noise_seconds * f64::from(TEST_RATE)) as usize;
+        std::iter::repeat_n(Complex::new(0.0, 0.0), lead)
+            .chain(signal)
+            .map(|s| s + Complex::new(normal.sample(&mut rng), normal.sample(&mut rng)))
+            .collect()
+    }
+
+    /// Symbol, counted from the start of the burst, of the first NID a
+    /// pipeline with the voice sync timeout decodes from a burst that
+    /// starts `delay` input samples late, after `noise_seconds` of noise.
+    fn first_burst_nid(delay: usize, noise_seconds: f64) -> Option<usize> {
+        let mut pipeline = cqpsk_pipeline(Some(12_000));
+        let mut late = vec![Complex::new(0.0, 0.0); delay];
+        late.extend(burst(0));
+        let signal = after_noise(late, noise_seconds);
+        let noise_symbols = (noise_seconds * f64::from(TEST_RATE)) as usize / SAMPLES_PER_SYMBOL;
+        first_nid_symbol(&mut pipeline, &signal).map(|symbol| symbol - noise_symbols)
+    }
+
+    /// Whether the first NID of a burst is decoded inside its first
+    /// frame at every timing phase: delays of 0 to 9 input samples (half
+    /// an IF sample apart, 0 to 4.5 IF samples), so the timing loop starts
+    /// anywhere from on time to nearly a symbol off. Before #163 the
+    /// phase half a symbol off missed the first frame (and the next).
+    fn first_nid_in_first_frame_at_every_phase(noise_seconds: f64) {
+        for delay in 0..SAMPLES_PER_SYMBOL {
+            let first = first_burst_nid(delay, noise_seconds);
+            assert!(
+                first.is_some_and(|symbol| symbol <= FRAME_SYMBOLS),
+                "delay {delay}: first NID at symbol {first:?}, want <= {FRAME_SYMBOLS}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_weak_burst_decodes_its_first_nid_cold() {
+        // The AGC takes its gain from the first samples; the timing loop
+        // acquires within the frame sync.
+        first_nid_in_first_frame_at_every_phase(0.0);
+    }
+
+    #[test]
+    fn a_weak_burst_decodes_its_first_nid_after_noise() {
+        // 0.1 s of noise (12 times the AGC's running-mean window) then a
+        // keyup 30 dB above it. Longer noise lets the cold Costas loop
+        // drift to its phase clamp (#108), which this does not test.
+        first_nid_in_first_frame_at_every_phase(0.1);
     }
 
     // -- Frame sync flywheel (#156) --
