@@ -140,7 +140,9 @@ pub enum IqFormat {
 }
 
 /// Modulation type for debug CLI argument parsing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, serde::Deserialize, serde::Serialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum DebugModulation {
     /// C4FM (continuous 4-level FM) -- standard P25 modulation.

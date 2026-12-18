@@ -22,6 +22,7 @@ use serde_json::json;
 
 use self::clip::{CLIP_FORMAT, ClipSidecar, ClipSource};
 use self::recorder::Recorder;
+use super::clip_set::ClipRole;
 use super::{DebugModulation, IqFormat};
 use crate::decode::quality::{CallQuality, ChannelQuality, ChannelRole, VoiceQualityTap};
 use crate::dsp::nco::Nco;
@@ -33,7 +34,7 @@ use crate::p25::receiver::ReceiverEvent;
 use crate::p25::types::Frequency;
 use crate::params::ReceiverParams;
 use crate::params::registry;
-use crate::pipeline::{CHANNEL_RATE, ChannelPipeline, Modulation, PipelineConfig};
+use crate::pipeline::{CHANNEL_RATE, ChannelPipeline, DecimationError, Modulation, PipelineConfig};
 use crate::sdr::cf32_reader::Cf32Reader;
 use crate::sdr::u8_reader::U8Reader;
 use crate::sdr::wav_reader::{self, WavIqReader};
@@ -72,6 +73,13 @@ pub struct ProbeArgs {
     #[arg(short, long, default_value = "cqpsk")]
     pub modulation: DebugModulation,
 
+    /// What the channel carries: control (default) or voice. It sets the
+    /// sync timeout as `p25 trunk` does for that channel
+    /// (`framing.cc_sync_timeout_samples` or
+    /// `framing.voice_sync_timeout_samples`).
+    #[arg(long, default_value = "control")]
+    pub role: ClipRole,
+
     /// Set a receiver parameter, KEY=VALUE. Repeatable; applied after
     /// --params. `p25 debug params` lists the keys.
     #[arg(long = "set", value_name = "KEY=VALUE")]
@@ -95,7 +103,20 @@ pub struct ProbeArgs {
     #[arg(long)]
     pub stats: bool,
 
-    /// Stop after this many seconds of input.
+    /// TP5: symbols each side averaged by the data-aided carrier track.
+    #[arg(long, value_name = "SYMBOLS", default_value_t = pulse::DEFAULT_TRACK_HALF_WINDOW)]
+    pub pulse_track_symbols: usize,
+
+    /// TP5: also divide out the tracked amplitude (simulcast fading).
+    #[arg(long)]
+    pub pulse_amplitude_track: bool,
+
+    /// Skip this many seconds of input first (they are read, not
+    /// decoded).
+    #[arg(long, value_name = "SECONDS", default_value_t = 0.0)]
+    pub start: f64,
+
+    /// Stop after this many seconds of input (after --start).
     #[arg(long, value_name = "SECONDS")]
     pub seconds: Option<f64>,
 }
@@ -169,14 +190,17 @@ struct ProbeInput {
 
 /// Open `--clip` or `--input`.
 fn open_input(args: &ProbeArgs, params: &ReceiverParams) -> Result<ProbeInput> {
-    let modulation = Some(modulation_name(args.modulation.into()).to_string());
+    let modulation = Some(args.modulation);
     if let Some(clip) = &args.clip {
         return open_clip(clip, modulation, params);
     }
     let Some(path) = &args.input else {
         bail!("give --input FILE (with --frequency HZ) or --clip FILE");
     };
-    let (samples, sample_rate) = open_recording(path, args.format, args.sample_rate)?;
+    let OpenedRecording {
+        samples,
+        sample_rate,
+    } = open_recording(path, args.format, args.sample_rate)?;
     let center = args
         .center_freq
         .or_else(|| wav_reader::center_frequency_from_filename(path));
@@ -188,19 +212,21 @@ fn open_input(args: &ProbeArgs, params: &ReceiverParams) -> Result<ProbeInput> {
         (Some(_), None) => bail!("--frequency needs --center-freq: the file name does not give it"),
         _ => None,
     };
+    let metadata = std::fs::metadata(path).ok();
     let sidecar = ClipSidecar {
         format: CLIP_FORMAT.to_string(),
         sample_rate_hz: CHANNEL_RATE,
         frequency_hz: args.frequency.or(center),
         modulation,
-        decimation_fingerprint: registry::fingerprint(params, "decimation."),
+        decimator_fingerprint: clip::decimator_fingerprint(sample_rate, &params.decimation)?,
         source: Some(ClipSource {
             path: path.display().to_string(),
             center_frequency_hz: center,
             sample_rate_hz: sample_rate,
             start_sample: 0,
             end_sample: None,
-            file_bytes: std::fs::metadata(path).map(|meta| meta.len()).ok(),
+            file_bytes: metadata.as_ref().map(std::fs::Metadata::len),
+            modified_ns: metadata.as_ref().and_then(clip::modified_ns),
         }),
         if_samples: None,
     };
@@ -213,18 +239,21 @@ fn open_input(args: &ProbeArgs, params: &ReceiverParams) -> Result<ProbeInput> {
     })
 }
 
-/// Open an IF clip; warn if other decimation parameters cut it.
+/// Open an IF clip; warn if another decimator cut it.
 fn open_clip(
     clip: &Path,
-    modulation: Option<String>,
+    modulation: Option<DebugModulation>,
     params: &ReceiverParams,
 ) -> Result<ProbeInput> {
     let mut sidecar = clip::read_sidecar(clip)?;
-    if sidecar.decimation_fingerprint != registry::fingerprint(params, "decimation.") {
+    let source_rate = sidecar.source.as_ref().map(|source| source.sample_rate_hz);
+    let wanted = source_rate
+        .map(|rate| clip::decimator_fingerprint(rate, &params.decimation))
+        .transpose()?;
+    if wanted.is_some_and(|wanted| wanted != sidecar.decimator_fingerprint) {
         tracing::warn!(
             clip = %clip.display(),
-            "the clip was cut by other decimation parameters; decimation.* keys do not \
-             apply to a clip"
+            "the clip was cut by another decimator; decimation.* keys do not apply to a clip"
         );
     }
     sidecar.modulation = modulation;
@@ -237,8 +266,13 @@ fn open_clip(
     })
 }
 
-/// A recording's samples and sample rate.
-pub(crate) type Recording = (Box<dyn Iterator<Item = Complex<f32>>>, u32);
+/// An opened recording.
+pub(crate) struct OpenedRecording {
+    /// Its samples.
+    pub(crate) samples: Box<dyn Iterator<Item = Complex<f32>>>,
+    /// Its sample rate, in hertz.
+    pub(crate) sample_rate: u32,
+}
 
 /// Open a CF32, U8 or WAV recording. A WAV gives its own rate; the
 /// others need `sample_rate`.
@@ -246,48 +280,89 @@ pub(crate) fn open_recording(
     path: &Path,
     format: IqFormat,
     sample_rate: Option<u32>,
-) -> Result<Recording> {
-    if wav_reader::is_wav_file(path)? {
-        let reader = WavIqReader::open(path)?;
-        let rate = reader.sample_rate();
-        return Ok((Box::new(reader), rate));
-    }
-    let Some(rate) = sample_rate else {
-        bail!("--sample-rate is needed for a {format:?} recording (only a WAV gives its own)");
-    };
-    Ok(match format {
-        IqFormat::Cf32 => (Box::new(Cf32Reader::open(path, rate)?), rate),
-        IqFormat::U8 => (Box::new(U8Reader::open(path, rate)?), rate),
+) -> Result<OpenedRecording> {
+    let (samples, sample_rate): (Box<dyn Iterator<Item = Complex<f32>>>, u32) =
+        if wav_reader::is_wav_file(path)? {
+            let reader = WavIqReader::open(path)?;
+            let rate = reader.sample_rate();
+            (Box::new(reader), rate)
+        } else {
+            let Some(rate) = sample_rate else {
+                bail!(
+                    "--sample-rate is needed for a {format:?} recording (only a WAV gives its own)"
+                );
+            };
+            match format {
+                IqFormat::Cf32 => (Box::new(Cf32Reader::open(path, rate)?), rate),
+                IqFormat::U8 => (Box::new(U8Reader::open(path, rate)?), rate),
+            }
+        };
+    Ok(OpenedRecording {
+        samples,
+        sample_rate,
     })
 }
 
-/// The modulation's name in JSON.
-fn modulation_name(modulation: Modulation) -> &'static str {
-    match modulation {
-        Modulation::C4fm => "c4fm",
-        Modulation::Cqpsk => "cqpsk",
+/// Narrow the source range TP1's sidecar records to the input samples
+/// the probe decodes: `limit` of them after `skip`. A clip's sample is
+/// its source's decimation factor of source samples.
+fn narrow_source(input: &mut ProbeInput, skip: u64, limit: Option<u64>) {
+    let at_if = input.at_if;
+    let Some(source) = input.sidecar.source.as_mut() else {
+        return;
+    };
+    let factor = if at_if {
+        u64::from(source.sample_rate_hz / CHANNEL_RATE)
+    } else {
+        1
+    };
+    source.start_sample += skip * factor;
+    if let Some(limit) = limit {
+        let end = source.start_sample + limit * factor;
+        source.end_sample = Some(source.end_sample.map_or(end, |old| old.min(end)));
     }
 }
 
-/// The channel pipeline for `input` with `params`: control-channel
-/// framing (strict NID, the `framing.sync_timeout_samples` timeout), and
-/// no decimator for a clip.
-fn build_pipeline(
-    input: &ProbeInput,
+/// `seconds` of input at `sample_rate` (hertz), in samples.
+fn seconds_to_samples(seconds: f64, sample_rate: u32) -> u64 {
+    (seconds * f64::from(sample_rate)).round() as u64
+}
+
+/// The pipeline the bench decodes one channel with, framed as
+/// `p25 trunk` frames that channel: strict NID (the default policy) and
+/// the control or voice sync timeout of `params`. `voice` is the voice
+/// channel's frequency (it labels the pipeline's logs, as in
+/// `p25 trunk`), `None` for a control channel. `decimate_from` is the
+/// input rate in hertz; `None` for samples already at the 24 kHz IF (a
+/// clip), which get no decimator.
+///
+/// Unlike `p25 trunk`, a voice channel is decoded continuously, not once
+/// per grant, and its Costas loop is not seeded from the control channel.
+pub(crate) fn bench_pipeline(
+    decimate_from: Option<u32>,
     modulation: Modulation,
     params: &ReceiverParams,
-) -> Result<ChannelPipeline> {
+    voice: Option<Frequency>,
+) -> Result<ChannelPipeline, DecimationError> {
+    let framing = &params.framing;
+    let timeout = match voice {
+        Some(_) => framing.voice_sync_timeout_samples,
+        None => framing.cc_sync_timeout_samples,
+    };
     let config = PipelineConfig {
-        sample_rate: input.sample_rate,
+        sample_rate: decimate_from.unwrap_or(CHANNEL_RATE),
         modulation,
         nid_integrity: NidIntegrityPolicy::Strict,
-        sync_timeout_samples: Some(params.framing.sync_timeout_samples),
+        sync_timeout_samples: Some(timeout),
     };
-    Ok(if input.at_if {
-        ChannelPipeline::with_params_at_if(config, params)?
-    } else {
-        ChannelPipeline::with_params(config, params)?
-    })
+    let mut pipeline = match decimate_from {
+        Some(_) => ChannelPipeline::with_params(config, params)?,
+        None => ChannelPipeline::with_params_at_if(config, params)?,
+    };
+    if let Some(frequency) = voice {
+        pipeline.set_voice_frequency(frequency);
+    }
+    Ok(pipeline)
 }
 
 /// `p25 debug probe`: decode, record the taps, print events (and, with
@@ -297,16 +372,33 @@ pub fn run(args: &ProbeArgs, output: &mut impl Write) -> Result<()> {
     let modulation = Modulation::from(args.modulation);
     let taps = taps::parse_taps(&args.tap, modulation)?;
     let mut input = open_input(args, &params)?;
-    let mut pipeline = build_pipeline(&input, modulation, &params)?;
+    let voice = (args.role == ClipRole::Voice)
+        .then(|| Frequency::from_hz(input.sidecar.frequency_hz.unwrap_or(0)));
+    let decimate_from = (!input.at_if).then_some(input.sample_rate);
+    let mut pipeline = bench_pipeline(decimate_from, modulation, &params, voice)?;
     if let Some(dir) = &args.tap_dir {
         std::fs::create_dir_all(dir)?;
         taps::write_json(&dir.join("params.json"), &registry::to_json(&params))?;
     }
-    let mut recorder = Recorder::new(args.tap_dir.as_deref(), &taps, args.stats)?;
-    let limit = args.seconds.map_or(u64::MAX, |seconds| {
-        (seconds * f64::from(input.sample_rate)) as u64
-    });
-    let tally = decode(&mut input, limit, &mut pipeline, &mut recorder, output)?;
+    let track = pulse::CarrierTrack {
+        half_window: args.pulse_track_symbols,
+        amplitude: args.pulse_amplitude_track,
+    };
+    let mut recorder = Recorder::new(args.tap_dir.as_deref(), &taps, args.stats, track)?;
+    let skip = seconds_to_samples(args.start, input.sample_rate);
+    let limit = args
+        .seconds
+        .map(|seconds| seconds_to_samples(seconds, input.sample_rate));
+    narrow_source(&mut input, skip, limit);
+    let limit = limit.unwrap_or(u64::MAX);
+    let tally = decode(
+        &mut input,
+        skip,
+        limit,
+        &mut pipeline,
+        &mut recorder,
+        output,
+    )?;
     if args.stats {
         for line in recorder.summary() {
             writeln!(output, "{line}")?;
@@ -315,7 +407,7 @@ pub fn run(args: &ProbeArgs, output: &mut impl Write) -> Result<()> {
         writeln!(output, "{}", channel_quality_line(&channel, modulation))?;
     }
     let extra = json!({
-        "modulation": modulation_name(modulation),
+        "modulation": args.modulation,
         "frequency_hz": input.sidecar.frequency_hz,
         "source": input.sidecar.source,
         "params": registry::to_json(&params),
@@ -351,9 +443,11 @@ impl Counters {
     }
 }
 
-/// Run up to `limit` input samples through the pipeline.
+/// Skip `skip` input samples, then run up to `limit` through the
+/// pipeline.
 fn decode(
     input: &mut ProbeInput,
+    skip: u64,
     limit: u64,
     pipeline: &mut ChannelPipeline,
     recorder: &mut Recorder,
@@ -364,8 +458,9 @@ fn decode(
     let mut tsbk_count = 0;
     let mut decoder: Option<ImbeDecoder> = None;
     let mut counters = Counters::default();
+    let skip = usize::try_from(skip).unwrap_or(usize::MAX);
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    for sample in input.samples.by_ref().take(limit) {
+    for sample in input.samples.by_ref().skip(skip).take(limit) {
         let sample = match input.nco.as_mut() {
             Some(nco) => nco.shift(sample),
             None => sample,
@@ -475,7 +570,7 @@ pub(crate) mod tests {
     const TEST_NAC: u16 = 0x5FC;
 
     /// A TSBK with a valid CRC, seeded.
-    fn tsbk_bytes(seed: u8, last_block: bool) -> [u8; 12] {
+    pub(crate) fn tsbk_bytes(seed: u8, last_block: bool) -> [u8; 12] {
         let mut bytes = [0u8; 12];
         for (i, byte) in bytes.iter_mut().take(10).enumerate() {
             *byte = seed
@@ -548,10 +643,7 @@ pub(crate) mod tests {
             sample_rate_hz: CHANNEL_RATE,
             frequency_hz: Some(851_000_000),
             modulation: None,
-            decimation_fingerprint: registry::fingerprint(
-                &ReceiverParams::production(),
-                "decimation.",
-            ),
+            decimator_fingerprint: String::new(),
             source: None,
             if_samples: Some(samples.len() as u64),
         };
@@ -559,7 +651,7 @@ pub(crate) mod tests {
         path
     }
 
-    fn args() -> ProbeArgs {
+    pub(crate) fn args() -> ProbeArgs {
         ProbeArgs {
             input: None,
             format: IqFormat::Cf32,
@@ -568,11 +660,15 @@ pub(crate) mod tests {
             frequency: None,
             clip: None,
             modulation: DebugModulation::Cqpsk,
+            role: ClipRole::Control,
             set: Vec::new(),
             params: None,
             tap: Vec::new(),
             tap_dir: None,
             stats: false,
+            pulse_track_symbols: pulse::DEFAULT_TRACK_HALF_WINDOW,
+            pulse_amplitude_track: false,
+            start: 0.0,
             seconds: None,
         }
     }
@@ -784,7 +880,7 @@ pub(crate) mod tests {
         for unit in units.iter().skip(1) {
             let cfo_hz = unit.cfo_rad_per_sample * 24_000.0 / std::f64::consts::TAU;
             assert!((cfo_hz - 100.0).abs() < 50.0, "CFO estimate {cfo_hz} Hz");
-            let fit = pulse::fit_pulse(unit).unwrap();
+            let fit = pulse::fit_pulse(unit, pulse::CarrierTrack::default()).unwrap();
             assert!(fit.evm_db < -25.0, "EVM {} dB", fit.evm_db);
             for hz in (0..=16).map(|i| f64::from(i) * 250.0) {
                 let expected = fir_magnitude_db(&transmit, hz);
@@ -794,6 +890,46 @@ pub(crate) mod tests {
                     "{hz} Hz: fitted {fitted:.2} dB, transmitted {expected:.2} dB"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_amplitude_track_takes_fading_out_of_the_residual() {
+        // The amplitude fades ±50 % at 8 Hz, as a simulcast channel's can
+        // within one TSDU.
+        let dir = tempfile::tempdir().unwrap();
+        let taps = dir.path().join("taps");
+        let fade = |n: usize| 1.0 + 0.5 * (std::f32::consts::TAU * 8.0 * n as f32 / 24_000.0).sin();
+        let samples: Vec<Complex<f32>> = signal(8, 5, 0.2, 0.0)
+            .into_iter()
+            .enumerate()
+            .map(|(n, sample)| sample * fade(n))
+            .collect();
+        let probe = ProbeArgs {
+            clip: Some(write_clip(dir.path(), &samples)),
+            tap: vec!["pulse".to_string()],
+            tap_dir: Some(taps.clone()),
+            pulse_amplitude_track: true,
+            ..args()
+        };
+        run_to_lines(&probe);
+        let header = std::fs::read_to_string(taps.join("tp5_pulse.jsonl")).unwrap();
+        assert!(header.contains("\"amplitude_track\":true"), "{header}");
+        let units = pulse::read_units(&taps).unwrap();
+        assert!(units.len() >= 6, "{} units", units.len());
+        let tracked = pulse::CarrierTrack {
+            amplitude: true,
+            half_window: 6,
+        };
+        for unit in units.iter().skip(1) {
+            let phase_only = pulse::fit_pulse(unit, pulse::CarrierTrack::default()).unwrap();
+            let both = pulse::fit_pulse(unit, tracked).unwrap();
+            assert!(
+                both.evm_db < phase_only.evm_db - 3.0,
+                "EVM {} dB with the amplitude track, {} dB without",
+                both.evm_db,
+                phase_only.evm_db
+            );
         }
     }
 

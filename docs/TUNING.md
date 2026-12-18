@@ -20,7 +20,7 @@ matter. Both are Python 3, standard library only.
 ### Running a decode through the cache
 
 ```text
-tools/decode.py --cache ~/source/trunker-targets/decode_cache \
+tools/decode.py --cache <cache-dir> \
     --bin <path to a p25 binary> -- \
     trunk --input <capture> --frequency 853450000 --modulation cqpsk --json-output --quality
 ```
@@ -33,22 +33,29 @@ entry holds:
 |------|----------|
 | `stdout.jsonl` | The decode's JSON lines |
 | `stderr.log` | Its stderr |
-| `meta.json` | Arguments, binary path and SHA-256, `git describe` of the working directory, input path/size/mtime, wall and user CPU seconds |
+| `meta.json` | Arguments, binary path, SHA-256 and `--version`, `cwd_git_describe` (`git describe` of the directory decode.py ran in, which says nothing about the binary's source), input path/size/mtime, wall and user CPU seconds |
 
 The key is a hash over the SHA-256 of the binary, the exact argument list,
-and the input file's resolved path, size and modification time. Hashing
-the binary rather than naming a commit keys an uncommitted build
-correctly. Change any argument (even its order) and it is a new entry.
+the input file's resolved path, size and modification time, the SHA-256
+of every other argument that names a file (`--params`, `--clip`, `--plan`,
+`--clip-set`: edit one and it is a new decode), and `RUST_LOG` and any
+`TRUNKER_*` variables that are set. Hashing the binary rather than naming
+a commit keys an uncommitted build correctly. Change any argument (even
+its order) and it is a new entry.
 
 On a hit the script returns at once. On a miss it runs the decode in the
 foreground, writes the entry into a temporary directory and renames it into
 place: a failed or interrupted decode leaves no entry, and the error shows
-the tail of its stderr. Only file decodes can be cached (an `--input` file
-is required), and only stdout and stderr are kept, not audio files.
+the tail of its stderr. The binary is hashed again after the decode; if it
+was rebuilt in place meanwhile, nothing is cached. Only file decodes can
+be cached (an `--input` file is required), and only stdout and stderr are
+kept, so a decode that writes files of its own (`--tap-dir`,
+`--audio-file`, `--output-dir`, `-o`) is refused: a hit would not write
+them.
 
 `--cache` may be left out when `TRUNKER_DECODE_CACHE` names the directory.
 Copy a binary you want to keep comparing against out of the cargo target
-directory (for example to `~/source/trunker-targets/bin/p25-main-<commit>`):
+directory (for example to `<bin-dir>/p25-main-<commit>`, outside it):
 the next build overwrites it in place.
 
 ### Scoring and comparing
@@ -105,7 +112,9 @@ TRUNKER_RUSH_JSONL=<entry>/stdout.jsonl \
 ```
 
 That checks the digest, the counts, the frame totals and the channel
-classes. The call-event checks (start/end contract, sourced calls, peak
+classes **of a decode some binary made earlier, not of the code under
+test**: the test says so, and prints the binary and its hash from the
+entry's `meta.json`. Make sure the entry is from the binary you mean. The call-event checks (start/end contract, sourced calls, peak
 calls) need the decoder's event sink, so only a full run of the test
 checks them.
 
@@ -158,35 +167,54 @@ test fails when it no longer matches the registry.
 | `rx_filter.stopband_edge_hz` | 3840 | 600 to 12000 | Spec receive filter: where the cosine taper reaches zero, Hz |
 | `rx_filter.taps` | 51 | 5 to 255 | Receive filter taps at the 24 kHz IF (spec or RRC) |
 | `gardner.gain_mu` | 0.025 | 0 to 1 | Timing loop proportional gain, samples per unit of error |
-| `gardner.gain_omega` | 0.0000625 | 0 to 0.01 | Timing loop integral gain, samples/symbol per unit of error x |symbol| |
+| `gardner.gain_omega` | 0.0000625 | 0 to 0.01 | Timing loop integral gain, samples/symbol per unit of error x abs(symbol) |
 | `gardner.omega_limit` | 0.002 | 0 to 1 | Largest deviation of samples per symbol from 5, samples (absolute) |
 | `gardner.error_clip` | 1 | 0.01 to 100 | Timing error clipped to +/- this |
 | `gardner.acquisition_gain_mu` | 0 | 0 to 1 | Proportional gain until the first frame sync; 0 = gain_mu throughout (off) |
 | `gardner.ted_power_alpha` | 0 | 0 to 1 | Timing error normalisation: symbol power smoothing per symbol; 0 = off |
-| `gardner.ted_power_reference` | 0.7225 | 0.01 to 100 | Timing error normalisation: symbol power the error is scaled to |
+| `gardner.ted_power_reference` | 0 | 0 to 100 | Timing error normalisation: symbol power the error is scaled to; 0 = nominal (gain-neutral) |
 | `costas.alpha` | 0.008 | 0 to 1 | Costas proportional gain, rad per unit of detector output |
 | `costas.beta` | 0.000016000002 | 0 to 0.1 | Costas integral gain, rad/symbol per unit of detector output |
 | `costas.max_phase` | 1.5707964 | 0.01 to 3.1415927 | Costas phase clamp, +/- rad |
 | `costas.max_frequency` | 0.01 | 0.000001 to 1 | Costas frequency clamp, +/- rad/symbol |
 | `costas.clamp_wall_symbols` | 100 | 1 to 1000000 | Symbols at the frequency clamp before the loop resets |
-| `costas.normalize_detector` | 0 | 0 or 1 | Divide the Costas detector by |product| and clip it to +/-1 |
+| `costas.normalize_detector` | 0 | 0 or 1 | Costas detector over abs(product), times the nominal abs(product) (gain-neutral) |
 | `sync.cqpsk_max_bit_errors` | 6 | 0 to 24 | Most bit errors (of 48) in a CQPSK frame sync |
 | `sync.c4fm_max_bit_errors` | 3 | 0 to 24 | Most bit errors (of 48) in a C4FM frame sync |
 | `sync.calibration_max_bit_errors` | 3 | 0 to 48 | Most bit errors of a CQPSK sync that recalibrates the slicer |
 | `sync.calibrate_slicer` | 1 | 0 or 1 | Recalibrate the CQPSK slicer from sync symbols (0 = fixed +/-2, 0) |
 | `framing.sync_tolerance_symbols` | 1 | 0 to 100 | Symbols a voice frame sync may be late before the flywheel coasts |
 | `framing.max_coasted_syncs` | 2 | 0 to 100 | Most consecutive frame syncs the flywheel coasts through |
-| `framing.sync_timeout_samples` | 24000 | 240 to 2400000 | Probe only: IF samples without frame sync before the demodulator restarts |
+| `framing.cc_sync_timeout_samples` | 24000 | 240 to 2400000 | Bench only: control channel IF samples without frame sync before a restart |
+| `framing.voice_sync_timeout_samples` | 12000 | 240 to 2400000 | Bench only: voice channel IF samples without frame sync before a restart |
 | `c4fm.dc_block_alpha` | 0.999 | 0.9 to 0.99999 | C4FM DC blocker pole |
 | `c4fm.rrc_rolloff` | 0.2 | 0.05 to 1 | C4FM RRC receive filter roll-off |
 | `c4fm.rrc_span_symbols` | 5 | 1 to 20 | C4FM RRC receive filter span each side, symbols |
 | `c4fm.initial_outer_deviation_hz` | 1800 | 100 to 5000 | C4FM slicer's starting outer-symbol deviation, Hz |
 | `c4fm.search_window_symbols` | 96 | 24 to 10000 | C4FM symbols tried at one sampling phase before the next |
 
+Keys that are off by default take 0 for off: `gardner.acquisition_gain_mu`
+and `gardner.ted_power_alpha` (in the code they are `Option`s).
+
+**The normalisation experiments are gain-neutral at the nominal level.**
+The Gardner and Costas loops see symbols far above the AGC reference: the
+spec receive filter passes the signal band with about 6.1 dB of gain, so
+|symbol|² is about 2.94 at the nominal level (`agc.reference` 0.85) where
+the AGC output power is 0.72 (measured on the CC-sample clip: 3.26, as
+in-band noise adds to it). The pipeline derives this nominal symbol power
+from `agc.reference` and the receive filter's taps. Turning on
+`gardner.ted_power_alpha` scales the timing error to it
+(`gardner.ted_power_reference` 0 means "the nominal"; a value overrides
+it), and `costas.normalize_detector` multiplies the normalised detector
+by it. So at the nominal level both loops keep their gains, and only the
+dependence on the level goes: a sweep of these keys measures
+normalisation, not a lower loop gain.
+
 Some experiments of the receiver audit are code changes, not keys: the
 Kaiser flat decimator (`TRUNKER_DEC`), an AGC after the receive filter
-(`TRUNKER_AGC_POST`), and an FLL. They change the structure of the chain,
-so they stay as branches until one wins and becomes the code.
+(`TRUNKER_AGC_POST`), an FLL, and receive-filter taps from a file (an
+MMSE design). They change the structure of the chain, so they stay as
+branches until one wins and becomes the code.
 
 ## The probe
 
@@ -197,8 +225,10 @@ decode-cc` does), and records the test points asked for.
 ```text
 p25 debug probe --input <recording> --frequency 851625000 \
     [--center-freq HZ] [-s RATE] [--format cf32|u8] \
-    [--modulation cqpsk|c4fm] [--set KEY=VALUE]... [--params FILE] \
-    [--tap all|TP1,TP4,...] [--tap-dir DIR] [--stats] [--seconds S]
+    [--modulation cqpsk|c4fm] [--role control|voice] \
+    [--set KEY=VALUE]... [--params FILE] \
+    [--tap all|TP1,TP4,...] [--tap-dir DIR] [--stats] [--start S] [--seconds S] \
+    [--pulse-track-symbols N] [--pulse-amplitude-track]
 
 p25 debug probe --clip DIR/tp1_if.cf32 [same options]
 ```
@@ -207,10 +237,17 @@ p25 debug probe --clip DIR/tp1_if.cf32 [same options]
   header gives the rate and whose name gives the centre frequency) plus
   `--frequency`; or a 24 kHz IF clip (below). The channel is shifted to
   0 Hz by the NCO and decimated exactly as in `p25 trunk`.
-- **Framing.** The probe uses control-channel framing: strict NID and a
-  sync timeout of `framing.sync_timeout_samples`. Voice channels decode
-  with it as well; the voice pipeline's shorter timeout and NID seeding
-  are not reproduced.
+- **Framing.** `--role` says what the channel carries, `control`
+  (default) or `voice`, and the probe frames it as `p25 trunk` frames
+  that channel: strict NID, and the sync timeout of
+  `framing.cc_sync_timeout_samples` (24,000 IF samples, production's) or
+  `framing.voice_sync_timeout_samples` (12,000, production's voice
+  timeout). Two differences stay: a voice channel is decoded continuously
+  rather than from each grant, and its Costas loop is not seeded from
+  the control channel's. The probe's voice framing is not the trunk
+  voice pipeline's, so per channel `frames_expected` can differ by whole
+  LDUs at call acquisition; score trunk-level acceptance (frames, calls,
+  gold) on full decodes.
 - **`--stats`** prints, for every second of IF, one JSON line per stage
   (`"type": "probe_stats"`, `"stage"`, `"second"`), then one
   `probe_summary` line per stage over the whole run, then the channel's
@@ -223,7 +260,9 @@ p25 debug probe --clip DIR/tp1_if.cf32 [same options]
   NID failures, coasts, rejected coasts, sync-timeout resets, TSBKs,
   voice frames and their mean FEC corrections) and `pulse` (median EVM
   and |P(f)| of the TP5 fits).
-- **`--seconds`** stops after that much input.
+- **`--start`** skips that much input first (read, not decoded), and
+  **`--seconds`** stops after that much more. TP1's sidecar records the
+  range decoded.
 
 The tap directory also gets `params.json`, the parameters of the run.
 
@@ -255,6 +294,13 @@ IF sample or per symbol, and `tpN_name.json`, its header:
 Event taps write `tpN_name.jsonl`, one JSON object per event, each
 stamped with `if_index` (IF samples so far) and `symbol` (symbols so
 far). IF sample indices count from the first IF sample of the run.
+
+**Indices across taps.** The per-symbol taps (TP4, TP6, TP7) write one
+record per symbol, so record *i* is symbol *i*: the `symbol` stamp of an
+event tap counts the same symbols. A TP8 sync event is stamped after its
+last symbol, so its 24 sync symbols are records `symbol - 24` to
+`symbol - 1` of TP4, TP6 and TP7. The per-sample taps (TP1, TP2, TP3,
+TP10) write one record per IF sample, so record *n* is `if_index` *n*.
 
 | Tap | Name | Rate | Contents |
 |-----|------|------|----------|
@@ -299,17 +345,28 @@ which carry no FEC, are the receiver's decisions. It writes:
 `fit` is a least-squares fit of a complex FIR of ±4 symbols (41 taps at
 5 samples per symbol) from the unit's π/4-DQPSK symbols (TIA-102.BAAA-B
 Table 21, the differential phase from the sent dibits) to its IF:
-`evm_db` (residual over fitted power) and `magnitude_db` of |P(f)|
-relative to DC at `frequencies_hz`. Before the fit the carrier is
-removed in two steps: the Costas offset, then a data-aided phase track
-(the phase of s*ₖ·y(tₖ) averaged over ±12 symbols, linear between
-symbols). The second step is needed: on the SRRCS simulcast control
-channel the carrier phase wanders by 1 to 3 rad within one TSDU, and
-without the track the fit's EVM is about +5 dB; with it, about −20 dB.
+`evm_db` (residual over fitted power), and `magnitude_db` and
+`magnitude_negative_db` of |P(+f)| and |P(-f)| relative to DC at
+`frequencies_hz`. Before the fit the carrier is removed in two steps:
+the Costas offset, then a data-aided track (the mean of s*ₖ·y(tₖ) over
+±`track_half_window_symbols` symbols, 12 by default, linear between
+symbols). The track always removes the phase; with
+`--pulse-amplitude-track` it also divides out the amplitude relative to
+the unit's mean (`amplitude_track` in the record), so simulcast fading
+within a unit is not counted as residual. `--pulse-track-symbols N` sets
+the half window. The phase step is needed: on the SRRCS simulcast
+control channel the carrier phase wanders by 1 to 3 rad within one TSDU,
+and without the track the fit's EVM is about +5 dB; with it, about −20
+dB. On seconds 5 to 10 of the CC sample the amplitude track takes the
+median EVM from −11.7 to −14.6 dB (65 TSDUs).
 The constant phase of the differential encoding and the IF gain fall into
 the complex taps. The tap's IF includes the decimator, so the fit is
 transmitter plus decimator: divide the decimator's response out, or cut
-the clip with a flat decimator. On a synthetic signal with a known pulse,
+the clip with a flat decimator. The decimator acts at f plus the carrier
+offset, and the pulse is complex, so |P(+f)| and |P(-f)| differ (up to
+0.3 dB at a 500 Hz offset): compare both. The summary's
+`magnitude_db_median` is |P(+f)|. The fit covers TSDUs only: voice units
+have no re-encoder yet. On a synthetic signal with a known pulse,
 a 100 Hz offset and a carrier phase wandering ±2 rad at 8 Hz, the fit
 recovers the pulse to within 0.5 dB out to 4 kHz (unit test
 `the_pulse_tap_recovers_the_transmit_pulse_to_4_khz`).
@@ -327,17 +384,22 @@ A clip is one channel's 24 kHz IF as CF32 (`x.cf32`) with a sidecar
 
 ```json
 {"format": "cf32", "sample_rate_hz": 24000, "frequency_hz": 851625000,
- "modulation": null, "decimation_fingerprint": "6c1f0e2a9b3d4c57",
+ "modulation": null, "decimator_fingerprint": "6c1f0e2a9b3d4c57",
  "source": {"path": "...", "center_frequency_hz": 852771968,
             "sample_rate_hz": 6000000, "start_sample": 0, "end_sample": null,
-            "file_bytes": 1452038800},
+            "file_bytes": 1452038800, "modified_ns": 1766001234000000000},
  "if_samples": 1452038}
 ```
 
 `format` and `sample_rate_hz` must be `cf32` and 24000; other fields
-may be added and are ignored. `decimation_fingerprint` is a hash of the
-`decimation.*` keys that cut the clip; probing a clip with different
-ones warns, because the decimator does not run on a clip. A clip runs
+may be added and are ignored. `decimator_fingerprint` is a hash of the
+decimator as built from the recording's rate: every stage's factor and
+the bits of its taps, and `DECIMATOR_REVISION` (`debug/probe/clip.rs`),
+which is bumped when the NCO or the filtering code changes in a way the
+taps do not show. So a clip cut by another decimator, whether from other
+`decimation.*` keys or from changed code, is stale. Probing a clip with
+other `decimation.*` keys warns, because the decimator does not run on a
+clip. A clip runs
 straight into the demodulator, so it decodes exactly as the channel did
 inside the wideband decode, in a fraction of the time. TP1 writes a clip.
 
@@ -350,7 +412,7 @@ normalisation).
 
 ```text
 p25 debug filter --input <recording> --frequency 851625000,853450000 \
-    --clip-dir ~/source/trunker-targets/if_clips \
+    --clip-dir <clip dir> \
     [--center-freq HZ] [-s RATE] [--format cf32|u8] \
     [--start S] [--seconds S] [--set decimation.KEY=VALUE]... [--force]
 
@@ -360,18 +422,19 @@ p25 debug filter --clip-set tools/bench/srrcs_clips.json [--force]
 An SDRconnect WAV (RIFF or RF64) gives its own rate and, by its name, its
 centre; CF32 and U8 need `-s` and `--center-freq`. With `--clip-dir`, a
 clip is named `<recording stem>_<frequency>.cf32`. The sidecar records
-the source path and size, the centre, the channel, the recording's rate,
+the source path, size and modification time, the centre, the channel,
+the recording's rate,
 the range cut (`start_sample`, `end_sample` in recording samples), the
 decimator's fingerprint and `if_samples`.
 
 **The cache rule.** A clip whose sidecar matches all of these, and whose
 data file holds `if_samples` samples, is fresh and is kept (`clip fresh:`
 on stderr). Anything else (another decimator, another range, a recording
-of another size, a clip cut short) is cut again. A clip is written to
-`x.cf32.part` and renamed when complete; its sidecar is written last.
-`--force` cuts again regardless. Keep clips under
-`~/source/trunker-targets/if_clips/`, never in a RAM-disk scratchpad: a
-61 s channel is 11.7 MB, a 234 s one 45 MB.
+of another size or modification time, a clip cut short) is cut again. A
+clip is written to `x.cf32.part` and renamed when complete; its sidecar
+is written last. `--force` cuts again regardless. Keep clips on disk
+(`samples/if_clips/`, git-ignored, is the SRRCS set's), never in a
+RAM-disk scratchpad: a 61 s channel is 11.7 MB, a 234 s one 45 MB.
 
 Cutting the whole SRRCS clip set (11 clips from RUSH1M, OLD and the CC
 sample, 6.4 GB of recordings) takes 30 s of wall time. `filter -o FILE
@@ -398,9 +461,9 @@ the SRRCS gold recordings:
 
 ```json
 {
-  "clip_dir": "/home/fuzz/source/trunker-targets/if_clips",
+  "clip_dir": "../../samples/if_clips",
   "recordings": {
-    "old": {"path": ".../srrcs_wideband_852350000_2400k_cf32.iq", "format": "cf32",
+    "old": {"path": "../../samples/iq/srrcs_wideband_852350000_2400k_cf32.iq", "format": "cf32",
             "sample_rate_hz": 2400000, "center_frequency_hz": 852350000}
   },
   "clips": [
@@ -410,7 +473,10 @@ the SRRCS gold recordings:
 }
 ```
 
-- `clip_dir` and recording paths may be relative to the set file.
+- `clip_dir` and recording paths may be relative to the set file. The
+  SRRCS set's are: the recordings in `samples/iq/`, the clips in
+  `samples/if_clips/`. A checkout without the samples (a worktree) copies
+  the set and points the paths at a checkout that has them.
 - A recording has `path`, and `format` (`cf32` or `u8`; a WAV is
   recognised by its header), `sample_rate_hz` and `center_frequency_hz`
   where the file does not give them.
@@ -438,8 +504,11 @@ no holdout clip vetoes. Missing or stale clips are cut first (the plan's
 base decimator is the one checked). Each (point, clip) pair is one decode
 on a thread pool of `--jobs` threads (half the cores by default); the
 results do not depend on the number of threads. A clip decodes as the
-probe decodes it: control-channel framing, the
-`framing.sync_timeout_samples` timeout, no decimator.
+probe decodes it with the clip's role: strict NID, the control or voice
+sync timeout (`framing.cc_sync_timeout_samples`,
+`framing.voice_sync_timeout_samples`), no decimator. This is the bench's
+sweep runner; there is no need for a script that runs probes in
+parallel.
 
 ### Writing a plan
 
@@ -566,15 +635,27 @@ and 1,220). The voice differences:
   decode has none until the first grant about 3 s in; the same accounts
   for 853.1625, 852.575 and 853.6125.
 - **Acquisition: fewer frames on the clip.** The clip's pipeline starts
-  cold (unity-gain AGC, an unseeded Costas loop) and uses the control
-  channel's 1 s sync timeout. A voice pipeline in `p25 trunk` is seeded
-  with the control channel's Costas state and resets after 0.5 s. So on
+  cold (unity-gain AGC, an unseeded Costas loop). A voice pipeline in
+  `p25 trunk` is seeded with the control channel's Costas state. So on
   851.825 and OLD 851.85 the clip misses an LDU or two at call starts.
+  (The table above was measured with the control channel's 1 s sync
+  timeout on voice clips; voice clips now use production's 0.5 s.)
 - **Calls** count voice transmissions on the clip, and calls of the call
   tracker in the full decode, so they can differ by one.
 
 So use clips to compare parameter points with each other, and full
 decodes to measure the decoder.
+
+**A scoring hazard on OLD's control channel.** OLD's control channel sits
+about +570 Hz off (41 to 45° per symbol, close to the π/4 ambiguity), and
+without an FLL the Costas loop sometimes locks at start-up to the wrong
+side (about -554 Hz). Sync-timeout resets in seconds 1 to 3 follow, and
+OLD's TSBK count moves (9,903 against 9,825, 9,780, 9,702 or 9,621) for
+reasons that have nothing to do with the point being scored. Before
+reading a TSBK difference on OLD as a result, check for sync-timeout
+resets in the first seconds (TP9's `sync_timeout_reset` events, or the
+`framing` stats of second 0 to 3): a run with them lost TSBKs to
+start-up, not to the point. The cure is an FLL, not a scoring rule.
 
 ## Workflow: from a sweep to a default
 

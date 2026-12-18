@@ -1,20 +1,20 @@
 {
-  "note": "SRRCS gold recordings as 24 kHz IF clips for p25 debug sweep (#172). Whole recordings, so a clip's figures compare with the same channel in a full decode. Each recording has at least one holdout clip. Cut with: p25 debug filter --clip-set tools/bench/srrcs_clips.json",
-  "clip_dir": "/home/fuzz/source/trunker-targets/if_clips",
+  "note": "SRRCS gold recordings as 24 kHz IF clips for p25 debug sweep (#172). Whole recordings, so a clip's figures compare with the same channel in a full decode. Each recording has at least one holdout clip. Paths are relative to this file: the recordings in samples/iq/, the clips in samples/if_clips/ (both git-ignored). From a checkout without samples, copy this file and point the paths at the samples. Cut with: p25 debug filter --clip-set tools/bench/srrcs_clips.json",
+  "clip_dir": "../../samples/if_clips",
   "recordings": {
     "rush1m": {
-      "path": "/home/fuzz/source/trunker/samples/iq/SDRconnect_IQ_20261217_100226_852771968HZ.wav",
+      "path": "../../samples/iq/SDRconnect_IQ_20261217_100226_852771968HZ.wav",
       "note": "RUSH1M: 61 s at 6 MS/s, centre 852.771968 MHz (from the name), CC 853.45"
     },
     "old": {
-      "path": "/home/fuzz/source/trunker/samples/iq/srrcs_wideband_852350000_2400k_cf32.iq",
+      "path": "../../samples/iq/srrcs_wideband_852350000_2400k_cf32.iq",
       "format": "cf32",
       "sample_rate_hz": 2400000,
       "center_frequency_hz": 852350000,
       "note": "OLD: 234 s at 2.4 MS/s, CC 852.35 at the centre"
     },
     "cc": {
-      "path": "/home/fuzz/source/trunker/samples/iq/srrcs_cc_852350000_2400k_cf32.iq",
+      "path": "../../samples/iq/srrcs_cc_852350000_2400k_cf32.iq",
       "format": "cf32",
       "sample_rate_hz": 2400000,
       "center_frequency_hz": 852350000,

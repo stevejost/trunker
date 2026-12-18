@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use num_complex::Complex;
 use serde_json::{Value, json};
 
-use super::pulse::{PulseCollector, PulseUnit, PulseWriter, SymbolRecord, fit_pulse};
+use super::pulse::{CarrierTrack, PulseCollector, PulseUnit, PulseWriter, SymbolRecord, fit_pulse};
 use super::stats::Stats;
 use super::taps::{EventTap, StreamTap, TapId};
 use crate::dsp::agc::Agc;
@@ -14,13 +14,14 @@ use crate::dsp::costas::CostasLoop;
 use crate::dsp::gardner::GardnerTed;
 use crate::dsp::probe::{Probe, SyncTap};
 use crate::dsp::quality::level_error;
+use crate::p25::consts::SYMBOL_RATE;
 use crate::p25::error::P25Error;
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::types::Dibit;
 use crate::pipeline::CHANNEL_RATE;
 
 /// Nominal samples per symbol, for the omega deviation.
-const NOMINAL_OMEGA: f64 = 5.0;
+const NOMINAL_OMEGA: f64 = CHANNEL_RATE as f64 / SYMBOL_RATE as f64;
 
 /// The open stream taps.
 #[derive(Default)]
@@ -57,12 +58,19 @@ pub struct Recorder {
     symbol_if_time: f64,
     /// Costas phase after the symbol being decided.
     symbol_costas_phase: f32,
+    /// How pulse fits remove the carrier.
+    track: CarrierTrack,
 }
 
 impl Recorder {
     /// A recorder writing `taps` into `dir`, and keeping statistics if
-    /// `stats`.
-    pub fn new(dir: Option<&Path>, taps: &[TapId], stats: bool) -> Result<Self> {
+    /// `stats`; pulse fits remove the carrier with `track`.
+    pub fn new(
+        dir: Option<&Path>,
+        taps: &[TapId],
+        stats: bool,
+        track: CarrierTrack,
+    ) -> Result<Self> {
         let mut recorder = Self {
             if_count: 0,
             symbol_count: 0,
@@ -74,6 +82,7 @@ impl Recorder {
             lines: Vec::new(),
             symbol_if_time: 0.0,
             symbol_costas_phase: 0.0,
+            track,
         };
         if taps.is_empty() {
             return Ok(recorder);
@@ -207,7 +216,7 @@ impl Recorder {
 
     /// Fit and write a finished pulse unit.
     fn pulse_unit(&mut self, unit: &PulseUnit) {
-        let fit = fit_pulse(unit).ok();
+        let fit = fit_pulse(unit, self.track).ok();
         if let Some(pulse) = self.pulse.as_mut()
             && let Err(error) = pulse.writer.write(unit, fit.as_ref())
         {

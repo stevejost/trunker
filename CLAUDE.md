@@ -76,7 +76,7 @@ cargo fmt
 Decodes are slow (rush hour about 5.5 min). Never decode the same thing twice; see docs/TUNING.md.
 
 - **Use the cache.** Run every file decode through
-  `tools/decode.py --cache /home/fuzz/source/trunker-targets/decode_cache --bin <p25> -- <p25 args>`.
+  `tools/decode.py --cache <cache-dir> --bin <p25> -- <p25 args>` (or set `TRUNKER_DECODE_CACHE`).
   It prints the entry directory (`stdout.jsonl`, `stderr.log`, `meta.json`); a hit returns at once.
   Copy a baseline binary out of the cargo target dir first, so a rebuild cannot replace it.
 - **Iterate on RUSH1M** (61 s capture, about 1 min). Decode the full rush-hour capture once, for acceptance.
@@ -87,7 +87,7 @@ Decodes are slow (rush hour about 5.5 min). Never decode the same thing twice; s
   order. `--json` gives the same as JSON.
 - **The gold numbers live in the gold tests**, not in notes: `crates/trunker/tests/rush_hour_gold.rs`
   (rush hour; `TRUNKER_RUSH_JSONL=<entry>/stdout.jsonl` checks a cached `--quality` decode instead of
-  decoding) and `crates/trunker/tests/cc_follow_wideband.rs` (the old wideband capture).
+  decoding: that checks the binary that made the entry, not the code under test) and `crates/trunker/tests/cc_follow_wideband.rs` (the old wideband capture).
 - Python tool tests: `python3 -m unittest discover -s tools`.
 
 ---

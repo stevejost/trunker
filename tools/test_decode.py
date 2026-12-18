@@ -13,10 +13,14 @@ from pathlib import Path
 import decode
 
 # A stand-in for p25: prints its arguments as JSON, counts its runs in
-# runs.txt next to itself, and fails with exit code 3 when asked to.
+# runs.txt next to itself (not --version), and fails with exit code 3
+# when asked to.
 FAKE_BINARY = """#!/usr/bin/env python3
 import json, sys
 from pathlib import Path
+if sys.argv[1:] == ["--version"]:
+    print("p25 0.0.0")
+    sys.exit(0)
 with open(Path(__file__).with_name("runs.txt"), "a") as runs:
     runs.write("run\\n")
 if "--fail" in sys.argv:
@@ -71,6 +75,57 @@ class DecodeCacheTest(unittest.TestCase):
         os.utime(self.input, ns=(1, 1))
         self.assertNotEqual(touched, self.key())
 
+    def test_key_changes_when_an_argument_file_is_edited(self):
+        params = self.directory / "p.json"
+        params.write_text('{"agc.alpha": 0.01}')
+        args = ["debug", "probe", "--input", str(self.input), "--params", str(params)]
+        files = decode.argument_files(args)
+        self.assertEqual(list(files), [str(params.resolve())])
+        before = decode.cache_key("b", args, decode.input_identity(args), files)
+        params.write_text('{"agc.alpha": 0.02}')
+        files = decode.argument_files([*args[:-2], f"--params={params}"])
+        after = decode.cache_key("b", args, decode.input_identity(args), files)
+        self.assertNotEqual(before, after)
+
+    def test_key_without_files_or_environment_is_the_old_key(self):
+        identity = decode.input_identity(self.args)
+        self.assertEqual(
+            decode.cache_key("b", self.args, identity),
+            decode.cache_key("b", self.args, identity, {}, {}),
+        )
+
+    def test_key_changes_with_rust_log(self):
+        identity = decode.input_identity(self.args)
+        plain = decode.cache_key("b", self.args, identity, {}, {})
+        logged = decode.cache_key("b", self.args, identity, {}, {"RUST_LOG": "debug"})
+        self.assertNotEqual(plain, logged)
+        saved = os.environ.get("RUST_LOG")
+        os.environ["RUST_LOG"] = "debug"
+        try:
+            self.assertEqual(decode.environment()["RUST_LOG"], "debug")
+        finally:
+            if saved is None:
+                del os.environ["RUST_LOG"]
+            else:
+                os.environ["RUST_LOG"] = saved
+
+    def test_a_decode_that_writes_files_is_refused(self):
+        for extra in (["--tap-dir", "taps"], ["--audio-file=a.wav"], ["-o", "x.cf32"]):
+            with self.assertRaisesRegex(decode.CacheError, "not cached"):
+                decode.cached_decode(self.cache, self.binary, self.args + extra)
+        self.assertEqual(self.runs(), 0)
+
+    def test_a_binary_rebuilt_during_the_decode_is_not_cached(self):
+        rebuilt = FAKE_BINARY.replace(
+            'print("decoded", file=sys.stderr)',
+            'print("decoded", file=sys.stderr)\n'
+            'Path(__file__).write_text(Path(__file__).read_text() + "# rebuilt\\n")',
+        )
+        self.binary.write_text(rebuilt)
+        with self.assertRaisesRegex(decode.CacheError, "changed during the decode"):
+            decode.cached_decode(self.cache, self.binary, self.args)
+        self.assertEqual(list(self.cache.iterdir()), [])
+
     def test_input_forms_are_recognised(self):
         path = str(self.input)
         for args in (["cc", "-i", path], ["cc", f"--input={path}"], ["cc", "--input", path]):
@@ -94,6 +149,8 @@ class DecodeCacheTest(unittest.TestCase):
         meta = json.loads((entry / decode.META_NAME).read_text())
         self.assertEqual(meta["args"], self.args)
         self.assertEqual(meta["binary_sha256"], decode.file_sha256(self.binary))
+        self.assertIn("cwd_git_describe", meta)
+        self.assertEqual(meta["binary_version"], "p25 0.0.0")
         self.assertIn("user_cpu_seconds", meta)
 
         again, hit = decode.cached_decode(self.cache, self.binary, self.args)

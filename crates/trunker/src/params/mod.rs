@@ -122,9 +122,9 @@ impl Default for RxFilterParams {
     }
 }
 
-/// CQPSK Gardner timing loop. Its error is not normalised, so its gain
-/// depends on the level at its input (the AGC reference times the
-/// receive filter's gain).
+/// CQPSK Gardner timing loop. By default its error is not normalised, so
+/// its gain depends on the level at its input (the AGC reference times
+/// the receive filter's gain).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GardnerParams {
     /// Proportional gain: samples of timing correction per unit of error.
@@ -137,13 +137,18 @@ pub struct GardnerParams {
     /// The timing error is clipped to ± this.
     pub error_clip: f32,
     /// Proportional gain until the first frame sync, then `gain_mu`;
-    /// 0 keeps `gain_mu` throughout (off).
-    pub acquisition_gain_mu: f32,
+    /// `None` keeps `gain_mu` throughout.
+    pub acquisition_gain_mu: Option<f32>,
     /// Smoothing factor, per symbol, of the symbol power estimate that
-    /// normalises the timing error to `ted_power_reference`; 0 is off.
-    pub ted_power_alpha: f32,
-    /// Symbol power the normalised timing error is scaled to.
-    pub ted_power_reference: f32,
+    /// normalises the timing error to `ted_power_reference`; `None` does
+    /// not normalise.
+    pub ted_power_alpha: Option<f32>,
+    /// Symbol power (|symbol|²) the normalised timing error is scaled
+    /// to; `None` is the nominal symbol power of the pipeline's AGC
+    /// reference and receive filter
+    /// ([`nominal_symbol_power`](cqpsk_rx_filter::nominal_symbol_power)),
+    /// so normalising leaves the loop gain unchanged at the nominal level.
+    pub ted_power_reference: Option<f32>,
 }
 
 impl Default for GardnerParams {
@@ -153,9 +158,9 @@ impl Default for GardnerParams {
             gain_omega: gardner::GAIN_OMEGA,
             omega_limit: gardner::OMEGA_RELATIVE_LIMIT,
             error_clip: gardner::ERROR_CLIP,
-            acquisition_gain_mu: 0.0,
-            ted_power_alpha: 0.0,
-            ted_power_reference: agc::DEFAULT_REFERENCE * agc::DEFAULT_REFERENCE,
+            acquisition_gain_mu: None,
+            ted_power_alpha: None,
+            ted_power_reference: None,
         }
     }
 }
@@ -174,8 +179,12 @@ pub struct CostasParams {
     pub max_frequency: f32,
     /// Symbols at the frequency clamp before the loop resets itself.
     pub clamp_wall_symbols: u32,
-    /// Divide the detector output by the product's magnitude and clip it
-    /// to ±1 (off by default: the detector scales with the level).
+    /// Normalise the detector: divide it by the product's magnitude and
+    /// multiply it by the nominal product magnitude (the nominal symbol
+    /// power, see
+    /// [`nominal_symbol_power`](cqpsk_rx_filter::nominal_symbol_power)),
+    /// so the loop gain stays as it is at the nominal level but no longer
+    /// follows the level. Off by default.
     pub normalize_detector: bool,
 }
 
@@ -226,10 +235,13 @@ pub struct FramingParams {
     pub sync_tolerance_symbols: u32,
     /// Most consecutive frame syncs the flywheel coasts through.
     pub max_coasted_syncs: u32,
-    /// The probe's sync timeout, in IF samples: the demodulator restarts
-    /// after this long without a frame sync. Production pipelines set
-    /// their own (control channel 24,000; voice channels 12,000).
-    pub sync_timeout_samples: u32,
+    /// The bench's sync timeout on a control channel, in IF samples: the
+    /// demodulator restarts after this long without a frame sync.
+    /// Production uses [`pipeline::CC_SYNC_TIMEOUT_SAMPLES`].
+    pub cc_sync_timeout_samples: u32,
+    /// The bench's sync timeout on a voice channel, in IF samples.
+    /// Production uses [`pipeline::VOICE_SYNC_TIMEOUT_SAMPLES`].
+    pub voice_sync_timeout_samples: u32,
 }
 
 impl Default for FramingParams {
@@ -237,7 +249,8 @@ impl Default for FramingParams {
         Self {
             sync_tolerance_symbols: sync::SYNC_TOLERANCE_SYMBOLS,
             max_coasted_syncs: sync::MAX_COASTED_SYNCS,
-            sync_timeout_samples: pipeline::CC_SYNC_TIMEOUT_SAMPLES,
+            cc_sync_timeout_samples: pipeline::CC_SYNC_TIMEOUT_SAMPLES,
+            voice_sync_timeout_samples: pipeline::VOICE_SYNC_TIMEOUT_SAMPLES,
         }
     }
 }
@@ -302,15 +315,17 @@ mod tests {
         assert_eq!(params.costas.beta, 0.008 * 0.008 / 4.0);
         assert_eq!(params.sync.cqpsk_max_bit_errors, 6);
         assert_eq!(params.sync.c4fm_max_bit_errors, 3);
-        assert_eq!(params.framing.sync_timeout_samples, 24_000);
+        assert_eq!(params.framing.cc_sync_timeout_samples, 24_000);
+        assert_eq!(params.framing.voice_sync_timeout_samples, 12_000);
         assert_eq!(params.c4fm.search_window_symbols, 96);
     }
 
     #[test]
     fn the_experiments_are_off_by_default() {
         let params = ReceiverParams::default();
-        assert_eq!(params.gardner.acquisition_gain_mu, 0.0);
-        assert_eq!(params.gardner.ted_power_alpha, 0.0);
+        assert_eq!(params.gardner.acquisition_gain_mu, None);
+        assert_eq!(params.gardner.ted_power_alpha, None);
+        assert_eq!(params.gardner.ted_power_reference, None);
         assert_eq!(params.gardner.error_clip, 1.0);
         assert!(!params.costas.normalize_detector);
         assert!(params.sync.calibrate_slicer);

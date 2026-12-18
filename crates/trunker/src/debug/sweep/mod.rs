@@ -14,11 +14,10 @@ pub mod score;
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow};
 use clap::Args;
 use num_complex::Complex;
 use serde_json::json;
@@ -92,33 +91,33 @@ fn decode_all(
 ) -> Result<Vec<Vec<ClipOutcome>>> {
     let pairs = plan.points.len() * clips.len();
     let next = AtomicUsize::new(0);
-    let results = Mutex::new((0..pairs).map(|_| None).collect::<Vec<_>>());
-    std::thread::scope(|scope| {
-        for _ in 0..jobs.min(pairs) {
-            scope.spawn(|| {
-                loop {
-                    let pair = next.fetch_add(1, Ordering::Relaxed);
-                    if pair >= pairs {
-                        break;
-                    }
-                    let outcome = decode_pair(plan, clips, pair);
-                    if let Ok(mut results) = results.lock() {
-                        results[pair] = Some(outcome);
-                    }
-                }
-            });
+    let worker = || {
+        let mut decoded = Vec::new();
+        loop {
+            let pair = next.fetch_add(1, Ordering::Relaxed);
+            if pair >= pairs {
+                return decoded;
+            }
+            decoded.push((pair, decode_pair(plan, clips, pair)));
         }
-    });
-    let results = results
-        .into_inner()
-        .map_err(|_| anyhow::anyhow!("a decode thread panicked"))?;
-    let mut flat = Vec::with_capacity(pairs);
-    for result in results {
-        match result {
-            Some(outcome) => flat.push(outcome?),
-            None => bail!("a decode thread panicked"),
-        }
-    }
+    };
+    let per_worker = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..jobs.min(pairs)).map(|_| scope.spawn(worker)).collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow!("a decode thread panicked"))
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+    let mut decoded: Vec<_> = per_worker.into_iter().flatten().collect();
+    decoded.sort_by_key(|(pair, _)| *pair);
+    let flat = decoded
+        .into_iter()
+        .map(|(_, outcome)| outcome)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(flat
         .chunks(clips.len().max(1))
         .map(<[ClipOutcome]>::to_vec)
@@ -336,7 +335,6 @@ mod tests {
     use super::*;
     use crate::debug::probe::tests::{signal, write_cf32};
     use crate::debug::probe::{self, ProbeArgs};
-    use crate::debug::{DebugModulation, IqFormat};
     use serde_json::Value;
     use std::path::Path;
 
@@ -425,19 +423,9 @@ mod tests {
         let plan = bench(dir.path(), r#"{"agc.alpha": [0.5]}"#);
         let (lines, _) = sweep(&plan, 2);
         let probe = ProbeArgs {
-            input: None,
-            format: IqFormat::Cf32,
-            sample_rate: None,
-            center_freq: None,
-            frequency: None,
             clip: Some(dir.path().join("clips/first.cf32")),
-            modulation: DebugModulation::Cqpsk,
-            set: Vec::new(),
-            params: None,
-            tap: Vec::new(),
-            tap_dir: None,
             stats: true,
-            seconds: None,
+            ..probe::tests::args()
         };
         let mut output = Vec::new();
         probe::run(&probe, &mut output).unwrap();

@@ -610,10 +610,31 @@ fn check_cached_output(lines: &str) {
     check_channel_classes(&quality);
 }
 
-/// Check the decode output named by `TRUNKER_RUSH_JSONL`.
+/// Check the decode output named by `TRUNKER_RUSH_JSONL`. This checks a
+/// decode some binary made earlier, not the code under test: say which
+/// binary, from the `meta.json` that `tools/decode.py` writes next to it.
 fn check_cached_decode(path: &Path) {
     let lines = std::fs::read_to_string(path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    eprintln!(
+        "checked a cached decode, not the code under test: {}",
+        path.display()
+    );
+    let meta = path.with_file_name("meta.json");
+    match std::fs::read_to_string(&meta) {
+        Ok(text) => {
+            let meta: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            for field in [
+                "binary",
+                "binary_sha256",
+                "binary_version",
+                "cwd_git_describe",
+            ] {
+                eprintln!("  {field}: {}", meta[field]);
+            }
+        }
+        Err(_) => eprintln!("  no {} next to it: the binary is unknown", meta.display()),
+    }
     report_output(&lines);
     report_quality(&lines);
     check_cached_output(&lines);

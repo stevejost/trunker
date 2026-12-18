@@ -100,9 +100,7 @@ impl TapId {
     pub fn stem(self) -> String {
         format!("tp{}_{}", self.number(), self.name())
     }
-}
 
-impl TapId {
     /// Whether the tap exists in the `modulation` receiver chain.
     pub fn applies_to(self, modulation: Modulation) -> bool {
         match self {
@@ -148,46 +146,72 @@ pub fn parse_taps(items: &[String], modulation: Modulation) -> Result<Vec<TapId>
     Ok(taps)
 }
 
-/// One field of a stream tap's record.
-pub type Field = (&'static str, &'static str);
+/// The type of a stream tap record's field (little-endian).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldType {
+    /// 32-bit float.
+    F32,
+    /// 64-bit float.
+    F64,
+    /// Unsigned byte.
+    U8,
+}
+
+impl FieldType {
+    /// Bytes the field takes.
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::F64 => 8,
+            Self::U8 => 1,
+        }
+    }
+
+    /// The type's name in a tap header (as NumPy spells it, less the
+    /// byte order).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+            Self::U8 => "u8",
+        }
+    }
+}
+
+/// One field of a stream tap's record: its name and type.
+pub type Field = (&'static str, FieldType);
 
 /// Record layout of each stream tap.
 pub fn fields(tap: TapId) -> &'static [Field] {
+    use FieldType::{F32, F64, U8};
     match tap {
-        TapId::If | TapId::RxFilter => &[("re", "f32"), ("im", "f32")],
-        TapId::Agc => &[("re", "f32"), ("im", "f32"), ("gain", "f32")],
+        TapId::If | TapId::RxFilter => &[("re", F32), ("im", F32)],
+        TapId::Agc => &[("re", F32), ("im", F32), ("gain", F32)],
         TapId::Gardner => &[
-            ("if_time", "f64"),
-            ("re", "f32"),
-            ("im", "f32"),
-            ("mu", "f32"),
-            ("omega", "f32"),
-            ("raw_error", "f32"),
-            ("error", "f32"),
+            ("if_time", F64),
+            ("re", F32),
+            ("im", F32),
+            ("mu", F32),
+            ("omega", F32),
+            ("raw_error", F32),
+            ("error", F32),
         ],
         TapId::Carrier => &[
-            ("product_re", "f32"),
-            ("product_im", "f32"),
-            ("phase", "f32"),
-            ("frequency", "f32"),
-            ("detector", "f32"),
+            ("product_re", F32),
+            ("product_im", F32),
+            ("phase", F32),
+            ("frequency", F32),
+            ("detector", F32),
         ],
-        TapId::Slicer => &[("level", "f32"), ("dibit", "u8")],
-        TapId::C4fm => &[("discriminator", "f32"), ("baseband", "f32")],
+        TapId::Slicer => &[("level", F32), ("dibit", U8)],
+        TapId::C4fm => &[("discriminator", F32), ("baseband", F32)],
         TapId::Pulse | TapId::Sync | TapId::Framing => &[],
     }
 }
 
 /// Bytes of one record of `fields`.
 fn record_bytes(fields: &[Field]) -> usize {
-    fields
-        .iter()
-        .map(|(_, kind)| match *kind {
-            "f64" => 8,
-            "f32" => 4,
-            _ => 1,
-        })
-        .sum()
+    fields.iter().map(|(_, kind)| kind.bytes()).sum()
 }
 
 /// A stream tap's open data file.
@@ -267,7 +291,7 @@ impl StreamTap {
             "data_file": self.path.file_name().map(|n| n.to_string_lossy().to_string()),
             "records": self.records,
             "record_bytes": record_bytes(fields),
-            "fields": fields.iter().map(|(name, kind)| [*name, *kind]).collect::<Vec<_>>(),
+            "fields": fields.iter().map(|(name, kind)| [*name, kind.name()]).collect::<Vec<_>>(),
         });
         merge(&mut header, extra);
         write_json(&self.path.with_extension("json"), &header)

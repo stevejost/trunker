@@ -11,6 +11,7 @@
 
 use num_complex::Complex;
 
+use super::cqpsk_rx_filter::default_nominal_symbol_power;
 use super::interpolator::lagrange4_complex;
 use crate::params::GardnerParams;
 
@@ -108,13 +109,16 @@ impl TedPower {
 impl GardnerTed {
     /// Create a new Gardner TED with default P25 parameters.
     pub fn new() -> Self {
-        Self::with_params(&GardnerParams::default())
+        Self::with_params(&GardnerParams::default(), default_nominal_symbol_power())
     }
 
     /// Create a Gardner TED with the given loop parameters.
-    pub fn with_params(params: &GardnerParams) -> Self {
+    /// `nominal_symbol_power` is |on-time symbol|² at the loop's input at
+    /// the nominal level; the error normalisation scales to it unless
+    /// `params.ted_power_reference` names another power.
+    pub fn with_params(params: &GardnerParams, nominal_symbol_power: f32) -> Self {
         let omega = NOMINAL_OMEGA;
-        let acquisition = params.acquisition_gain_mu;
+        let reference = params.ted_power_reference.unwrap_or(nominal_symbol_power);
         Self {
             delay_line: [Complex::new(0.0, 0.0); DELAY_LINE_SIZE],
             write_index: 0,
@@ -122,19 +126,15 @@ impl GardnerTed {
             omega,
             omega_mid: omega,
             last_sample: Complex::new(0.0, 0.0),
-            gain_mu: if acquisition > 0.0 {
-                acquisition
-            } else {
-                params.gain_mu
-            },
+            gain_mu: params.acquisition_gain_mu.unwrap_or(params.gain_mu),
             tracking_gain_mu: params.gain_mu,
             gain_omega: params.gain_omega,
             omega_limit: params.omega_limit,
             error_clip: params.error_clip,
-            ted_power: (params.ted_power_alpha > 0.0).then_some(TedPower {
-                alpha: params.ted_power_alpha,
-                reference: params.ted_power_reference,
-                estimate: params.ted_power_reference,
+            ted_power: params.ted_power_alpha.map(|alpha| TedPower {
+                alpha,
+                reference,
+                estimate: reference,
             }),
             last_raw_error: 0.0,
             last_error: 0.0,
@@ -539,10 +539,10 @@ mod tests {
     #[test]
     fn acquisition_gain_holds_until_lock() {
         let params = GardnerParams {
-            acquisition_gain_mu: 0.1,
+            acquisition_gain_mu: Some(0.1),
             ..GardnerParams::default()
         };
-        let mut gardner = GardnerTed::with_params(&params);
+        let mut gardner = GardnerTed::with_params(&params, 1.0);
         assert_eq!(gardner.gain_mu(), 0.1);
         gardner.on_lock();
         assert_eq!(gardner.gain_mu(), GAIN_MU);
@@ -558,7 +558,7 @@ mod tests {
             error_clip: 0.01,
             ..GardnerParams::default()
         };
-        let mut gardner = GardnerTed::with_params(&params);
+        let mut gardner = GardnerTed::with_params(&params, 1.0);
         let mut raw_beyond = false;
         for sample in held_symbols(1.0, 400) {
             if gardner.process(sample).is_some() {
@@ -570,9 +570,10 @@ mod tests {
     }
 
     /// Used over raw timing error of the last symbol whose raw error is
-    /// not negligible, after `samples`.
-    fn error_scale(params: &GardnerParams, samples: &[Complex<f32>]) -> f32 {
-        let mut gardner = GardnerTed::with_params(params);
+    /// not negligible, after `samples`, with `nominal` the nominal
+    /// symbol power.
+    fn error_scale(params: &GardnerParams, nominal: f32, samples: &[Complex<f32>]) -> f32 {
+        let mut gardner = GardnerTed::with_params(params, nominal);
         let mut scale = 0.0;
         for &sample in samples {
             if gardner.process(sample).is_some() && gardner.last_raw_error().abs() > 1e-6 {
@@ -590,17 +591,39 @@ mod tests {
             error_clip: 100.0,
             ..GardnerParams::default()
         };
-        assert_eq!(error_scale(&unclipped, &samples), 1.0, "off by default");
+        assert_eq!(
+            error_scale(&unclipped, 1.0, &samples),
+            1.0,
+            "off by default"
+        );
         let normalized = GardnerParams {
-            ted_power_alpha: 0.05,
+            ted_power_alpha: Some(0.05),
+            ted_power_reference: Some(0.5),
             ..unclipped
         };
         // Symbols ±level ±j·level have power 2·level².
-        let expected = normalized.ted_power_reference / (2.0 * level * level);
-        let scale = error_scale(&normalized, &samples);
+        let expected = 0.5 / (2.0 * level * level);
+        let scale = error_scale(&normalized, 1.0, &samples);
         assert!(
             (scale / expected - 1.0).abs() < 0.05,
             "{scale} vs {expected}"
         );
+    }
+
+    #[test]
+    fn power_normalisation_is_gain_neutral_at_the_nominal_level() {
+        // Symbols at the nominal power: the error scale is about 1.
+        let level = 0.1;
+        let nominal = 2.0 * level * level;
+        let normalized = GardnerParams {
+            error_clip: 100.0,
+            ted_power_alpha: Some(0.05),
+            ..GardnerParams::default()
+        };
+        let scale = error_scale(&normalized, nominal, &held_symbols(level, 600));
+        assert!((scale - 1.0).abs() < 0.05, "{scale}");
+        // Ten times stronger symbols: the error is scaled back by 100.
+        let scale = error_scale(&normalized, nominal, &held_symbols(10.0 * level, 600));
+        assert!((scale * 100.0 - 1.0).abs() < 0.05, "{scale}");
     }
 }

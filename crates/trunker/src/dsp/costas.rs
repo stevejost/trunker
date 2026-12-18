@@ -12,6 +12,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use num_complex::Complex;
 
+use super::cqpsk_rx_filter::default_nominal_symbol_power;
 use crate::params::CostasParams;
 
 /// Proportional gain for the loop filter.
@@ -69,9 +70,10 @@ pub struct CostasLoop {
     max_frequency: f32,
     /// Updates at the frequency clamp before the loop resets.
     clamp_wall: u32,
-    /// Divide the detector output by the sample's magnitude and clip it
-    /// to ±1.
-    normalize_detector: bool,
+    /// With a normalised detector, the product magnitude its output is
+    /// scaled to: the detector is divided by the sample's magnitude and
+    /// multiplied by this.
+    detector_reference: Option<f32>,
     /// Detector output of the latest update. Measurement only.
     last_error: f32,
 }
@@ -79,15 +81,19 @@ pub struct CostasLoop {
 impl CostasLoop {
     /// Create a new Costas loop with the given loop gains.
     pub fn new(alpha: f32, beta: f32) -> Self {
-        Self::with_params(&CostasParams {
+        let params = CostasParams {
             alpha,
             beta,
             ..CostasParams::default()
-        })
+        };
+        Self::with_params(&params, default_nominal_symbol_power())
     }
 
     /// Create a Costas loop with the given parameters.
-    pub fn with_params(params: &CostasParams) -> Self {
+    /// `nominal_magnitude` is the magnitude of the loop's input (the
+    /// differential products, |symbol|²) at the nominal level; a
+    /// normalised detector is scaled to it.
+    pub fn with_params(params: &CostasParams, nominal_magnitude: f32) -> Self {
         Self {
             alpha: params.alpha,
             beta: params.beta,
@@ -97,7 +103,7 @@ impl CostasLoop {
             max_phase: params.max_phase,
             max_frequency: params.max_frequency,
             clamp_wall: params.clamp_wall_symbols,
-            normalize_detector: params.normalize_detector,
+            detector_reference: params.normalize_detector.then_some(nominal_magnitude),
             last_error: 0.0,
         }
     }
@@ -145,12 +151,12 @@ impl CostasLoop {
     /// if the loop is set to.
     fn detect(&self, corrected: Complex<f32>) -> f32 {
         let error = Self::phase_error(corrected);
-        if !self.normalize_detector {
+        let Some(reference) = self.detector_reference else {
             return error;
-        }
+        };
         let magnitude = corrected.norm();
         if magnitude > 0.0 {
-            (error / magnitude).clamp(-1.0, 1.0)
+            (error / magnitude).clamp(-1.0, 1.0) * reference
         } else {
             0.0
         }
@@ -522,7 +528,7 @@ mod tests {
 
     #[test]
     fn with_default_params_matches_new() {
-        let mut from_params = CostasLoop::with_params(&CostasParams::default());
+        let mut from_params = CostasLoop::with_params(&CostasParams::default(), 3.0);
         let mut from_gains = CostasLoop::new(
             crate::dsp::cqpsk_demod::COSTAS_ALPHA,
             crate::dsp::cqpsk_demod::COSTAS_BETA,
@@ -534,14 +540,16 @@ mod tests {
     }
 
     #[test]
-    fn normalized_detector_is_bounded_and_level_free() {
+    fn normalized_detector_is_level_free_and_gain_neutral_at_nominal() {
+        /// Magnitude of the products at the nominal level.
+        const NOMINAL: f32 = 3.0;
         let normalized = CostasParams {
             normalize_detector: true,
             ..CostasParams::default()
         };
         let sample = |level: f32| Complex::from_polar(level, std::f32::consts::FRAC_PI_4 + 0.2);
         let detector = |params: &CostasParams, level: f32| {
-            let mut costas = CostasLoop::with_params(params);
+            let mut costas = CostasLoop::with_params(params, NOMINAL);
             costas.process(sample(level));
             costas.last_error()
         };
@@ -549,8 +557,14 @@ mod tests {
         assert!((detector(&plain, 10.0) / detector(&plain, 1.0) - 10.0).abs() < 1e-3);
         let (strong, weak) = (detector(&normalized, 10.0), detector(&normalized, 1.0));
         assert!(
-            (strong - weak).abs() < 1e-6 && strong.abs() <= 1.0,
+            (strong - weak).abs() < 1e-5 && strong.abs() <= NOMINAL,
             "{strong} {weak}"
+        );
+        let (at_nominal, unnormalized) =
+            (detector(&normalized, NOMINAL), detector(&plain, NOMINAL));
+        assert!(
+            (at_nominal - unnormalized).abs() < 1e-5,
+            "{at_nominal} vs {unnormalized}"
         );
     }
 }

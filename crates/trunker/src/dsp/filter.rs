@@ -79,6 +79,16 @@ impl DecimatingFilter {
         Some(self.convolve())
     }
 
+    /// The filter's taps (they sum to 1).
+    pub fn coefficients(&self) -> &[f32] {
+        &self.coefficients
+    }
+
+    /// Input samples per output sample.
+    pub fn decimation_factor(&self) -> usize {
+        self.decimation_factor
+    }
+
     /// Compute the FIR convolution over the delay line.
     #[inline]
     fn convolve(&self) -> Complex<f32> {
@@ -90,6 +100,17 @@ impl DecimatingFilter {
         }
         sum
     }
+}
+
+/// Run `sample` through a cascade of decimating filters, first stage
+/// first: the cascade's output when the last stage emits one.
+#[inline]
+pub fn decimate(filters: &mut [DecimatingFilter], sample: Complex<f32>) -> Option<Complex<f32>> {
+    let mut current = sample;
+    for filter in filters {
+        current = filter.process(current)?;
+    }
+    Some(current)
 }
 
 /// Design a windowed-sinc low-pass filter.

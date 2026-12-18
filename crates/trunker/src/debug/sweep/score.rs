@@ -4,13 +4,12 @@ use num_complex::Complex;
 
 use super::plan::{Metric, Plan, Roles};
 use crate::debug::clip_set::{ClipEntry, ClipTag};
-use crate::debug::probe::ChannelTally;
+use crate::debug::probe::{ChannelTally, bench_pipeline};
 use crate::decode::quality::CallQuality;
-use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::types::Frequency;
 use crate::params::ReceiverParams;
-use crate::pipeline::{CHANNEL_RATE, ChannelPipeline, DecimationError, Modulation, PipelineConfig};
+use crate::pipeline::{CHANNEL_RATE, DecimationError, Modulation};
 
 /// What decoding one clip at one point gave.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -49,26 +48,16 @@ impl ClipOutcome {
     }
 }
 
-/// Decode an IF clip with `params` as the probe does: control-channel
-/// framing (strict NID, the `framing.sync_timeout_samples` timeout), no
-/// decimator. A voice clip's pipeline is labelled with `voice`, its
-/// frequency, so its idle resets log at debug level as in `p25 trunk`.
+/// Decode an IF clip with `params` as the probe does (see
+/// [`bench_pipeline`]): `voice` is the frequency of a voice clip, `None`
+/// for a control clip.
 pub fn decode_clip(
     samples: &[Complex<f32>],
     modulation: Modulation,
     params: &ReceiverParams,
     voice: Option<Frequency>,
 ) -> Result<ClipOutcome, DecimationError> {
-    let config = PipelineConfig {
-        sample_rate: CHANNEL_RATE,
-        modulation,
-        nid_integrity: NidIntegrityPolicy::Strict,
-        sync_timeout_samples: Some(params.framing.sync_timeout_samples),
-    };
-    let mut pipeline = ChannelPipeline::with_params_at_if(config, params)?;
-    if let Some(frequency) = voice {
-        pipeline.set_voice_frequency(frequency);
-    }
+    let mut pipeline = bench_pipeline(None, modulation, params, voice)?;
     let mut tally = ChannelTally::new(CHANNEL_RATE);
     let mut outcome = ClipOutcome::default();
     for &sample in samples {
@@ -251,8 +240,12 @@ mod tests {
     }"#;
 
     fn plan() -> Plan {
-        let file = PlanFile::parse(PLAN).unwrap();
-        Plan::new(&file, ClipSet::parse(CLIP_SET, Path::new("/")).unwrap()).unwrap()
+        let file = PlanFile::parse(PLAN, Path::new("/plan.json")).unwrap();
+        Plan::new(
+            &file,
+            ClipSet::parse(CLIP_SET, Path::new("/set.json")).unwrap(),
+        )
+        .unwrap()
     }
 
     /// An outcome of `tsbks` TSBKs, or of voice with `lost` of 100 frames

@@ -10,7 +10,7 @@ use num_complex::Complex;
 
 use crate::dsp::cqpsk_demod::CqpskDemodulator;
 use crate::dsp::dc_block::DcBlocker;
-use crate::dsp::filter::DecimatingFilter;
+use crate::dsp::filter::{self, DecimatingFilter};
 use crate::dsp::fm_demod::FmDemodulator;
 use crate::dsp::probe::{NoProbe, Probe, SyncTap};
 use crate::dsp::quality::{PowerMeter, SymbolQuality, level_error};
@@ -33,15 +33,22 @@ pub const CHANNEL_RATE: u32 = 24_000;
 /// ramp-down is not counted.
 const IDLE_SETTLE_IF_SAMPLES: u64 = 2_400;
 
-/// Default sync timeout for CC pipelines: 2500 post-decimation samples (~104 ms).
-///
-/// At the 24 kHz channel rate (5 samples per 4800-baud symbol), 2500 samples
-/// equals 500 symbol periods. This is enough time for normal inter-data-unit
-/// gaps but short enough to recover from a stuck PLL within a few hundred ms.
+/// Sync timeout of control channel pipelines: 24,000 post-decimation
+/// samples (1 s at the 24 kHz IF, 4,800 symbol periods), long enough for
+/// normal gaps between data units, short enough to recover from a stuck
+/// carrier loop.
 ///
 /// The timeout counts post-decimation samples (not symbols) so that it fires
 /// even when the demodulator is unlocked and stops producing symbol events.
 pub const CC_SYNC_TIMEOUT_SAMPLES: u32 = 24_000;
+
+/// Sync timeout of voice channel pipelines: 12,000 post-decimation
+/// samples (0.5 s at the 24 kHz IF).
+///
+/// Without a reset, a CQPSK demodulator that misses initial acquisition
+/// stays unlocked for the whole call, so a sub-symbol change in the start
+/// sample can cost the entire call.
+pub const VOICE_SYNC_TIMEOUT_SAMPLES: u32 = 12_000;
 
 /// Reference filter parameters for first and final decimation stages.
 ///
@@ -143,6 +150,21 @@ pub struct DecimationConfig {
 }
 
 impl DecimationConfig {
+    /// The decimating filters of the stages, first stage first.
+    pub fn filters(&self) -> Vec<DecimatingFilter> {
+        self.stages
+            .iter()
+            .map(|stage| {
+                DecimatingFilter::new(
+                    stage.cutoff_hz,
+                    stage.input_rate,
+                    stage.num_taps,
+                    stage.decimation_factor,
+                )
+            })
+            .collect()
+    }
+
     /// Compute the decimation stages required to reduce `sample_rate` to 24 kHz.
     ///
     /// Returns an error if the sample rate is not a multiple of 24000 or
@@ -308,7 +330,7 @@ impl DemodPath {
         match modulation {
             Modulation::C4fm => {
                 let c4fm = &params.c4fm;
-                let mut timing = c4fm_timing(params);
+                let mut timing = SymbolTiming::with_params(params);
                 let expected_outer =
                     2.0 * std::f32::consts::PI * c4fm.initial_outer_deviation_hz / output_rate;
                 timing.set_initial_thresholds(expected_outer, -expected_outer);
@@ -329,14 +351,6 @@ impl DemodPath {
             },
         }
     }
-}
-
-/// A fresh C4FM symbol timing block built from `params`.
-fn c4fm_timing(params: &ReceiverParams) -> SymbolTiming {
-    SymbolTiming::with_params(
-        params.c4fm.search_window_symbols,
-        params.sync.c4fm_max_bit_errors,
-    )
 }
 
 /// Where the pipeline is in framing a data unit (#156).
@@ -368,11 +382,9 @@ pub struct PipelineConfig {
     ///
     /// CC pipelines use [`CC_SYNC_TIMEOUT_SAMPLES`] (24000, ~1 s) to
     /// allow cold-start re-acquisition after PLL divergence. Voice channel
-    /// pipelines use a shorter timeout (see `ChannelManager`), so a failed
-    /// initial acquisition can retry; channels that never acquire are torn
-    /// down by the manager's acquisition timeout.
-    ///
-    /// [`ChannelManager`]: crate::channel_manager::ChannelManager
+    /// pipelines use [`VOICE_SYNC_TIMEOUT_SAMPLES`] (12000, 0.5 s), so a
+    /// failed initial acquisition can retry; channels that never acquire
+    /// are torn down by the channel manager's acquisition timeout.
     pub sync_timeout_samples: Option<u32>,
 }
 
@@ -455,22 +467,10 @@ impl ChannelPipeline {
     ) -> Result<Self, DecimationError> {
         let decimation =
             DecimationConfig::compute_with(config.sample_rate, CHANNEL_RATE, &params.decimation)?;
-        let filters: Vec<DecimatingFilter> = decimation
-            .stages
-            .iter()
-            .map(|stage| {
-                DecimatingFilter::new(
-                    stage.cutoff_hz,
-                    stage.input_rate,
-                    stage.num_taps,
-                    stage.decimation_factor,
-                )
-            })
-            .collect();
         Ok(Self::build(
             config,
             params,
-            filters,
+            decimation.filters(),
             decimation.total_decimation(),
         ))
     }
@@ -545,12 +545,7 @@ impl ChannelPipeline {
     ) -> Option<ReceiverEvent> {
         self.sample_count += 1;
 
-        // Chain through all decimation filter stages.
-        let mut current = sample;
-        for filter in &mut self.filters {
-            current = filter.process(current)?;
-        }
-        let filtered = current;
+        let filtered = filter::decimate(&mut self.filters, sample)?;
         probe.if_sample(filtered);
         self.measure_idle_power(filtered);
         self.symbol_span_power.add(filtered.norm_sqr());
@@ -835,7 +830,7 @@ impl ChannelPipeline {
             } => {
                 *dc_block = DcBlocker::new(self.params.c4fm.dc_block_alpha);
                 rrc.reset();
-                *timing = c4fm_timing(&self.params);
+                *timing = SymbolTiming::with_params(&self.params);
             }
         }
         self.unsynced_samples = 0;

@@ -229,8 +229,13 @@ pub enum PlanError {
         source: std::io::Error,
     },
     /// The plan is not valid JSON of the plan's shape.
-    #[error("sweep plan is not valid: {0}")]
-    Json(String),
+    #[error("sweep plan {path} is not valid: {message}")]
+    Json {
+        /// The file.
+        path: PathBuf,
+        /// What serde reported.
+        message: String,
+    },
     /// A parameter key or value is refused by the registry.
     #[error("sweep plan: {0}")]
     Param(#[from] ParamError),
@@ -255,9 +260,12 @@ pub enum PlanError {
 }
 
 impl PlanFile {
-    /// Parse a plan from JSON text.
-    pub fn parse(text: &str) -> Result<Self, PlanError> {
-        serde_json::from_str(text).map_err(|error| PlanError::Json(error.to_string()))
+    /// Parse the text of the plan file at `path`.
+    pub fn parse(text: &str, path: &Path) -> Result<Self, PlanError> {
+        serde_json::from_str(text).map_err(|error| PlanError::Json {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })
     }
 
     /// The base parameters: production with `base` applied.
@@ -270,8 +278,9 @@ impl PlanFile {
         Ok(params)
     }
 
-    /// The points: the base first, then each grid combination or listed
-    /// point that differs from every point before it.
+    /// The points: the base first (so never empty), then each grid
+    /// combination or listed point that differs from every point before
+    /// it.
     pub fn expand(&self) -> Result<Vec<Point>, PlanError> {
         if !self.grid.is_empty() && !self.points.is_empty() {
             return Err(PlanError::GridAndPoints);
@@ -387,7 +396,7 @@ impl Plan {
             path: path.to_path_buf(),
             source,
         })?;
-        let file = PlanFile::parse(&text)?;
+        let file = PlanFile::parse(&text, path)?;
         let base_dir = path.parent().unwrap_or(Path::new(""));
         let clip_set = ClipSet::load(&base_dir.join(&file.clip_set))?;
         Self::new(&file, clip_set)
@@ -396,9 +405,10 @@ impl Plan {
     /// The plan `file` over `clip_set`, checked.
     pub fn new(file: &PlanFile, clip_set: ClipSet) -> Result<Self, PlanError> {
         let clips = clip_set.select(&file.clips)?;
+        let points = file.expand()?;
         let plan = Self {
-            base: file.base_params()?,
-            points: file.expand()?,
+            base: points[0].params, // `expand` puts the base first.
+            points,
             clips,
             clip_set,
             modulation: file.modulation(),
@@ -498,8 +508,11 @@ mod tests {
 
     fn plan_with(from: &str, to: &str) -> Result<Plan, PlanError> {
         assert!(PLAN.contains(from), "{from}");
-        let file = PlanFile::parse(&PLAN.replacen(from, to, 1))?;
-        Plan::new(&file, ClipSet::parse(CLIP_SET, Path::new("/")).unwrap())
+        let file = PlanFile::parse(&PLAN.replacen(from, to, 1), Path::new("/plan.json"))?;
+        Plan::new(
+            &file,
+            ClipSet::parse(CLIP_SET, Path::new("/set.json")).unwrap(),
+        )
     }
 
     fn plan() -> Plan {
@@ -618,6 +631,49 @@ mod tests {
         for (from, to, expected) in cases {
             let error = plan_with(from, to).unwrap_err().to_string();
             assert!(error.contains(expected), "{to}: {error}");
+        }
+    }
+
+    #[test]
+    fn invalid_json_names_the_plan_file() {
+        let error = PlanFile::parse("{", Path::new("/plans/p.json")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("sweep plan /plans/p.json is not valid"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_bad_base_value_names_the_key_not_a_file() {
+        let error = plan_with("{\"alpha\": 0.01}", "{\"alpha\": \"x\"}")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "sweep plan: costas.alpha: expected a number or a boolean, got \"x\""
+        );
+    }
+
+    #[test]
+    fn metric_and_role_names_are_the_plan_names() {
+        let metrics = [
+            Metric::ImpairedPct,
+            Metric::VoiceFrames,
+            Metric::Tsbks,
+            Metric::LdusMissed,
+            Metric::PhaseErrorRmsDeg,
+            Metric::SnrEstDb,
+            Metric::EvmPct,
+        ];
+        for metric in metrics {
+            let parsed: Metric = serde_json::from_value(serde_json::json!(metric.name())).unwrap();
+            assert_eq!(parsed, metric);
+        }
+        for roles in [Roles::Any, Roles::Voice, Roles::Control] {
+            let parsed: Roles = serde_json::from_value(serde_json::json!(roles.name())).unwrap();
+            assert_eq!(parsed, roles);
         }
     }
 

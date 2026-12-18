@@ -9,17 +9,23 @@ keyed on
 
 - the SHA-256 of the binary (not a git commit, so an uncommitted build
   gets its own entries),
-- the exact argument list, and
-- the input file's resolved path, size and modification time.
+- the exact argument list,
+- the input file's resolved path, size and modification time,
+- the SHA-256 of every other argument that names a file (a --params,
+  --clip, --plan or --clip-set file: editing it is a new decode), and
+- RUST_LOG and any TRUNKER_* environment variables that are set.
 
 A hit prints the entry's directory and returns at once. A miss runs the
 decode in the foreground, writes the entry into a temporary directory and
 renames it into place, so a failed or interrupted run leaves no entry.
-Each entry holds stdout.jsonl, stderr.log and meta.json (arguments, binary
-hash, `git describe` of the working directory, wall time, user CPU time).
+The binary is hashed again after the decode; if it changed (rebuilt in
+place), nothing is cached. Each entry holds stdout.jsonl, stderr.log and
+meta.json (arguments, binary hash, `p25 --version`, `git describe` of the
+directory decode.py ran in, wall time, user CPU time).
 
-Only stdout and stderr are cached: audio files a decode writes elsewhere
-are not. Standard library only; see docs/TUNING.md.
+Only stdout and stderr are cached, so a decode that writes files of its
+own (--tap-dir, --audio-file, --output-dir, -o) is refused: a hit would
+not write them. Standard library only; see docs/TUNING.md.
 """
 
 import argparse
@@ -41,6 +47,11 @@ KEY_LENGTH = 24
 HASH_CHUNK_BYTES = 1 << 20
 # Flags that name the input file.
 INPUT_FLAGS = ("--input", "-i")
+# Flags that name files the decode writes: such decodes are not cached.
+OUTPUT_FLAGS = ("--tap-dir", "--audio-file", "--output-dir", "--output", "-o")
+# Environment variables that change what a decode prints.
+ENVIRONMENT_NAMES = ("RUST_LOG",)
+ENVIRONMENT_PREFIX = "TRUNKER_"
 
 STDOUT_NAME = "stdout.jsonl"
 STDERR_NAME = "stderr.log"
@@ -83,17 +94,71 @@ def input_identity(args):
     return {"path": str(resolved), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
 
-def cache_key(binary_sha256, args, identity):
-    """The entry's key: a hash over the binary, the arguments and the input."""
-    material = json.dumps(
-        {"binary_sha256": binary_sha256, "args": list(args), "input": identity},
-        sort_keys=True,
-    )
-    return hashlib.sha256(material.encode()).hexdigest()[:KEY_LENGTH]
+def flag_values(args):
+    """(flag, value) for every `--flag value`, `--flag=value` and `-f value`."""
+    pairs = []
+    for index, arg in enumerate(args):
+        if arg.startswith("--") and "=" in arg:
+            flag, value = arg.split("=", 1)
+            pairs.append((flag, value))
+        elif arg.startswith("-") and index + 1 < len(args):
+            pairs.append((arg, args[index + 1]))
+    return pairs
+
+
+def refuse_outputs(args):
+    """Raise CacheError if the decode writes files of its own."""
+    for flag, _ in flag_values(args):
+        if flag in OUTPUT_FLAGS:
+            raise CacheError(f"{flag} writes files a cache hit would not write: not cached")
+
+
+def argument_files(args):
+    """SHA-256 of every argument file other than the input, by resolved path."""
+    files = {}
+    for flag, value in flag_values(args):
+        path = Path(value)
+        if flag not in INPUT_FLAGS and path.is_file():
+            files[str(path.resolve())] = file_sha256(path)
+    return files
+
+
+def environment():
+    """The environment variables that change a decode's output, if set."""
+    return {
+        name: value
+        for name, value in sorted(os.environ.items())
+        if name in ENVIRONMENT_NAMES or name.startswith(ENVIRONMENT_PREFIX)
+    }
+
+
+def cache_key(binary_sha256, args, identity, files=None, env=None):
+    """The entry's key: a hash over the binary, the arguments, the input,
+    the argument files and the environment (the last two only when there
+    are any, so older keys stay valid)."""
+    material = {"binary_sha256": binary_sha256, "args": list(args), "input": identity}
+    if files:
+        material["files"] = files
+    if env:
+        material["environment"] = env
+    text = json.dumps(material, sort_keys=True)
+    return hashlib.sha256(text.encode()).hexdigest()[:KEY_LENGTH]
+
+
+def binary_version(binary):
+    """`<binary> --version`, or None if it fails."""
+    try:
+        result = subprocess.run(
+            [str(binary), "--version"], capture_output=True, text=True, check=False
+        )
+    except OSError:
+        return None
+    return result.stdout.strip() or None if result.returncode == 0 else None
 
 
 def git_describe():
-    """`git describe` of the working directory, or None outside a repository."""
+    """`git describe` of the working directory, or None outside a repository.
+    It describes where decode.py ran, not the binary's source."""
     try:
         result = subprocess.run(
             ["git", "describe", "--always", "--dirty"],
@@ -131,11 +196,14 @@ def fill_entry(binary, binary_sha256, args, identity, entry):
         code, wall, user = run_decode(binary, args, temporary)
         if code != 0:
             raise CacheError(f"decode exited with {code}; nothing cached\n{stderr_tail(temporary)}")
+        if file_sha256(binary) != binary_sha256:
+            raise CacheError(f"{binary} changed during the decode; nothing cached")
         meta = {
             "args": list(args),
             "binary": str(binary),
             "binary_sha256": binary_sha256,
-            "git_describe": git_describe(),
+            "binary_version": binary_version(binary),
+            "cwd_git_describe": git_describe(),
             "cwd": os.getcwd(),
             "input": identity,
             "wall_seconds": round(wall, 3),
@@ -153,10 +221,12 @@ def fill_entry(binary, binary_sha256, args, identity, entry):
 
 def cached_decode(cache, binary, args):
     """Return (entry directory, hit) for a decode, running it on a miss."""
+    refuse_outputs(args)
     binary = Path(binary).resolve()
     binary_sha256 = file_sha256(binary)
     identity = input_identity(args)
-    entry = Path(cache) / cache_key(binary_sha256, args, identity)
+    key = cache_key(binary_sha256, args, identity, argument_files(args), environment())
+    entry = Path(cache) / key
     if (entry / META_NAME).exists():
         return entry, True
     fill_entry(binary, binary_sha256, args, identity, entry)

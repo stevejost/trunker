@@ -40,7 +40,7 @@ pub struct Recording {
 }
 
 /// What a clip carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum ClipRole {
     /// A control channel: scored on TSBKs.
@@ -184,22 +184,17 @@ impl ClipSet {
             path: path.to_path_buf(),
             source,
         })?;
-        let base = path.parent().unwrap_or(Path::new(""));
-        Self::parse(&text, base).map_err(|error| match error {
-            ClipSetError::Json { message, .. } => ClipSetError::Json {
-                path: path.to_path_buf(),
-                message,
-            },
-            other => other,
-        })
+        Self::parse(&text, path)
     }
 
-    /// Parse and check a clip set; relative paths are joined to `base`.
-    pub fn parse(text: &str, base: &Path) -> Result<Self, ClipSetError> {
+    /// Parse and check the text of the clip set file at `path`; relative
+    /// paths in it are joined to the file's directory.
+    pub fn parse(text: &str, path: &Path) -> Result<Self, ClipSetError> {
         let mut set: Self = serde_json::from_str(text).map_err(|error| ClipSetError::Json {
-            path: PathBuf::new(),
+            path: path.to_path_buf(),
             message: error.to_string(),
         })?;
+        let base = path.parent().unwrap_or(Path::new(""));
         set.clip_dir = base.join(&set.clip_dir);
         for recording in set.recordings.values_mut() {
             recording.path = base.join(&recording.path);
@@ -336,7 +331,7 @@ mod tests {
 
     #[test]
     fn a_clip_set_parses_with_paths_relative_to_its_file() {
-        let set = ClipSet::parse(SET, Path::new("/sets")).unwrap();
+        let set = ClipSet::parse(SET, Path::new("/sets/set.json")).unwrap();
         assert_eq!(set.clip_dir, Path::new("/sets/clips"));
         assert_eq!(set.recordings["rush"].path, Path::new("/data/rush.wav"));
         assert_eq!(set.recordings["old"].path, Path::new("/sets/old.iq"));
@@ -349,7 +344,7 @@ mod tests {
 
     #[test]
     fn select_keeps_the_order_asked_and_names_unknown_clips() {
-        let set = ClipSet::parse(SET, Path::new("/")).unwrap();
+        let set = ClipSet::parse(SET, Path::new("/set.json")).unwrap();
         let picked = set
             .select(&["old_851850".to_string(), "rush_cc".to_string()])
             .unwrap();
@@ -365,7 +360,7 @@ mod tests {
     /// `SET` with `from` replaced by `to`, parsed.
     fn parse_changed(from: &str, to: &str) -> Result<ClipSet, ClipSetError> {
         assert!(SET.contains(from), "{from}");
-        ClipSet::parse(&SET.replacen(from, to, 1), Path::new("/"))
+        ClipSet::parse(&SET.replacen(from, to, 1), Path::new("/set.json"))
     }
 
     #[test]
@@ -389,6 +384,29 @@ mod tests {
         for (from, to, expected) in cases {
             let error = parse_changed(from, to).unwrap_err().to_string();
             assert!(error.contains(expected), "{to}: {error}");
+        }
+    }
+
+    #[test]
+    fn invalid_json_names_the_clip_set_file() {
+        let error = ClipSet::parse("{", Path::new("/sets/set.json"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("clip set /sets/set.json is not valid"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn role_and_tag_names_are_the_json_names() {
+        for role in [ClipRole::Control, ClipRole::Voice] {
+            let parsed: ClipRole = serde_json::from_value(serde_json::json!(role.name())).unwrap();
+            assert_eq!(parsed, role);
+        }
+        for tag in [ClipTag::Tune, ClipTag::Holdout] {
+            let parsed: ClipTag = serde_json::from_value(serde_json::json!(tag.name())).unwrap();
+            assert_eq!(parsed, tag);
         }
     }
 

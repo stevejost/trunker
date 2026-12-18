@@ -97,6 +97,14 @@ pub enum ParamError {
         /// The text given.
         text: String,
     },
+    /// A JSON parameter value is neither a number nor a boolean.
+    #[error("{key}: expected a number or a boolean, got {value}")]
+    NotANumberValue {
+        /// The dotted key.
+        key: String,
+        /// The JSON value given.
+        value: String,
+    },
     /// A `--set` argument without `=`.
     #[error("expected key=value (such as agc.alpha=0.01), got '{0}'")]
     NotAnAssignment(String),
@@ -133,6 +141,22 @@ macro_rules! real {
             kind: ValueKind::Real,
             get: |p| f64::from(p.$($field).+),
             set: |p, v| p.$($field).+ = v as f32,
+        }
+    };
+}
+
+/// An optional real-valued (`Option<f32>`) parameter at `field`: the
+/// value 0 stands for `None`.
+macro_rules! optional {
+    ($key:literal, $($field:ident).+, $min:expr, $max:expr, $doc:literal) => {
+        ParamSpec {
+            key: $key,
+            doc: $doc,
+            min: $min,
+            max: $max,
+            kind: ValueKind::Real,
+            get: |p| p.$($field).+.map_or(0.0, f64::from),
+            set: |p, v| p.$($field).+ = (v != 0.0).then_some(v as f32),
         }
     };
 }
@@ -266,7 +290,7 @@ static REGISTRY: &[ParamSpec] = &[
         gardner.gain_omega,
         0.0,
         0.01,
-        "Timing loop integral gain, samples/symbol per unit of error x |symbol|"
+        "Timing loop integral gain, samples/symbol per unit of error x abs(symbol)"
     ),
     real!(
         "gardner.omega_limit",
@@ -282,26 +306,26 @@ static REGISTRY: &[ParamSpec] = &[
         100.0,
         "Timing error clipped to +/- this"
     ),
-    real!(
+    optional!(
         "gardner.acquisition_gain_mu",
         gardner.acquisition_gain_mu,
         0.0,
         1.0,
         "Proportional gain until the first frame sync; 0 = gain_mu throughout (off)"
     ),
-    real!(
+    optional!(
         "gardner.ted_power_alpha",
         gardner.ted_power_alpha,
         0.0,
         1.0,
         "Timing error normalisation: symbol power smoothing per symbol; 0 = off"
     ),
-    real!(
+    optional!(
         "gardner.ted_power_reference",
         gardner.ted_power_reference,
-        0.01,
+        0.0,
         100.0,
-        "Timing error normalisation: symbol power the error is scaled to"
+        "Timing error normalisation: symbol power the error is scaled to; 0 = nominal (gain-neutral)"
     ),
     real!(
         "costas.alpha",
@@ -341,7 +365,7 @@ static REGISTRY: &[ParamSpec] = &[
     flag!(
         "costas.normalize_detector",
         costas.normalize_detector,
-        "Divide the Costas detector by |product| and clip it to +/-1"
+        "Costas detector over abs(product), times the nominal abs(product) (gain-neutral)"
     ),
     integer!(
         "sync.cqpsk_max_bit_errors",
@@ -384,11 +408,18 @@ static REGISTRY: &[ParamSpec] = &[
         "Most consecutive frame syncs the flywheel coasts through"
     ),
     integer!(
-        "framing.sync_timeout_samples",
-        framing.sync_timeout_samples,
+        "framing.cc_sync_timeout_samples",
+        framing.cc_sync_timeout_samples,
         240.0,
         2_400_000.0,
-        "Probe only: IF samples without frame sync before the demodulator restarts"
+        "Bench only: control channel IF samples without frame sync before a restart"
+    ),
+    integer!(
+        "framing.voice_sync_timeout_samples",
+        framing.voice_sync_timeout_samples,
+        240.0,
+        2_400_000.0,
+        "Bench only: voice channel IF samples without frame sync before a restart"
     ),
     real!(
         "c4fm.dc_block_alpha",
@@ -488,10 +519,7 @@ pub fn apply_file(params: &mut ReceiverParams, path: &Path) -> Result<(), ParamE
     let text = std::fs::read_to_string(path).map_err(|e| file_error(e.to_string()))?;
     let value: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| file_error(e.to_string()))?;
-    apply_json(params, &value).map_err(|e| match e {
-        ParamError::File { message, .. } => file_error(message),
-        other => other,
-    })
+    apply_json(params, &value)
 }
 
 /// Apply a parsed JSON parameter object to `params` (see [`apply_file`]).
@@ -513,9 +541,9 @@ fn flatten(
     value: &serde_json::Value,
     out: &mut Vec<(String, f64)>,
 ) -> Result<(), ParamError> {
-    let not_number = |key: &str| ParamError::File {
-        path: String::new(),
-        message: format!("{key}: expected a number or a boolean, got {value}"),
+    let not_number = |key: &str| ParamError::NotANumberValue {
+        key: key.to_string(),
+        value: value.to_string(),
     };
     match value {
         serde_json::Value::Object(map) => {
@@ -566,25 +594,6 @@ pub fn changed(params: &ReceiverParams) -> Vec<String> {
         .filter(|spec| spec.get(params) != spec.get(&defaults))
         .map(|spec| format!("{}={}", spec.key, spec.format(spec.get(params))))
         .collect()
-}
-
-/// FNV-1a offset basis and prime (64 bit).
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-/// A stable fingerprint of the parameters whose keys start with `prefix`
-/// (such as `decimation.`): 16 hex digits of an FNV-1a hash of their
-/// `key=value` text. An IF clip records the decimation fingerprint, so a
-/// clip cut by another decimator is recognised.
-pub fn fingerprint(params: &ReceiverParams, prefix: &str) -> String {
-    let hash = REGISTRY
-        .iter()
-        .filter(|spec| spec.key.starts_with(prefix))
-        .flat_map(|spec| format!("{}={};", spec.key, spec.format(spec.get(params))).into_bytes())
-        .fold(FNV_OFFSET_BASIS, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
-        });
-    format!("{hash:016x}")
 }
 
 /// Check the cross-parameter rules a single range cannot express.
@@ -780,6 +789,20 @@ mod tests {
     }
 
     #[test]
+    fn zero_turns_an_optional_parameter_off() {
+        let mut params = ReceiverParams::default();
+        apply_assignment(&mut params, "gardner.ted_power_alpha=0.05").unwrap();
+        assert_eq!(params.gardner.ted_power_alpha, Some(0.05));
+        assert_eq!(
+            changed(&params),
+            vec!["gardner.ted_power_alpha=0.05".to_string()]
+        );
+        apply_assignment(&mut params, "gardner.ted_power_alpha=0").unwrap();
+        assert_eq!(params.gardner.ted_power_alpha, None);
+        assert_eq!(params, ReceiverParams::default());
+    }
+
+    #[test]
     fn flag_selects_the_rrc_receive_filter() {
         let mut params = ReceiverParams::default();
         apply_assignment(&mut params, "rx_filter.rrc=1").unwrap();
@@ -804,7 +827,10 @@ mod tests {
     fn json_rejects_strings_and_bad_keys() {
         let mut params = ReceiverParams::default();
         let error = apply_json(&mut params, &serde_json::json!({"agc.alpha": "x"})).unwrap_err();
-        assert!(error.to_string().contains("agc.alpha"), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "agc.alpha: expected a number or a boolean, got \"x\""
+        );
         let error = apply_json(&mut params, &serde_json::json!({"agc.beta": 1})).unwrap_err();
         assert!(matches!(error, ParamError::UnknownKey { .. }), "{error:?}");
     }
@@ -826,19 +852,6 @@ mod tests {
         apply_json(&mut params, &dump).unwrap();
         assert_eq!(params, ReceiverParams::default());
         assert_eq!(dump["agc.alpha"], serde_json::json!(0.005));
-    }
-
-    #[test]
-    fn fingerprint_changes_only_with_its_own_stage() {
-        let defaults = ReceiverParams::default();
-        let base = fingerprint(&defaults, "decimation.");
-        assert_eq!(base.len(), 16);
-        let mut agc = defaults;
-        set(&mut agc, "agc.alpha", 0.1).unwrap();
-        assert_eq!(fingerprint(&agc, "decimation."), base);
-        let mut decimation = defaults;
-        set(&mut decimation, "decimation.cutoff_hz", 5000.0).unwrap();
-        assert_ne!(fingerprint(&decimation, "decimation."), base);
     }
 
     #[test]

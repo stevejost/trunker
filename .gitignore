@@ -13,6 +13,7 @@ samples/iq/*.u8
 samples/iq/*.cu8
 samples/iq/audio/
 !samples/iq/.gitkeep
+samples/if_clips/
 
 # Environment files (secrets)
 .env

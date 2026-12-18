@@ -43,7 +43,9 @@ use crate::dsp::quality::PowerMeter;
 use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::types::{Frequency, Nac, SourceId, TalkgroupId};
-use crate::pipeline::{ChannelPipeline, DecimationError, Modulation, PipelineConfig};
+use crate::pipeline::{
+    ChannelPipeline, DecimationError, Modulation, PipelineConfig, VOICE_SYNC_TIMEOUT_SAMPLES,
+};
 use crate::vocoder::{AudioBuffer, ImbeDecoder, ReceivedFrame, SAMPLES_PER_FRAME};
 
 /// A voice channel event with call context.
@@ -282,14 +284,6 @@ pub const SYNC_INTERVAL_SAMPLES: u64 = 100 * IQ_BATCH_SIZE as u64;
 /// How long a sync waits for a voice thread before checking whether the
 /// thread has died.
 const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-/// Post-decimation samples without frame sync before a voice pipeline
-/// resets its demodulator: 12,000 at the 24 kHz IF (0.5 s).
-///
-/// Without a reset, a CQPSK demodulator that misses initial acquisition
-/// stays unlocked for the whole call, so a sub-symbol change in the start
-/// sample can cost the entire call.
-const VOICE_SYNC_TIMEOUT_SAMPLES: u32 = 12_000;
 
 /// A sequenced batch of IQ samples sent to voice threads.
 ///

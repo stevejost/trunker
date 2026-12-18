@@ -23,18 +23,21 @@ use num_complex::Complex;
 
 use crate::dsp::cqpsk_mod::dibits_to_symbols;
 use crate::dsp::sync::sync_pattern_to_dibits;
-use crate::p25::consts::{CODING_DIBITS, DIBITS_PER_STATUS_UPDATE, NID_DIBITS, SYNC_SYMBOLS};
+use crate::p25::consts::{
+    CODING_DIBITS, DIBITS_PER_STATUS_UPDATE, NID_DIBITS, SYMBOL_RATE, SYNC_SYMBOLS,
+};
 use crate::p25::interleave::{deinterleave, interleave};
 use crate::p25::nid::{DataUnit, NidWord, decode_nid};
 use crate::p25::trellis::{self, TrellisEncoder};
 use crate::p25::tsbk;
 use crate::p25::types::Dibit;
+use crate::pipeline::CHANNEL_RATE;
 
 /// IF samples per symbol at the 24 kHz IF.
-pub const SAMPLES_PER_SYMBOL: usize = 5;
+pub const SAMPLES_PER_SYMBOL: usize = (CHANNEL_RATE / SYMBOL_RATE) as usize;
 
 /// IF sample rate, in hertz.
-const IF_RATE_HZ: f64 = 24_000.0;
+const IF_RATE_HZ: f64 = CHANNEL_RATE as f64;
 
 /// Half-span of the fitted pulse: ±4 symbols, in IF samples.
 pub const PULSE_HALF_SPAN_SAMPLES: usize = 4 * SAMPLES_PER_SYMBOL;
@@ -49,12 +52,32 @@ const IF_HISTORY_SAMPLES: usize = 8_192;
 /// Most TSBKs in one TSDU.
 const MAX_TSDU_BLOCKS: usize = 3;
 
-/// Data dibits of one TSBK's trellis input, before the flush dibit.
-const TSBK_DATA_DIBITS: usize = 48;
-
 /// Symbols each side of a symbol whose modulation-removed IF is averaged
-/// for the data-aided phase track (±2.5 ms).
-const PHASE_TRACK_HALF_WINDOW: usize = 12;
+/// for the data-aided carrier track, by default (±2.5 ms).
+pub const DEFAULT_TRACK_HALF_WINDOW: usize = 12;
+
+/// Smallest tracked amplitude, relative to the unit's mean, that the
+/// amplitude track divides by: a deep fade is not blown up without bound.
+const MIN_RELATIVE_AMPLITUDE: f64 = 1e-3;
+
+/// How the pulse fit removes the carrier from a unit's IF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarrierTrack {
+    /// Symbols each side of a symbol averaged for the track.
+    pub half_window: usize,
+    /// Also divide out the tracked amplitude, so simulcast fading within
+    /// a unit is not counted as residual.
+    pub amplitude: bool,
+}
+
+impl Default for CarrierTrack {
+    fn default() -> Self {
+        Self {
+            half_window: DEFAULT_TRACK_HALF_WINDOW,
+            amplitude: false,
+        }
+    }
+}
 
 /// Frequencies at which each unit's fitted |P(f)| is reported, in hertz.
 pub const REPORT_FREQUENCIES_HZ: [f64; 9] = [
@@ -102,6 +125,8 @@ pub struct PulseUnit {
 /// A least-squares pulse estimate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PulseFit {
+    /// How the carrier was removed before the fit.
+    pub track: CarrierTrack,
     /// Complex FIR from symbols to IF, taps -M..=M (M =
     /// [`PULSE_HALF_SPAN_SAMPLES`]), IF samples apart.
     pub taps: Vec<Complex<f64>>,
@@ -364,23 +389,27 @@ fn decode_tsbk(received: &[Dibit]) -> Option<[u8; 12]> {
     crate::p25::crc::verify_tsbk_crc(&bytes).then_some(bytes)
 }
 
-/// The 98 transmitted dibits of a TSBK: trellis-encoded and interleaved.
+/// The 98 transmitted dibits of a TSBK: its 48 data dibits
+/// trellis-encoded (two dibits each, then two for the flush) and
+/// interleaved.
 pub fn encode_tsbk(bytes: &[u8; 12]) -> Vec<Dibit> {
-    let data: Vec<Dibit> = bytes
-        .iter()
-        .flat_map(|&byte| {
-            (0..4)
-                .rev()
-                .map(move |i| Dibit::new((byte >> (2 * i)) & 0x03))
-        })
-        .collect();
-    debug_assert_eq!(data.len(), TSBK_DATA_DIBITS);
-    let coded = TrellisEncoder::new().encode_all(&data);
-    match <[Dibit; CODING_DIBITS]>::try_from(coded) {
-        Ok(coded) => interleave(&coded).to_vec(),
-        // 48 dibits always encode to 98 (two per dibit plus the flush).
-        Err(coded) => coded,
+    let data = bytes.iter().flat_map(|&byte| {
+        (0..4)
+            .rev()
+            .map(move |i| Dibit::new((byte >> (2 * i)) & 0x03))
+    });
+    let mut encoder = TrellisEncoder::new();
+    let mut coded = [Dibit::new(0); CODING_DIBITS];
+    let mut pairs = coded.chunks_exact_mut(2);
+    for (dibit, pair) in data.zip(pairs.by_ref()) {
+        let (hi, lo) = encoder.encode(dibit);
+        pair.copy_from_slice(&[hi, lo]);
     }
+    if let Some(pair) = pairs.next() {
+        let (hi, lo) = encoder.flush();
+        pair.copy_from_slice(&[hi, lo]);
+    }
+    interleave(&coded).to_vec()
 }
 
 /// Fit `symbols`' IF instants to a grid 5 samples apart: the first
@@ -399,8 +428,8 @@ fn grid_fit(symbols: &[SymbolRecord]) -> (f64, f64) {
 
 /// Least-squares fit of a complex FIR, ±[`PULSE_HALF_SPAN_SAMPLES`] taps,
 /// from the unit's π/4-DQPSK symbols (TIA-102.BAAA-B Table 21) to its IF
-/// with the carrier removed (see [`carrier_removed`]).
-pub fn fit_pulse(unit: &PulseUnit) -> Result<PulseFit> {
+/// with the carrier removed by `track` (see [`carrier_removed`]).
+pub fn fit_pulse(unit: &PulseUnit, track: CarrierTrack) -> Result<PulseFit> {
     let half = PULSE_HALF_SPAN_SAMPLES as i64;
     let symbols: Vec<Complex<f64>> = dibits_to_symbols(&unit.dibits)
         .iter()
@@ -415,7 +444,7 @@ pub fn fit_pulse(unit: &PulseUnit) -> Result<PulseFit> {
             symbols.len()
         );
     }
-    let samples = carrier_removed(unit, &symbols, anchor as usize);
+    let samples = carrier_removed(unit, &symbols, anchor as usize, track);
     let symbol_at = |n: i64| -> Complex<f64> {
         let k = n - anchor;
         let on_grid = k >= 0 && k % SAMPLES_PER_SYMBOL as i64 == 0;
@@ -439,17 +468,24 @@ pub fn fit_pulse(unit: &PulseUnit) -> Result<PulseFit> {
         fitted += model.norm_sqr();
     }
     Ok(PulseFit {
+        track,
         taps,
         evm_db: 10.0 * (residual / fitted).log10(),
     })
 }
 
 /// The unit's IF with the carrier removed: first the Costas offset, then
-/// a phase track from the known symbols, because a simulcast carrier's
-/// phase wanders by radians within one TSDU. The track is the phase of
-/// the mean of s*ₖ·y(tₖ) over ±[`PHASE_TRACK_HALF_WINDOW`] symbols,
-/// linear between symbol instants `anchor + 5k`.
-fn carrier_removed(unit: &PulseUnit, symbols: &[Complex<f64>], anchor: usize) -> Vec<Complex<f64>> {
+/// a track from the known symbols, because a simulcast carrier's phase
+/// wanders by radians within one TSDU. The track is the mean of
+/// s*ₖ·y(tₖ) over ±`track.half_window` symbols, linear between symbol
+/// instants `anchor + 5k`: its phase always, and with `track.amplitude`
+/// its magnitude relative to the unit's mean.
+fn carrier_removed(
+    unit: &PulseUnit,
+    symbols: &[Complex<f64>],
+    anchor: usize,
+    track: CarrierTrack,
+) -> Vec<Complex<f64>> {
     let mut samples: Vec<Complex<f64>> = unit
         .samples
         .iter()
@@ -468,45 +504,59 @@ fn carrier_removed(unit: &PulseUnit, symbols: &[Complex<f64>], anchor: usize) ->
         .zip(symbols)
         .map(|(&n, symbol)| symbol.conj() * samples[n])
         .collect();
-    let phase = tracked_phase(&modulation_removed);
+    let (phase, amplitude) = tracked(&modulation_removed, track.half_window);
     for (n, sample) in samples.iter_mut().enumerate() {
-        *sample *= Complex::from_polar(1.0, -phase_at(&instants, &phase, n));
+        *sample *= Complex::from_polar(1.0, -interpolate(&instants, &phase, n));
+        if track.amplitude {
+            *sample /= interpolate(&instants, &amplitude, n);
+        }
     }
     samples
 }
 
-/// Unwrapped phase of the moving sum of `values` over
-/// ±[`PHASE_TRACK_HALF_WINDOW`], in radians.
-fn tracked_phase(values: &[Complex<f64>]) -> Vec<f64> {
+/// The moving mean of `values` over ±`half_window`: its unwrapped phase
+/// in radians, and its magnitude relative to the mean magnitude (at
+/// least [`MIN_RELATIVE_AMPLITUDE`]).
+fn tracked(values: &[Complex<f64>], half_window: usize) -> (Vec<f64>, Vec<f64>) {
     let mut phase: Vec<f64> = Vec::with_capacity(values.len());
+    let mut amplitude: Vec<f64> = Vec::with_capacity(values.len());
     for k in 0..values.len() {
-        let from = k.saturating_sub(PHASE_TRACK_HALF_WINDOW);
-        let to = (k + PHASE_TRACK_HALF_WINDOW + 1).min(values.len());
-        let angle = values[from..to].iter().sum::<Complex<f64>>().arg();
+        let from = k.saturating_sub(half_window);
+        let to = (k + half_window + 1).min(values.len());
+        let mean = values[from..to].iter().sum::<Complex<f64>>() / (to - from) as f64;
         let unwrapped = match phase.last() {
-            Some(&last) => last + (angle - last + PI).rem_euclid(TAU) - PI,
-            None => angle,
+            Some(&last) => last + (mean.arg() - last + PI).rem_euclid(TAU) - PI,
+            None => mean.arg(),
         };
         phase.push(unwrapped);
+        amplitude.push(mean.norm());
     }
-    phase
+    let average = amplitude.iter().sum::<f64>() / amplitude.len().max(1) as f64;
+    for value in &mut amplitude {
+        *value = if average > 0.0 {
+            (*value / average).max(MIN_RELATIVE_AMPLITUDE)
+        } else {
+            1.0
+        };
+    }
+    (phase, amplitude)
 }
 
-/// `phase` (one value per symbol instant in `instants`) at IF sample
-/// `n`: linear between instants, held beyond the first and last.
-fn phase_at(instants: &[usize], phase: &[f64], n: usize) -> f64 {
+/// `values` (one per symbol instant in `instants`) at IF sample `n`:
+/// linear between instants, held beyond the first and last.
+fn interpolate(instants: &[usize], values: &[f64], n: usize) -> f64 {
     let next = instants.partition_point(|&instant| instant <= n);
     if next == 0 || next == instants.len() {
         let held = if next == 0 {
-            phase.first()
+            values.first()
         } else {
-            phase.last()
+            values.last()
         };
         return held.copied().unwrap_or(0.0);
     }
     let (before, after) = (instants[next - 1], instants[next]);
     let fraction = (n - before) as f64 / (after - before) as f64;
-    phase[next - 1] + fraction * (phase[next] - phase[next - 1])
+    values[next - 1] + fraction * (values[next] - values[next - 1])
 }
 
 /// Add one row of the design matrix to the normal equations.
@@ -587,8 +637,13 @@ struct UnitRecord {
 #[derive(Debug, serde::Serialize)]
 struct FitRecord {
     evm_db: f64,
+    track_half_window_symbols: usize,
+    amplitude_track: bool,
     frequencies_hz: [f64; REPORT_FREQUENCIES_HZ.len()],
+    /// |P(+f)| re |P(0)|, dB.
     magnitude_db: Vec<f64>,
+    /// |P(-f)| re |P(0)|, dB: the pulse is complex.
+    magnitude_negative_db: Vec<f64>,
 }
 
 /// Writes units to `tp5_pulse.jsonl` and `tp5_pulse.cf32`.
@@ -639,9 +694,14 @@ impl PulseWriter {
                 .collect(),
             fit: fit.map(|fit| FitRecord {
                 evm_db: fit.evm_db,
+                track_half_window_symbols: fit.track.half_window,
+                amplitude_track: fit.track.amplitude,
                 frequencies_hz: REPORT_FREQUENCIES_HZ,
                 magnitude_db: REPORT_FREQUENCIES_HZ
                     .map(|hz| fit.magnitude_db(hz))
+                    .to_vec(),
+                magnitude_negative_db: REPORT_FREQUENCIES_HZ
+                    .map(|hz| fit.magnitude_db(-hz))
                     .to_vec(),
             }),
         };
@@ -711,23 +771,12 @@ fn unit_from_record(record: &UnitRecord, samples: &[Complex<f32>]) -> Result<Pul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::debug::probe::tests::tsbk_bytes;
 
     #[test]
     fn status_positions_are_every_36th_symbol_from_the_sync() {
         let positions: Vec<usize> = (0..120).filter(|&p| is_status_position(p)).collect();
         assert_eq!(positions, vec![35, 71, 107]);
-    }
-
-    /// A TSBK with a valid CRC.
-    pub(crate) fn tsbk_bytes(seed: u8, last_block: bool) -> [u8; 12] {
-        let mut bytes = [0u8; 12];
-        for (i, byte) in bytes.iter_mut().take(10).enumerate() {
-            *byte = seed.wrapping_mul(31).wrapping_add(i as u8 * 17);
-        }
-        bytes[0] = (bytes[0] & 0x3F) | if last_block { 0x80 } else { 0 };
-        let crc = crate::p25::crc::crc16(&bytes[..10]);
-        bytes[10..].copy_from_slice(&crc.to_be_bytes());
-        bytes
     }
 
     #[test]
@@ -791,21 +840,34 @@ mod tests {
         let values: Vec<Complex<f64>> = (0..200)
             .map(|k| Complex::from_polar(1.0, 0.05 * k as f64))
             .collect();
-        let phase = tracked_phase(&values);
-        let inside = PHASE_TRACK_HALF_WINDOW..200 - PHASE_TRACK_HALF_WINDOW;
+        let (phase, _) = tracked(&values, DEFAULT_TRACK_HALF_WINDOW);
+        let inside = DEFAULT_TRACK_HALF_WINDOW..200 - DEFAULT_TRACK_HALF_WINDOW;
         for (k, phase) in phase.iter().enumerate().take(inside.end).skip(inside.start) {
             assert!((phase - 0.05 * k as f64).abs() < 1e-9, "{k}: {phase}");
         }
     }
 
     #[test]
-    fn phase_between_instants_is_linear_and_held_outside() {
+    fn tracked_amplitude_follows_a_fade_relative_to_the_mean() {
+        // Magnitude 1 for 100 symbols, then 3: mean 2.
+        let values: Vec<Complex<f64>> = (0..200)
+            .map(|k| Complex::new(if k < 100 { 1.0 } else { 3.0 }, 0.0))
+            .collect();
+        let (_, amplitude) = tracked(&values, 2);
+        assert!((amplitude[10] - 0.5).abs() < 1e-9, "{}", amplitude[10]);
+        assert!((amplitude[190] - 1.5).abs() < 1e-9, "{}", amplitude[190]);
+        let (_, zeros) = tracked(&[Complex::new(0.0, 0.0); 3], 1);
+        assert_eq!(zeros, [1.0; 3]);
+    }
+
+    #[test]
+    fn values_between_instants_are_linear_and_held_outside() {
         let (instants, phase) = ([10, 15, 20], [1.0, 2.0, 4.0]);
-        assert_eq!(phase_at(&instants, &phase, 0), 1.0);
-        assert_eq!(phase_at(&instants, &phase, 12), 1.4);
-        assert_eq!(phase_at(&instants, &phase, 15), 2.0);
-        assert_eq!(phase_at(&instants, &phase, 99), 4.0);
-        assert_eq!(phase_at(&[], &[], 5), 0.0);
+        assert_eq!(interpolate(&instants, &phase, 0), 1.0);
+        assert_eq!(interpolate(&instants, &phase, 12), 1.4);
+        assert_eq!(interpolate(&instants, &phase, 15), 2.0);
+        assert_eq!(interpolate(&instants, &phase, 99), 4.0);
+        assert_eq!(interpolate(&[], &[], 5), 0.0);
     }
 
     #[test]
@@ -821,6 +883,6 @@ mod tests {
             symbol_errors: 0,
             dibits: vec![Dibit::new(0); 4],
         };
-        assert!(fit_pulse(&unit).is_err());
+        assert!(fit_pulse(&unit, CarrierTrack::default()).is_err());
     }
 }

@@ -15,7 +15,7 @@ use num_complex::Complex;
 
 use super::agc::Agc;
 use super::costas::CostasLoop;
-use super::cqpsk_rx_filter::{CqpskRxFilter, rx_filter_coefficients};
+use super::cqpsk_rx_filter::{CqpskRxFilter, nominal_symbol_power, rx_filter_coefficients};
 use super::diff_decoder::DifferentialDecoder;
 use super::gardner::GardnerTed;
 use super::probe::{NoProbe, Probe};
@@ -104,15 +104,16 @@ impl CqpskDemodulator {
         let mut slicer = DibitSlicer::new();
         slicer.calibrate(3.0, -3.0);
         let coefficients = rx_filter_coefficients(&params.rx_filter);
+        let nominal_power = nominal_symbol_power(params.agc.reference, &coefficients);
 
         Self {
             params: *params,
             agc: Agc::new(params.agc.alpha, params.agc.reference),
             rx_filter_delay: (coefficients.len() - 1) as f32 / 2.0,
             rx_filter: ComplexRrcFilter::from_coefficients(coefficients),
-            gardner: GardnerTed::with_params(&params.gardner),
+            gardner: GardnerTed::with_params(&params.gardner, nominal_power),
             diff_decoder: DifferentialDecoder::new(),
-            costas: CostasLoop::with_params(&params.costas),
+            costas: CostasLoop::with_params(&params.costas, nominal_power),
             slicer,
             sync_detector: SyncDetector::new(params.sync.cqpsk_max_bit_errors),
             locked: false,

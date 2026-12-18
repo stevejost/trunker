@@ -3,9 +3,10 @@
 use serde_json::{Value, json};
 
 use super::pulse::{PulseFit, REPORT_FREQUENCIES_HZ};
+use crate::p25::consts::SYMBOL_RATE;
 
 /// P25 symbol rate, for converting the Costas rotation to hertz.
-const SYMBOL_RATE_HZ: f64 = 4_800.0;
+const SYMBOL_RATE_HZ: f64 = SYMBOL_RATE as f64;
 
 /// Degrees of phase per level of the CQPSK slicer (±1 and ±3 are ±45°
 /// and ±135°).

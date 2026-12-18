@@ -7,9 +7,10 @@
 use crate::p25::consts::SYMBOL_RATE;
 use crate::p25::types::Dibit;
 
-use super::probe::Probe;
+use super::probe::{NoProbe, Probe};
 use super::slicer::DibitSlicer;
-use super::sync::{C4FM_MAX_SYNC_BIT_ERRORS, SyncDetector};
+use super::sync::SyncDetector;
+use crate::params::ReceiverParams;
 
 /// Number of baseband samples per symbol at 24 kHz output rate.
 const SAMPLES_PER_SYMBOL: usize = 5; // 24000 / 4800
@@ -58,23 +59,24 @@ pub struct SymbolTiming {
 impl SymbolTiming {
     /// Create a new symbol timing recovery block.
     pub fn new() -> Self {
-        Self::with_params(SEARCH_WINDOW_SYMBOLS, C4FM_MAX_SYNC_BIT_ERRORS)
+        Self::with_params(&ReceiverParams::default())
     }
 
-    /// Create a symbol timing block that tries `search_window_symbols` at
-    /// each sampling phase and accepts frame syncs with at most
-    /// `max_sync_bit_errors` of 48 bits wrong.
-    pub fn with_params(search_window_symbols: usize, max_sync_bit_errors: u32) -> Self {
+    /// Create a symbol timing block from `params`: it tries
+    /// `c4fm.search_window_symbols` at each sampling phase and accepts
+    /// frame syncs with at most `sync.c4fm_max_bit_errors` of 48 bits
+    /// wrong.
+    pub fn with_params(params: &ReceiverParams) -> Self {
         Self {
             slicer: DibitSlicer::new(),
-            sync_detector: SyncDetector::new(max_sync_bit_errors),
+            sync_detector: SyncDetector::new(params.sync.c4fm_max_bit_errors),
             sample_count: 0,
             timing_offset: 0,
             locked: false,
             search_symbols: 0,
             sync_samples: Vec::with_capacity(SYNC_DIBITS),
             last_sample: 0.0,
-            search_window_symbols,
+            search_window_symbols: params.c4fm.search_window_symbols,
         }
     }
 
@@ -129,7 +131,7 @@ impl SymbolTiming {
     /// Returns `Some(SymbolEvent)` when a symbol is extracted or
     /// frame sync is detected. Returns `None` for inter-symbol samples.
     pub fn process(&mut self, sample: f32) -> Option<SymbolEvent> {
-        self.process_probed(sample, &mut super::probe::NoProbe)
+        self.process_probed(sample, &mut NoProbe)
     }
 
     /// [`process`](Self::process), reporting each decision to `probe`.
