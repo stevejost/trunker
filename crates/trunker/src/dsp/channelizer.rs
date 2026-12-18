@@ -1,0 +1,714 @@
+//! Fast-convolution channelizer (#145): one FFT of the wideband stream
+//! per block, from which every channel (control and voice) takes its own
+//! bins and turns them into its 24 kHz IF.
+//!
+//! The per-channel DDC it replaces shifted every channel to 0 Hz with an
+//! NCO and ran the decimation cascade on it at the full input rate, so its
+//! cost grew with the number of channels (about 28 ns per input sample per
+//! channel at 6 MS/s, 0.17 of a core each). Here the full-rate work is one
+//! FFT per block for the whole band; a channel costs a few hundred bins, a
+//! 128-point inverse FFT and a phase rotation at the IF rate.
+//!
+//! The output is the DDC's, computed another way: the same filter, the
+//! same decimation, the same phase, to within 1e-4 of the signal's RMS
+//! (float rounding and the −120 dB fold floor). Only the instant within
+//! each D input samples at which the IF is sampled differs (n = mD here,
+//! mD − 1 in the DDC), and each block's IF arrives when the block is
+//! complete: L / Fs later, 4.5 ms at 6 MS/s and 5.0 ms at 2.4 MS/s, on
+//! top of the filter's own delay, which the DDC had too. The samples of a
+//! block the input ends in are never filtered, as the DDC never emitted
+//! its filter's tail.
+//!
+//! # Method (overlap-save)
+//!
+//! With input rate Fs = D × 24 kHz, a block is N = D × M samples: V
+//! samples of history and L = N − V new ones. Its N-point spectrum U is
+//! computed once. A channel f_c hertz from the centre is centred on bin
+//! k_c = round(f_c / Δ), Δ = Fs / N = 24 kHz / M:
+//!
+//! - **Filter.** The channel filter h is the DDC's decimation cascade
+//!   ([`DecimationConfig`]) as one filter of P taps at the input rate (by
+//!   the noble identity the cascade *is* that filter followed by
+//!   decimation), so the receive response is unchanged, including the
+//!   droop that is part of a good cascade with the CQPSK receive filter
+//!   (#164, #165). The channel's weights are the N-point DFT of h shifted
+//!   to f_c exactly (h modulated by the residual δ = f_c − k_c·Δ), so the
+//!   filter is centred on the channel, not on its nearest bin.
+//! - **Overlap.** With V ≥ P − 1 the block's circular convolution equals
+//!   the linear one on its last L samples, which are the ones kept. L is a
+//!   multiple of D, so every block yields L / D IF samples.
+//! - **Decimation.** Keeping every D-th sample folds the spectrum onto M
+//!   bins (24 kHz): bin k_c + r adds into slot r mod M of an M-point
+//!   inverse FFT. Only the bins where the filter is above −120 dB
+//!   ([`FOLD_FLOOR`]) are folded; the rest would add nothing. That is
+//!   ±36 kHz at 6 MS/s; at 2.4 MS/s it is ±252 kHz, because the cascade
+//!   there has images around ±240 kHz that its first stage leaves at
+//!   −75 dB, and the DDC folded those in too.
+//! - **Phase.** The inverse FFT leaves the channel at δ and restarts the
+//!   phase of the k_c·Δ shift every block. A rotation per IF sample,
+//!   computed from the absolute sample index, puts both right: the output
+//!   is exp(−j2π·f_c·n / Fs)·(h ∗ x)[n] at n = b·L + m·D (block b, IF
+//!   sample m), as the NCO and cascade computed it.
+//!
+//! The derivation: with C = U·H, the block's circular convolution at its
+//! valid samples is
+//!
+//! ```text
+//! c[V + mD] = exp(j2π·k_c·m/M) · Σ_r C[k_c + r]·exp(j2π(k_c + r)V/N)/N · exp(j2π·r·m/M)
+//! ```
+//!
+//! and exp(j2π·r·m/M) depends on r mod M only, so the sum is an
+//! unnormalised M-point inverse FFT of the folded bins. The factor
+//! exp(j2π(k_c + r)V/N)/N goes into the weights once.
+//!
+//! The global LO correction (#162) is part of the channel's offset: the
+//! caller tunes a channel to its nominal offset plus the LO error there,
+//! and the bin choice and the rotation apply it.
+
+use std::f64::consts::TAU;
+use std::sync::Arc;
+
+use num_complex::Complex;
+use rustfft::{Fft, FftPlanner};
+
+use crate::params::DecimationParams;
+use crate::pipeline::{CHANNEL_RATE, DecimationConfig, DecimationError};
+
+/// Fewest bins in a channel's IF (M): 128, a bin spacing of 187.5 Hz.
+/// Every count gives the same output; this one keeps a block short
+/// (4.5 ms of new samples at 6 MS/s) while the overlap stays a small
+/// share of it (15% at 6 MS/s, 5% at 2.4 MS/s).
+pub const MIN_CHANNEL_BINS: usize = 128;
+
+/// Filter response, relative to 0 Hz, below which a bin is not folded
+/// into a channel's IF: −120 dB.
+pub const FOLD_FLOOR: f32 = 1e-6;
+
+/// How channels get from the wideband stream to their 24 kHz IF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrontEnd {
+    /// This module: one FFT per block shared by every channel (#145).
+    #[default]
+    Channelizer,
+    /// The per-channel NCO and decimation cascade used before #145, kept
+    /// for A/B comparison until the channelizer is validated live (the
+    /// hidden `--front-end ddc`).
+    Ddc,
+}
+
+/// The shared half of the channelizer: the blocks of the wideband stream
+/// and their spectra.
+pub struct Channelizer {
+    /// Input sample rate, hertz.
+    sample_rate: f64,
+    /// Input samples per IF sample (D).
+    decimation: usize,
+    /// Slots of a channel's inverse FFT (M).
+    channel_bins: usize,
+    /// Bins folded into a channel's IF: an odd number of M, or all N.
+    folded_bins: usize,
+    /// New input samples per block (L), a multiple of `decimation`.
+    new_per_block: usize,
+    /// The channel filter at the input rate (h), unit gain at 0 Hz.
+    prototype: Vec<f32>,
+    /// N-point forward FFT.
+    forward: Arc<dyn Fft<f32>>,
+    /// M-point inverse FFT, shared by every channel.
+    inverse: Arc<dyn Fft<f32>>,
+    /// The block being filled: N − L samples of history, then the new
+    /// samples.
+    window: Vec<Complex<f32>>,
+    /// New samples in `window` so far.
+    filled: usize,
+    /// Spectrum of the last complete block.
+    spectrum: Vec<Complex<f32>>,
+    /// Scratch space of the forward FFT.
+    scratch: Vec<Complex<f32>>,
+    /// Blocks completed so far.
+    blocks: u64,
+}
+
+impl Channelizer {
+    /// A channelizer for input at `sample_rate` (hertz, a multiple of
+    /// 24 kHz) whose channel filter is the decimation cascade `params`
+    /// describes.
+    pub fn new(sample_rate: u32, params: &DecimationParams) -> Result<Self, DecimationError> {
+        let config = DecimationConfig::compute_with(sample_rate, CHANNEL_RATE, params)?;
+        let prototype = cascade_impulse_response(&config);
+        let decimation = config.total_decimation();
+        // Blocks of at least twice the overlap, in IF samples.
+        let overlap_if = (prototype.len() - 1).div_ceil(decimation);
+        let channel_bins = (2 * overlap_if).next_power_of_two().max(MIN_CHANNEL_BINS);
+        let block_len = decimation * channel_bins;
+        let mut planner = FftPlanner::new();
+        let forward = planner.plan_fft_forward(block_len);
+        let inverse = planner.plan_fft_inverse(channel_bins);
+        let scratch = vec![Complex::default(); forward.get_inplace_scratch_len()];
+        let mut channelizer = Self {
+            sample_rate: f64::from(sample_rate),
+            decimation,
+            channel_bins,
+            folded_bins: block_len,
+            new_per_block: decimation * (channel_bins - overlap_if),
+            prototype,
+            forward,
+            inverse,
+            window: vec![Complex::default(); block_len],
+            filled: 0,
+            spectrum: vec![Complex::default(); block_len],
+            scratch,
+            blocks: 0,
+        };
+        channelizer.folded_bins = channelizer.bins_to_fold();
+        Ok(channelizer)
+    }
+
+    /// The bins a channel folds: the M around it, and M more on each side
+    /// until the filter is below [`FOLD_FLOOR`]; at most all N.
+    fn bins_to_fold(&self) -> usize {
+        let response = self.shifted_response(0.0);
+        let block_len = response.len();
+        let widest = (0..block_len / 2)
+            .filter(|&r| {
+                response[r].norm() > FOLD_FLOOR || response[block_len - 1 - r].norm() > FOLD_FLOOR
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let windows_each_side = widest
+            .saturating_sub(self.channel_bins / 2)
+            .div_ceil(self.channel_bins);
+        ((2 * windows_each_side + 1) * self.channel_bins).min(block_len)
+    }
+
+    /// Add one wideband sample. Returns `true` when it completes a block,
+    /// whose spectrum the channels' [`ChannelTap::extract`] then read.
+    #[inline]
+    pub fn push(&mut self, sample: Complex<f32>) -> bool {
+        let overlap = self.window.len() - self.new_per_block;
+        self.window[overlap + self.filled] = sample;
+        self.filled += 1;
+        if self.filled < self.new_per_block {
+            return false;
+        }
+        self.spectrum.copy_from_slice(&self.window);
+        self.forward
+            .process_with_scratch(&mut self.spectrum, &mut self.scratch);
+        self.window.copy_within(self.new_per_block.., 0);
+        self.filled = 0;
+        self.blocks += 1;
+        true
+    }
+
+    /// The channel `offset_hz` hertz from the centre (its nominal offset
+    /// plus any LO correction), ready to extract from the next block.
+    pub fn tap(&self, offset_hz: f64) -> ChannelTap {
+        ChannelTap::new(self, offset_hz)
+    }
+
+    /// Input samples per block (L): a block's IF covers this many.
+    pub fn samples_per_block(&self) -> usize {
+        self.new_per_block
+    }
+
+    /// IF samples each channel gets per block (L / D).
+    pub fn if_samples_per_block(&self) -> usize {
+        self.new_per_block / self.decimation
+    }
+
+    /// Whether a block has been completed, so a tap can extract one.
+    pub fn has_block(&self) -> bool {
+        self.blocks > 0
+    }
+
+    /// Input samples per IF sample (D).
+    pub fn decimation(&self) -> usize {
+        self.decimation
+    }
+
+    /// Slots of a channel's inverse FFT (M).
+    pub fn channel_bins(&self) -> usize {
+        self.channel_bins
+    }
+
+    /// Bins folded into each channel's IF.
+    pub fn folded_bins(&self) -> usize {
+        self.folded_bins
+    }
+
+    /// Index (from 0) of the first input sample of the last complete
+    /// block: IF sample m of that block is the filter output at input
+    /// sample `block_start() + m·D`.
+    pub fn block_start(&self) -> u64 {
+        self.blocks.saturating_sub(1) * self.new_per_block as u64
+    }
+
+    /// The channel filter at the input rate, unit gain at 0 Hz.
+    pub fn prototype(&self) -> &[f32] {
+        &self.prototype
+    }
+
+    /// The N-point DFT of the channel filter shifted by `residual_hz`:
+    /// h[j]·exp(j2π·δ·j / Fs), zero-padded to the block length.
+    fn shifted_response(&self, residual_hz: f64) -> Vec<Complex<f32>> {
+        let step = TAU * residual_hz / self.sample_rate;
+        let mut response = vec![Complex::default(); self.spectrum.len()];
+        for (j, (out, &tap)) in response.iter_mut().zip(&self.prototype).enumerate() {
+            *out = to_f32(Complex::from_polar(f64::from(tap), step * j as f64));
+        }
+        let mut scratch = vec![Complex::default(); self.forward.get_inplace_scratch_len()];
+        self.forward
+            .process_with_scratch(&mut response, &mut scratch);
+        response
+    }
+}
+
+/// One channel's half of the channelizer: its bins, weights and phase.
+pub struct ChannelTap {
+    /// Offset of the channel from the centre, hertz.
+    offset_hz: f64,
+    /// Offset left after the nearest bin (δ), hertz.
+    residual_hz: f64,
+    /// For each folded bin: its index in the spectrum, its slot in the
+    /// inverse FFT, and its weight (the channel filter, the overlap
+    /// phase and the 1/N of the inverse transform).
+    bins: Vec<(usize, usize, Complex<f32>)>,
+    inverse: Arc<dyn Fft<f32>>,
+    work: Vec<Complex<f32>>,
+    scratch: Vec<Complex<f32>>,
+    /// Copied from the channelizer.
+    sample_rate: f64,
+    decimation: usize,
+    if_per_block: usize,
+}
+
+impl ChannelTap {
+    /// The tap of the channel `offset_hz` from the centre of `channelizer`.
+    fn new(channelizer: &Channelizer, offset_hz: f64) -> Self {
+        let block_len = channelizer.spectrum.len() as i64;
+        let slots = channelizer.channel_bins as i64;
+        let bin_hz = channelizer.sample_rate / block_len as f64;
+        let centre_bin = (offset_hz / bin_hz).round() as i64;
+        let residual_hz = offset_hz - centre_bin as f64 * bin_hz;
+        let response = channelizer.shifted_response(residual_hz);
+        let overlap = block_len - channelizer.new_per_block as i64;
+        let half = channelizer.folded_bins as i64 / 2;
+        let bins = (-half..channelizer.folded_bins as i64 - half)
+            .map(|r| {
+                let bin = (centre_bin + r).rem_euclid(block_len);
+                // exp(j2π(k_c + r)V/N), from an exact integer phase.
+                let turns = ((centre_bin + r) * overlap).rem_euclid(block_len) as f64;
+                let overlap_phase =
+                    Complex::from_polar(1.0 / block_len as f64, TAU * turns / block_len as f64);
+                let filter = response[r.rem_euclid(block_len) as usize];
+                let weight = to_f32(to_f64(filter) * overlap_phase);
+                (bin as usize, r.rem_euclid(slots) as usize, weight)
+            })
+            .collect();
+        let inverse = Arc::clone(&channelizer.inverse);
+        let scratch = vec![Complex::default(); inverse.get_inplace_scratch_len()];
+        Self {
+            offset_hz,
+            residual_hz,
+            bins,
+            inverse,
+            work: vec![Complex::default(); channelizer.channel_bins],
+            scratch,
+            sample_rate: channelizer.sample_rate,
+            decimation: channelizer.decimation,
+            if_per_block: channelizer.if_samples_per_block(),
+        }
+    }
+
+    /// Append this channel's IF samples of the last complete block of
+    /// `channelizer` (the one this tap was made from) to `out`:
+    /// [`Channelizer::if_samples_per_block`] samples at 24 kHz.
+    pub fn extract(&mut self, channelizer: &Channelizer, out: &mut Vec<Complex<f32>>) {
+        self.work.fill(Complex::default());
+        for &(bin, slot, weight) in &self.bins {
+            self.work[slot] += channelizer.spectrum[bin] * weight;
+        }
+        self.inverse
+            .process_with_scratch(&mut self.work, &mut self.scratch);
+        // Phase of exp(−j2π·f_c·n/Fs) at the block's first sample, then
+        // the residual's advance per IF sample, in turns.
+        let start = channelizer.block_start() as f64;
+        let start_turns = (self.offset_hz * start / self.sample_rate).rem_euclid(1.0);
+        let step_turns = self.residual_hz * self.decimation as f64 / self.sample_rate;
+        let rotated = self.work[..self.if_per_block]
+            .iter()
+            .enumerate()
+            .map(|(m, &value)| {
+                let turns = start_turns + m as f64 * step_turns;
+                value * to_f32(Complex::from_polar(1.0, -TAU * turns))
+            });
+        out.extend(rotated);
+    }
+
+    /// Offset of the channel from the centre, hertz.
+    pub fn offset_hz(&self) -> f64 {
+        self.offset_hz
+    }
+}
+
+/// One channel of a wideband stream at the 24 kHz IF, for decoders that
+/// follow a single channel (`p25 cc`, the bench).
+pub struct SingleChannel {
+    channelizer: Channelizer,
+    tap: ChannelTap,
+    if_samples: Vec<Complex<f32>>,
+}
+
+impl SingleChannel {
+    /// The channel `offset_hz` from the centre of input at `sample_rate`,
+    /// through the decimation cascade `params` describes.
+    pub fn new(
+        sample_rate: u32,
+        offset_hz: f64,
+        params: &DecimationParams,
+    ) -> Result<Self, DecimationError> {
+        let channelizer = Channelizer::new(sample_rate, params)?;
+        let tap = channelizer.tap(offset_hz);
+        Ok(Self {
+            if_samples: Vec::with_capacity(channelizer.if_samples_per_block()),
+            channelizer,
+            tap,
+        })
+    }
+
+    /// Add one wideband sample: the channel's IF samples of the block it
+    /// completes, if it completes one, else nothing.
+    #[inline]
+    pub fn push(&mut self, sample: Complex<f32>) -> &[Complex<f32>] {
+        self.if_samples.clear();
+        if self.channelizer.push(sample) {
+            self.tap.extract(&self.channelizer, &mut self.if_samples);
+        }
+        &self.if_samples
+    }
+
+    /// Input samples per IF sample (D).
+    pub fn decimation(&self) -> usize {
+        self.channelizer.decimation()
+    }
+}
+
+/// The decimation cascade as one filter at the input rate: the stages'
+/// taps convolved, each spread to the rate it runs at. By the noble
+/// identity, filtering with it and keeping every D-th sample is the
+/// cascade.
+pub fn cascade_impulse_response(config: &DecimationConfig) -> Vec<f32> {
+    let mut response = vec![1.0_f64];
+    let mut stride = 1;
+    for (filter, stage) in config.filters().iter().zip(&config.stages) {
+        let taps = filter.coefficients();
+        let mut next = vec![0.0; response.len() + (taps.len() - 1) * stride];
+        for (k, &tap) in taps.iter().enumerate() {
+            for (i, &value) in response.iter().enumerate() {
+                next[i + k * stride] += f64::from(tap) * value;
+            }
+        }
+        response = next;
+        stride *= stage.decimation_factor;
+    }
+    response.into_iter().map(|value| value as f32).collect()
+}
+
+fn to_f32(z: Complex<f64>) -> Complex<f32> {
+    Complex::new(z.re as f32, z.im as f32)
+}
+
+fn to_f64(z: Complex<f32>) -> Complex<f64> {
+    Complex::new(f64::from(z.re), f64::from(z.im))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsp::cqpsk_rx_filter::CqpskRxFilter;
+    use crate::dsp::filter;
+    use crate::dsp::nco::Nco;
+
+    const RATE_6M: u32 = 6_000_000;
+    const RATE_2M4: u32 = 2_400_000;
+
+    /// Channel offsets tried: off the bin grid on both sides, the RUSH1M
+    /// control channel, and one bin from the centre.
+    const OFFSETS_HZ: [f64; 3] = [-903_128.0, 853_450_000.0 - 852_771_968.0, 187.5];
+
+    fn channelizer(sample_rate: u32) -> Channelizer {
+        Channelizer::new(sample_rate, &DecimationParams::default()).unwrap()
+    }
+
+    /// Zero-phase magnitude of real taps at `hz` for `sample_rate`.
+    fn magnitude(taps: &[f32], sample_rate: f64, hz: f64) -> f64 {
+        let w = TAU * hz / sample_rate;
+        let sum: Complex<f64> = taps
+            .iter()
+            .enumerate()
+            .map(|(n, &tap)| Complex::from_polar(f64::from(tap), -w * n as f64))
+            .sum();
+        sum.norm()
+    }
+
+    /// Run `samples` through one tap at `offset_hz`; all IF samples out.
+    fn run(sample_rate: u32, offset_hz: f64, samples: &[Complex<f32>]) -> Vec<Complex<f32>> {
+        let mut channelizer = channelizer(sample_rate);
+        let mut tap = channelizer.tap(offset_hz);
+        let mut out = Vec::new();
+        for &sample in samples {
+            if channelizer.push(sample) {
+                tap.extract(&channelizer, &mut out);
+            }
+        }
+        out
+    }
+
+    /// The same channel through the per-channel DDC (NCO and cascade).
+    fn ddc(sample_rate: u32, offset_hz: f64, samples: &[Complex<f32>]) -> Vec<Complex<f32>> {
+        let mut nco = Nco::new(offset_hz, f64::from(sample_rate));
+        let mut filters = DecimationConfig::compute(sample_rate).unwrap().filters();
+        samples
+            .iter()
+            .filter_map(|&s| filter::decimate(&mut filters, nco.shift(s)))
+            .collect()
+    }
+
+    /// A unit complex tone at `hz`, `count` samples at `sample_rate`.
+    fn tone(sample_rate: u32, hz: f64, count: usize) -> Vec<Complex<f32>> {
+        (0..count)
+            .map(|n| {
+                let turns = (hz * n as f64 / f64::from(sample_rate)).rem_euclid(1.0);
+                to_f32(Complex::from_polar(1.0, TAU * turns))
+            })
+            .collect()
+    }
+
+    /// Deterministic white noise, uniform in the unit square.
+    fn noise(count: usize) -> Vec<Complex<f32>> {
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        (0..count).map(|_| Complex::new(next(), next())).collect()
+    }
+
+    #[test]
+    fn block_sizes_at_the_supported_rates() {
+        for (rate, decimation, new_per_block) in [
+            (RATE_2M4, 100, 12_100),
+            (RATE_6M, 250, 27_250),
+            (48_000, 2, 2 * 103),
+        ] {
+            let channelizer = channelizer(rate);
+            assert_eq!(channelizer.decimation(), decimation, "{rate}");
+            assert_eq!(channelizer.channel_bins(), MIN_CHANNEL_BINS, "{rate}");
+            assert_eq!(channelizer.samples_per_block(), new_per_block, "{rate}");
+            let overlap = decimation * MIN_CHANNEL_BINS - new_per_block;
+            assert!(overlap >= channelizer.prototype().len() - 1, "{rate}");
+        }
+    }
+
+    /// The bins folded reach to where the filter is below the floor: at
+    /// 2.4 MS/s that includes the cascade's images around ±240 kHz
+    /// (−75 dB, its first stage's stopband), which the DDC folded in too.
+    #[test]
+    fn folding_reaches_the_filter_floor() {
+        for rate in [RATE_2M4, RATE_6M, 48_000] {
+            let channelizer = channelizer(rate);
+            let folded = channelizer.folded_bins();
+            let block_len = channelizer.decimation() * channelizer.channel_bins();
+            let response = channelizer.shifted_response(0.0);
+            let outside = (folded / 2 + 1..block_len - folded / 2)
+                .map(|k| response[k].norm())
+                .fold(0.0_f32, f32::max);
+            assert!(outside <= FOLD_FLOOR, "{rate}: {outside:e} outside");
+            assert!(
+                folded == block_len || (folded / MIN_CHANNEL_BINS) % 2 == 1,
+                "{rate}: {folded}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rate_that_is_not_a_multiple_of_the_if_is_refused() {
+        let error = Channelizer::new(2_000_000, &DecimationParams::default()).err();
+        assert!(matches!(error, Some(DecimationError::NotDivisible { .. })));
+    }
+
+    #[test]
+    fn long_filters_get_longer_blocks() {
+        let params = DecimationParams {
+            primary_ref_taps: 4_001.0,
+            ..DecimationParams::default()
+        };
+        let channelizer = Channelizer::new(RATE_6M, &params).unwrap();
+        let block_len = channelizer.decimation() * channelizer.channel_bins();
+        let overlap = block_len - channelizer.samples_per_block();
+        assert!(channelizer.channel_bins() > MIN_CHANNEL_BINS);
+        assert!(overlap >= channelizer.prototype().len() - 1);
+        assert!(channelizer.samples_per_block() >= overlap);
+    }
+
+    /// The prototype is the cascade: unit gain, and a response that is
+    /// the product of the stages' responses (the SIR guard in
+    /// `cqpsk_rx_filter` evaluates it).
+    #[test]
+    fn the_prototype_is_the_cascade() {
+        for rate in [RATE_2M4, RATE_6M] {
+            let config = DecimationConfig::compute(rate).unwrap();
+            let prototype = cascade_impulse_response(&config);
+            let sum: f32 = prototype.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "{rate}: gain {sum}");
+            for hz in [0.0, 1_000.0, 2_880.0, 4_000.0, 6_000.0, 9_000.0, 12_000.0] {
+                let stages: f64 = config
+                    .filters()
+                    .iter()
+                    .zip(&config.stages)
+                    .map(|(f, s)| magnitude(f.coefficients(), f64::from(s.input_rate), hz))
+                    .product();
+                let whole = magnitude(&prototype, f64::from(rate), hz);
+                assert!(
+                    (whole - stages).abs() < 1e-5,
+                    "{rate} at {hz} Hz: {whole} vs {stages}"
+                );
+            }
+        }
+    }
+
+    /// The channelizer's IF is the DDC's, sample for sample, on white
+    /// noise (every frequency at once, aliases included). The DDC samples
+    /// one input sample earlier (n = mD − 1), so the channelizer is given
+    /// one leading zero; that sample also turns the NCO by f_c / Fs.
+    #[test]
+    fn the_if_is_the_ddcs() {
+        for rate in [RATE_2M4, RATE_6M] {
+            for offset_hz in OFFSETS_HZ {
+                let input = noise(5 * channelizer(rate).samples_per_block());
+                let delayed: Vec<Complex<f32>> = std::iter::once(Complex::default())
+                    .chain(input.iter().copied())
+                    .collect();
+                let channelized = run(rate, offset_hz, &delayed);
+                let reference = ddc(rate, offset_hz, &input);
+                let turn = to_f32(Complex::from_polar(1.0, TAU * offset_hz / f64::from(rate)));
+                let rms = (reference.iter().map(|s| s.norm_sqr()).sum::<f32>()
+                    / reference.len() as f32)
+                    .sqrt();
+                for (m, (&ours, &theirs)) in channelized[1..].iter().zip(&reference).enumerate() {
+                    let error = (ours * turn - theirs).norm() / rms;
+                    assert!(
+                        error < 1e-4,
+                        "{rate} S/s, offset {offset_hz}: IF sample {m} off by {error:e} of RMS"
+                    );
+                }
+            }
+        }
+    }
+
+    /// For a tone the IF is the ideal one: the tone moved down by the
+    /// offset, scaled by the filter and delayed by its (P − 1)/2 samples,
+    /// with the phase continuous across blocks.
+    #[test]
+    fn a_tone_comes_out_scaled_delayed_and_continuous() {
+        for rate in [RATE_2M4, RATE_6M] {
+            let reference = channelizer(rate);
+            let prototype = reference.prototype();
+            let delay = (prototype.len() - 1) as f64 / 2.0;
+            let decimation = reference.decimation() as f64;
+            for (offset_hz, tone_hz) in OFFSETS_HZ.into_iter().zip([1_000.0, -2_345.6, 4_000.0]) {
+                let input = tone(rate, offset_hz + tone_hz, 6 * reference.samples_per_block());
+                let gain = magnitude(prototype, f64::from(rate), tone_hz);
+                // The first block's filter starts on zeros.
+                let out = run(rate, offset_hz, &input);
+                for (m, &value) in out
+                    .iter()
+                    .enumerate()
+                    .skip(reference.if_samples_per_block())
+                {
+                    let n = m as f64 * decimation;
+                    let turns = (tone_hz * (n - delay) / f64::from(rate)).rem_euclid(1.0);
+                    let error = (to_f64(value) - Complex::from_polar(gain, TAU * turns)).norm();
+                    assert!(
+                        error < 1e-5,
+                        "{rate} S/s, offset {offset_hz}: IF sample {m} off by {error:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Mean power, dB, of `samples` after their first block, through the
+    /// CQPSK receive filter `rx`.
+    fn power_db(samples: &[Complex<f32>], skip: usize, rx: &[f32]) -> f64 {
+        let filtered: Vec<Complex<f32>> = samples[skip..]
+            .windows(rx.len())
+            .map(|w| w.iter().zip(rx).map(|(&s, &t)| s * t).sum())
+            .collect();
+        let power: f64 = filtered.iter().map(|s| f64::from(s.norm_sqr())).sum();
+        10.0 * (power / filtered.len() as f64).max(1e-30).log10()
+    }
+
+    /// Adjacent channels (12.5 and 25 kHz away), the frequencies the
+    /// decimation folds onto the channel's passband (25 and −47 kHz alias
+    /// onto ±1 kHz, 18.75 and 36 kHz onto its edges), the 2.4 MS/s
+    /// cascade's image region (241 kHz), the channel's mirror image and
+    /// far signals are rejected as by the DDC, and at least 80 dB below an
+    /// on-channel tone after the receive filter.
+    #[test]
+    fn adjacent_and_out_of_band_signals_are_rejected_as_by_the_ddc() {
+        let rx = CqpskRxFilter::Spec.coefficients();
+        let offset_hz = OFFSETS_HZ[1];
+        for rate in [RATE_2M4, RATE_6M] {
+            let count = 6 * channelizer(rate).samples_per_block();
+            let skip = channelizer(rate).if_samples_per_block();
+            let level = |tone_hz: f64| {
+                let input = tone(rate, offset_hz + tone_hz, count);
+                let ours = power_db(&run(rate, offset_hz, &input), skip, &rx);
+                let theirs = power_db(&ddc(rate, offset_hz, &input), skip, &rx);
+                (ours, theirs)
+            };
+            let (on_channel, _) = level(0.0);
+            for tone_hz in [
+                12_500.0,
+                -12_500.0,
+                18_750.0,
+                -25_000.0,
+                25_000.0,
+                36_000.0,
+                -47_000.0,
+                -100_000.0,
+                241_000.0,
+                -2.0 * offset_hz,
+            ] {
+                let (ours, theirs) = level(tone_hz);
+                let (ours, theirs) = (ours - on_channel, theirs - on_channel);
+                assert!(ours <= -80.0, "{rate} S/s, {tone_hz} Hz: {ours:.1} dB");
+                assert!(
+                    (ours - theirs).abs() < 0.5 || ours.max(theirs) < -120.0,
+                    "{rate} S/s, {tone_hz} Hz: {ours:.1} dB, DDC {theirs:.1} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_channel_is_its_tap() {
+        let input = noise(3 * channelizer(RATE_6M).samples_per_block());
+        let mut single =
+            SingleChannel::new(RATE_6M, OFFSETS_HZ[1], &DecimationParams::default()).unwrap();
+        assert_eq!(single.decimation(), 250);
+        let mut out = Vec::new();
+        for &sample in &input {
+            out.extend_from_slice(single.push(sample));
+        }
+        assert_eq!(out, run(RATE_6M, OFFSETS_HZ[1], &input));
+    }
+
+    #[test]
+    fn a_tap_reports_its_offset() {
+        assert_eq!(channelizer(RATE_6M).tap(-1_234.5).offset_hz(), -1_234.5);
+    }
+}

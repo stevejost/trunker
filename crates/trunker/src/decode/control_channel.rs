@@ -13,6 +13,7 @@ use crate::decode::event::CarrierEstimate;
 use crate::decode::heartbeat::HeartbeatState;
 use crate::decode::quality::{CallQuality, ChannelQuality, ChannelRole};
 use crate::dsp::afc::LoError;
+use crate::dsp::channelizer::{FrontEnd, SingleChannel};
 use crate::dsp::nco::Nco;
 use crate::dsp::quality::PowerMeter;
 use crate::output::event_handler;
@@ -23,6 +24,7 @@ use crate::p25::ident::IdentTable;
 use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::types::Frequency;
+use crate::params::DecimationParams;
 use crate::pipeline::{self, ChannelPipeline, PipelineConfig};
 use crate::sdr::sample_source::SampleSource;
 use crate::vocoder::ImbeDecoder;
@@ -49,6 +51,57 @@ pub struct ControlChannelConfig {
     /// Frequency of the decoded channel, for the quality report (0 when
     /// unknown).
     pub channel_frequency: Frequency,
+    /// How the channel gets to its IF: the FFT channelizer (the default),
+    /// or the per-channel DDC for A/B comparison (#145).
+    pub front_end: FrontEnd,
+}
+
+/// How the decoded channel reaches the pipeline's IF.
+enum Tuner {
+    /// The FFT channelizer with this one channel (#145).
+    Channel(Box<SingleChannel>),
+    /// The per-channel DDC (A/B only): an NCO when off centre, then the
+    /// pipeline's own decimation.
+    Nco(Option<Nco>),
+}
+
+/// What the decode loop keeps between events: the identifier table,
+/// counts, the vocoder and the audio file.
+struct Output {
+    ident_table: IdentTable,
+    tsbk_count: u64,
+    decoder: Option<ImbeDecoder>,
+    wav_writer: Option<WavWriter>,
+    heartbeat: HeartbeatState,
+}
+
+impl Output {
+    /// Handle one event of `pipeline`, decoding the channel at
+    /// `channel_frequency`: count it for the heartbeat and write it.
+    fn handle(
+        &mut self,
+        event: ReceiverEvent,
+        pipeline: &ChannelPipeline,
+        channel_frequency: Frequency,
+        out: &mut impl Write,
+    ) {
+        if matches!(event, ReceiverEvent::Nid(_)) {
+            self.heartbeat.record_cc_sync();
+        }
+        self.heartbeat.record_carrier(carrier_estimate(
+            pipeline.carrier_offset_hz(),
+            channel_frequency,
+        ));
+        event_handler::handle_receiver_event(
+            pipeline.current_nac(),
+            &mut self.ident_table,
+            &mut self.tsbk_count,
+            &mut self.decoder,
+            self.wav_writer.as_mut(),
+            event,
+            out,
+        );
+    }
 }
 
 /// Run the control channel decode pipeline.
@@ -67,37 +120,49 @@ pub fn decode_control_channel(
         nid_integrity: config.nid_integrity,
         sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
     };
-    let mut pipeline = ChannelPipeline::new(pipeline_config)?;
-    let mut ident_table = IdentTable::new();
-    let mut tsbk_count: u64 = 0;
-    let mut decoder = if config.decode_audio {
-        Some(ImbeDecoder::new())
-    } else {
-        None
+    let (mut pipeline, mut tuner) = match config.front_end {
+        FrontEnd::Channelizer => {
+            let pipeline = ChannelPipeline::new_at_if(PipelineConfig {
+                sample_rate: pipeline::CHANNEL_RATE,
+                ..pipeline_config
+            })?;
+            let channel = SingleChannel::new(
+                config.sample_rate,
+                config.offset_hz,
+                &DecimationParams::default(),
+            )?;
+            (pipeline, Tuner::Channel(Box::new(channel)))
+        }
+        FrontEnd::Ddc => {
+            let nco = (config.offset_hz != 0.0)
+                .then(|| Nco::new(config.offset_hz, f64::from(config.sample_rate)));
+            (ChannelPipeline::new(pipeline_config)?, Tuner::Nco(nco))
+        }
     };
-
-    let mut wav_writer = if let Some(path) = &config.audio_file {
-        let writer = WavWriter::create(Path::new(path))
-            .map_err(|e| anyhow::anyhow!("failed to create WAV file '{path}': {e}"))?;
-        tracing::info!(path, "writing decoded audio to WAV file");
-        Some(writer)
-    } else {
-        None
-    };
-
-    let mut nco = if config.offset_hz != 0.0 {
+    if config.offset_hz != 0.0 {
         tracing::info!(
             offset_hz = config.offset_hz,
-            "applying NCO shift from center"
+            "tuning the channel off centre"
         );
-        Some(Nco::new(config.offset_hz, config.sample_rate as f64))
-    } else {
-        None
+    }
+    let wav_writer = match &config.audio_file {
+        Some(path) => {
+            let writer = WavWriter::create(Path::new(path))
+                .map_err(|e| anyhow::anyhow!("failed to create WAV file '{path}': {e}"))?;
+            tracing::info!(path, "writing decoded audio to WAV file");
+            Some(writer)
+        }
+        None => None,
     };
-
+    let mut output = Output {
+        ident_table: IdentTable::new(),
+        tsbk_count: 0,
+        decoder: config.decode_audio.then(ImbeDecoder::new),
+        wav_writer,
+        heartbeat: HeartbeatState::new(),
+    };
     let heartbeat_samples = u64::from(config.sample_rate) * config.heartbeat_seconds;
-    let mut heartbeat = HeartbeatState::new();
-
+    let channel_frequency = config.channel_frequency;
     let mut stdout = std::io::LineWriter::new(std::io::stdout().lock());
 
     for iq_sample in source.by_ref() {
@@ -105,41 +170,34 @@ pub fn decode_control_channel(
             tracing::info!("interrupted by signal");
             break;
         }
-
-        let sample = match nco.as_mut() {
-            Some(nco) => nco.shift(iq_sample),
-            None => iq_sample,
-        };
-
-        if let Some(event) = pipeline.process_sample(sample) {
-            if matches!(event, ReceiverEvent::Nid(_)) {
-                heartbeat.record_cc_sync();
+        match &mut tuner {
+            Tuner::Nco(nco) => {
+                let sample = nco.as_mut().map_or(iq_sample, |nco| nco.shift(iq_sample));
+                if let Some(event) = pipeline.process_sample(sample) {
+                    output.handle(event, &pipeline, channel_frequency, &mut stdout);
+                }
             }
-            heartbeat.record_carrier(carrier_estimate(
-                pipeline.carrier_offset_hz(),
-                config.channel_frequency,
-            ));
-            let nac = pipeline.current_nac();
-            event_handler::handle_receiver_event(
-                nac,
-                &mut ident_table,
-                &mut tsbk_count,
-                &mut decoder,
-                wav_writer.as_mut(),
-                event,
-                &mut stdout,
-            );
+            Tuner::Channel(channel) => {
+                for &sample in channel.push(iq_sample) {
+                    if let Some(event) = pipeline.process_sample(sample) {
+                        output.handle(event, &pipeline, channel_frequency, &mut stdout);
+                    }
+                }
+            }
         }
 
         // CC mode has no voice channels.
-        if let Some(event) =
-            heartbeat.maybe_produce(heartbeat_samples, config.heartbeat_seconds, tsbk_count, 0)
-        {
+        if let Some(event) = output.heartbeat.maybe_produce(
+            heartbeat_samples,
+            config.heartbeat_seconds,
+            output.tsbk_count,
+            0,
+        ) {
             emit_heartbeat_event(&event, &mut stdout);
         }
     }
 
-    if let Some(writer) = wav_writer {
+    if let Some(writer) = output.wav_writer {
         writer
             .finalize()
             .map_err(|e| anyhow::anyhow!("failed to finalize WAV file: {e}"))?;
@@ -150,7 +208,7 @@ pub fn decode_control_channel(
 
     tracing::info!(
         samples = pipeline.sample_count(),
-        tsbks = tsbk_count,
+        tsbks = output.tsbk_count,
         "decode complete"
     );
     Ok(())
@@ -243,6 +301,7 @@ mod tests {
             heartbeat_seconds: 10,
             quality: false,
             channel_frequency: Frequency::from_hz(0),
+            front_end: FrontEnd::default(),
         };
         assert_eq!(config.sample_rate, 2_400_000);
         assert_eq!(config.heartbeat_seconds, 10);
@@ -314,6 +373,7 @@ mod tests {
             heartbeat_seconds: 0,
             quality: true,
             channel_frequency: Frequency::from_hz(853_450_000),
+            front_end: FrontEnd::default(),
         };
         let mut pipeline = ChannelPipeline::new(PipelineConfig {
             sample_rate: config.sample_rate,

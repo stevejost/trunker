@@ -2,6 +2,7 @@
 
 pub mod afc;
 pub mod agc;
+pub mod channelizer;
 pub mod costas;
 pub mod cqpsk_demod;
 pub mod cqpsk_mod;

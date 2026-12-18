@@ -476,6 +476,13 @@ impl ChannelPipeline {
         ))
     }
 
+    /// Build a pipeline for samples already at the 24 kHz IF (from the
+    /// channelizer, #145) with the production parameters: no decimation
+    /// filter at all. `config.sample_rate` must be [`CHANNEL_RATE`].
+    pub fn new_at_if(config: PipelineConfig) -> Result<Self, DecimationError> {
+        Self::with_params_at_if(config, &ReceiverParams::production())
+    }
+
     /// Build a pipeline for samples already at the 24 kHz IF (an IF clip
     /// cut by the decimator): no decimation filter at all, so a clip
     /// decodes exactly as the channel did inside the wideband decode.
@@ -1699,6 +1706,70 @@ mod tests {
         }
     }
 
+    /// `signal` (at the 48 kHz test rate) through the channelizer, at the
+    /// 24 kHz IF, as production feeds a pipeline since #145.
+    fn channelized(signal: &[Complex<f32>]) -> Vec<Complex<f32>> {
+        let params = crate::params::DecimationParams::default();
+        let mut channel =
+            crate::dsp::channelizer::SingleChannel::new(TEST_RATE, 0.0, &params).unwrap();
+        signal
+            .iter()
+            .flat_map(|&sample| channel.push(sample).to_vec())
+            .collect()
+    }
+
+    /// A CQPSK pipeline at the IF, as the channelizer feeds it.
+    fn cqpsk_pipeline_at_if(sync_timeout_samples: Option<u32>) -> ChannelPipeline {
+        ChannelPipeline::new_at_if(PipelineConfig {
+            sample_rate: CHANNEL_RATE,
+            modulation: Modulation::Cqpsk,
+            nid_integrity: NidIntegrityPolicy::default(),
+            sync_timeout_samples,
+        })
+        .unwrap()
+    }
+
+    /// The carrier acquisition tests above, behind the channelizer (#145):
+    /// within the Costas loop's reach, beyond a quadrant, and across the
+    /// 4800 Hz symbol-rate alias, a cold pipeline finds the carrier and
+    /// decodes the frames as it does behind the DDC.
+    #[test]
+    fn behind_the_channelizer_a_cold_pipeline_acquires_across_the_alias_range() {
+        for offset_hz in [-1_150.0, LO_OFFSET_HZ, 2_600.0, 3_000.0, 4_000.0, -3_000.0] {
+            let mut pipeline = cqpsk_pipeline_at_if(None);
+            let decoded = count_nids(&mut pipeline, channelized(&frames_off_by(offset_hz)));
+            let estimate = carrier_estimate_hz(&pipeline);
+            assert!(
+                (estimate - offset_hz).abs() < 20.0,
+                "{offset_hz:.0} Hz estimated as {estimate:.1} Hz"
+            );
+            assert!(decoded >= FRAMES - 2, "{offset_hz:.0} Hz: {decoded} NIDs");
+        }
+    }
+
+    /// [`cold_pipeline_far_off_acquires_in_its_first_window`] behind the
+    /// channelizer: the first lag-one window still moves the rotator, so
+    /// the frames decode with no sync timeout.
+    #[test]
+    fn behind_the_channelizer_a_far_off_pipeline_acquires_in_its_first_window() {
+        const OFFSET_HZ: f64 = 2_600.0;
+        const TIMEOUT_SAMPLES: u32 = 12_000;
+        let warmup_symbols = TIMEOUT_SAMPLES as usize / 10;
+        let signal = channelized(&with_lo_offset(
+            synthetic_frames_after(warmup_symbols),
+            (std::f64::consts::TAU * OFFSET_HZ / SYMBOL_RATE as f64) as f32,
+        ));
+        let mut pipeline = cqpsk_pipeline_at_if(Some(TIMEOUT_SAMPLES));
+        let decoded = count_nids(&mut pipeline, signal);
+        assert_eq!(pipeline.sync_timeout_resets(), 0);
+        assert!(decoded >= FRAMES - 2, "{decoded} NIDs");
+        let estimate = carrier_estimate_hz(&pipeline);
+        assert!(
+            (estimate - OFFSET_HZ).abs() < 20.0,
+            "estimated as {estimate:.1} Hz"
+        );
+    }
+
     /// The whole carrier estimate of a CQPSK pipeline, in hertz.
     fn carrier_estimate_hz(pipeline: &ChannelPipeline) -> f64 {
         match &pipeline.demod_path {
@@ -2424,6 +2495,9 @@ mod tests {
         let params = ReceiverParams::default();
         let pipeline = ChannelPipeline::with_params_at_if(config(CHANNEL_RATE), &params).unwrap();
         assert_eq!(pipeline.total_decimation(), 1);
+        let production = ChannelPipeline::new_at_if(config(CHANNEL_RATE)).unwrap();
+        assert_eq!(production.total_decimation(), 1);
+        assert!(ChannelPipeline::new_at_if(config(48_000)).is_err());
         let error = ChannelPipeline::with_params_at_if(config(48_000), &params).err();
         assert!(
             matches!(

@@ -49,6 +49,7 @@ use std::sync::atomic::AtomicBool;
 use trunker::call_stream::CallEvent;
 use trunker::decode::trunked::{self, TrunkedDecoderConfig};
 use trunker::decode::{DecoderEvent, EventSink};
+use trunker::dsp::channelizer::FrontEnd;
 use trunker::output::call_writer::AudioFormat;
 use trunker::p25::nid::NidIntegrityPolicy;
 use trunker::p25::tsbk::TsbkPayload;
@@ -83,31 +84,29 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// Last change (#162, #163, #108: the receiver round. The AFC with the
-// global LO error from the control channel, the normalised Gardner loop
-// seeded with the clock error that LO error implies, the AGC cold start
-// and timing gear-shift, a first-order Costas loop with its detector
-// clipped, and rotated frame syncs ignored while a pipeline settles).
-// Voice frames 59,278 -> 59,296 (+18), all on weak channels: 851.825 +9
-// (LDUs missed 1 -> 0) and 853.1625 +9 (2 -> 1). The weak four's impaired
-// share fell 3.45% -> 2.03% (851.625 2.43 -> 0.99, 851.825 5.05 -> 2.64,
-// 852.7375 4.62 -> 3.20, 853.1625 2.81 -> 2.43), and 853.6125's 1.84% ->
-// 1.34%. Every other channel decodes the same frames with the same
-// impaired share; RMS phase error fell 0.1-0.9 degrees on all but 852.25
-// (unchanged). No channel lost a frame. The two recovered LDUs and better
-// link control on the weak channels add 38 link_control, 12
-// crypto_control, 2 data_fragment and 1 voice_header line. The control
-// channel gains 3 TSBKs at the start of the recording (12,148 -> 12,151;
-// the AGC cold start and timing gear-shift settle within the first TSDU,
-// #163) and loses
-// none: every baseline TSBK is in the new decode, in order and unchanged.
-// Calls (331), talkgroups and voice frequencies are unchanged. Lines
-// 94,283 -> 94,357.
+// Last change (#145: the FFT channelizer replaces the per-channel NCO and
+// decimation cascade; same filter, computed per block). Voice frames
+// (59,296), calls (331), talkgroups, voice frequencies and every TSBK
+// (12,151, in order and unchanged) are the same. 40 lines are new: link
+// control words at the start of calls (35 GRP_V_CH_USR, each naming its
+// call's talkgroup, and 5 UNT_ANS_REQ), because a channel now starts with
+// the channelizer block its grant was decoded in, up to 4.5 ms before the
+// grant, where the DDC started at the grant: 851.2625 +4, 851.325 +4,
+// 851.3875 +1, 851.625 +1, 851.65 +3, 851.75 +2, 851.8 +3, 851.825 +2,
+// 852.3 +4, 852.4625 +1, 852.575 +2, 852.6875 +2, 852.7375 +1, 853.1625
+// +1, 853.2625 +2, 853.6125 +1, 853.7125 +2, 853.8 +3, 853.9 +1. 25 voice
+// frames on weak channels change in place, as each channel's IF is now
+// sampled at fixed instants rather than from its grant (851.625 7,
+// 851.825 11, 851.85 1, 852.7375 3, 853.1625 3; 157 -> 154 bit errors in
+// all, 56,588 -> 56,590 clean frames). 851.825's impaired share moves
+// 2.64% -> 2.68% (one frame); no other channel's moves. Lines 94,357 ->
+// 94,397. docs/DECODER.md ("Gold Baseline History") keeps the receiver
+// round's account.
 
 /// FNV-1a digest of the default JSON output (every line).
-const EXPECTED_DECODE_DIGEST: u64 = 0x037a_ec29_8682_c1c2;
+const EXPECTED_DECODE_DIGEST: u64 = 0x886a_5451_39a7_0b61;
 /// JSON lines in the default output.
-const EXPECTED_LINES: usize = 94_357;
+const EXPECTED_LINES: usize = 94_397;
 
 /// `voice_frame` lines in the decode.
 const EXPECTED_VOICE_FRAMES: usize = 59_296;
@@ -312,6 +311,7 @@ fn decoder_config(sample_rate: u32, center_frequency: u64) -> TrunkedDecoderConf
         heartbeat_seconds: 0,
         control_channels: vec![CONTROL_CHANNEL_HZ],
         realtime: false,
+        front_end: FrontEnd::default(),
     }
 }
 
