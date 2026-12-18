@@ -286,9 +286,12 @@ of the receive filter droop inside the signal band (at 2.4 MS/s about
 the end-to-end figure at about 29.5 dB at 2.4 MS/s and 26.6 dB at 6 MS/s
 (20.2 and 19.4 dB with the RRC). Compensating that droop is open work. The hidden option
 `--cqpsk-rx-filter rrc` brings the old filter back, for live A/B
-comparison only. Its output matches the pre-#155 decoder except for
-`snr_est_db` in the `--quality` lines, which reads about 1 dB high: the
-SNR estimate's floor and noise bandwidth are those of the spec filter.
+comparison only. It reverts the receive filter alone. The sync flywheel, the LSD
+fix and NID candidates stay active, so the output is not the pre-#155
+decoder's. Phase error returns to the old level. Under rrc, `snr_est_db` in
+the `--quality` lines reads about 0.3 dB high on average (range -0.4 to
++0.8 dB), because the SNR estimate's floor and noise bandwidth are those of
+the spec filter.
 
 #### 3c. Frame Sync Tolerance and the Flywheel (#156)
 

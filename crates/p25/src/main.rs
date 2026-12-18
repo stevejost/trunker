@@ -277,9 +277,10 @@ enum Command {
         quality: bool,
 
         /// CQPSK receive filter: spec (default) or rrc, the filter used
-        /// before #155. Hidden: for live A/B comparison only. rrc gives
-        /// the pre-#155 output, except that --quality's snr_est_db reads
-        /// about 1 dB high (the SNR estimate assumes the spec filter).
+        /// before #155. Hidden: for live A/B comparison only. rrc reverts
+        /// the receive filter alone; later receiver fixes stay active.
+        /// --quality's snr_est_db reads about 0.3 dB high under rrc (the
+        /// SNR estimate assumes the spec filter).
         #[arg(long, value_enum, default_value = "spec", hide = true)]
         cqpsk_rx_filter: CliCqpskRxFilter,
     },
@@ -432,9 +433,10 @@ enum Command {
         quality: bool,
 
         /// CQPSK receive filter: spec (default) or rrc, the filter used
-        /// before #155. Hidden: for live A/B comparison only. rrc gives
-        /// the pre-#155 output, except that --quality's snr_est_db reads
-        /// about 1 dB high (the SNR estimate assumes the spec filter).
+        /// before #155. Hidden: for live A/B comparison only. rrc reverts
+        /// the receive filter alone; later receiver fixes stay active.
+        /// --quality's snr_est_db reads about 0.3 dB high under rrc (the
+        /// SNR estimate assumes the spec filter).
         #[arg(long, value_enum, default_value = "spec", hide = true)]
         cqpsk_rx_filter: CliCqpskRxFilter,
     },
