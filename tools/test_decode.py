@@ -151,7 +151,8 @@ class DecodeCacheTest(unittest.TestCase):
         self.assertEqual(meta["binary_sha256"], decode.file_sha256(self.binary))
         self.assertIn("cwd_git_describe", meta)
         self.assertEqual(meta["binary_version"], "p25 0.0.0")
-        self.assertIn("user_cpu_seconds", meta)
+        for figure in ("wall_seconds", "user_cpu_seconds", "system_cpu_seconds", "max_rss_kb"):
+            self.assertIn(figure, meta)
 
         again, hit = decode.cached_decode(self.cache, self.binary, self.args)
         self.assertTrue(hit)
