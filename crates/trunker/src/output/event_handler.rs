@@ -41,7 +41,7 @@ pub fn handle_receiver_event(
             tracing::debug!(
                 nac = %nid.access_code,
                 duid = ?nid.data_unit,
-                parity_ok = nid.parity_ok,
+                integrity_ok = nid.integrity_ok,
                 "NID decoded"
             );
         }
@@ -152,7 +152,7 @@ mod tests {
         let nid = crate::p25::nid::NetworkId {
             access_code: Nac::new(0x293),
             data_unit: crate::p25::nid::DataUnit::TrunkingSignaling,
-            parity_ok: true,
+            integrity_ok: true,
         };
         let event = ReceiverEvent::Nid(nid);
         let mut output = Vec::new();

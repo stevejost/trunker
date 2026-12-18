@@ -35,9 +35,9 @@ use trunker::decode::{DecoderEvent, EventSink};
 use trunker::dsp::cqpsk_mod::cqpsk_modulate;
 use trunker::output::call_writer::AudioFormat;
 use trunker::p25::ident::IdentTable;
-use trunker::p25::nid::NidIntegrityPolicy;
+use trunker::p25::nid::{DataUnit, NidIntegrityPolicy, NidWord};
 use trunker::p25::tsbk::{Tsbk, TsbkHeader, TsbkOpcode, TsbkPayload};
-use trunker::p25::types::{ChannelNumber, Dibit, Frequency, SourceId, TalkgroupId};
+use trunker::p25::types::{ChannelNumber, Dibit, Frequency, Nac, SourceId, TalkgroupId};
 use trunker::pipeline::Modulation;
 use trunker::sdr::cf32_reader::Cf32Reader;
 use trunker::sdr::sample_source::SampleSource;
@@ -54,7 +54,7 @@ const SYNTHETIC_RATE: u32 = 48_000;
 /// Samples per symbol at the synthetic rate (4800 baud).
 const SAMPLES_PER_SYMBOL: usize = 10;
 
-/// RRC roll-off for P25 CQPSK.
+/// Raised cosine roll-off of the CQPSK transmit filter (TIA-102.BAAA-B §8.3).
 const EXCESS_BANDWIDTH: f32 = 0.2;
 
 /// Base frequency of the test channel identifier (hertz).
@@ -97,11 +97,10 @@ fn idle(index: usize) -> Dibit {
     Dibit::new(if index.is_multiple_of(2) { 0b01 } else { 0b11 })
 }
 
-/// BCH-encoded NID word (63-bit codeword plus even parity bit).
+/// NID word as transmitted: BCH codeword and TIA-102.BAAA-B Table 18 P
+/// bit.
 fn nid_word(nac: u16, duid: u8) -> u64 {
-    let data = ((nac & 0x0FFF) << 4) | u16::from(duid & 0x0F);
-    let shifted = trunker::p25::bch::encode(data) << 1;
-    shifted | u64::from(!shifted.count_ones().is_multiple_of(2))
+    NidWord::encode(Nac::new(nac), DataUnit::from_bits(duid)).value()
 }
 
 /// The low `count` dibits of `word`, most significant first.

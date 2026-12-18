@@ -326,6 +326,79 @@ pub fn encode(data: u16) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::rngs::SmallRng;
+    use rand::{Rng, SeedableRng};
+
+    /// Random codewords tried per error weight in the sampled radius test.
+    const RANDOM_TRIALS_PER_WEIGHT: usize = 300;
+
+    /// A random error pattern of exactly `weight` bits within 63 bits.
+    fn random_error_pattern(rng: &mut SmallRng, weight: usize) -> u64 {
+        rand::seq::index::sample(rng, FIELD_ORDER, weight)
+            .iter()
+            .fold(0u64, |pattern, bit| pattern | 1u64 << bit)
+    }
+
+    #[test]
+    fn decode_corrects_every_pattern_up_to_three_errors() {
+        // Exhaustive over all 1 + 63 + 1953 + 39711 patterns of weight 0-3.
+        let codeword = encode(0x5FC7);
+        for first in 0..FIELD_ORDER {
+            for second in first..FIELD_ORDER {
+                for third in second..FIELD_ORDER {
+                    let pattern = 1u64 << first | 1u64 << second | 1u64 << third;
+                    assert_eq!(
+                        decode(codeword ^ pattern),
+                        Some(BchResult {
+                            corrected: codeword,
+                            errors_corrected: pattern.count_ones() as usize,
+                        }),
+                        "error pattern {pattern:#018X}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_corrects_random_patterns_up_to_eleven_errors() {
+        // C(63, 11) is too many patterns to try, so sample every weight
+        // up to the full radius on random codewords.
+        let mut rng = SmallRng::seed_from_u64(146);
+        for weight in 0..=MAX_ERRORS {
+            for _ in 0..RANDOM_TRIALS_PER_WEIGHT {
+                let codeword = encode(rng.random());
+                let pattern = random_error_pattern(&mut rng, weight);
+                assert_eq!(
+                    decode(codeword ^ pattern),
+                    Some(BchResult {
+                        corrected: codeword,
+                        errors_corrected: weight,
+                    }),
+                    "codeword {codeword:#018X}, error pattern {pattern:#018X}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decode_beyond_radius_never_returns_the_sent_codeword() {
+        // Twelve errors: the decoder may fail or find another codeword
+        // within distance 11, but it must not panic or claim the original.
+        let mut rng = SmallRng::seed_from_u64(147);
+        for _ in 0..RANDOM_TRIALS_PER_WEIGHT {
+            let codeword = encode(rng.random());
+            let received = codeword ^ random_error_pattern(&mut rng, MAX_ERRORS + 1);
+            if let Some(result) = decode(received) {
+                assert_ne!(result.corrected, codeword);
+                assert_eq!(
+                    (result.corrected ^ received).count_ones() as usize,
+                    result.errors_corrected
+                );
+                assert!(result.errors_corrected <= MAX_ERRORS);
+            }
+        }
+    }
 
     // -- GF(2^6) field tests --
 

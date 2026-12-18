@@ -10,7 +10,7 @@
 
 use super::interpolator::lagrange4_real;
 use super::slicer::DibitSlicer;
-use super::sync::SyncDetector;
+use super::sync::{C4FM_MAX_SYNC_BIT_ERRORS, SyncDetector};
 use super::timing::SymbolEvent;
 
 /// Nominal samples per symbol at 24 kHz sample rate, 4800 baud.
@@ -71,7 +71,7 @@ impl GardnerSymbolTiming {
     pub fn new() -> Self {
         Self {
             slicer: DibitSlicer::new(),
-            sync_detector: SyncDetector::new(),
+            sync_detector: SyncDetector::new(C4FM_MAX_SYNC_BIT_ERRORS),
             delay_line: [0.0; DELAY_LINE_SIZE],
             write_index: 0,
             mu: NOMINAL_OMEGA,
@@ -131,7 +131,7 @@ impl GardnerSymbolTiming {
         if self.sync_detector.feed(dibit) {
             self.locked = true;
             self.calibrate_from_sync();
-            return Some(SymbolEvent::SyncDetected);
+            return Some(SymbolEvent::SyncDetected(dibit));
         }
 
         if self.locked {
@@ -270,7 +270,7 @@ mod tests {
 
         let mut found_sync = false;
         for sample in baseband {
-            if let Some(SymbolEvent::SyncDetected) = timing.process(sample) {
+            if let Some(SymbolEvent::SyncDetected(_)) = timing.process(sample) {
                 found_sync = true;
             }
         }
@@ -343,7 +343,7 @@ mod tests {
 
         let mut found_sync = false;
         for sample in shifted {
-            if let Some(SymbolEvent::SyncDetected) = timing.process(sample) {
+            if let Some(SymbolEvent::SyncDetected(_)) = timing.process(sample) {
                 found_sync = true;
             }
         }

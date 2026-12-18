@@ -160,61 +160,58 @@ pub fn hexbits_to_bytes(hexbits: &[Hexbit], bytes: &mut [u8]) {
 // Data fragment decoder
 // ---------------------------------------------------------------------------
 
+/// Number of cyclic (16,8,5) code words in the low-speed data of a frame
+/// group (TIA-102.BAAA-B Figures 31/32: "LSD, 32 bits, 2 cyclic code
+/// words").
+const LSD_CODE_WORDS: usize = 2;
+
+/// Bits in one cyclic (16,8,5) code word.
+const LSD_CODE_WORD_BITS: u32 = 16;
+
 /// Accumulates the low-speed data fragment and decodes via cyclic code.
 ///
 /// Per TIA-102.BAAA-B Figures 31/32: "LSD, 32 bits, 2 cyclic code words".
 /// Each code word is 8 dibits (16 bits), decoded via cyclic(16,8,5) to one
 /// data byte. The two bytes form a 16-bit low-speed data word.
+///
+/// Both code words are always taken in before anything is decoded, so a
+/// failed first word cannot cut the fragment short and shift voice
+/// frame 9.
 struct DataFragmentReceiver {
-    /// Dibit accumulator for the current coded word.
-    word_accumulator: u16,
-    /// Number of dibits in the current word.
-    word_dibit_count: usize,
-    /// First decoded byte (high byte of the result), if already decoded.
-    first_byte: Option<u8>,
+    /// The coded bits received so far, first received in the most
+    /// significant position.
+    coded: u32,
+    /// Number of dibits received.
+    dibit_count: usize,
 }
 
 impl DataFragmentReceiver {
     fn new() -> Self {
         Self {
-            word_accumulator: 0,
-            word_dibit_count: 0,
-            first_byte: None,
+            coded: 0,
+            dibit_count: 0,
         }
     }
 
-    /// Feed one dibit. Returns `Some(value)` when both cyclic code words
-    /// have been decoded, or `Some(Err)` if cyclic decode fails.
+    /// Feed one dibit. Returns `Some(Ok(value))` once both cyclic code
+    /// words are in and decoded, or `Some(Err)` at that point if either
+    /// one is uncorrectable.
     fn feed(&mut self, dibit: Dibit) -> Option<Result<u16, P25Error>> {
-        self.word_accumulator = (self.word_accumulator << 2) | u16::from(dibit.bits());
-        self.word_dibit_count += 1;
+        self.coded = (self.coded << 2) | u32::from(dibit.bits());
+        self.dibit_count += 1;
 
-        if self.word_dibit_count < DATA_FRAG_DIBITS {
+        if self.dibit_count < DATA_FRAG_DIBITS * LSD_CODE_WORDS {
             return None;
         }
 
-        // One complete 8-dibit (16-bit) cyclic codeword collected.
-        let word = self.word_accumulator;
-        self.word_accumulator = 0;
-        self.word_dibit_count = 0;
-
-        let data_byte = match cyclic::decode(word) {
-            Some((data, _errors)) => data,
-            None => return Some(Err(P25Error::CyclicUnrecoverable)),
+        // Each half is one 16-bit code word; the casts keep its 16 bits.
+        let first = cyclic::decode((self.coded >> LSD_CODE_WORD_BITS) as u16);
+        let second = cyclic::decode(self.coded as u16);
+        let result = match (first, second) {
+            (Some((high, _)), Some((low, _))) => Ok((u16::from(high) << 8) | u16::from(low)),
+            _ => Err(P25Error::CyclicUnrecoverable),
         };
-
-        match self.first_byte {
-            None => {
-                // First codeword decoded — store high byte, wait for second.
-                self.first_byte = Some(data_byte);
-                None
-            }
-            Some(hi) => {
-                // Second codeword decoded — combine into 16-bit result.
-                let result = (u16::from(hi) << 8) | u16::from(data_byte);
-                Some(Ok(result))
-            }
-        }
+        Some(result)
     }
 }
 
@@ -324,10 +321,9 @@ impl FrameGroupReceiver {
             _ => State::Done,
         };
 
-        match VoiceFrame::decode(&frame_array) {
-            Ok(frame) => Some(FrameGroupEvent::VoiceFrame(frame)),
-            Err(err) => Some(FrameGroupEvent::Error(err)),
-        }
+        Some(FrameGroupEvent::VoiceFrame(VoiceFrame::decode(
+            &frame_array,
+        )))
     }
 
     /// Collect an extra piece dibit.
@@ -361,17 +357,12 @@ impl FrameGroupReceiver {
 
     /// Collect a data fragment dibit.
     fn feed_data_fragment(&mut self, dibit: Dibit) -> Option<FrameGroupEvent> {
-        match self.data_fragment.feed(dibit) {
-            Some(Ok(data)) => {
-                self.state = State::VoiceFrame;
-                Some(FrameGroupEvent::DataFragment(data))
-            }
-            Some(Err(err)) => {
-                self.state = State::VoiceFrame;
-                Some(FrameGroupEvent::Error(err))
-            }
-            None => None,
-        }
+        let result = self.data_fragment.feed(dibit)?;
+        self.state = State::VoiceFrame;
+        Some(match result {
+            Ok(data) => FrameGroupEvent::DataFragment(data),
+            Err(err) => FrameGroupEvent::Error(err),
+        })
     }
 }
 
@@ -473,14 +464,86 @@ mod tests {
 
     /// Build a data fragment (16 dibits = 2 cyclic code words) from two bytes.
     fn build_data_fragment(hi_byte: u8, lo_byte: u8) -> Vec<Dibit> {
+        build_data_fragment_with_errors(hi_byte, lo_byte, [0, 0])
+    }
+
+    /// Build a data fragment from two bytes, with `errors[i]` XORed into
+    /// code word `i`.
+    fn build_data_fragment_with_errors(hi_byte: u8, lo_byte: u8, errors: [u16; 2]) -> Vec<Dibit> {
         let mut dibits = Vec::with_capacity(DATA_FRAG_DIBITS * 2);
-        for &byte_val in &[hi_byte, lo_byte] {
-            let coded = cyclic::encode(byte_val);
+        for (byte_val, error) in [hi_byte, lo_byte].into_iter().zip(errors) {
+            let coded = cyclic::encode(byte_val) ^ error;
             for i in (0..8).rev() {
                 dibits.push(Dibit::new(((coded >> (i * 2)) & 0x03) as u8));
             }
         }
         dibits
+    }
+
+    /// A 3-bit error pattern the cyclic (16,8,5) decoder cannot correct in
+    /// the code word for `byte` (it corrects 2 errors at most).
+    fn uncorrectable_error(byte: u8) -> u16 {
+        let codeword = cyclic::encode(byte);
+        (0..=u16::MAX)
+            .find(|pattern| {
+                pattern.count_ones() == 3 && cyclic::decode(codeword ^ pattern).is_none()
+            })
+            .expect("some 3-bit error pattern is uncorrectable")
+    }
+
+    /// The 6 extra pieces of an LDU1 carrying a valid link control word.
+    fn build_lc_extra_pieces() -> Vec<Vec<Dibit>> {
+        let mut hexbit_buf = [Hexbit::default(); 24];
+        let lc_bytes = [0x00u8, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01];
+        bytes_to_hexbits(&lc_bytes, &mut hexbit_buf[..12]);
+        reed_solomon::short::encode(&mut hexbit_buf);
+        hexbit_buf
+            .chunks(4)
+            .map(|piece| {
+                build_extra_piece(&[
+                    piece[0].bits(),
+                    piece[1].bits(),
+                    piece[2].bits(),
+                    piece[3].bits(),
+                ])
+            })
+            .collect()
+    }
+
+    /// Build a whole LDU1 in transmission order: `frame` as each of the 9
+    /// voice frames, valid link control, and `data_fragment` as the
+    /// low-speed data between frames 8 and 9.
+    fn build_ldu1(frame: &[Dibit; VOICE_FRAME_DIBITS], data_fragment: &[Dibit]) -> Vec<Dibit> {
+        let extra_pieces = build_lc_extra_pieces();
+        let mut dibits = Vec::new();
+        for frame_index in 0..9 {
+            dibits.extend_from_slice(frame);
+            match frame_index {
+                1..=6 => dibits.extend_from_slice(&extra_pieces[frame_index - 1]),
+                7 => dibits.extend_from_slice(data_fragment),
+                _ => {}
+            }
+        }
+        dibits
+    }
+
+    /// Feed every dibit and collect the events.
+    fn feed_all(recv: &mut FrameGroupReceiver, dibits: &[Dibit]) -> Vec<FrameGroupEvent> {
+        dibits
+            .iter()
+            .filter_map(|&dibit| recv.feed(dibit))
+            .collect()
+    }
+
+    /// The voice frames among `events`.
+    fn voice_frames(events: &[FrameGroupEvent]) -> Vec<&VoiceFrame> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                FrameGroupEvent::VoiceFrame(frame) => Some(frame),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -600,162 +663,108 @@ mod tests {
     #[test]
     fn frame_group_receiver_full_ldu1() {
         let mut recv = FrameGroupReceiver::new(FrameGroupType::LinkControl);
-        let mut events = Vec::new();
+        let ldu1 = build_ldu1(&build_zero_voice_frame(), &build_data_fragment(0x42, 0x37));
 
-        let frame = build_zero_voice_frame();
-
-        // Build valid LC extra data.
-        let mut hexbit_buf = [Hexbit::default(); 24];
-        let lc_bytes = [0x00u8, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01];
-        bytes_to_hexbits(&lc_bytes, &mut hexbit_buf[..12]);
-        reed_solomon::short::encode(&mut hexbit_buf);
-
-        let mut extra_pieces = Vec::new();
-        for piece_idx in 0..6 {
-            let start = piece_idx * 4;
-            let piece_hexbits = [
-                hexbit_buf[start].bits(),
-                hexbit_buf[start + 1].bits(),
-                hexbit_buf[start + 2].bits(),
-                hexbit_buf[start + 3].bits(),
-            ];
-            extra_pieces.push(build_extra_piece(&piece_hexbits));
-        }
-
-        let data_frag = build_data_fragment(0x42, 0x37);
-
-        // Frame 1
-        for dibit in &frame {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
-        // Frame 2
-        for dibit in &frame {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
-        // Extra 1
-        for dibit in &extra_pieces[0] {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
-        // Frame 3
-        for dibit in &frame {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
-        // Extra 2
-        for dibit in &extra_pieces[1] {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
-        // Frame 4
-        for dibit in &frame {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
-        // Extra 3
-        for dibit in &extra_pieces[2] {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
-        // Frame 5
-        for dibit in &frame {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
-        // Extra 4
-        for dibit in &extra_pieces[3] {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
-        // Frame 6
-        for dibit in &frame {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
-        // Extra 5
-        for dibit in &extra_pieces[4] {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
-        // Frame 7
-        for dibit in &frame {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
-        // Extra 6 (should produce LC event)
-        for dibit in &extra_pieces[5] {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
-        // Frame 8
-        for dibit in &frame {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
-        // Data fragment
-        for dibit in &data_frag {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
-        // Frame 9
-        for dibit in &frame {
-            if let Some(e) = recv.feed(*dibit) {
-                events.push(e);
-            }
-        }
+        let events = feed_all(&mut recv, &ldu1);
 
         assert!(recv.is_done());
 
         // Count event types.
-        let voice_frames = events
-            .iter()
-            .filter(|e| matches!(e, FrameGroupEvent::VoiceFrame(_)))
-            .count();
         let lc_events = events
             .iter()
             .filter(|e| matches!(e, FrameGroupEvent::LinkControl(_)))
             .count();
-        let data_events = events
+        let data_events: Vec<u16> = events
             .iter()
-            .filter(|e| matches!(e, FrameGroupEvent::DataFragment(_)))
-            .count();
-        let error_events = events
+            .filter_map(|e| match e {
+                FrameGroupEvent::DataFragment(data) => Some(*data),
+                _ => None,
+            })
+            .collect();
+        let errors: Vec<String> = events
             .iter()
-            .filter(|e| matches!(e, FrameGroupEvent::Error(_)))
-            .count();
+            .filter_map(|e| match e {
+                FrameGroupEvent::Error(err) => Some(format!("{err}")),
+                _ => None,
+            })
+            .collect();
 
-        assert_eq!(voice_frames, 9, "expected 9 voice frames");
+        assert_eq!(voice_frames(&events).len(), 9, "expected 9 voice frames");
         assert_eq!(lc_events, 1, "expected 1 link control event");
-        assert_eq!(data_events, 1, "expected 1 data fragment event");
+        assert_eq!(data_events, [0x4237], "expected 1 data fragment event");
+        assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+    }
+
+    /// Decode an LDU1 whose low-speed data carries `errors`, and check
+    /// that the LSD is reported as an error while voice frame 9 still
+    /// decodes cleanly, at its place.
+    fn assert_frame_9_aligned_despite_lsd_errors(errors: [u16; 2]) {
+        let frame = build_voice_frame(&[0x123, 0x456, 0x789, 0xABC, 0x1F0, 0x2E1, 0x3D2, 0x55]);
+        let expected = VoiceFrame::decode(&frame);
+        let mut recv = FrameGroupReceiver::new(FrameGroupType::LinkControl);
+        let ldu1 = build_ldu1(&frame, &build_data_fragment_with_errors(0x42, 0x37, errors));
+
+        let events = feed_all(&mut recv, &ldu1);
+
+        let frames = voice_frames(&events);
+        assert_eq!(frames.len(), 9, "expected 9 voice frames");
+        let frame_9 = frames[8];
         assert_eq!(
-            error_events,
-            0,
-            "expected no errors, got: {:?}",
-            events
-                .iter()
-                .filter_map(|e| match e {
-                    FrameGroupEvent::Error(err) => Some(format!("{err}")),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
+            frame_9.chunks, expected.chunks,
+            "voice frame 9 must stay aligned"
         );
+        assert_eq!(
+            frame_9.total_errors(),
+            0,
+            "voice frame 9 must decode cleanly"
+        );
+        let lsd_errors = events
+            .iter()
+            .filter(|e| matches!(e, FrameGroupEvent::Error(P25Error::CyclicUnrecoverable)))
+            .count();
+        assert_eq!(lsd_errors, 1, "the failed low-speed data is reported once");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, FrameGroupEvent::DataFragment(_))),
+            "no data fragment from a failed code word"
+        );
+        assert!(recv.is_done());
+    }
+
+    #[test]
+    fn failed_first_lsd_code_word_keeps_voice_frame_9_aligned() {
+        assert_frame_9_aligned_despite_lsd_errors([uncorrectable_error(0x42), 0]);
+    }
+
+    #[test]
+    fn failed_second_lsd_code_word_keeps_voice_frame_9_aligned() {
+        assert_frame_9_aligned_despite_lsd_errors([0, uncorrectable_error(0x37)]);
+    }
+
+    #[test]
+    fn data_fragment_waits_for_both_code_words_when_the_first_fails() {
+        let mut frag = DataFragmentReceiver::new();
+        let dibits = build_data_fragment_with_errors(0xAB, 0xCD, [uncorrectable_error(0xAB), 0]);
+
+        let (last, rest) = dibits.split_last().unwrap();
+        for dibit in rest {
+            assert!(frag.feed(*dibit).is_none(), "no result before 16 dibits");
+        }
+        assert!(matches!(
+            frag.feed(*last),
+            Some(Err(P25Error::CyclicUnrecoverable))
+        ));
+    }
+
+    #[test]
+    fn data_fragment_corrects_two_errors_per_code_word() {
+        let mut frag = DataFragmentReceiver::new();
+        let dibits = build_data_fragment_with_errors(0xAB, 0xCD, [0x8001, 0x0180]);
+
+        let result = dibits.iter().find_map(|dibit| frag.feed(*dibit));
+
+        assert_eq!(result.unwrap().unwrap(), 0xABCD);
     }
 
     /// Convert bytes to hexbits (6 bits each, MSB first).

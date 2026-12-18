@@ -7,6 +7,7 @@
 use trunker::p25::consts::{CODING_DIBITS, SYNC_SYMBOLS};
 use trunker::p25::crc;
 use trunker::p25::ident::IdentTable;
+use trunker::p25::nid::{DataUnit, NidWord};
 use trunker::p25::receiver::{DataUnitReceiver, ReceiverEvent};
 use trunker::p25::status::{StatusDeinterleaver, StreamSymbol};
 use trunker::p25::tsbk::{TsbkOpcode, TsbkPayload};
@@ -72,16 +73,10 @@ fn u64_to_dibits(word: u64) -> Vec<Dibit> {
         .collect()
 }
 
-/// Build a NID word with given NAC and DUID, properly BCH-encoded.
+/// Build a NID word for the given NAC and DUID, as transmitted: BCH
+/// codeword and TIA-102.BAAA-B Table 18 P bit.
 fn make_nid_word(nac: u16, duid: u8) -> u64 {
-    let data = ((nac & 0x0FFF) << 4) | u16::from(duid & 0x0F);
-    let bch_word = trunker::p25::bch::encode(data);
-    let shifted = bch_word << 1;
-    if !shifted.count_ones().is_multiple_of(2) {
-        shifted | 1
-    } else {
-        shifted
-    }
+    NidWord::encode(Nac::new(nac), DataUnit::from_bits(duid)).value()
 }
 
 /// Interleave coded dibits for transmission order.

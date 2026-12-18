@@ -8,7 +8,7 @@ use crate::p25::consts::SYMBOL_RATE;
 use crate::p25::types::Dibit;
 
 use super::slicer::DibitSlicer;
-use super::sync::SyncDetector;
+use super::sync::{C4FM_MAX_SYNC_BIT_ERRORS, SyncDetector};
 
 /// Number of baseband samples per symbol at 24 kHz output rate.
 const SAMPLES_PER_SYMBOL: usize = 5; // 24000 / 4800
@@ -57,7 +57,7 @@ impl SymbolTiming {
     pub fn new() -> Self {
         Self {
             slicer: DibitSlicer::new(),
-            sync_detector: SyncDetector::new(),
+            sync_detector: SyncDetector::new(C4FM_MAX_SYNC_BIT_ERRORS),
             sample_count: 0,
             timing_offset: 0,
             locked: false,
@@ -127,7 +127,7 @@ impl SymbolTiming {
         if self.sync_detector.feed(dibit) {
             self.locked = true;
             self.calibrate_from_sync();
-            return Some(SymbolEvent::SyncDetected);
+            return Some(SymbolEvent::SyncDetected(dibit));
         }
 
         if self.locked {
@@ -179,9 +179,9 @@ impl Default for SymbolTiming {
 /// Events produced by the symbol timing recovery block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolEvent {
-    /// Frame sync pattern detected. Subsequent symbols belong
-    /// to the new data unit.
-    SyncDetected,
+    /// Frame sync pattern detected, ending with this symbol. Subsequent
+    /// symbols belong to the new data unit.
+    SyncDetected(Dibit),
     /// A symbol was extracted at the correct timing point.
     Symbol(Dibit),
 }
@@ -223,7 +223,7 @@ mod tests {
 
         let mut found_sync = false;
         for sample in baseband {
-            if let Some(SymbolEvent::SyncDetected) = timing.process(sample) {
+            if let Some(SymbolEvent::SyncDetected(_)) = timing.process(sample) {
                 found_sync = true;
             }
         }

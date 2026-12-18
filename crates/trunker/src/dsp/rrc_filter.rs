@@ -38,7 +38,12 @@ impl RrcFilter {
     pub fn new(symbol_rate: f32, sample_rate: f32, excess_bw: f32, num_symbols: usize) -> Self {
         let sps = (sample_rate / symbol_rate).round() as usize;
         let num_taps = 2 * num_symbols * sps + 1;
-        let coefficients = design_rrc(sps, excess_bw, num_taps);
+        Self::from_coefficients(design_rrc(sps, excess_bw, num_taps))
+    }
+
+    /// Build a FIR filter from any real coefficients (for example the
+    /// CQPSK receive filter, see `cqpsk_rx_filter`).
+    pub fn from_coefficients(coefficients: Vec<f32>) -> Self {
         let buf_len = coefficients.len().next_power_of_two();
         Self {
             num_taps: coefficients.len(),
@@ -84,7 +89,7 @@ impl RrcFilter {
 ///        / (pi*t/T * (1 - (4*alpha*t/T)^2))
 ///
 /// where T is the symbol period and alpha is the excess bandwidth.
-fn design_rrc(samples_per_symbol: usize, alpha: f32, num_taps: usize) -> Vec<f32> {
+pub(crate) fn design_rrc(samples_per_symbol: usize, alpha: f32, num_taps: usize) -> Vec<f32> {
     let sps = samples_per_symbol as f32;
     let center = (num_taps - 1) as f32 / 2.0;
 
@@ -122,13 +127,14 @@ fn design_rrc(samples_per_symbol: usize, alpha: f32, num_taps: usize) -> Vec<f32
     coefficients
 }
 
-/// RRC matched filter for complex (I/Q) samples.
+/// Real-coefficient FIR filter for complex (I/Q) samples: an RRC from
+/// [`new`](Self::new), or any design from
+/// [`from_coefficients`](Self::from_coefficients).
 ///
-/// Applies the same real-valued RRC coefficients independently to
-/// the in-phase and quadrature channels. This is mathematically
-/// equivalent to complex convolution with a real-valued kernel.
-/// Used in the CQPSK demodulation path where the signal remains
-/// in the complex domain until after carrier recovery.
+/// Applies the same real-valued coefficients independently to the
+/// in-phase and quadrature channels. This is mathematically equivalent
+/// to complex convolution with a real-valued kernel. The CQPSK
+/// demodulator uses it as its receive filter (see `cqpsk_rx_filter`).
 #[derive(Debug)]
 pub struct ComplexRrcFilter {
     filter_i: RrcFilter,
@@ -143,6 +149,14 @@ impl ComplexRrcFilter {
         Self {
             filter_i: RrcFilter::new(symbol_rate, sample_rate, excess_bw, num_symbols),
             filter_q: RrcFilter::new(symbol_rate, sample_rate, excess_bw, num_symbols),
+        }
+    }
+
+    /// Build the filter from any real coefficients.
+    pub fn from_coefficients(coefficients: Vec<f32>) -> Self {
+        Self {
+            filter_i: RrcFilter::from_coefficients(coefficients.clone()),
+            filter_q: RrcFilter::from_coefficients(coefficients),
         }
     }
 
@@ -257,6 +271,25 @@ mod tests {
                 val2
             );
         }
+    }
+
+    #[test]
+    fn from_coefficients_convolves_with_them() {
+        let mut filter = ComplexRrcFilter::from_coefficients(vec![0.5, 0.25, -1.0]);
+        let impulse = [
+            Complex::new(1.0, -2.0),
+            Complex::new(0.0, 0.0),
+            Complex::new(0.0, 0.0),
+        ];
+        let response: Vec<Complex<f32>> = impulse.iter().map(|&x| filter.process(x)).collect();
+        assert_eq!(
+            response,
+            [
+                Complex::new(0.5, -1.0),
+                Complex::new(0.25, -0.5),
+                Complex::new(-1.0, 2.0)
+            ]
+        );
     }
 
     #[test]

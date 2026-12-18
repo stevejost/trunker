@@ -446,7 +446,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
                 tracing::debug!(
                     nac = %nid.access_code,
                     duid = ?nid.data_unit,
-                    parity_ok = nid.parity_ok,
+                    integrity_ok = nid.integrity_ok,
                     "CC NID decoded"
                 );
             }
@@ -1210,7 +1210,7 @@ mod tests {
         let nid = NetworkId {
             access_code: Nac::new(0x5FC),
             data_unit: DataUnit::VoiceSimpleTerminator,
-            parity_ok: true,
+            integrity_ok: true,
         };
         voice_event(ReceiverEvent::Nid(nid), None)
     }
