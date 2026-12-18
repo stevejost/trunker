@@ -114,14 +114,30 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // go from 14 or 15 errors to fewer than 10, and 63 of the other 64 sit
 // in LDUs whose other frames are noisy too (most at a call's end). Voice
 // frames, lines and the control channel are unchanged.
+//
+// Re-measured for #157 (feat/nid-candidates). Voice frames 59,071 ->
+// 59,143 (+72), lines 93,948 -> 94,053 (+105):
+// - On a voice channel locked to a NAC, a NID that BCH cannot correct is
+//   matched against the call NIDs with that NAC. 15 LDUs (+135 frames,
+//   with their link control, encryption sync and low-speed data) and 12
+//   TDULC link control words are recovered: 851.625 +54, 851.825 +36,
+//   852.7375 +27, 853.1625 +9, 853.6125 +9. Every recovered GRP_V_CH_USR
+//   names its call's talkgroup. One recovered LDU1, the last before a
+//   call's TDULCs, decodes as garbage (frames of 13 to 15 errors).
+// - A NID that BCH decodes to another NAC is rejected. Those were 7 LDUs
+//   read one dibit late (the cyclic code turns 0x5FC into 0x7F1/0x7F2),
+//   emitted under those NACs with 12 to 15 errors per frame: 851.625 -36,
+//   851.825 -18, 853.6125 -9 (-63 frames).
+// Calls, talkgroups and the control channel (12,147 TSBK lines) are
+// unchanged. Weak four: impaired 7.27% -> 6.64%, LDUs missed 23 -> 18.
 
 /// FNV-1a digest of the default JSON output (every line).
-const EXPECTED_DECODE_DIGEST: u64 = 0x68b4_0299_5bc1_5a7f;
+const EXPECTED_DECODE_DIGEST: u64 = 0xda19_0a6f_5c0c_c15b;
 /// JSON lines in the default output.
-const EXPECTED_LINES: usize = 93_948;
+const EXPECTED_LINES: usize = 94_053;
 
 /// `voice_frame` lines in the decode.
-const EXPECTED_VOICE_FRAMES: usize = 59_071;
+const EXPECTED_VOICE_FRAMES: usize = 59_143;
 /// Distinct voice channel frequencies carrying voice frames.
 const EXPECTED_VOICE_FREQUENCIES: usize = 23;
 /// Distinct talkgroups carrying voice frames.
