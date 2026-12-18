@@ -10,7 +10,6 @@ pub mod diff_decoder;
 pub mod filter;
 pub mod fm_demod;
 pub mod gardner;
-pub mod gardner_timing;
 pub mod interpolator;
 pub mod nco;
 pub mod probe;

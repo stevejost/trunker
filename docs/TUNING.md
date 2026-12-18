@@ -166,13 +166,12 @@ test fails when it no longer matches the registry.
 | `rx_filter.passband_edge_hz` | 4000 | 500 to 6000 | Spec receive filter: end of the flat passband, Hz |
 | `rx_filter.stopband_edge_hz` | 6000 | 600 to 12000 | Spec receive filter: where the cosine taper reaches zero, Hz |
 | `rx_filter.taps` | 51 | 5 to 255 | Receive filter taps at the 24 kHz IF (spec or RRC) |
-| `gardner.gain_mu` | 0.025 | 0 to 1 | Timing loop proportional gain, samples per unit of error |
-| `gardner.gain_omega` | 0.0000625 | 0 to 0.01 | Timing loop integral gain, samples/symbol per unit of error x abs(symbol) |
-| `gardner.omega_limit` | 0.002 | 0 to 1 | Largest deviation of samples per symbol from 5, samples (absolute) |
-| `gardner.error_clip` | 1 | 0.01 to 100 | Timing error clipped to +/- this |
-| `gardner.acquisition_gain_mu` | 0 | 0 to 1 | Proportional gain until the first frame sync; 0 = gain_mu throughout (off) |
-| `gardner.ted_power_alpha` | 0 | 0 to 1 | Timing error normalisation: symbol power smoothing per symbol; 0 = off |
-| `gardner.ted_power_reference` | 0 | 0 to 100 | Timing error normalisation: symbol power the error is scaled to; 0 = nominal (gain-neutral) |
+| `gardner.gain_mu` | 0.012 | 0 to 1 | Timing loop proportional gain after the first sync, samples per unit of normalised error |
+| `gardner.gain_omega` | 0.000002 | 0 to 0.01 | Timing loop integral gain after the first sync, samples/symbol per unit of normalised error |
+| `gardner.omega_limit` | 0.0005 | 0 to 0.5 | Largest deviation of samples per symbol from its centre (5 or the clock seed), samples |
+| `gardner.error_clip` | 1 | 0.01 to 100 | Normalised timing error clipped to +/- this |
+| `gardner.acquisition_gain_mu` | 0.1 | 0 to 1 | Timing loop proportional gain until the first sync (omega held until then) |
+| `gardner.power_alpha` | 0.01 | 0.000001 to 1 | Smoothing per symbol of the symbol power that normalises the timing error |
 | `costas.alpha` | 0.008 | 0 to 1 | Costas proportional gain, rad per unit of detector output |
 | `costas.beta` | 0.000016000002 | 0 to 0.1 | Costas integral gain, rad/symbol per unit of detector output |
 | `costas.max_phase` | 1.5707964 | 0.01 to 3.1415927 | Costas phase clamp, +/- rad |
@@ -193,24 +192,81 @@ test fails when it no longer matches the registry.
 | `c4fm.initial_outer_deviation_hz` | 1800 | 100 to 5000 | C4FM slicer's starting outer-symbol deviation, Hz |
 | `c4fm.search_window_symbols` | 96 | 24 to 10000 | C4FM symbols tried at one sampling phase before the next |
 
-Keys that are off by default take 0 for off: `gardner.acquisition_gain_mu`
-and `gardner.ted_power_alpha` (in the code they are `Option`s).
+### The CQPSK level plan (#163, #116)
 
-**The normalisation experiments are gain-neutral at the nominal level.**
-The Gardner and Costas loops see symbols far above the AGC reference: the
-spec receive filter passes the signal band with about 4.3 dB of gain, so
-|symbol|² is about 1.96 at the nominal level (`agc.reference` 0.85) where
-the AGC output power is 0.72. That nominal is computed on the BAAA-B
-raised cosine; the measured on-air pulse (#164) gives about 3.05, as the
-filter passes more of it. (With the #155 filter edges the nominal was
-2.94 and the CC-sample clip measured 3.26.) The pipeline derives this nominal symbol power
-from `agc.reference` and the receive filter's taps. Turning on
-`gardner.ted_power_alpha` scales the timing error to it
-(`gardner.ted_power_reference` 0 means "the nominal"; a value overrides
-it), and `costas.normalize_detector` multiplies the normalised detector
-by it. So at the nominal level both loops keep their gains, and only the
-dependence on the level goes: a sweep of these keys measures
-normalisation, not a lower loop gain.
+The loops see symbols far above the AGC reference: the spec receive
+filter passes the signal band with gain, so |symbol|² is about 3.05 on
+the measured on-air pulse (#164) at the nominal level (`agc.reference`
+0.85, AGC output power 0.72), and about 1.96 on the BAAA-B raised
+cosine. The pipeline derives this nominal from `agc.reference` and the
+receive filter's taps; `costas.normalize_detector` uses it.
+
+- **AGC.** The power estimate is the running mean of every sample until
+  that would weight a sample less than `agc.alpha`, then the EMA. So the
+  gain is right from the first sample after a start or a reset, instead
+  of ramping for about 80 ms from unity (#116). `agc.alpha` stays 0.005:
+  with the cold start fixed, 0.0005 to 0.005 are equal within the noise
+  on the clips (voice impaired 2.8 to 3.0%), and a slower AGC follows a
+  keyup more slowly.
+- **Timing loop.** The Gardner error is divided by a mean of |on-time
+  symbol|² (`gardner.power_alpha`, about 100 symbols), so its gains are in
+  samples per unit of normalised error and do not depend on the level.
+  The normalised detector's slope is about 0.68 per sample of timing
+  error on the measured pulse. Until the first frame sync the loop
+  acquires at `gardner.acquisition_gain_mu` (0.1: within 0.25 sample in
+  about 35 symbols from half a symbol off) with omega held at its centre;
+  after it, it tracks at `gardner.gain_mu` and `gardner.gain_omega`.
+  Omega's centre is 5 samples per symbol, or a clock-error seed
+  (`ChannelPipeline::seed_clock_error_ppm`), and `gardner.omega_limit`
+  (100 ppm) bounds it around that centre.
+
+Before #163 the error was not normalised: the old proportional gain
+0.025 was 0.076 in normalised units at the nominal level (six times
+today's), and the integral gain about 170 times today's. On the weak
+voice clips that swung omega across its whole ±0.002 clamp (pinned at 10
+to 17% of the frame syncs) and clipped 9 to 16% of the timing errors,
+with 4 symbol slips a minute on two of them; on the branch none is
+pinned, 2 to 3.4% clip, and the probe finds no slips.
+
+`tools/bench/gardner_gain_plan.json` is the gain sweep, 165 decodes in
+3 s over every clip of the SRRCS set:
+
+```text
+point  gardner.gain_mu  gardner.gain_omega  impaired_pct(voice)  tsbks(control)  holdout
+1      0.006            0                   2.82                 12324            ok
+4      0.012            0                   2.88                 12324            ok
+0      0.012            0.000002            2.90                 12324            ok
+2      0.006            0.000002            2.98                 12324            ok
+8      0.018            0.00001             2.99                 12324            ok
+6      0.018            0                   3.02                 12324            ok
+5      0.012            0.00001             3.22                 12324            ok
+9      0.025            0                   3.33                 12324            REJECTED (rush1m_853162500)
+12     0.05             0                   4.57                 12324            ok
+```
+
+The proportional gain is flat from 0.006 to 0.018 and worse above; the
+default, 0.012, is in the middle of the flat range (a finer grid, 0.006
+to 0.016 in steps of 0.002, spanned 2.8 to 3.2%). The integral gain is
+equal within the noise from 0 to 1e-5 (8e-5 was worse); 2e-6 keeps a
+small integrator, time constant 1.25 s, for a receiver whose clock is
+off. `gardner.omega_limit` (1e-4 to 2e-3) and
+`gardner.acquisition_gain_mu` (0.012 to 0.2) make no difference on the
+clips, which decode continuously; the acquisition gain is set by the
+tests of a cold burst in `pipeline.rs` instead, which on the old gains
+found a -44 dBFS burst's first NID only 240 to 600 symbols in, and now
+within the first frame at every sampling phase.
+
+One clip moves the other way: the OLD 853.1625 holdout decodes 333
+voice frames at every point of the plan, against 405 before #163. A
+call there is found 1.4 s late, after three sync-timeout restarts,
+although its syncs have no bit errors. Of everything swept only
+`agc.alpha` 0.05 recovers it, so this is the cold carrier loop: OLD's
+voice channels are about 570 Hz off, and after a restart the AGC's
+gain is now right at once, which changes how the Costas loop acquires
+that offset. In a full trunk decode the voice channels are seeded from
+the control channel and keep their AGC across restarts, and OLD's
+853.1625 decodes the same 414 frames as before. The cure is frequency
+acquisition (an FLL), not an AGC setting.
 
 Some experiments of the receiver audit are code changes, not keys: the
 Kaiser flat decimator (`TRUNKER_DEC`), an AGC after the receive filter

@@ -2,43 +2,95 @@
 //!
 //! Recovers symbol timing from a complex baseband signal using the
 //! Gardner algorithm. Processes one input sample at a time and produces
-//! a symbol-rate output when a symbol boundary is crossed.
+//! a symbol-rate output when a symbol instant is passed.
 //!
-//! The Gardner TED computes: `e = (last - current) * midpoint`
+//! The Gardner TED computes `e = Re{(last - current) · conj(midpoint)}`,
 //! where `midpoint` is the sample halfway between two symbol instants.
-//! A PI loop filter adjusts the sampling phase (`mu`) and the estimated
-//! samples-per-symbol (`omega`).
+//! The error is divided by the mean symbol power, so the loop gains do
+//! not depend on the signal level at the loop's input (#163). A PI loop
+//! filter adjusts the sampling phase (`mu`) and the estimated samples
+//! per symbol (`omega`).
+//!
+//! The loop changes gear at the first frame sync (#116): until then it
+//! acquires with a high proportional gain and `omega` held at its centre
+//! (nominal, or a clock-error seed); after it, it tracks with the
+//! tracking gains.
 
 use num_complex::Complex;
 
-use super::cqpsk_rx_filter::default_nominal_symbol_power;
+use super::agc::WarmStartPower;
 use super::interpolator::lagrange4_complex;
 use crate::params::GardnerParams;
 
-/// Nominal samples per symbol at 24 kHz IF rate with 4800 baud.
-const NOMINAL_OMEGA: f32 = 5.0;
+/// Nominal samples per symbol: the 24 kHz IF over 4800 baud
+/// (TIA-102.BAAA-B §8.2).
+pub const NOMINAL_OMEGA: f32 = 5.0;
 
-/// Proportional gain for the timing loop (controls mu).
-pub const GAIN_MU: f32 = 0.025;
-
-/// Integral gain for the timing loop (controls omega).
+/// Proportional gain while tracking: samples of timing correction per
+/// unit of normalised error.
 ///
-/// OP25 CQPSK path uses `0.1 * gain_mu^2` = 0.0000625.
-pub const GAIN_OMEGA: f32 = 0.1 * GAIN_MU * GAIN_MU; // 0.000_062_5
+/// The normalised detector's S-curve has a slope of about 0.68 per sample
+/// of timing error near lock on the measured SRRCS pulse (#164) through
+/// the spec receive filter (test `detector_slope_is_the_documented_one`),
+/// so each symbol corrects 0.012 × 0.68 ≈ 0.8% of a timing error: a time
+/// constant of about 120 symbols (25 ms) and a loop noise bandwidth of
+/// about 10 Hz. The #163 sweep over the SRRCS clips was flat from 0.006
+/// to 0.016 (voice impaired 2.8 to 3.2%) and worse above (3.6% at 0.025,
+/// 4.7% at 0.05); 0.012 is the middle of the flat range. Before #163 the
+/// error was not normalised: 0.025 on symbols of the nominal power
+/// (about 3.05 after the AGC and the receive filter) was 0.076 in these
+/// units, six times this gain, and more on strong symbols.
+pub const GAIN_MU: f32 = 0.012;
 
-/// Maximum deviation of omega from nominal, in samples per symbol. An
-/// absolute limit (±0.002 samples), despite the name.
-pub const OMEGA_RELATIVE_LIMIT: f32 = 0.002;
+/// Proportional gain until the first frame sync: each symbol corrects
+/// about 7% of a timing error, so a loop started half a symbol off
+/// settles within 0.25 sample in about 35 symbols (7 ms), early in the
+/// 82 ms header data unit (#116). The tracking gain alone would take
+/// about 280 symbols (60 ms).
+pub const ACQUISITION_GAIN_MU: f32 = 0.1;
 
-/// The timing error is clipped to ± this.
+/// Integral gain while tracking: samples per symbol of rate correction
+/// per unit of normalised error.
+///
+/// Small on purpose. The sample clock of a receiver is off by a few ppm
+/// at most once corrected (0.56 ppm on the SRRCS recordings), and the
+/// proportional path alone holds a 100 ppm offset to 0.06 sample of
+/// static timing error. The integrator only has to remove that error,
+/// slowly: its time constant is GAIN_MU / GAIN_OMEGA = 6000 symbols
+/// (1.25 s), so symbol noise hardly moves omega (damping 3.5). The
+/// #163 sweep found every integral gain from 0 to 1e-5 equal within the
+/// noise, and 8e-5 worse. Before #163 the effective integral gain at the
+/// nominal level was about 170 times this (3.3e-4), and it swung omega
+/// across its whole ±0.002 clamp on weak channels: pinned at 10 to 17% of
+/// their frame syncs, with 4 symbol slips a minute.
+pub const GAIN_OMEGA: f32 = 2e-6;
+
+/// Largest deviation of omega from its centre, in samples per symbol:
+/// 100 ppm of the 5 samples per symbol, enough for an uncorrected
+/// RTL-SDR; a larger offset needs a clock-error seed
+/// ([`GardnerTed::seed_clock_error_ppm`]), which moves the centre. (Before
+/// #163 this was ±0.002 samples, ±400 ppm, documented as a relative
+/// limit.)
+pub const OMEGA_LIMIT_SAMPLES: f32 = 5e-4;
+
+/// The normalised timing error is clipped to ± this. Inside data units it
+/// clips 0.0% of the symbols of the SRRCS control channels, 0.2% on a
+/// strong voice channel and 2 to 3.4% on the weak ones (9 to 16% before
+/// #163, when the error was not normalised).
 pub const ERROR_CLIP: f32 = 1.0;
 
-/// Size of the sample delay line. Must hold at least 2 * ceil(omega)
-/// samples for mid-point interpolation.
+/// Smoothing factor of the symbol power the error is divided by, per
+/// symbol (about 100 symbols, 21 ms: slower than the AGC, so a fade does
+/// not modulate the loop gain).
+pub const POWER_ALPHA: f32 = 0.01;
+
+/// Size of the sample delay line. Must hold the 4 samples around the
+/// midpoint, half a symbol before the on-time point.
 const DELAY_LINE_SIZE: usize = 12;
 
-/// Whole samples from the newest input sample back to the first of the
-/// two samples the on-time point is interpolated between.
+/// Whole samples from the newest input sample back to the older of the
+/// two samples the on-time point is interpolated between. The 4-point
+/// interpolator needs one newer sample than those two.
 const ON_TIME_OFFSET: usize = 2;
 
 /// Gardner timing error detector and PI loop filter.
@@ -52,120 +104,95 @@ pub struct GardnerTed {
     delay_line: [Complex<f32>; DELAY_LINE_SIZE],
     /// Current write position in the delay line.
     write_index: usize,
-    /// Fractional sample offset within the current symbol period.
-    /// When mu <= 1.0, a symbol decision is made.
+    /// Position of the next on-time instant, in input samples after the
+    /// sample [`ON_TIME_OFFSET`] back from the newest. The symbol is
+    /// taken when it falls to (0, 1].
     mu: f32,
-    /// Estimated samples per symbol (tracks near NOMINAL_OMEGA).
+    /// Estimated samples per symbol.
     omega: f32,
-    /// Center value for omega clamping.
-    omega_mid: f32,
+    /// Centre of omega's range: nominal, or the clock-error seed.
+    omega_center: f32,
     /// Previous on-time symbol sample (for Gardner error computation).
     last_sample: Complex<f32>,
-    /// Proportional gain in force: the acquisition gain until
-    /// [`on_lock`](Self::on_lock), then `tracking_gain_mu`.
-    gain_mu: f32,
-    /// Proportional gain after the first frame sync.
-    tracking_gain_mu: f32,
-    /// Integral gain.
-    gain_omega: f32,
-    /// Largest deviation of omega from nominal, in samples.
-    omega_limit: f32,
-    /// The timing error is clipped to ± this.
-    error_clip: f32,
-    /// Symbol power estimate that normalises the error, if enabled.
-    ted_power: Option<TedPower>,
+    /// Whether the first frame sync has been found: tracking gains, and
+    /// omega free to move.
+    tracking: bool,
+    /// The loop gains and limits.
+    params: GardnerParams,
+    /// Mean |on-time symbol|², the error's normaliser.
+    power: WarmStartPower,
     /// Timing error of the latest symbol before normalisation and the
     /// clip. Measurement only.
     last_raw_error: f32,
     /// Timing error of the latest symbol as the loop used it.
     last_error: f32,
-    /// Where the latest symbol was interpolated, 0..1 between its two
+    /// Where the latest symbol was interpolated, (0, 1] between its two
     /// neighbouring samples. Measurement only.
     last_fraction: f32,
-}
-
-/// Running symbol power that scales the timing error to a fixed level,
-/// so the loop gain does not depend on the input level.
-#[derive(Debug, Clone, Copy)]
-struct TedPower {
-    /// Smoothing factor per symbol.
-    alpha: f32,
-    /// Symbol power the error is scaled to.
-    reference: f32,
-    /// Running mean of |on-time sample|².
-    estimate: f32,
-}
-
-impl TedPower {
-    /// Update the estimate with `on_time`; return `error` and the
-    /// symbol magnitude, both scaled to the reference power.
-    fn normalize(&mut self, error: f32, on_time: Complex<f32>) -> (f32, f32) {
-        self.estimate = self.alpha * on_time.norm_sqr() + (1.0 - self.alpha) * self.estimate;
-        let scale = self.reference / self.estimate.max(f32::MIN_POSITIVE);
-        (error * scale, on_time.norm() * scale.sqrt())
-    }
 }
 
 impl GardnerTed {
     /// Create a new Gardner TED with default P25 parameters.
     pub fn new() -> Self {
-        Self::with_params(&GardnerParams::default(), default_nominal_symbol_power())
+        Self::with_params(&GardnerParams::default())
     }
 
     /// Create a Gardner TED with the given loop parameters.
-    /// `nominal_symbol_power` is |on-time symbol|² at the loop's input at
-    /// the nominal level; the error normalisation scales to it unless
-    /// `params.ted_power_reference` names another power.
-    pub fn with_params(params: &GardnerParams, nominal_symbol_power: f32) -> Self {
-        let omega = NOMINAL_OMEGA;
-        let reference = params.ted_power_reference.unwrap_or(nominal_symbol_power);
+    pub fn with_params(params: &GardnerParams) -> Self {
         Self {
             delay_line: [Complex::new(0.0, 0.0); DELAY_LINE_SIZE],
             write_index: 0,
-            mu: omega,
-            omega,
-            omega_mid: omega,
+            mu: NOMINAL_OMEGA,
+            omega: NOMINAL_OMEGA,
+            omega_center: NOMINAL_OMEGA,
             last_sample: Complex::new(0.0, 0.0),
-            gain_mu: params.acquisition_gain_mu.unwrap_or(params.gain_mu),
-            tracking_gain_mu: params.gain_mu,
-            gain_omega: params.gain_omega,
-            omega_limit: params.omega_limit,
-            error_clip: params.error_clip,
-            ted_power: params.ted_power_alpha.map(|alpha| TedPower {
-                alpha,
-                reference,
-                estimate: reference,
-            }),
+            tracking: false,
+            params: *params,
+            power: WarmStartPower::new(params.power_alpha, 0.0),
             last_raw_error: 0.0,
             last_error: 0.0,
             last_fraction: 0.0,
         }
     }
 
-    /// The demodulator found a frame sync: change from the acquisition
-    /// gain to the tracking gain.
+    /// Centre omega on the symbol rate of a sample clock that runs
+    /// `ppm` parts per million fast (negative: slow) against its nominal
+    /// rate: 5 · (1 + ppm·10⁻⁶) samples per symbol. The clock ratio is
+    /// common to every channel of a receiver, so one estimate (from the
+    /// control channel) serves all. A non-finite `ppm` is ignored.
+    pub fn seed_clock_error_ppm(&mut self, ppm: f32) {
+        if ppm.is_finite() {
+            self.omega_center = NOMINAL_OMEGA * (1.0 + ppm * 1e-6);
+            self.omega = self.omega_center;
+        }
+    }
+
+    /// The demodulator found a frame sync: change from acquisition to
+    /// tracking.
     pub fn on_lock(&mut self) {
-        self.gain_mu = self.tracking_gain_mu;
+        self.tracking = true;
     }
 
     /// Proportional gain in force.
     pub fn gain_mu(&self) -> f32 {
-        self.gain_mu
+        if self.tracking {
+            self.params.gain_mu
+        } else {
+            self.params.acquisition_gain_mu
+        }
     }
 
-    /// Current fractional sample offset within the symbol period.
-    ///
-    /// When `mu` crosses below 1.0, a symbol decision is made. Values
-    /// near 0.0 indicate the interpolation point is close to an actual
-    /// sample instant.
+    /// Position of the next on-time instant, in input samples (see the
+    /// field); a symbol is taken when it falls to (0, 1].
     pub fn mu(&self) -> f32 {
         self.mu
     }
 
     /// Current estimated samples per symbol.
     ///
-    /// Tracks near the nominal value (5.0 for P25 at 24 kHz) and is
-    /// clamped to within the omega limit of nominal by the PI loop filter.
+    /// Within [`GardnerParams::omega_limit`] of its centre (5.0, or the
+    /// clock-error seed), and held at the centre until the first frame
+    /// sync.
     pub fn omega(&self) -> f32 {
         self.omega
     }
@@ -185,7 +212,7 @@ impl GardnerTed {
         self.last_error
     }
 
-    /// Where the latest symbol was interpolated: 0..1 between the two
+    /// Where the latest symbol was interpolated: (0, 1] between the two
     /// samples around its on-time instant.
     pub fn last_fraction(&self) -> f32 {
         self.last_fraction
@@ -193,7 +220,7 @@ impl GardnerTed {
 
     /// The timing error is clipped to ± this.
     pub fn error_clip(&self) -> f32 {
-        self.error_clip
+        self.params.error_clip
     }
 
     /// How far the latest symbol's on-time instant lies before the newest
@@ -204,106 +231,78 @@ impl GardnerTed {
 
     /// Process one complex input sample.
     ///
-    /// Returns `Some(symbol)` when a symbol boundary is crossed,
-    /// or `None` when more input samples are needed.
+    /// Returns `Some(symbol)` when a symbol instant is passed, or `None`
+    /// when more input samples are needed.
     #[inline]
     pub fn process(&mut self, sample: Complex<f32>) -> Option<Complex<f32>> {
         self.push_sample(sample);
         self.mu -= 1.0;
-
-        if self.mu > 0.0 {
+        if self.mu > 1.0 {
             return None;
         }
 
-        // Compute on-time and mid-point interpolated samples.
-        // Offset by 2 so the Lagrange 4-point interpolator has valid
-        // samples on both sides of the interpolation point.
-        let frac_mu = self.mu + self.mu.floor().abs();
-        self.last_fraction = frac_mu;
-        let on_time = self.interpolate_at(ON_TIME_OFFSET, frac_mu);
-        let midpoint = self.interpolate_at(
-            ON_TIME_OFFSET + self.half_omega_whole(),
-            self.half_omega_frac(),
-        );
-
-        // Gardner timing error: e = Re{(last - current) * conj(mid)}
-        // Computed per-component and summed, matching OP25.
-        let error = self.compute_error(on_time, midpoint);
-
+        // mu is in (0, 1] unless a correction larger than a symbol came
+        // from out-of-range parameters; then take the nearest sample.
+        let fraction = self.mu.max(0.0);
+        self.last_fraction = fraction;
+        let on_time_delay = ON_TIME_OFFSET as f32 - fraction;
+        let on_time = self.interpolate(on_time_delay);
+        let midpoint = self.interpolate(on_time_delay + self.omega / 2.0);
+        let error = gardner_error(self.last_sample, on_time, midpoint);
+        self.last_raw_error = error;
         self.last_sample = on_time;
-
-        // Update loop: PI filter adjusts omega and mu.
         self.update_loop(error, on_time);
-
         Some(on_time)
     }
 
-    /// Push a sample into the circular delay line.
+    /// Push a sample into the circular delay line; a non-finite sample
+    /// is pushed as zero, so it cannot poison the loop state.
     fn push_sample(&mut self, sample: Complex<f32>) {
-        self.delay_line[self.write_index] = sample;
+        self.delay_line[self.write_index] = if sample.is_finite() {
+            sample
+        } else {
+            Complex::new(0.0, 0.0)
+        };
         self.write_index = (self.write_index + 1) % DELAY_LINE_SIZE;
     }
 
-    /// Whole-sample offset to the half-symbol point.
-    fn half_omega_whole(&self) -> usize {
-        let half = self.omega / 2.0;
-        let whole = half.floor() as usize;
-        let frac = self.mu + half - whole as f32;
-        if frac > 1.0 { whole + 1 } else { whole }
-    }
-
-    /// Fractional offset for the half-symbol interpolation.
-    fn half_omega_frac(&self) -> f32 {
-        let half = self.omega / 2.0;
-        let whole = half.floor() as usize;
-        let frac = self.mu + half - whole as f32;
-        if frac > 1.0 { frac - 1.0 } else { frac }
-    }
-
-    /// Interpolate from the delay line at a given offset and fractional mu.
-    ///
-    /// `offset` is the number of whole samples back from the write pointer.
-    /// `mu` is the fractional delay (0.0..1.0).
-    fn interpolate_at(&self, offset: usize, mu: f32) -> Complex<f32> {
-        let base = (self.write_index + DELAY_LINE_SIZE - 1 - offset) % DELAY_LINE_SIZE;
+    /// The signal `delay` input samples before the newest sample
+    /// (`delay` at least 1, so the interpolator has a newer sample).
+    fn interpolate(&self, delay: f32) -> Complex<f32> {
+        // The older of the two samples around the point, and how far the
+        // point lies after it: (0, 1].
+        let offset = delay.floor() as usize + 1;
+        let fraction = offset as f32 - delay;
+        let base = self.write_index + 2 * DELAY_LINE_SIZE - 1 - offset;
         let samples = [
-            self.delay_line[(base + DELAY_LINE_SIZE - 1) % DELAY_LINE_SIZE],
-            self.delay_line[base],
+            self.delay_line[(base - 1) % DELAY_LINE_SIZE],
+            self.delay_line[base % DELAY_LINE_SIZE],
             self.delay_line[(base + 1) % DELAY_LINE_SIZE],
             self.delay_line[(base + 2) % DELAY_LINE_SIZE],
         ];
-        lagrange4_complex(samples, mu)
-    }
-
-    /// Compute the Gardner timing error, unclipped.
-    ///
-    /// `e = (last_re - current_re) * mid_re + (last_im - current_im) * mid_im`
-    fn compute_error(&mut self, on_time: Complex<f32>, midpoint: Complex<f32>) -> f32 {
-        let error_re = (self.last_sample.re - on_time.re) * midpoint.re;
-        let error_im = (self.last_sample.im - on_time.im) * midpoint.im;
-        let error = error_re + error_im;
-        self.last_raw_error = error;
-        if error.is_nan() { 0.0 } else { error }
+        lagrange4_complex(samples, fraction)
     }
 
     /// Update omega and mu via the PI loop filter, from the unclipped
-    /// error of the symbol `sample`.
-    fn update_loop(&mut self, error: f32, sample: Complex<f32>) {
-        let (error, magnitude) = match self.ted_power.as_mut() {
-            Some(power) => power.normalize(error, sample),
-            None => (error, sample.norm()),
-        };
-        let error = error.clamp(-self.error_clip, self.error_clip);
+    /// error of the symbol `on_time`.
+    fn update_loop(&mut self, error: f32, on_time: Complex<f32>) {
+        let power = self.power.update(on_time.norm_sqr());
+        let clip = self.params.error_clip;
+        let error = (error / power.max(f32::MIN_POSITIVE)).clamp(-clip, clip);
         self.last_error = error;
-        // Integral path: adjust omega proportional to error * signal magnitude.
-        self.omega += self.gain_omega * error * magnitude;
-        // Clamp omega to within the omega limit of nominal.
-        let deviation = (self.omega - self.omega_mid).clamp(-self.omega_limit, self.omega_limit);
-        self.omega = self.omega_mid + deviation;
-
-        // Proportional path: adjust mu.
-        self.mu += self.omega + self.gain_mu * error;
+        if self.tracking {
+            let limit = self.params.omega_limit;
+            let deviation = self.omega + self.params.gain_omega * error - self.omega_center;
+            self.omega = self.omega_center + deviation.clamp(-limit, limit);
+        }
+        self.mu += self.omega + self.gain_mu() * error;
     }
+}
+
+/// Gardner timing error, unnormalised:
+/// `Re{(last - on_time) · conj(midpoint)}`.
+fn gardner_error(last: Complex<f32>, on_time: Complex<f32>, midpoint: Complex<f32>) -> f32 {
+    ((last - on_time) * midpoint.conj()).re
 }
 
 impl Default for GardnerTed {
@@ -315,241 +314,405 @@ impl Default for GardnerTed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f32::consts::PI;
+    use crate::dsp::cqpsk_mod::{TransmitPulse, cqpsk_modulate_with};
+    use crate::dsp::cqpsk_rx_filter::CqpskRxFilter;
+    use crate::p25::types::Dibit;
+    use rand::rngs::SmallRng;
+    use rand::{Rng, SeedableRng};
+    use rand_distr::{Distribution, Normal};
 
-    /// Generate a QPSK signal at the given samples per symbol.
-    ///
-    /// Returns complex samples where each symbol is a constant
-    /// complex value held for `sps` samples.
-    fn generate_qpsk_signal(
-        symbols: &[Complex<f32>],
-        samples_per_symbol: f32,
-        timing_offset: f32,
-    ) -> Vec<Complex<f32>> {
-        let total_samples = (symbols.len() as f32 * samples_per_symbol + 10.0) as usize;
-        let mut output = Vec::with_capacity(total_samples);
-        for i in 0..total_samples {
-            let t = (i as f32 - timing_offset) / samples_per_symbol;
-            let symbol_index = t.floor() as isize;
-            let symbol = if symbol_index >= 0 && (symbol_index as usize) < symbols.len() {
-                symbols[symbol_index as usize]
-            } else {
-                Complex::new(0.0, 0.0)
-            };
-            output.push(symbol);
-        }
-        output
+    /// Samples per symbol of the synthetic signals.
+    const SAMPLES_PER_SYMBOL: usize = 5;
+
+    /// Slope of the normalised detector's S-curve near lock, in error per
+    /// sample of timing error, on the measured pulse and the spec receive
+    /// filter (see [`GAIN_MU`]).
+    const DETECTOR_SLOPE: f64 = 0.68;
+
+    /// What the timing loop sees: random dibits sent with the pulse
+    /// measured on the SRRCS air (#164), sampled by a clock `clock_ppm`
+    /// fast and `delay` samples late, with white noise at an Es/N0, then
+    /// the spec receive filter.
+    struct Received {
+        samples: Vec<Complex<f32>>,
+        /// Received samples per transmitted sample: 1 + ppm·10⁻⁶.
+        clock_ratio: f64,
+        /// Delay of the received signal, in transmitted samples.
+        delay: f64,
+        /// Group delay of the receive filter, in received samples.
+        filter_delay: f64,
     }
 
-    /// Standard QPSK constellation points.
-    fn qpsk_symbols() -> Vec<Complex<f32>> {
-        let angle = PI / 4.0;
-        vec![
-            Complex::from_polar(1.0, angle),
-            Complex::from_polar(1.0, 3.0 * angle),
-            Complex::from_polar(1.0, 5.0 * angle),
-            Complex::from_polar(1.0, 7.0 * angle),
-            Complex::from_polar(1.0, angle),
-            Complex::from_polar(1.0, 5.0 * angle),
-            Complex::from_polar(1.0, 3.0 * angle),
-            Complex::from_polar(1.0, 7.0 * angle),
-            Complex::from_polar(1.0, angle),
-            Complex::from_polar(1.0, 3.0 * angle),
-            Complex::from_polar(1.0, angle),
-            Complex::from_polar(1.0, 5.0 * angle),
-            Complex::from_polar(1.0, 7.0 * angle),
-            Complex::from_polar(1.0, 3.0 * angle),
-            Complex::from_polar(1.0, angle),
-            Complex::from_polar(1.0, 7.0 * angle),
-            Complex::from_polar(1.0, 5.0 * angle),
-            Complex::from_polar(1.0, 3.0 * angle),
-            Complex::from_polar(1.0, angle),
-            Complex::from_polar(1.0, 5.0 * angle),
-        ]
-    }
-
-    #[test]
-    fn produces_output_at_symbol_rate() {
-        let symbols = qpsk_symbols();
-        let signal = generate_qpsk_signal(&symbols, 5.0, 0.0);
-        let mut gardner = GardnerTed::new();
-
-        let mut output_count = 0;
-        for &sample in &signal {
-            if gardner.process(sample).is_some() {
-                output_count += 1;
+    impl Received {
+        fn new(
+            symbols: usize,
+            esn0_db: Option<f64>,
+            clock_ppm: f64,
+            delay: f64,
+            seed: u64,
+        ) -> Self {
+            let mut rng = SmallRng::seed_from_u64(seed);
+            let dibits: Vec<Dibit> = (0..symbols)
+                .map(|_| Dibit::new(rng.random_range(0..4)))
+                .collect();
+            let sent =
+                cqpsk_modulate_with(&dibits, SAMPLES_PER_SYMBOL, TransmitPulse::MeasuredSrrcs);
+            let clock_ratio = 1.0 + clock_ppm * 1e-6;
+            let mut received = resample(&sent, clock_ratio, delay);
+            if let Some(esn0_db) = esn0_db {
+                let power =
+                    sent.iter().map(|s| f64::from(s.norm_sqr())).sum::<f64>() / sent.len() as f64;
+                let noise_power = power * SAMPLES_PER_SYMBOL as f64 / 10f64.powf(esn0_db / 10.0);
+                let noise = Normal::new(0.0, (noise_power / 2.0).sqrt()).unwrap();
+                for sample in &mut received {
+                    let i = noise.sample(&mut rng) as f32;
+                    let q = noise.sample(&mut rng) as f32;
+                    *sample += Complex::new(i, q);
+                }
+            }
+            let taps = CqpskRxFilter::Spec.coefficients();
+            Self {
+                samples: filter(&received, &taps),
+                clock_ratio,
+                delay,
+                filter_delay: (taps.len() - 1) as f64 / 2.0,
             }
         }
 
-        // Should produce approximately one output per 5 input samples.
-        let expected = signal.len() / 5;
-        assert!(
-            output_count >= expected - 2 && output_count <= expected + 2,
-            "expected ~{expected} symbols, got {output_count}"
-        );
-    }
-
-    #[test]
-    fn tracks_with_timing_offset() {
-        let symbols = qpsk_symbols();
-        // Introduce a 2-sample timing offset.
-        let signal = generate_qpsk_signal(&symbols, 5.0, 2.0);
-        let mut gardner = GardnerTed::new();
-
-        let mut outputs = Vec::new();
-        for &sample in &signal {
-            if let Some(sym) = gardner.process(sample) {
-                outputs.push(sym);
-            }
+        /// Timing error of an on-time instant at received sample
+        /// `position` against the nearest true symbol instant, in
+        /// samples, and that symbol's index.
+        fn timing(&self, position: f64) -> (f64, i64) {
+            let sent = (position - self.filter_delay) / self.clock_ratio - self.delay;
+            let symbol = (sent / SAMPLES_PER_SYMBOL as f64).round();
+            let truth = (symbol * SAMPLES_PER_SYMBOL as f64 + self.delay) * self.clock_ratio
+                + self.filter_delay;
+            (position - truth, symbol as i64)
         }
-
-        // After convergence, output symbols should have magnitude ~1.0
-        // (matching the input QPSK constellation).
-        let settled = &outputs[outputs.len() / 2..];
-        let avg_magnitude: f32 =
-            settled.iter().map(|s| s.norm()).sum::<f32>() / settled.len() as f32;
-        assert!(
-            (avg_magnitude - 1.0).abs() < 0.3,
-            "expected magnitude ~1.0 after convergence, got {avg_magnitude}"
-        );
     }
 
-    #[test]
-    fn error_is_small_at_optimal_timing() {
-        // With zero timing offset and perfect symbol-rate signal,
-        // the Gardner error should be near zero after startup.
-        let symbols = qpsk_symbols();
-        let signal = generate_qpsk_signal(&symbols, 5.0, 0.0);
-        let mut gardner = GardnerTed::new();
-
-        let mut outputs = Vec::new();
-        for &sample in &signal {
-            if let Some(sym) = gardner.process(sample) {
-                outputs.push(sym);
-            }
-        }
-
-        // The loop should remain stable — omega should stay near 5.0.
-        assert!(
-            (gardner.omega - 5.0).abs() < 0.02,
-            "omega drifted: expected ~5.0, got {}",
-            gardner.omega
-        );
-    }
-
-    #[test]
-    fn tracks_with_fractional_timing_offset() {
-        // Fractional offset (1.7 samples) forces the Lagrange interpolator
-        // to evaluate between samples, exercising sub-sample recovery.
-        // An integer offset trivially aligns to sample boundaries.
-        let symbols = qpsk_symbols();
-        let signal = generate_qpsk_signal(&symbols, 5.0, 1.7);
-        let mut gardner = GardnerTed::new();
-
-        let mut outputs = Vec::new();
-        for &sample in &signal {
-            if let Some(sym) = gardner.process(sample) {
-                outputs.push(sym);
-            }
-        }
-
-        // After convergence, output symbols should have magnitude ~1.0.
-        let settled = &outputs[outputs.len() / 2..];
-        let avg_magnitude: f32 =
-            settled.iter().map(|s| s.norm()).sum::<f32>() / settled.len() as f32;
-        assert!(
-            (avg_magnitude - 1.0).abs() < 0.3,
-            "expected magnitude ~1.0 after convergence with fractional offset, got {avg_magnitude}"
-        );
-
-        // Omega should remain stable near nominal.
-        assert!(
-            (gardner.omega - 5.0).abs() < 0.02,
-            "omega drifted with fractional offset: expected ~5.0, got {}",
-            gardner.omega
-        );
-    }
-
-    #[test]
-    fn omega_stays_clamped() {
-        let mut gardner = GardnerTed::new();
-        // Feed random-ish samples to stress the loop.
-        for i in 0..500 {
-            let phase = i as f32 * 0.7;
-            gardner.process(Complex::new(phase.cos(), phase.sin()));
-        }
-
-        let min_omega = NOMINAL_OMEGA * (1.0 - OMEGA_RELATIVE_LIMIT);
-        let max_omega = NOMINAL_OMEGA * (1.0 + OMEGA_RELATIVE_LIMIT);
-        assert!(
-            gardner.omega >= min_omega && gardner.omega <= max_omega,
-            "omega out of bounds: {} (expected {min_omega}..{max_omega})",
-            gardner.omega
-        );
-    }
-
-    #[test]
-    fn mu_accessor_returns_fractional_offset() {
-        let mut gardner = GardnerTed::new();
-        // Initial mu equals nominal omega.
-        assert!((gardner.mu() - NOMINAL_OMEGA).abs() < 1e-6);
-
-        // After processing samples, mu changes.
-        let signal = generate_qpsk_signal(&qpsk_symbols(), 5.0, 0.0);
-        for &sample in &signal[..10] {
-            gardner.process(sample);
-        }
-        // mu should have moved from its initial value.
-        assert!((gardner.mu() - NOMINAL_OMEGA).abs() > 1e-6);
-    }
-
-    #[test]
-    fn omega_accessor_matches_field() {
-        let mut gardner = GardnerTed::new();
-        assert!((gardner.omega() - NOMINAL_OMEGA).abs() < 1e-6);
-
-        let signal = generate_qpsk_signal(&qpsk_symbols(), 5.0, 2.0);
-        for &sample in &signal {
-            gardner.process(sample);
-        }
-        // omega accessor should match the clamped field value.
-        let min_omega = NOMINAL_OMEGA * (1.0 - OMEGA_RELATIVE_LIMIT);
-        let max_omega = NOMINAL_OMEGA * (1.0 + OMEGA_RELATIVE_LIMIT);
-        assert!(
-            gardner.omega() >= min_omega && gardner.omega() <= max_omega,
-            "omega() out of bounds: {}",
-            gardner.omega()
-        );
-    }
-
-    /// Pseudo-random ±1 ±j symbols at 5 samples per symbol, held
-    /// (rectangular pulses), scaled by `level`.
-    fn held_symbols(level: f32, symbols: usize) -> Vec<Complex<f32>> {
-        let mut state: u32 = 0x1234_5678;
-        (0..symbols)
-            .flat_map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let re = if state & 0x100 != 0 { level } else { -level };
-                let im = if state & 0x200 != 0 { level } else { -level };
-                std::iter::repeat_n(Complex::new(re, im), 5)
+    /// `sent` as read by a receiver whose clock runs `clock_ratio` times
+    /// the sender's and which starts `delay` sent samples late (4-point
+    /// Lagrange interpolation; zero outside).
+    fn resample(sent: &[Complex<f32>], clock_ratio: f64, delay: f64) -> Vec<Complex<f32>> {
+        let zero = Complex::new(0.0, 0.0);
+        let length = (sent.len() as f64 * clock_ratio) as usize;
+        (0..length)
+            .map(|n| {
+                let position = n as f64 / clock_ratio - delay;
+                let whole = position.floor();
+                let at = |k: f64| {
+                    let index = whole + k;
+                    if index < 0.0 {
+                        zero
+                    } else {
+                        sent.get(index as usize).copied().unwrap_or(zero)
+                    }
+                };
+                let samples = [at(-1.0), at(0.0), at(1.0), at(2.0)];
+                lagrange4_complex(samples, (position - whole) as f32)
             })
             .collect()
     }
 
+    /// Causal FIR filter.
+    fn filter(signal: &[Complex<f32>], taps: &[f32]) -> Vec<Complex<f32>> {
+        (0..signal.len())
+            .map(|n| {
+                taps.iter()
+                    .enumerate()
+                    .filter_map(|(i, &tap)| Some(signal[n.checked_sub(i)?] * tap))
+                    .sum()
+            })
+            .collect()
+    }
+
+    /// One symbol out of the loop: its timing error (samples), the
+    /// index of the symbol it is nearest, and omega after it.
+    #[derive(Debug, Clone, Copy)]
+    struct Decision {
+        error: f64,
+        symbol: i64,
+        omega: f32,
+    }
+
+    /// Run `received` through `gardner`, telling it it is locked after
+    /// `lock_after` symbols.
+    fn run(gardner: &mut GardnerTed, received: &Received, lock_after: usize) -> Vec<Decision> {
+        let mut decisions = Vec::new();
+        for (n, &sample) in received.samples.iter().enumerate() {
+            if gardner.process(sample).is_some() {
+                let (error, symbol) =
+                    received.timing(n as f64 - f64::from(gardner.on_time_delay()));
+                decisions.push(Decision {
+                    error,
+                    symbol,
+                    omega: gardner.omega(),
+                });
+                if decisions.len() == lock_after {
+                    gardner.on_lock();
+                }
+            }
+        }
+        decisions
+    }
+
+    /// Symbols until the timing error, averaged over 8 symbols, stays
+    /// within `tolerance` samples.
+    fn settling_symbols(decisions: &[Decision], tolerance: f64) -> usize {
+        let averages: Vec<f64> = decisions
+            .windows(8)
+            .map(|w| w.iter().map(|d| d.error).sum::<f64>() / 8.0)
+            .collect();
+        averages
+            .iter()
+            .rposition(|average| average.abs() > tolerance)
+            .map_or(0, |last| last + 8)
+    }
+
+    /// Symbols skipped or repeated: steps of the nearest symbol index
+    /// other than one.
+    fn slips(decisions: &[Decision]) -> usize {
+        decisions
+            .windows(2)
+            .filter(|w| w[1].symbol - w[0].symbol != 1)
+            .count()
+    }
+
+    /// RMS timing error over `decisions`, in samples.
+    fn rms_error(decisions: &[Decision]) -> f64 {
+        (decisions.iter().map(|d| d.error * d.error).sum::<f64>() / decisions.len() as f64).sqrt()
+    }
+
     #[test]
-    fn acquisition_gain_holds_until_lock() {
+    fn produces_one_symbol_per_five_samples() {
+        let received = Received::new(2_000, None, 0.0, 0.0, 1);
+        let decisions = run(&mut GardnerTed::new(), &received, 0);
+        let expected = received.samples.len() / SAMPLES_PER_SYMBOL;
+        assert!(
+            decisions.len().abs_diff(expected) <= 1,
+            "{}",
+            decisions.len()
+        );
+    }
+
+    #[test]
+    fn symbols_are_taken_where_the_bookkeeping_says() {
+        // On a ramp the interpolator is exact, so every symbol's value is
+        // its on-time position: newest sample index minus the delay. The
+        // fraction must stay in (0, 1].
+        let mut gardner = GardnerTed::new();
+        for n in 0..400 {
+            if let Some(symbol) = gardner.process(Complex::new(n as f32, 0.0)) {
+                let position = n as f32 - gardner.on_time_delay();
+                assert!(
+                    (symbol.re - position).abs() < 1e-3,
+                    "{symbol} at {position}"
+                );
+                let fraction = gardner.last_fraction();
+                assert!(fraction > 0.0 && fraction <= 1.0, "{fraction}");
+            }
+        }
+    }
+
+    /// Mean normalised error of the open loop (no gains) with the
+    /// on-time instant `offset` samples late, on a noise-free signal.
+    fn open_loop_error(offset: f64) -> f64 {
+        let received = Received::new(4_000, None, 0.0, 0.0, 2);
         let params = GardnerParams {
-            acquisition_gain_mu: Some(0.1),
+            gain_mu: 0.0,
+            acquisition_gain_mu: 0.0,
+            gain_omega: 0.0,
+            error_clip: 100.0,
             ..GardnerParams::default()
         };
-        let mut gardner = GardnerTed::with_params(&params, 1.0);
-        assert_eq!(gardner.gain_mu(), 0.1);
-        gardner.on_lock();
-        assert_eq!(gardner.gain_mu(), GAIN_MU);
-        let mut plain = GardnerTed::new();
-        assert_eq!(plain.gain_mu(), GAIN_MU);
-        plain.on_lock();
-        assert_eq!(plain.gain_mu(), GAIN_MU);
+        let mut gardner = GardnerTed::with_params(&params);
+        // The first instant lies at input sample mu − 3: the sample where
+        // mu falls to (0, 1], less ON_TIME_OFFSET, plus the fraction.
+        let (first, _) = received.timing(f64::from(gardner.mu) - 3.0);
+        gardner.mu += (offset - first) as f32;
+        let mut sum = 0.0;
+        let mut count = 0;
+        for (n, &sample) in received.samples.iter().enumerate() {
+            if gardner.process(sample).is_some() && n > 500 {
+                let (error, _) = received.timing(n as f64 - f64::from(gardner.on_time_delay()));
+                assert!((error - offset).abs() < 1e-3, "{error} vs {offset}");
+                sum += f64::from(gardner.last_error());
+                count += 1;
+            }
+        }
+        sum / f64::from(count)
+    }
+
+    #[test]
+    fn detector_slope_is_the_documented_one() {
+        // The S-curve of the normalised detector on the measured pulse
+        // and the spec receive filter: about 0.68 of error per sample of
+        // timing error near lock (see GAIN_MU). A late instant gives a
+        // negative error, which pulls the next instant earlier.
+        let late = open_loop_error(0.25);
+        let early = open_loop_error(-0.25);
+        let slope = (early - late) / 0.5;
+        assert!((slope - DETECTOR_SLOPE).abs() < 0.02, "slope {slope}");
+        assert!(open_loop_error(0.0).abs() < 0.01);
+    }
+
+    /// Signal delays (in samples) that put the loop's first instant
+    /// `initial_error` samples late: the first instant is at sample 2 and
+    /// the receive filter delays the signal by 25 samples.
+    fn delay_for_initial_error(initial_error: f64) -> f64 {
+        (2.0 - 25.0 - initial_error).rem_euclid(SAMPLES_PER_SYMBOL as f64)
+    }
+
+    /// Symbols the loop takes to settle within 0.25 sample from
+    /// `initial_error` samples off, at 20 dB.
+    fn acquisition_symbols(params: &GardnerParams, initial_error: f64) -> usize {
+        let delay = delay_for_initial_error(initial_error);
+        let received = Received::new(1_000, Some(20.0), 0.0, delay, 3);
+        let decisions = run(&mut GardnerTed::with_params(params), &received, usize::MAX);
+        // The signal starts at the filter's output: skip its first ramp.
+        assert!(
+            (decisions[8].error - initial_error).abs() < 0.3,
+            "{decisions:?}"
+        );
+        settling_symbols(&decisions, 0.25)
+    }
+
+    #[test]
+    fn acquires_from_two_samples_off_within_ten_milliseconds() {
+        // 10 ms is 48 symbols: an eighth of the 82 ms header data unit.
+        for initial_error in [-2.0, 2.0] {
+            let settled = acquisition_symbols(&GardnerParams::default(), initial_error);
+            assert!(
+                settled <= 48,
+                "{initial_error}: settled after {settled} symbols"
+            );
+        }
+    }
+
+    #[test]
+    fn the_tracking_gain_alone_would_acquire_far_slower() {
+        let params = GardnerParams {
+            acquisition_gain_mu: GAIN_MU,
+            ..GardnerParams::default()
+        };
+        let settled = acquisition_symbols(&params, 2.0);
+        assert!(settled > 96, "settled after {settled} symbols");
+    }
+
+    #[test]
+    fn follows_a_50_ppm_clock_to_the_right_omega() {
+        for ppm in [-50.0, 50.0] {
+            let received = Received::new(40_000, Some(20.0), ppm, 0.0, 4);
+            let decisions = run(&mut GardnerTed::new(), &received, 200);
+            let tail = &decisions[30_000..];
+            let omega = tail.iter().map(|d| f64::from(d.omega)).sum::<f64>() / tail.len() as f64;
+            let expected = f64::from(NOMINAL_OMEGA) * (1.0 + ppm * 1e-6);
+            assert!(
+                (omega - expected).abs() < 2e-5,
+                "{ppm} ppm: omega {omega}, want {expected}"
+            );
+            assert_eq!(slips(&decisions[200..]), 0, "{ppm} ppm");
+        }
+    }
+
+    #[test]
+    fn no_slips_over_100k_symbols_at_8_db() {
+        let received = Received::new(100_000, Some(8.0), 0.0, 0.0, 5);
+        let decisions = run(&mut GardnerTed::new(), &received, 200);
+        assert_eq!(slips(&decisions[200..]), 0);
+    }
+
+    #[test]
+    fn jitter_is_below_0_15_samples_at_12_db() {
+        let received = Received::new(20_000, Some(12.0), 0.0, 0.0, 6);
+        let decisions = run(&mut GardnerTed::new(), &received, 200);
+        let jitter = rms_error(&decisions[1_000..]);
+        assert!(jitter < 0.15, "jitter {jitter} samples");
+    }
+
+    #[test]
+    fn omega_is_held_at_its_centre_until_lock() {
+        let received = Received::new(2_000, Some(8.0), 50.0, 0.0, 7);
+        let decisions = run(&mut GardnerTed::new(), &received, usize::MAX);
+        assert!(decisions.iter().all(|d| d.omega == NOMINAL_OMEGA));
+    }
+
+    #[test]
+    fn omega_stays_within_the_limit_of_its_centre() {
+        // A far too high integral gain on noise drives omega to the clamp:
+        // it must stop at exactly the limit, in samples.
+        let params = GardnerParams {
+            gain_omega: 0.01,
+            ..GardnerParams::default()
+        };
+        let received = Received::new(4_000, Some(0.0), 0.0, 0.0, 8);
+        let decisions = run(&mut GardnerTed::with_params(&params), &received, 1);
+        let deviation = |d: &Decision| (d.omega - NOMINAL_OMEGA).abs();
+        let largest = decisions.iter().map(deviation).fold(0.0, f32::max);
+        // Within one f32 step at 5.0 (4.8e-7).
+        assert!((largest - OMEGA_LIMIT_SAMPLES).abs() < 5e-7, "{largest}");
+    }
+
+    #[test]
+    fn a_clock_seed_moves_the_centre_and_the_limit() {
+        let mut gardner = GardnerTed::new();
+        gardner.seed_clock_error_ppm(200.0);
+        let centre = NOMINAL_OMEGA * (1.0 + 200e-6);
+        assert_eq!(gardner.omega(), centre);
+        gardner.seed_clock_error_ppm(f32::NAN);
+        assert_eq!(gardner.omega(), centre, "a non-finite seed is ignored");
+        // A 200 ppm clock is beyond the limit around nominal, not around
+        // the seed.
+        let received = Received::new(20_000, Some(20.0), 200.0, 0.0, 9);
+        let decisions = run(&mut gardner, &received, 200);
+        let omega = decisions.last().map(|d| d.omega).unwrap_or_default();
+        assert!((omega - centre).abs() < OMEGA_LIMIT_SAMPLES, "{omega}");
+        assert_eq!(slips(&decisions[200..]), 0);
+    }
+
+    #[test]
+    fn non_finite_input_does_not_poison_the_loop() {
+        let mut gardner = GardnerTed::new();
+        let received = Received::new(400, None, 0.0, 0.0, 10);
+        for (n, &sample) in received.samples.iter().enumerate() {
+            let sample = if n % 97 == 0 {
+                Complex::new(f32::NAN, f32::INFINITY)
+            } else {
+                sample
+            };
+            if let Some(symbol) = gardner.process(sample) {
+                assert!(symbol.is_finite());
+            }
+        }
+        assert!(gardner.omega().is_finite() && gardner.mu().is_finite());
+    }
+
+    #[test]
+    fn the_error_does_not_depend_on_the_level() {
+        let received = Received::new(1_000, Some(15.0), 0.0, 1.0, 11);
+        let errors = |scale: f32| {
+            let mut gardner = GardnerTed::new();
+            received
+                .samples
+                .iter()
+                .filter_map(|&sample| {
+                    gardner
+                        .process(sample * scale)
+                        .map(|_| gardner.last_error())
+                })
+                .collect::<Vec<f32>>()
+        };
+        let reference = errors(1.0);
+        for scale in [1e-3, 30.0] {
+            let scaled = errors(scale);
+            let worst = reference
+                .iter()
+                .zip(&scaled)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(worst < 1e-3, "scale {scale}: {worst}");
+        }
     }
 
     #[test]
@@ -558,72 +721,22 @@ mod tests {
             error_clip: 0.01,
             ..GardnerParams::default()
         };
-        let mut gardner = GardnerTed::with_params(&params, 1.0);
-        let mut raw_beyond = false;
-        for sample in held_symbols(1.0, 400) {
+        let mut gardner = GardnerTed::with_params(&params);
+        let mut beyond = false;
+        for &sample in &Received::new(400, Some(10.0), 0.0, 2.0, 12).samples {
             if gardner.process(sample).is_some() {
                 assert!(gardner.last_error().abs() <= 0.01);
-                raw_beyond |= gardner.last_raw_error().abs() > 0.01;
+                beyond |= gardner.last_raw_error().abs() > 0.01;
             }
         }
-        assert!(raw_beyond, "the raw error reached past the clip");
-    }
-
-    /// Used over raw timing error of the last symbol whose raw error is
-    /// not negligible, after `samples`, with `nominal` the nominal
-    /// symbol power.
-    fn error_scale(params: &GardnerParams, nominal: f32, samples: &[Complex<f32>]) -> f32 {
-        let mut gardner = GardnerTed::with_params(params, nominal);
-        let mut scale = 0.0;
-        for &sample in samples {
-            if gardner.process(sample).is_some() && gardner.last_raw_error().abs() > 1e-6 {
-                scale = gardner.last_error() / gardner.last_raw_error();
-            }
-        }
-        scale
+        assert!(beyond, "the raw error reached past the clip");
     }
 
     #[test]
-    fn power_normalisation_scales_the_error_to_the_reference() {
-        let level = 0.1;
-        let samples = held_symbols(level, 600);
-        let unclipped = GardnerParams {
-            error_clip: 100.0,
-            ..GardnerParams::default()
-        };
-        assert_eq!(
-            error_scale(&unclipped, 1.0, &samples),
-            1.0,
-            "off by default"
-        );
-        let normalized = GardnerParams {
-            ted_power_alpha: Some(0.05),
-            ted_power_reference: Some(0.5),
-            ..unclipped
-        };
-        // Symbols ±level ±j·level have power 2·level².
-        let expected = 0.5 / (2.0 * level * level);
-        let scale = error_scale(&normalized, 1.0, &samples);
-        assert!(
-            (scale / expected - 1.0).abs() < 0.05,
-            "{scale} vs {expected}"
-        );
-    }
-
-    #[test]
-    fn power_normalisation_is_gain_neutral_at_the_nominal_level() {
-        // Symbols at the nominal power: the error scale is about 1.
-        let level = 0.1;
-        let nominal = 2.0 * level * level;
-        let normalized = GardnerParams {
-            error_clip: 100.0,
-            ted_power_alpha: Some(0.05),
-            ..GardnerParams::default()
-        };
-        let scale = error_scale(&normalized, nominal, &held_symbols(level, 600));
-        assert!((scale - 1.0).abs() < 0.05, "{scale}");
-        // Ten times stronger symbols: the error is scaled back by 100.
-        let scale = error_scale(&normalized, nominal, &held_symbols(10.0 * level, 600));
-        assert!((scale * 100.0 - 1.0).abs() < 0.05, "{scale}");
+    fn acquisition_gain_holds_until_lock() {
+        let mut gardner = GardnerTed::new();
+        assert_eq!(gardner.gain_mu(), ACQUISITION_GAIN_MU);
+        gardner.on_lock();
+        assert_eq!(gardner.gain_mu(), GAIN_MU);
     }
 }

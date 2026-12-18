@@ -75,6 +75,9 @@ pub struct CqpskDemodulator {
     locked: bool,
     /// Symbol-rate samples (rescaled to 4-level) for sync calibration.
     sync_samples: Vec<f32>,
+    /// Sample clock error the timing loop was seeded with, in ppm; kept
+    /// across resets (the clock does not change when tracking is lost).
+    clock_error_ppm: Option<f32>,
     /// Level error of the latest symbol (see [`level_error`]), in levels
     /// (one level = 45° of phase). Measurement only.
     last_level_error: f32,
@@ -111,13 +114,14 @@ impl CqpskDemodulator {
             agc: Agc::new(params.agc.alpha, params.agc.reference),
             rx_filter_delay: (coefficients.len() - 1) as f32 / 2.0,
             rx_filter: ComplexRrcFilter::from_coefficients(coefficients),
-            gardner: GardnerTed::with_params(&params.gardner, nominal_power),
+            gardner: GardnerTed::with_params(&params.gardner),
             diff_decoder: DifferentialDecoder::new(),
             costas: CostasLoop::with_params(&params.costas, nominal_power),
             slicer,
             sync_detector: SyncDetector::new(params.sync.cqpsk_max_bit_errors),
             locked: false,
             sync_samples: Vec::with_capacity(SYNC_DIBITS * 2),
+            clock_error_ppm: None,
             last_level_error: 0.0,
         }
     }
@@ -164,6 +168,16 @@ impl CqpskDemodulator {
         self.costas.seed(phase, frequency);
     }
 
+    /// Seed the timing loop with the receiver's sample clock error, in
+    /// parts per million (positive: the clock runs fast, so there are
+    /// more samples per symbol). See
+    /// [`GardnerTed::seed_clock_error_ppm`]. The seed is kept across
+    /// resets.
+    pub fn seed_clock_error_ppm(&mut self, ppm: f32) {
+        self.clock_error_ppm = Some(ppm);
+        self.gardner.seed_clock_error_ppm(ppm);
+    }
+
     /// Return diagnostic state for logging before a reset.
     ///
     /// Returns `(agc_gain, costas_phase, costas_freq, is_locked)`.
@@ -177,23 +191,30 @@ impl CqpskDemodulator {
     /// Called when the pipeline has been unable to find frame sync
     /// for an extended period, indicating the carrier tracking has
     /// diverged. A full replacement guarantees identical state to a
-    /// cold start — zeroed AGC, bootstrap slicer thresholds, clean
-    /// receive filter (of the same kind), fresh Costas + Gardner.
+    /// cold start — a cold AGC (its running mean starts again), bootstrap
+    /// slicer thresholds, clean
+    /// receive filter (of the same kind), fresh Costas + Gardner (the
+    /// Gardner back in acquisition, centred on the clock-error seed if
+    /// one was given).
     pub fn reset_tracking(&mut self) {
+        let clock_error_ppm = self.clock_error_ppm;
         *self = Self::with_params(&self.params);
+        if let Some(ppm) = clock_error_ppm {
+            self.seed_clock_error_ppm(ppm);
+        }
     }
 
     /// Like [`reset_tracking`](Self::reset_tracking), but keep the AGC
     /// power estimate.
     ///
-    /// A cold AGC starts at unity gain, so on a real channel (power
-    /// around 1e-5) it needs roughly 100 ms to ramp up, and the channel
-    /// is deaf in that time. The channel power does not change when
-    /// carrier or timing tracking is lost, so a seeded voice channel
-    /// keeps its gain and only restarts the tracking loops.
+    /// The channel power does not change when carrier or timing tracking
+    /// is lost, so a seeded voice channel keeps its gain (averaged over
+    /// the whole time since it started) and only restarts the tracking
+    /// loops. A cold AGC would start again from the running mean (see
+    /// [`Agc`]), which is right but noisier at first.
     pub fn reset_tracking_keep_agc(&mut self) {
         let agc = std::mem::take(&mut self.agc);
-        *self = Self::with_params(&self.params);
+        self.reset_tracking();
         self.agc = agc;
     }
 
@@ -484,24 +505,55 @@ mod tests {
     }
 
     /// The BAAA-B raised cosine, documented: the spec chain's floor on it
-    /// is about 2°, twice the measured pulse's. The Gardner detector's
-    /// pattern jitter grows as the excess bandwidth shrinks, and α = 0.2
-    /// has far less than the Gaussian.
+    /// is about 1.5°, more than the measured pulse's. The Gardner
+    /// detector's pattern jitter grows as the excess bandwidth shrinks,
+    /// and α = 0.2 has far less than the Gaussian. (2.0° before the timing
+    /// loop's level plan, #163, when its effective gain was six times
+    /// higher.)
     #[test]
     fn spec_chain_phase_error_floor_on_a_baaa_b_signal() {
         let measured = phase_error_deg(80.0, CqpskRxFilter::Spec, TransmitPulse::RaisedCosine(0.2));
-        assert!((1.8..2.3).contains(&measured), "{measured:.2} deg");
+        assert!((1.3..1.7).contains(&measured), "{measured:.2} deg");
     }
 
     /// Regression guard that documents #155: on a BAAA-B signal the RRC
-    /// receive filter's own ISI holds the phase error near 12 degrees,
-    /// however clean the signal.
+    /// receive filter's own ISI holds the phase error near 5 degrees,
+    /// however clean the signal. (12° before #163: the timing loop's
+    /// pattern jitter on the RRC's ISI, at six times today's effective
+    /// gain, more than doubled it.)
     #[test]
     fn rrc_chain_is_isi_limited_on_a_baaa_b_signal() {
         let rrc = phase_error_deg(40.0, CqpskRxFilter::Rrc, TransmitPulse::RaisedCosine(0.2));
         assert!(
-            (11.0..13.0).contains(&rrc),
+            (4.7..5.8).contains(&rrc),
             "RRC chain at 40 dB: {rrc:.2} deg"
+        );
+    }
+
+    #[test]
+    fn the_clock_seed_survives_resets() {
+        let mut demod = CqpskDemodulator::new();
+        demod.seed_clock_error_ppm(150.0);
+        let seeded = demod.gardner.omega();
+        assert!((seeded - 5.0 * (1.0 + 150e-6)).abs() < 1e-6, "{seeded}");
+        demod.reset_tracking();
+        assert_eq!(demod.gardner.omega(), seeded);
+        demod.reset_tracking_keep_agc();
+        assert_eq!(demod.gardner.omega(), seeded);
+        let mut unseeded = CqpskDemodulator::new();
+        unseeded.reset_tracking();
+        assert_eq!(unseeded.gardner.omega(), 5.0);
+    }
+
+    #[test]
+    fn resets_return_the_timing_loop_to_acquisition() {
+        let mut demod = CqpskDemodulator::new();
+        demod.gardner.on_lock();
+        assert_eq!(demod.gardner.gain_mu(), crate::dsp::gardner::GAIN_MU);
+        demod.reset_tracking_keep_agc();
+        assert_eq!(
+            demod.gardner.gain_mu(),
+            crate::dsp::gardner::ACQUISITION_GAIN_MU
         );
     }
 
