@@ -1,48 +1,370 @@
-//! Channel extraction action for the debug subcommand.
+//! `p25 debug filter`: cut channels out of a recording.
 //!
-//! Shifts a channel to baseband with an NCO, applies a decimating low-pass
-//! filter chain, optionally normalizes to 0.5 RMS, and writes CF32 output.
+//! Two jobs:
 //!
-//! The input sample rate must be an integer multiple of the target output
-//! rate. For example, 2400000 Hz decimates cleanly to 24000 Hz (100x) or
-//! 48000 Hz (50x), but not to 44100 Hz. The error message suggests the
-//! nearest valid rates when a non-divisible rate is requested.
+//! - **IF clips** (`--frequency F... --clip-dir DIR`, or `--clip-set FILE`):
+//!   every channel asked for is shifted to 0 Hz by an NCO and decimated to
+//!   the 24 kHz IF exactly as `p25 trunk` does, in one pass over the
+//!   recording, and written as a clip: raw CF32 plus a sidecar recording
+//!   the source, centre, channel, rate, time range and the decimator's
+//!   fingerprint (see [`super::probe::clip`]). A clip that is already
+//!   there and fresh is kept; a stale one is cut again. The probe and the
+//!   sweep read clips. See docs/TUNING.md.
+//! - **One channel at any rate** (`--offset --output-rate -o`): NCO shift,
+//!   decimating low-pass, optional normalisation to 0.5 RMS, CF32 out.
+//!
+//! The input may be CF32, U8 or an SDRconnect WAV (RIFF or RF64), whose
+//! header gives the rate and whose name gives the centre frequency.
 
-use std::io::Write;
-use std::path::Path;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
+use clap::{ArgGroup, Args};
 use num_complex::Complex;
 
+use super::IqFormat;
+use super::clip_set::{self, ClipSet, Recording};
+use super::probe::clip::{self, CLIP_FORMAT, ClipSidecar, ClipSource};
+use super::probe::{load_params, open_recording};
 use crate::dsp::filter::DecimatingFilter;
 use crate::dsp::nco::Nco;
-use crate::pipeline::DecimationConfig;
-
-use super::{FileInput, open_debug_source};
+use crate::params::{ReceiverParams, registry};
+use crate::pipeline::{CHANNEL_RATE, DecimationConfig};
+use crate::sdr::wav_reader::{self, WavIqReader};
 
 /// Target RMS level for normalized output.
 const TARGET_RMS: f64 = 0.5;
 
-/// Run the filter action: NCO shift + LPF + decimate, write CF32 output.
-///
-/// By default, the output is normalized to 0.5 RMS so downstream CQPSK
-/// demodulation (Costas loop, Gardner timing) works with calibrated levels.
-/// Pass `no_normalize = true` to disable this and write raw filter output.
-///
-/// Uses a two-pass approach when normalization is enabled: first pass
-/// collects samples into memory and computes RMS, second pass scales
-/// and writes the output file.
-pub fn run(
-    file: FileInput,
-    offset: f64,
-    output_rate: u32,
-    output_path: &str,
-    no_normalize: bool,
-) -> Result<()> {
-    let source = open_debug_source(&file)?;
-    let decimation = DecimationConfig::compute_to(file.sample_rate, output_rate)?;
+/// Input samples read and handed to the channel threads at a time.
+const BLOCK_SAMPLES: usize = 1 << 20;
 
-    let mut filters: Vec<DecimatingFilter> = decimation
+/// Arguments of `p25 debug filter`.
+#[derive(Debug, Args)]
+#[command(group(
+    ArgGroup::new("job").required(true).args(["output", "clip_dir", "clip_set"])
+))]
+pub struct FilterArgs {
+    /// Recording: CF32, U8, or an SDRconnect WAV.
+    #[arg(short, long, required_unless_present = "clip_set")]
+    pub input: Option<PathBuf>,
+
+    /// Sample format of --input (a WAV is recognised by its header).
+    #[arg(long, default_value = "cf32")]
+    pub format: IqFormat,
+
+    /// Sample rate of --input in hertz (a WAV header gives its own).
+    #[arg(short, long)]
+    pub sample_rate: Option<u32>,
+
+    /// Centre frequency of --input in hertz (an SDRconnect WAV name gives
+    /// its own). Needed with --frequency.
+    #[arg(long)]
+    pub center_freq: Option<u64>,
+
+    /// Channels to cut as 24 kHz IF clips, in hertz. Comma-separated or
+    /// repeated; all are cut in one pass.
+    #[arg(short, long, value_delimiter = ',', requires = "clip_dir")]
+    pub frequency: Vec<u64>,
+
+    /// Directory for the IF clips of --frequency, named
+    /// `<recording>_<frequency>.cf32` (created if missing).
+    #[arg(long, value_name = "DIR", requires = "frequency")]
+    pub clip_dir: Option<PathBuf>,
+
+    /// Cut the missing or stale clips of this clip set (see docs/TUNING.md).
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["input", "frequency"])]
+    pub clip_set: Option<PathBuf>,
+
+    /// IF clips: seconds of the recording skipped first.
+    #[arg(long, value_name = "SECONDS", default_value_t = 0.0)]
+    pub start: f64,
+
+    /// IF clips: seconds to cut (the rest of the recording by default).
+    #[arg(long, value_name = "SECONDS")]
+    pub seconds: Option<f64>,
+
+    /// IF clips: cut again even if a fresh clip is there.
+    #[arg(long)]
+    pub force: bool,
+
+    /// IF clips: decimator parameter, KEY=VALUE (`decimation.*` keys).
+    #[arg(long = "set", value_name = "KEY=VALUE")]
+    pub set: Vec<String>,
+
+    /// IF clips: decimator parameters from a JSON file.
+    #[arg(long, value_name = "FILE")]
+    pub params: Option<PathBuf>,
+
+    /// One channel: NCO frequency offset in hertz. Positive values shift a
+    /// channel above the center frequency to baseband.
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    pub offset: f64,
+
+    /// One channel: output sample rate in hertz. The input sample rate
+    /// must be an integer multiple of it (e.g. 2400000 -> 24000 or 48000).
+    #[arg(long, requires = "output")]
+    pub output_rate: Option<u32>,
+
+    /// One channel: output CF32 file.
+    #[arg(short, long, requires = "output_rate")]
+    pub output: Option<String>,
+
+    /// One channel: keep the filter's level instead of normalising the
+    /// output to 0.5 RMS (which puts the Costas loop and Gardner timing at
+    /// calibrated gain levels).
+    #[arg(long)]
+    pub no_normalize: bool,
+}
+
+/// Run `p25 debug filter`; progress goes to `report`.
+pub fn run(args: &FilterArgs, report: &mut impl Write) -> Result<()> {
+    if let Some(path) = &args.clip_set {
+        let set = ClipSet::load(path)?;
+        let params = load_params(&args.set, args.params.as_deref())?;
+        return clip_set::ensure(&set, &set.clips, &params, args.force, report);
+    }
+    let Some(input) = &args.input else {
+        bail!("give --input FILE, or --clip-set FILE");
+    };
+    if let Some(dir) = &args.clip_dir {
+        return cut_frequencies(args, input, dir, report);
+    }
+    match (args.output_rate, &args.output) {
+        (Some(rate), Some(output)) => resample(args, input, rate, Path::new(output)),
+        _ => bail!("give --frequency HZ --clip-dir DIR, or --output-rate HZ -o FILE"),
+    }
+}
+
+/// Cut `--frequency` channels of `input` into clips in `dir`.
+fn cut_frequencies(
+    args: &FilterArgs,
+    input: &Path,
+    dir: &Path,
+    report: &mut impl Write,
+) -> Result<()> {
+    let params = load_params(&args.set, args.params.as_deref())?;
+    let recording = Recording {
+        path: input.to_path_buf(),
+        format: args.format,
+        sample_rate_hz: args.sample_rate,
+        center_frequency_hz: args.center_freq,
+        note: None,
+    };
+    let stem = input
+        .file_stem()
+        .map_or_else(|| "recording".into(), |stem| stem.to_string_lossy());
+    let requests: Vec<ClipRequest> = args
+        .frequency
+        .iter()
+        .map(|&frequency_hz| ClipRequest {
+            path: dir.join(format!("{stem}_{frequency_hz}.cf32")),
+            frequency_hz,
+            start_seconds: args.start,
+            seconds: args.seconds,
+        })
+        .collect();
+    cut_stale(&recording, &requests, &params, args.force, report)
+}
+
+/// One IF clip to cut.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipRequest {
+    /// The clip's CF32 file; its sidecar goes next to it.
+    pub path: PathBuf,
+    /// RF frequency of the channel, in hertz.
+    pub frequency_hz: u64,
+    /// Seconds of the recording skipped first.
+    pub start_seconds: f64,
+    /// Seconds to cut; the rest of the recording if `None`.
+    pub seconds: Option<f64>,
+}
+
+/// What the sidecars of a recording's clips record about it.
+#[derive(Debug)]
+struct RecordingInfo {
+    /// Sample rate in hertz.
+    sample_rate: u32,
+    /// Centre frequency in hertz, if known.
+    center: Option<u64>,
+    /// Size in bytes.
+    file_bytes: u64,
+}
+
+impl RecordingInfo {
+    /// Read the rate (a WAV header's, or the one given), the centre and
+    /// the size of `recording`, without reading its samples.
+    fn read(recording: &Recording) -> Result<Self> {
+        let path = &recording.path;
+        let sample_rate = if wav_reader::is_wav_file(path)? {
+            WavIqReader::open(path)?.sample_rate()
+        } else {
+            recording.sample_rate_hz.with_context(|| {
+                format!(
+                    "{}: give the sample rate (only a WAV gives its own)",
+                    path.display()
+                )
+            })?
+        };
+        let file_bytes = std::fs::metadata(path)
+            .with_context(|| format!("cannot read {}", path.display()))?
+            .len();
+        Ok(Self {
+            sample_rate,
+            center: recording
+                .center_frequency_hz
+                .or_else(|| wav_reader::center_frequency_from_filename(path)),
+            file_bytes,
+        })
+    }
+
+    /// The sidecar a fresh clip of `request` has, cut with `params`.
+    fn sidecar(
+        &self,
+        recording: &Recording,
+        request: &ClipRequest,
+        params: &ReceiverParams,
+    ) -> Result<ClipSidecar> {
+        let Some(center) = self.center else {
+            bail!(
+                "{}: give its centre frequency (the file name does not give it)",
+                recording.path.display()
+            );
+        };
+        let offset_hz = request.frequency_hz.abs_diff(center);
+        if offset_hz > u64::from(self.sample_rate / 2) {
+            bail!(
+                "{} Hz is {offset_hz} Hz from the centre {center} Hz of {}, outside its \
+                 {} Hz band",
+                request.frequency_hz,
+                recording.path.display(),
+                self.sample_rate
+            );
+        }
+        let rate = f64::from(self.sample_rate);
+        let start_sample = (request.start_seconds * rate).round() as u64;
+        let end_sample = request
+            .seconds
+            .map(|s| start_sample + (s * rate).round() as u64);
+        Ok(ClipSidecar {
+            format: CLIP_FORMAT.to_string(),
+            sample_rate_hz: CHANNEL_RATE,
+            frequency_hz: Some(request.frequency_hz),
+            modulation: None,
+            decimation_fingerprint: registry::fingerprint(params, "decimation."),
+            source: Some(ClipSource {
+                path: recording.path.display().to_string(),
+                center_frequency_hz: Some(center),
+                sample_rate_hz: self.sample_rate,
+                start_sample,
+                end_sample,
+                file_bytes: Some(self.file_bytes),
+            }),
+            if_samples: None,
+        })
+    }
+}
+
+/// Cut the clips of `requests` that are missing or stale, or all of them
+/// with `force`, from `recording` in one pass, with the decimator of
+/// `params`.
+pub fn cut_stale(
+    recording: &Recording,
+    requests: &[ClipRequest],
+    params: &ReceiverParams,
+    force: bool,
+    report: &mut impl Write,
+) -> Result<()> {
+    let info = RecordingInfo::read(recording)?;
+    let mut stale = Vec::new();
+    for request in requests {
+        let wanted = info.sidecar(recording, request, params)?;
+        if !force && clip::is_fresh(&request.path, &wanted) {
+            writeln!(report, "clip fresh: {}", request.path.display())?;
+        } else {
+            stale.push((request, wanted));
+        }
+    }
+    if stale.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        report,
+        "cutting {} clip(s) from {}",
+        stale.len(),
+        recording.path.display()
+    )?;
+    let started = std::time::Instant::now();
+    cut(recording, &info, &stale, params)?;
+    for (request, _) in &stale {
+        writeln!(report, "clip written: {}", request.path.display())?;
+    }
+    writeln!(report, "cut in {:.1} s", started.elapsed().as_secs_f64())?;
+    Ok(())
+}
+
+/// One channel being cut: its NCO, decimator and output.
+struct ChannelCut {
+    nco: Option<Nco>,
+    filters: Vec<DecimatingFilter>,
+    /// Recording samples `[start, end)` that feed the clip.
+    start: u64,
+    end: u64,
+    writer: BufWriter<File>,
+    if_samples: u64,
+}
+
+impl ChannelCut {
+    /// The cut for `sidecar`, writing to `part`.
+    fn new(sidecar: &ClipSidecar, params: &ReceiverParams, part: &Path) -> Result<Self> {
+        let Some(source) = &sidecar.source else {
+            bail!("a clip being cut has a source");
+        };
+        let decimation = DecimationConfig::compute_with(
+            source.sample_rate_hz,
+            CHANNEL_RATE,
+            &params.decimation,
+        )?;
+        let offset_hz = sidecar.frequency_hz.unwrap_or(0) as f64
+            - source.center_frequency_hz.unwrap_or(0) as f64;
+        let nco = (offset_hz != 0.0).then(|| Nco::new(offset_hz, f64::from(source.sample_rate_hz)));
+        let file =
+            File::create(part).with_context(|| format!("cannot create {}", part.display()))?;
+        Ok(Self {
+            nco,
+            filters: decimation_filters(&decimation),
+            start: source.start_sample,
+            end: source.end_sample.unwrap_or(u64::MAX),
+            writer: BufWriter::new(file),
+            if_samples: 0,
+        })
+    }
+
+    /// Feed the part of `block` (recording samples from `block_start`)
+    /// that falls in the clip's range.
+    fn process(&mut self, block: &[Complex<f32>], block_start: u64) -> std::io::Result<()> {
+        let block_end = block_start + block.len() as u64;
+        let from = (self.start.clamp(block_start, block_end) - block_start) as usize;
+        let to = (self.end.clamp(block_start, block_end) - block_start) as usize;
+        for &sample in &block[from..to] {
+            let shifted = match self.nco.as_mut() {
+                Some(nco) => nco.shift(sample),
+                None => sample,
+            };
+            if let Some(out) = decimate(&mut self.filters, shifted) {
+                self.writer.write_all(&out.re.to_le_bytes())?;
+                self.writer.write_all(&out.im.to_le_bytes())?;
+                self.if_samples += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The decimation filters of `decimation`, first stage first.
+fn decimation_filters(decimation: &DecimationConfig) -> Vec<DecimatingFilter> {
+    decimation
         .stages
         .iter()
         .map(|stage| {
@@ -53,46 +375,108 @@ pub fn run(
                 stage.decimation_factor,
             )
         })
-        .collect();
+        .collect()
+}
 
-    let mut nco = if offset != 0.0 {
-        Some(Nco::new(offset, file.sample_rate as f64))
-    } else {
-        None
-    };
+/// Run `sample` through `filters`; the output when the last one emits.
+fn decimate(filters: &mut [DecimatingFilter], sample: Complex<f32>) -> Option<Complex<f32>> {
+    let mut current = sample;
+    for filter in filters {
+        current = filter.process(current)?;
+    }
+    Some(current)
+}
+
+/// Where a clip is written until it is complete.
+fn part_path(clip: &Path) -> PathBuf {
+    clip.with_extension("cf32.part")
+}
+
+/// Cut `clips` from `recording` in one pass, one thread per clip for each
+/// block of samples, then move each into place and write its sidecar.
+fn cut(
+    recording: &Recording,
+    info: &RecordingInfo,
+    clips: &[(&ClipRequest, ClipSidecar)],
+    params: &ReceiverParams,
+) -> Result<()> {
+    let (mut samples, _) =
+        open_recording(&recording.path, recording.format, Some(info.sample_rate))?;
+    let mut cuts = Vec::with_capacity(clips.len());
+    for (request, sidecar) in clips {
+        if let Some(dir) = request.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        cuts.push(ChannelCut::new(sidecar, params, &part_path(&request.path))?);
+    }
+    let last = cuts.iter().map(|cut| cut.end).max().unwrap_or(0);
+    let mut block = Vec::with_capacity(BLOCK_SAMPLES);
+    let mut position = 0u64;
+    while position < last {
+        block.clear();
+        block.extend(samples.by_ref().take(BLOCK_SAMPLES));
+        if block.is_empty() {
+            break;
+        }
+        process_block(&mut cuts, &block, position)?;
+        position += block.len() as u64;
+    }
+    for ((request, sidecar), mut cut) in clips.iter().zip(cuts) {
+        cut.writer.flush()?;
+        drop(cut.writer);
+        std::fs::rename(part_path(&request.path), &request.path)?;
+        let written = ClipSidecar {
+            if_samples: Some(cut.if_samples),
+            ..sidecar.clone()
+        };
+        clip::write_sidecar(&request.path, &written)?;
+    }
+    Ok(())
+}
+
+/// Feed `block` to every cut, each on its own thread.
+fn process_block(cuts: &mut [ChannelCut], block: &[Complex<f32>], position: u64) -> Result<()> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cuts
+            .iter_mut()
+            .map(|cut| scope.spawn(move || cut.process(block, position)))
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(result) => result?,
+                Err(_) => bail!("a clip thread panicked"),
+            }
+        }
+        Ok(())
+    })
+}
+
+/// One channel at `output_rate`: NCO shift + LPF + decimate, then
+/// (unless `--no-normalize`) scale to 0.5 RMS, and write CF32.
+///
+/// Normalisation needs the whole output's RMS, so the output is held in
+/// memory before it is written.
+fn resample(args: &FilterArgs, input: &Path, output_rate: u32, output_path: &Path) -> Result<()> {
+    let (samples, sample_rate) = open_recording(input, args.format, args.sample_rate)?;
+    let decimation = DecimationConfig::compute_to(sample_rate, output_rate)?;
+    let mut filters = decimation_filters(&decimation);
+    let mut nco = (args.offset != 0.0).then(|| Nco::new(args.offset, f64::from(sample_rate)));
 
     let mut output_samples: Vec<Complex<f32>> = Vec::new();
-
-    for iq_sample in source {
+    for iq_sample in samples {
         let shifted = match nco.as_mut() {
             Some(nco) => nco.shift(iq_sample),
             None => iq_sample,
         };
-
-        let mut current = shifted;
-        let mut passed = true;
-        for filter in &mut filters {
-            match filter.process(current) {
-                Some(out) => current = out,
-                None => {
-                    passed = false;
-                    break;
-                }
-            }
-        }
-
-        if passed {
-            output_samples.push(current);
+        if let Some(out) = decimate(&mut filters, shifted) {
+            output_samples.push(out);
         }
     }
 
-    if !no_normalize {
+    if !args.no_normalize {
         normalize_rms(&mut output_samples);
     }
-
-    write_cf32(Path::new(output_path), &output_samples)?;
-
-    Ok(())
+    write_cf32(output_path, &output_samples)
 }
 
 /// Scale samples so the RMS magnitude equals [`TARGET_RMS`].
@@ -126,8 +510,8 @@ fn normalize_rms(samples: &mut [Complex<f32>]) {
 
 /// Write complex samples as interleaved f32 pairs (CF32 format).
 fn write_cf32(path: &Path, samples: &[Complex<f32>]) -> Result<()> {
-    let file = std::fs::File::create(path)?;
-    let mut writer = std::io::BufWriter::new(file);
+    let file = File::create(path)?;
+    let mut writer = BufWriter::new(file);
 
     for s in samples {
         writer.write_all(&s.re.to_ne_bytes())?;
@@ -141,87 +525,365 @@ fn write_cf32(path: &Path, samples: &[Complex<f32>]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::debug::{FileInput, IqFormat};
+    use crate::debug::DebugModulation;
+    use crate::debug::probe::{self, ProbeArgs};
     use crate::sdr::cf32_reader::Cf32Reader;
     use crate::test_samples::{Sample, require_sample};
-    use num_complex::Complex;
     use std::f32::consts::PI;
-    use std::io::Write as IoWrite;
-    use tempfile::NamedTempFile;
 
-    fn write_cf32_file(samples: &[Complex<f32>]) -> NamedTempFile {
-        let mut file = NamedTempFile::new().expect("create temp file");
-        for s in samples {
-            file.write_all(&s.re.to_ne_bytes()).expect("write real");
-            file.write_all(&s.im.to_ne_bytes()).expect("write imag");
+    /// Centre frequency of the synthetic recordings, in hertz.
+    const CENTER_HZ: u64 = 851_000_000;
+
+    fn write_cf32_file(dir: &Path, name: &str, samples: &[Complex<f32>]) -> PathBuf {
+        let path = dir.join(name);
+        let bytes: Vec<u8> = samples
+            .iter()
+            .flat_map(|s| s.re.to_ne_bytes().into_iter().chain(s.im.to_ne_bytes()))
+            .collect();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// A 16-bit stereo PCM WAV of `samples` at `rate`.
+    fn write_wav(path: &Path, rate: u32, samples: &[Complex<f32>]) {
+        let data: Vec<u8> = samples
+            .iter()
+            .flat_map(|s| {
+                let i = (s.re * 32_767.0) as i16;
+                let q = (s.im * 32_767.0) as i16;
+                [i.to_le_bytes(), q.to_le_bytes()].concat()
+            })
+            .collect();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        for value in [1u16, 2] {
+            wav.extend_from_slice(&value.to_le_bytes());
         }
-        file.flush().expect("flush");
-        file
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 4).to_le_bytes());
+        for value in [4u16, 16] {
+            wav.extend_from_slice(&value.to_le_bytes());
+        }
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(path, wav).unwrap();
+    }
+
+    /// Two tones, at +5 kHz and -7 kHz from the centre, at `rate`.
+    fn two_tones(rate: f32, count: usize) -> Vec<Complex<f32>> {
+        (0..count)
+            .map(|n| {
+                let t = n as f32 / rate;
+                Complex::from_polar(0.3, 2.0 * PI * 5_000.0 * t)
+                    + Complex::from_polar(0.2, -2.0 * PI * 7_000.0 * t)
+            })
+            .collect()
+    }
+
+    fn read_cf32(path: &Path) -> Vec<Complex<f32>> {
+        Cf32Reader::open(path, 24_000).unwrap().collect()
     }
 
     fn compute_rms(samples: &[Complex<f32>]) -> f64 {
         if samples.is_empty() {
             return 0.0;
         }
-        let sum_sq: f64 = samples
-            .iter()
-            .map(|s| {
-                let re = s.re as f64;
-                let im = s.im as f64;
-                re * re + im * im
-            })
-            .sum();
+        let sum_sq: f64 = samples.iter().map(|s| f64::from(s.norm_sqr())).sum();
         (sum_sq / samples.len() as f64).sqrt()
+    }
+
+    fn recording(path: &Path, rate: Option<u32>, center: Option<u64>) -> Recording {
+        Recording {
+            path: path.to_path_buf(),
+            format: IqFormat::Cf32,
+            sample_rate_hz: rate,
+            center_frequency_hz: center,
+            note: None,
+        }
+    }
+
+    fn request(path: PathBuf, frequency_hz: u64) -> ClipRequest {
+        ClipRequest {
+            path,
+            frequency_hz,
+            start_seconds: 0.0,
+            seconds: None,
+        }
+    }
+
+    /// `cut_stale` with the production decimator; its report.
+    fn cut_with(
+        recording: &Recording,
+        requests: &[ClipRequest],
+        params: &ReceiverParams,
+    ) -> String {
+        let mut report = Vec::new();
+        cut_stale(recording, requests, params, false, &mut report).unwrap();
+        String::from_utf8(report).unwrap()
+    }
+
+    #[test]
+    fn several_channels_are_cut_in_one_pass_as_the_pipeline_sees_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_cf32_file(dir.path(), "wide.cf32", &two_tones(48_000.0, 48_000));
+        let up = dir.path().join("up.cf32");
+        let down = dir.path().join("down.cf32");
+        let requests = [
+            request(up.clone(), CENTER_HZ + 5_000),
+            request(down.clone(), CENTER_HZ - 7_000),
+        ];
+        let params = ReceiverParams::production();
+        cut_with(
+            &recording(&input, Some(48_000), Some(CENTER_HZ)),
+            &requests,
+            &params,
+        );
+
+        // Each tone lands at 0 Hz: a constant after the filter transient.
+        for (clip, amplitude) in [(&up, 0.3), (&down, 0.2)] {
+            let samples = read_cf32(clip);
+            assert_eq!(samples.len(), 24_000);
+            let settled = &samples[12_000..];
+            assert!((compute_rms(settled) - amplitude).abs() < 0.02, "{clip:?}");
+        }
+
+        // The clip is the probe's TP1: the IF the pipeline decodes.
+        let taps = dir.path().join("taps");
+        let probe = ProbeArgs {
+            input: Some(input),
+            format: IqFormat::Cf32,
+            sample_rate: Some(48_000),
+            center_freq: Some(CENTER_HZ),
+            frequency: Some(CENTER_HZ - 7_000),
+            clip: None,
+            modulation: DebugModulation::Cqpsk,
+            set: Vec::new(),
+            params: None,
+            tap: vec!["if".to_string()],
+            tap_dir: Some(taps.clone()),
+            stats: false,
+            seconds: None,
+        };
+        probe::run(&probe, &mut Vec::new()).unwrap();
+        assert_eq!(
+            std::fs::read(taps.join("tp1_if.cf32")).unwrap(),
+            std::fs::read(&down).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_sidecar_records_the_cut_and_a_fresh_clip_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_cf32_file(dir.path(), "wide.cf32", &two_tones(48_000.0, 9_600));
+        let clip = dir.path().join("clips/up.cf32");
+        let source = recording(&input, Some(48_000), Some(CENTER_HZ));
+        let mut cut_request = request(clip.clone(), CENTER_HZ + 5_000);
+        cut_request.start_seconds = 0.05;
+        cut_request.seconds = Some(0.1);
+        let params = ReceiverParams::production();
+        let first = cut_with(&source, std::slice::from_ref(&cut_request), &params);
+        assert!(first.contains("cutting 1 clip"), "{first}");
+
+        let sidecar = clip::read_sidecar(&clip).unwrap();
+        assert_eq!(sidecar.frequency_hz, Some(CENTER_HZ + 5_000));
+        assert_eq!(sidecar.if_samples, Some(2_400));
+        assert_eq!(
+            sidecar.decimation_fingerprint,
+            registry::fingerprint(&params, "decimation.")
+        );
+        let origin = sidecar.source.unwrap();
+        assert_eq!(origin.path, input.display().to_string());
+        assert_eq!(origin.center_frequency_hz, Some(CENTER_HZ));
+        assert_eq!(origin.sample_rate_hz, 48_000);
+        assert_eq!(
+            (origin.start_sample, origin.end_sample),
+            (2_400, Some(7_200))
+        );
+        assert_eq!(origin.file_bytes, Some(9_600 * 8));
+        assert_eq!(read_cf32(&clip).len(), 2_400);
+        assert!(!part_path(&clip).exists());
+
+        let again = cut_with(&source, &[cut_request], &params);
+        assert!(
+            again.contains("clip fresh") && !again.contains("cutting"),
+            "{again}"
+        );
+    }
+
+    #[test]
+    fn a_decimator_change_cuts_the_clip_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_cf32_file(dir.path(), "wide.cf32", &two_tones(48_000.0, 9_600));
+        let clip = dir.path().join("up.cf32");
+        let source = recording(&input, Some(48_000), Some(CENTER_HZ));
+        let requests = [request(clip.clone(), CENTER_HZ)];
+        cut_with(&source, &requests, &ReceiverParams::production());
+        let before = std::fs::read(&clip).unwrap();
+
+        let mut narrow = ReceiverParams::production();
+        registry::set(&mut narrow, "decimation.cutoff_hz", 3_000.0).unwrap();
+        let report = cut_with(&source, &requests, &narrow);
+        assert!(report.contains("cutting 1 clip"), "{report}");
+        let sidecar = clip::read_sidecar(&clip).unwrap();
+        assert_eq!(
+            sidecar.decimation_fingerprint,
+            registry::fingerprint(&narrow, "decimation.")
+        );
+        // The 3 kHz cutoff removes the +5 kHz tone the default kept.
+        assert_ne!(std::fs::read(&clip).unwrap(), before);
+    }
+
+    #[test]
+    fn a_wav_gives_its_rate_and_centre() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir
+            .path()
+            .join(format!("SDRconnect_IQ_x_{CENTER_HZ}HZ.wav"));
+        write_wav(&input, 48_000, &two_tones(48_000.0, 4_800));
+        let args = FilterArgs {
+            input: Some(input.clone()),
+            format: IqFormat::Cf32,
+            sample_rate: None,
+            center_freq: None,
+            frequency: vec![CENTER_HZ + 5_000, CENTER_HZ],
+            clip_dir: Some(dir.path().join("clips")),
+            clip_set: None,
+            start: 0.0,
+            seconds: None,
+            force: false,
+            set: Vec::new(),
+            params: None,
+            offset: 0.0,
+            output_rate: None,
+            output: None,
+            no_normalize: false,
+        };
+        run(&args, &mut Vec::new()).unwrap();
+        let stem = input.file_stem().unwrap().to_string_lossy().into_owned();
+        let clip = dir
+            .path()
+            .join(format!("clips/{stem}_{}.cf32", CENTER_HZ + 5_000));
+        let sidecar = clip::read_sidecar(&clip).unwrap();
+        let origin = sidecar.source.unwrap();
+        assert_eq!(origin.sample_rate_hz, 48_000);
+        assert_eq!(origin.center_frequency_hz, Some(CENTER_HZ));
+        assert_eq!(read_cf32(&clip).len(), 2_400);
+        assert!(
+            dir.path()
+                .join(format!("clips/{stem}_{CENTER_HZ}.json"))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn a_channel_outside_the_band_or_without_a_centre_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_cf32_file(dir.path(), "wide.cf32", &two_tones(48_000.0, 480));
+        let clip = dir.path().join("x.cf32");
+        let far = [request(clip.clone(), CENTER_HZ + 30_000)];
+        let params = ReceiverParams::production();
+        let error = cut_stale(
+            &recording(&input, Some(48_000), Some(CENTER_HZ)),
+            &far,
+            &params,
+            false,
+            &mut Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("outside its 48000 Hz band"), "{error}");
+        let near = [request(clip, CENTER_HZ)];
+        let error = cut_stale(
+            &recording(&input, Some(48_000), None),
+            &near,
+            &params,
+            false,
+            &mut Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("centre frequency"), "{error}");
+        let error = cut_stale(
+            &recording(&input, None, Some(CENTER_HZ)),
+            &near,
+            &params,
+            false,
+            &mut Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("sample rate"), "{error}");
+    }
+
+    // -- one channel at any rate --
+
+    /// Arguments for one channel of `input` at `output_rate` into `output`.
+    fn one_channel(
+        input: &Path,
+        sample_rate: u32,
+        output_rate: u32,
+        output: &Path,
+        no_normalize: bool,
+    ) -> FilterArgs {
+        FilterArgs {
+            input: Some(input.to_path_buf()),
+            format: IqFormat::Cf32,
+            sample_rate: Some(sample_rate),
+            center_freq: None,
+            frequency: Vec::new(),
+            clip_dir: None,
+            clip_set: None,
+            start: 0.0,
+            seconds: None,
+            force: false,
+            set: Vec::new(),
+            params: None,
+            offset: 0.0,
+            output_rate: Some(output_rate),
+            output: Some(output.display().to_string()),
+            no_normalize,
+        }
+    }
+
+    fn tone(rate: f32, amplitude: f32, count: usize) -> Vec<Complex<f32>> {
+        (0..count)
+            .map(|i| {
+                let t = i as f32 / rate;
+                Complex::new((2.0 * PI * 1000.0 * t).cos() * amplitude, 0.0)
+            })
+            .collect()
     }
 
     #[test]
     fn decimation_produces_correct_sample_count() {
-        // 48 kHz -> 24 kHz = 2x decimation, 48000 input -> 24000 output.
-        let num_input = 48_000;
-        let samples: Vec<Complex<f32>> = (0..num_input)
-            .map(|i| {
-                let t = i as f32 / 48_000.0;
-                Complex::new((2.0 * PI * 1000.0 * t).cos() * 0.5, 0.0)
-            })
-            .collect();
-        let temp = write_cf32_file(&samples);
-        let dir = tempfile::tempdir().expect("create temp dir");
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_cf32_file(dir.path(), "in.cf32", &tone(48_000.0, 0.5, 48_000));
         let out_path = dir.path().join("out.cf32");
-
-        let file = FileInput {
-            input: temp.path().to_str().unwrap().to_string(),
-            format: IqFormat::Cf32,
-            sample_rate: 48_000,
-        };
-
-        run(file, 0.0, 24_000, out_path.to_str().unwrap(), true).unwrap();
-
-        let reader = Cf32Reader::open(&out_path, 24_000).unwrap();
-        let output: Vec<_> = reader.collect();
-        assert_eq!(output.len(), num_input / 2);
+        run(
+            &one_channel(&input, 48_000, 24_000, &out_path, true),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(read_cf32(&out_path).len(), 24_000);
     }
 
     #[test]
     fn output_cf32_is_readable_round_trip() {
-        // Write known DC samples, filter at same rate (factor-1 LPF), read back.
-        // The LPF has a ~25-sample transient; steady-state should pass DC.
-        let samples = vec![Complex::new(0.3, -0.4); 1000];
-        let temp = write_cf32_file(&samples);
-        let dir = tempfile::tempdir().expect("create temp dir");
+        // DC at the same rate (factor-1 LPF): after the ~25-sample
+        // transient, DC passes through.
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_cf32_file(dir.path(), "in.cf32", &vec![Complex::new(0.3, -0.4); 1000]);
         let out_path = dir.path().join("out.cf32");
-
-        let file = FileInput {
-            input: temp.path().to_str().unwrap().to_string(),
-            format: IqFormat::Cf32,
-            sample_rate: 24_000,
-        };
-
-        run(file, 0.0, 24_000, out_path.to_str().unwrap(), true).unwrap();
-
-        let reader = Cf32Reader::open(&out_path, 24_000).unwrap();
-        let output: Vec<_> = reader.collect();
+        run(
+            &one_channel(&input, 24_000, 24_000, &out_path, true),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let output = read_cf32(&out_path);
         assert_eq!(output.len(), 1000);
-        // Skip filter transient, check steady-state DC passes through.
         for (i, s) in output.iter().enumerate().skip(60) {
             assert!(
                 (s.re - 0.3).abs() < 1e-3,
@@ -229,7 +891,7 @@ mod tests {
                 s.re
             );
             assert!(
-                (s.im - (-0.4)).abs() < 1e-3,
+                (s.im + 0.4).abs() < 1e-3,
                 "sample {i} imag mismatch: {}",
                 s.im
             );
@@ -238,31 +900,16 @@ mod tests {
 
     #[test]
     fn normalization_sets_rms_to_target() {
-        // Input at 0.1 RMS should be scaled to 0.5 RMS.
-        let samples: Vec<Complex<f32>> = (0..48_000)
-            .map(|i| {
-                let t = i as f32 / 48_000.0;
-                Complex::new((2.0 * PI * 1000.0 * t).cos() * 0.1, 0.0)
-            })
-            .collect();
-        let temp = write_cf32_file(&samples);
-        let dir = tempfile::tempdir().expect("create temp dir");
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_cf32_file(dir.path(), "in.cf32", &tone(48_000.0, 0.1, 48_000));
         let out_path = dir.path().join("normalized.cf32");
-
-        let file = FileInput {
-            input: temp.path().to_str().unwrap().to_string(),
-            format: IqFormat::Cf32,
-            sample_rate: 48_000,
-        };
-
-        // With normalization enabled (no_normalize = false).
-        run(file, 0.0, 24_000, out_path.to_str().unwrap(), false).unwrap();
-
-        let reader = Cf32Reader::open(&out_path, 24_000).unwrap();
-        let output: Vec<_> = reader.collect();
-        // Skip filter transient, measure steady state.
-        let steady = &output[output.len() / 2..];
-        let rms = compute_rms(steady);
+        run(
+            &one_channel(&input, 48_000, 24_000, &out_path, false),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let output = read_cf32(&out_path);
+        let rms = compute_rms(&output[output.len() / 2..]);
         assert!(
             (rms - 0.5).abs() < 0.05,
             "normalized RMS should be ~0.5, got {rms}"
@@ -271,25 +918,17 @@ mod tests {
 
     #[test]
     fn no_normalize_preserves_original_level() {
-        // Passthrough at same rate, no_normalize: output should match input RMS.
-        let amplitude = 0.3;
-        let samples: Vec<Complex<f32>> = vec![Complex::new(amplitude, 0.0); 1000];
-        let input_rms = compute_rms(&samples);
-        let temp = write_cf32_file(&samples);
-        let dir = tempfile::tempdir().expect("create temp dir");
+        let samples = vec![Complex::new(0.3, 0.0); 1000];
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_cf32_file(dir.path(), "in.cf32", &samples);
         let out_path = dir.path().join("raw.cf32");
-
-        let file = FileInput {
-            input: temp.path().to_str().unwrap().to_string(),
-            format: IqFormat::Cf32,
-            sample_rate: 24_000,
-        };
-
-        run(file, 0.0, 24_000, out_path.to_str().unwrap(), true).unwrap();
-
-        let reader = Cf32Reader::open(&out_path, 24_000).unwrap();
-        let output: Vec<_> = reader.collect();
-        let output_rms = compute_rms(&output);
+        run(
+            &one_channel(&input, 24_000, 24_000, &out_path, true),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let output_rms = compute_rms(&read_cf32(&out_path));
+        let input_rms = compute_rms(&samples);
         assert!(
             (output_rms - input_rms).abs() < 0.01,
             "raw output RMS {output_rms} should match input RMS {input_rms}"
@@ -298,24 +937,16 @@ mod tests {
 
     #[test]
     fn rejects_indivisible_output_rate() {
-        let samples = vec![Complex::new(0.0, 0.0); 100];
-        let temp = write_cf32_file(&samples);
-        let dir = tempfile::tempdir().expect("create temp dir");
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_cf32_file(dir.path(), "in.cf32", &vec![Complex::new(0.0, 0.0); 100]);
         let out_path = dir.path().join("out.cf32");
-
-        let file = FileInput {
-            input: temp.path().to_str().unwrap().to_string(),
-            format: IqFormat::Cf32,
-            sample_rate: 48_000,
-        };
-
-        let result = run(file, 0.0, 44_100, out_path.to_str().unwrap(), true);
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("not a multiple of 44100"),
-            "error should explain the rate constraint, got: {err_msg}"
-        );
+        let error = run(
+            &one_channel(&input, 48_000, 44_100, &out_path, true),
+            &mut Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("not a multiple of 44100"), "{error}");
     }
 
     /// Gold voice capture, u8 at 2.4 MS/s.
@@ -339,28 +970,19 @@ mod tests {
         let Some(gold_cf32_path) = require_sample(&GOLD_CF32_24K) else {
             return;
         };
-
-        let dir = tempfile::tempdir().expect("create temp dir");
+        let dir = tempfile::tempdir().unwrap();
         let out_path = dir.path().join("filtered_24k.cf32");
+        let mut args = one_channel(&gold_u8_path, 2_400_000, 24_000, &out_path, false);
+        args.format = IqFormat::U8;
+        run(&args, &mut Vec::new()).unwrap();
 
-        let file = FileInput {
-            input: gold_u8_path.to_str().unwrap().to_string(),
-            format: IqFormat::U8,
-            sample_rate: 2_400_000,
-        };
-
-        run(file, 0.0, 24_000, out_path.to_str().unwrap(), false).unwrap();
-
-        let reader = Cf32Reader::open(&out_path, 24_000).unwrap();
-        let output: Vec<_> = reader.collect();
+        let output = read_cf32(&out_path);
         assert!(!output.is_empty(), "filtered output should not be empty");
-
-        let gold_reader = Cf32Reader::open(&gold_cf32_path, 24_000).unwrap();
-        let gold: Vec<_> = gold_reader.collect();
-        let diff = (output.len() as i64 - gold.len() as i64).unsigned_abs();
+        let gold = read_cf32(&gold_cf32_path);
+        let diff = output.len().abs_diff(gold.len());
         assert!(
             diff <= 1,
-            "sample count diff {diff} exceeds tolerance (output={}, gold={})",
+            "sample count diff {diff} (output={}, gold={})",
             output.len(),
             gold.len()
         );

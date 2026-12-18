@@ -33,6 +33,10 @@ pub struct ClipSidecar {
     /// The wideband recording the clip was cut from, if any.
     #[serde(default)]
     pub source: Option<ClipSource>,
+    /// IF samples in the clip, if known (`p25 debug filter` records it,
+    /// so a clip cut short is recognised).
+    #[serde(default)]
+    pub if_samples: Option<u64>,
 }
 
 /// The recording a clip was cut from.
@@ -46,6 +50,14 @@ pub struct ClipSource {
     pub sample_rate_hz: u32,
     /// Recording samples skipped before the clip's first sample's input.
     pub start_sample: u64,
+    /// Recording sample at which the clip ends (exclusive); `None` for
+    /// the end of the recording.
+    #[serde(default)]
+    pub end_sample: Option<u64>,
+    /// Size of the recording in bytes, if known: a recording replaced
+    /// under the same name is recognised.
+    #[serde(default)]
+    pub file_bytes: Option<u64>,
 }
 
 /// Errors reading or writing a clip sidecar.
@@ -108,6 +120,25 @@ pub fn read_sidecar(clip: &Path) -> Result<ClipSidecar, ClipError> {
     Ok(sidecar)
 }
 
+/// Whether `clip` holds what `wanted` describes: its sidecar reads, its
+/// channel, decimator and source (path, size, centre, rate and range)
+/// match, and its data file has the `if_samples` the sidecar records.
+/// A clip that is not fresh is cut again.
+pub fn is_fresh(clip: &Path, wanted: &ClipSidecar) -> bool {
+    let Ok(found) = read_sidecar(clip) else {
+        return false;
+    };
+    let data_bytes = std::fs::metadata(clip).map(|meta| meta.len()).ok();
+    found.frequency_hz == wanted.frequency_hz
+        && found.decimation_fingerprint == wanted.decimation_fingerprint
+        && found.source == wanted.source
+        && found.if_samples.is_some()
+        && found.if_samples.map(|samples| samples * CLIP_SAMPLE_BYTES) == data_bytes
+}
+
+/// Bytes per clip sample: two little-endian f32.
+pub const CLIP_SAMPLE_BYTES: u64 = 8;
+
 /// Write `sidecar` next to `clip`.
 pub fn write_sidecar(clip: &Path, sidecar: &ClipSidecar) -> Result<(), ClipError> {
     let path = sidecar_path(clip);
@@ -134,8 +165,58 @@ mod tests {
                 center_frequency_hz: Some(852_350_000),
                 sample_rate_hz: 2_400_000,
                 start_sample: 0,
+                end_sample: Some(4_800_000),
+                file_bytes: Some(19_200_000),
             }),
+            if_samples: Some(3),
         }
+    }
+
+    /// Write `sidecar()` and a data file of `samples` IF samples.
+    fn write_clip(dir: &Path, samples: u64) -> PathBuf {
+        let clip = dir.join("cut.cf32");
+        std::fs::write(&clip, vec![0u8; (samples * CLIP_SAMPLE_BYTES) as usize]).unwrap();
+        write_sidecar(&clip, &sidecar()).unwrap();
+        clip
+    }
+
+    #[test]
+    fn a_complete_clip_is_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(is_fresh(&write_clip(dir.path(), 3), &sidecar()));
+    }
+
+    #[test]
+    fn a_clip_cut_by_another_decimator_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = write_clip(dir.path(), 3);
+        let mut wanted = sidecar();
+        wanted.decimation_fingerprint = "fedcba9876543210".to_string();
+        assert!(!is_fresh(&clip, &wanted));
+    }
+
+    #[test]
+    fn a_clip_of_another_range_channel_or_recording_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = write_clip(dir.path(), 3);
+        let changes: [fn(&mut ClipSidecar); 4] = [
+            |s| s.frequency_hz = Some(851_825_000),
+            |s| s.source.as_mut().unwrap().start_sample = 1,
+            |s| s.source.as_mut().unwrap().end_sample = None,
+            |s| s.source.as_mut().unwrap().file_bytes = Some(1),
+        ];
+        for change in changes {
+            let mut wanted = sidecar();
+            change(&mut wanted);
+            assert!(!is_fresh(&clip, &wanted), "{wanted:?}");
+        }
+    }
+
+    #[test]
+    fn a_truncated_or_missing_clip_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_fresh(&write_clip(dir.path(), 2), &sidecar()));
+        assert!(!is_fresh(&dir.path().join("none.cf32"), &sidecar()));
     }
 
     #[test]

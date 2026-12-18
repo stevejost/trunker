@@ -4,9 +4,11 @@
 //! decoding control/voice channels, and extracting narrowband channels
 //! from wideband captures.
 
-mod filter;
+pub mod clip_set;
+pub mod filter;
 mod info;
 pub mod probe;
+pub mod sweep;
 
 use std::io::Write;
 use std::path::Path;
@@ -101,33 +103,13 @@ pub enum DebugAction {
         format: probe::ParamsFormat,
     },
 
-    /// Extract a narrowband channel: NCO shift + LPF + decimate to CF32.
-    Filter {
-        #[command(flatten)]
-        file: FileInput,
+    /// Cut channels out of a recording: 24 kHz IF clips for the bench
+    /// (--frequency/--clip-set), or one channel at any rate (-o).
+    Filter(filter::FilterArgs),
 
-        /// NCO frequency offset in hertz. Positive values shift a channel
-        /// above the center frequency to baseband; negative values shift below.
-        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
-        offset: f64,
-
-        /// Target output sample rate in hertz. The input sample rate must be
-        /// an integer multiple of this value (e.g. 2400000 -> 24000 or 48000).
-        #[arg(long)]
-        output_rate: u32,
-
-        /// Output file path for extracted CF32 samples.
-        #[arg(short, long)]
-        output: String,
-
-        /// Disable RMS normalization of the output signal. By default, output
-        /// is normalized to 0.5 RMS so the Costas loop and Gardner timing
-        /// recovery operate at calibrated gain levels. Use this flag when
-        /// preserving the original signal amplitude matters (e.g. comparing
-        /// power levels between captures).
-        #[arg(long)]
-        no_normalize: bool,
-    },
+    /// Developer bench: run a parameter sweep over IF clips (see
+    /// docs/TUNING.md).
+    Sweep(sweep::SweepArgs),
 }
 
 /// Shared file input arguments for debug actions.
@@ -147,8 +129,10 @@ pub struct FileInput {
 }
 
 /// IQ sample format for file input.
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum IqFormat {
+    #[default]
     /// Complex float32 (interleaved f32 I/Q pairs, 8 bytes per sample).
     Cf32,
     /// Unsigned 8-bit (interleaved u8 I/Q pairs, 2 bytes per sample).
@@ -156,11 +140,13 @@ pub enum IqFormat {
 }
 
 /// Modulation type for debug CLI argument parsing.
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DebugModulation {
     /// C4FM (continuous 4-level FM) -- standard P25 modulation.
     C4fm,
     /// CQPSK (compatible quadrature phase shift keying) -- P25 simulcast.
+    #[default]
     Cqpsk,
 }
 
@@ -407,13 +393,11 @@ pub fn run(action: DebugAction) -> Result<()> {
             let params = probe::load_params(&set, params.as_deref())?;
             probe::print_params(&params, format, &mut std::io::stdout())
         }
-        DebugAction::Filter {
-            file,
-            offset,
-            output_rate,
-            output,
-            no_normalize,
-        } => filter::run(file, offset, output_rate, &output, no_normalize),
+        DebugAction::Filter(args) => filter::run(&args, &mut std::io::stderr()),
+        DebugAction::Sweep(args) => {
+            let mut stdout = std::io::LineWriter::new(std::io::stdout().lock());
+            sweep::run(&args, &mut stdout, &mut std::io::stderr())
+        }
     }
 }
 
@@ -561,6 +545,61 @@ mod tests {
         }
     }
 
+    /// Parse `p25 debug filter <args>`.
+    fn parse_filter(args: &[&str]) -> Result<filter::FilterArgs, clap::Error> {
+        let argv = ["p25", "debug", "filter"].iter().chain(args);
+        match TestCli::try_parse_from(argv)?.command {
+            TestCommand::Debug {
+                action: DebugAction::Filter(args),
+            } => Ok(args),
+            _ => panic!("expected Debug Filter"),
+        }
+    }
+
+    #[test]
+    fn cli_debug_filter_takes_several_frequencies_for_clips() {
+        let args = parse_filter(&[
+            "-i",
+            "rush.wav",
+            "--frequency",
+            "851625000,851825000",
+            "-f",
+            "853450000",
+            "--clip-dir",
+            "/clips",
+        ])
+        .unwrap();
+        assert_eq!(args.frequency, [851_625_000, 851_825_000, 853_450_000]);
+        assert_eq!(args.sample_rate, None, "a WAV gives its own rate");
+    }
+
+    #[test]
+    fn cli_debug_filter_needs_exactly_one_job() {
+        let both = parse_filter(&[
+            "-i",
+            "a.cf32",
+            "-s",
+            "48000",
+            "-f",
+            "1",
+            "--clip-dir",
+            "/c",
+            "--output-rate",
+            "24000",
+            "-o",
+            "x",
+        ]);
+        assert!(both.is_err(), "clips and a single channel at once");
+        assert!(parse_filter(&["-i", "a.cf32"]).is_err(), "no job");
+        assert!(parse_filter(&["-i", "a.cf32", "--clip-dir", "/c"]).is_err());
+        assert!(
+            parse_filter(&["-i", "a.cf32", "-o", "x"]).is_err(),
+            "-o needs a rate"
+        );
+        assert!(parse_filter(&["--clip-set", "set.json"]).is_ok());
+        assert!(parse_filter(&["--clip-set", "set.json", "-i", "a.cf32"]).is_err());
+    }
+
     #[test]
     fn cli_debug_filter_parses_all_args() {
         let cli = TestCli::try_parse_from([
@@ -583,22 +622,15 @@ mod tests {
         assert!(cli.is_ok(), "debug filter should parse: {:?}", cli.err());
         match cli.unwrap().command {
             TestCommand::Debug {
-                action:
-                    DebugAction::Filter {
-                        file,
-                        offset,
-                        output_rate,
-                        output,
-                        no_normalize,
-                    },
+                action: DebugAction::Filter(args),
             } => {
-                assert_eq!(file.input, "wideband.u8");
-                assert!(matches!(file.format, IqFormat::U8));
-                assert_eq!(file.sample_rate, 2_400_000);
-                assert!((offset - 112_500.0).abs() < 0.1);
-                assert_eq!(output_rate, 24_000);
-                assert_eq!(output, "/tmp/chan.cf32");
-                assert!(!no_normalize, "no_normalize should default to false");
+                assert_eq!(args.input.as_deref(), Some(Path::new("wideband.u8")));
+                assert!(matches!(args.format, IqFormat::U8));
+                assert_eq!(args.sample_rate, Some(2_400_000));
+                assert!((args.offset - 112_500.0).abs() < 0.1);
+                assert_eq!(args.output_rate, Some(24_000));
+                assert_eq!(args.output.as_deref(), Some("/tmp/chan.cf32"));
+                assert!(!args.no_normalize, "no_normalize should default to false");
             }
             _ => panic!("expected Debug Filter"),
         }
@@ -623,10 +655,10 @@ mod tests {
         .unwrap();
         match cli.command {
             TestCommand::Debug {
-                action: DebugAction::Filter { no_normalize, .. },
+                action: DebugAction::Filter(args),
             } => {
                 assert!(
-                    no_normalize,
+                    args.no_normalize,
                     "no_normalize should be true when flag is passed"
                 );
             }

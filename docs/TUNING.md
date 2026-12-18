@@ -123,7 +123,9 @@ per stage. Its defaults are the stages' own constants, so production
 decodes exactly as before; each stage constructor takes its struct. A
 registry names every tunable with a dotted key, a range and a meaning.
 
-Only `p25 debug probe` and `p25 debug params` accept parameters:
+Only `p25 debug` subcommands accept parameters: `probe` and `params`
+(`--set`, `--params`), `filter` (the `decimation.*` keys a clip is cut
+with) and `sweep` (its plan):
 
 ```text
 p25 debug params                          # every key, value, range, meaning
@@ -325,9 +327,11 @@ A clip is one channel's 24 kHz IF as CF32 (`x.cf32`) with a sidecar
 
 ```json
 {"format": "cf32", "sample_rate_hz": 24000, "frequency_hz": 851625000,
- "modulation": "cqpsk", "decimation_fingerprint": "6c1f0e2a9b3d4c57",
- "source": {"path": "...", "center_frequency_hz": 852453125,
-            "sample_rate_hz": 6000000, "start_sample": 0}}
+ "modulation": null, "decimation_fingerprint": "6c1f0e2a9b3d4c57",
+ "source": {"path": "...", "center_frequency_hz": 852771968,
+            "sample_rate_hz": 6000000, "start_sample": 0, "end_sample": null,
+            "file_bytes": 1452038800},
+ "if_samples": 1452038}
 ```
 
 `format` and `sample_rate_hz` must be `cf32` and 24000; other fields
@@ -336,3 +340,267 @@ may be added and are ignored. `decimation_fingerprint` is a hash of the
 ones warns, because the decimator does not run on a clip. A clip runs
 straight into the demodulator, so it decodes exactly as the channel did
 inside the wideband decode, in a fraction of the time. TP1 writes a clip.
+
+### Cutting clips
+
+`p25 debug filter` cuts clips: every channel asked for is shifted to 0 Hz
+by the NCO and decimated exactly as `p25 trunk` does, all of them in one
+pass over the recording (one thread per channel), and written raw (no
+normalisation).
+
+```text
+p25 debug filter --input <recording> --frequency 851625000,853450000 \
+    --clip-dir ~/source/trunker-targets/if_clips \
+    [--center-freq HZ] [-s RATE] [--format cf32|u8] \
+    [--start S] [--seconds S] [--set decimation.KEY=VALUE]... [--force]
+
+p25 debug filter --clip-set tools/bench/srrcs_clips.json [--force]
+```
+
+An SDRconnect WAV (RIFF or RF64) gives its own rate and, by its name, its
+centre; CF32 and U8 need `-s` and `--center-freq`. With `--clip-dir`, a
+clip is named `<recording stem>_<frequency>.cf32`. The sidecar records
+the source path and size, the centre, the channel, the recording's rate,
+the range cut (`start_sample`, `end_sample` in recording samples), the
+decimator's fingerprint and `if_samples`.
+
+**The cache rule.** A clip whose sidecar matches all of these, and whose
+data file holds `if_samples` samples, is fresh and is kept (`clip fresh:`
+on stderr). Anything else (another decimator, another range, a recording
+of another size, a clip cut short) is cut again. A clip is written to
+`x.cf32.part` and renamed when complete; its sidecar is written last.
+`--force` cuts again regardless. Keep clips under
+`~/source/trunker-targets/if_clips/`, never in a RAM-disk scratchpad: a
+61 s channel is 11.7 MB, a 234 s one 45 MB.
+
+Cutting the whole SRRCS clip set (11 clips from RUSH1M, OLD and the CC
+sample, 6.4 GB of recordings) takes 30 s of wall time. `filter -o FILE
+--output-rate HZ --offset HZ` still writes one channel at any rate,
+normalised to 0.5 RMS unless `--no-normalize`; it is not a clip.
+
+**Clips match full decodes.** With the production parameters, the probe
+on a control-channel clip prints exactly the TSBK lines of the full
+decode: the CC sample's clip is byte-identical to `p25 cc` (1,220 lines),
+and the RUSH1M (2,415) and OLD (9,903) control channel clips give the
+same lines, in order, as `p25 trunk`.
+
+## Clip sets
+
+A clip set names recordings and the clips to cut from them, and tags each
+clip `tune` or `holdout`. `tools/bench/srrcs_clips.json` is the set for
+the SRRCS gold recordings:
+
+| Recording | Tune | Holdout |
+|-----------|------|---------|
+| RUSH1M (6 MS/s, 61 s) | CC 853.45; weak 851.625, 851.825, 852.7375; good 852.575 | weak 853.1625; good 853.6125 |
+| OLD (2.4 MS/s, 234 s) | CC 852.35; weak 851.85 | weak 853.1625 |
+| CC sample (2.4 MS/s, 29 s) | | CC 852.35 |
+
+```json
+{
+  "clip_dir": "/home/fuzz/source/trunker-targets/if_clips",
+  "recordings": {
+    "old": {"path": ".../srrcs_wideband_852350000_2400k_cf32.iq", "format": "cf32",
+            "sample_rate_hz": 2400000, "center_frequency_hz": 852350000}
+  },
+  "clips": [
+    {"name": "old_851850000", "recording": "old", "frequency_hz": 851850000,
+     "role": "voice", "tag": "tune", "start_seconds": 0, "seconds": 60, "note": "weak"}
+  ]
+}
+```
+
+- `clip_dir` and recording paths may be relative to the set file.
+- A recording has `path`, and `format` (`cf32` or `u8`; a WAV is
+  recognised by its header), `sample_rate_hz` and `center_frequency_hz`
+  where the file does not give them.
+- A clip has a unique `name` (its file name, letters, digits, `_`, `-`,
+  `.`), its `recording`, `frequency_hz`, `role` (`control` or `voice`)
+  and `tag` (`tune` or `holdout`); `start_seconds` and `seconds` cut a
+  range (the whole recording by default); `note` is free text.
+- Unknown fields are refused, so a typo is an error, not a silent default.
+
+The SRRCS clips are whole recordings so that a clip's figures can be put
+next to the same channel in a full decode.
+
+**The holdout rule.** Every recording has at least one holdout clip, and
+a sweep only tunes on `tune` clips. A holdout clip is never looked at to
+choose a point; it only vetoes points that make it worse. Do not move a
+clip from holdout to tune because a sweep's result disappoints. If the
+holdout clips stop telling you anything new, add new ones from a new
+recording.
+
+## Sweeps
+
+`p25 debug sweep --plan PLAN [--jobs N]` decodes every clip of the plan
+at every parameter point, judges the points, and picks the best one that
+no holdout clip vetoes. Missing or stale clips are cut first (the plan's
+base decimator is the one checked). Each (point, clip) pair is one decode
+on a thread pool of `--jobs` threads (half the cores by default); the
+results do not depend on the number of threads. A clip decodes as the
+probe decodes it: control-channel framing, the
+`framing.sync_timeout_samples` timeout, no decimator.
+
+### Writing a plan
+
+```json
+{
+  "clip_set": "srrcs_clips.json",
+  "clips": ["rush1m_cc_853450000", "rush1m_851625000", "rush1m_852737500",
+            "rush1m_853162500"],
+  "modulation": "cqpsk",
+  "base": {"costas": {"alpha": 0.008}},
+  "grid": {"agc.alpha": [0.001, 0.002, 0.005, 0.05]},
+  "objective": {
+    "terms": [
+      {"metric": "impaired_pct", "role": "voice", "weight": 1},
+      {"metric": "tsbks", "role": "control", "weight": 0.01}
+    ],
+    "tie_break": {"metric": "phase_error_rms_deg", "role": "any"}
+  },
+  "guards": [{"metric": "impaired_pct", "role": "voice", "tolerance": 0.5}]
+}
+```
+
+- `clip_set` is relative to the plan. `clips` picks clips by name (all
+  of the set if absent). `modulation` is `cqpsk` (default) or `c4fm`.
+- `base` is a parameter object (flat or nested, as a `--params` file)
+  applied to the production parameters; every point starts from it. It
+  may set `decimation.*` keys: the clips are then cut again with that
+  decimator.
+- `grid` gives values per key and the points are every combination (the
+  first key in alphabetical order varies slowest); or `points` lists
+  key-value objects. Not both. Keys and values go through the registry,
+  so an unknown key gets `did you mean ...?` and a value out of range gets
+  the range. `decimation.*` keys cannot be swept: clips are cut after the
+  decimator. Tune those on full decodes.
+- Point 0 is always the base. A grid point equal to the base, or to an
+  earlier point, is dropped, so the base's own value in a grid is not
+  decoded twice.
+
+**Metrics** (each knows which way is better): `impaired_pct` (lower),
+`voice_frames` (higher), `tsbks` (higher), `ldus_missed` (lower),
+`phase_error_rms_deg` (lower), `snr_est_db` (higher), `evm_pct` (lower).
+Over several clips a metric is pooled from the sums, as `score.py`
+pools classes: impaired is all impaired frames over all frames expected,
+counts are summed, phase error and EVM are symbol-weighted RMS.
+
+**The objective** is minimised over the **tune** clips only: the sum of
+each term's weight times its pooled value, signed so that smaller is
+better (a `tsbks` term counts negatively). `role` (`voice`, `control`,
+`any`) picks the clips a term pools. The weights turn unlike units into
+one number; with the weights above, 100 TSBKs on the control channel are
+worth one point of voice impairment. The `tie_break` decides between
+points with equal objectives.
+
+**Guards** apply to the **holdout** clips only. For each guard and each
+holdout clip of its role, the point's value may be worse than the base's
+by at most `tolerance`, in the metric's unit (percentage points for
+`impaired_pct`, TSBKs for `tsbks`). A point that breaks a guard on any
+holdout clip is rejected, whatever its objective. A holdout clip that
+had a value at the base and has none at the point (nothing decoded) also
+rejects it.
+
+A plan is refused unless it has at least one term and one guard, every
+term has a tune clip to measure and every guard a holdout clip to check,
+weights are above 0 and tolerances at least 0. Unknown fields are
+refused.
+
+### Reading the results
+
+Standard output gets JSON lines: one `sweep_result` per (point, clip)
+with `tsbks`, `voice_frames`, `calls` and the clip's `quality` figures as
+`--quality` prints them; then one `sweep_point` per point with its
+`label`, `changed` (keys that differ from production), `objective`, each
+term's value, `tie_break`, `rejected`, `violations` and `rank` (1 is the
+best accepted point; `null` if rejected). Standard error gets the table.
+
+The #172 acceptance sweep, `tools/bench/agc_alpha_plan.json` (four AGC
+alphas: main's 0.005, the audit's 0.002 and 0.05, and 0.001; three
+RUSH1M tune clips and one holdout), 16 decodes on 16 threads in 0.2 s
+of wall time (2.1 s of CPU):
+
+```text
+point  rank  agc.alpha  objective  impaired_pct(voice)  tsbks(control)  tie:phase_error_rms_deg  holdout
+0      3     0.005      -14.683    9.47                 2415.00         10.59                    ok
+1      2     0.001      -16.020    8.04                 2406.00         10.71                    ok
+2      1     0.002      -16.229    7.89                 2412.00         10.65                    ok
+3      4     0.05       -13.139    10.65                2379.00         10.75                    ok
+
+per clip: voice impaired_pct / phase error deg, control TSBKs / phase error deg
+point  rush1m_cc_853450000[tune]  rush1m_851625000[tune]  rush1m_852737500[tune]  rush1m_853162500[holdout]
+0      2415 / 4.3                 9.34 / 12.4             9.50 / 14.0             4.39 / 12.2
+1      2406 / 4.4                 6.56 / 13.0             8.44 / 14.0             3.99 / 12.7
+2      2412 / 4.4                 6.82 / 12.9             8.17 / 13.9             4.27 / 12.3
+3      2379 / 4.4                 11.64 / 12.7            10.38 / 14.1            4.27 / 12.1
+```
+
+This agrees with the receiver audit's direction (0.002 better than
+0.005, 0.05 worse on every clip), on the current receiver rather than
+the audit's prototype. It is one minute of one recording: a candidate for
+full decodes, not yet a default.
+
+**Clips against full decodes.** At the base point a clip's figures match
+the same channel in the full decode, with differences that come from
+where the clip starts and how it acquires, not from the receiver:
+
+| Clip | Voice frames (full / clip) | Impaired % | LDUs missed | Phase error ° |
+|------|---------------------------|------------|-------------|---------------|
+| RUSH1M 851.625 | 592 / 592 | 9.34 / 9.34 | 2 / 2 | 12.6 / 12.4 |
+| RUSH1M 851.825 | 315 / 297 | 3.81 / 4.04 | 0 / 0 | 11.4 / 11.7 |
+| RUSH1M 852.7375 | 2,119 / 2,218 | 9.47 / 9.50 | 5 / 5 | 13.9 / 14.0 |
+| RUSH1M 853.1625 | 288 / 333 | 4.38 / 4.39 | 1 / 1 | 12.2 / 12.2 |
+| RUSH1M 852.575 | 1,795 / 1,876 | 0.00 / 0.00 | 0 / 0 | 5.7 / 5.8 |
+| RUSH1M 853.6125 | 2,790 / 2,835 | 0.36 / 0.35 | 0 / 0 | 8.9 / 8.8 |
+| OLD 851.85 | 1,350 / 1,341 | 12.48 / 12.56 | 4 / 4 | 15.5 / 15.4 |
+| OLD 853.1625 | 405 / 405 | 3.21 / 3.21 | 0 / 0 | 11.7 / 11.7 |
+
+Control channel clips give exactly the full decode's TSBKs (2,415, 9,903
+and 1,220). The voice differences:
+
+- **Clip boundaries: more frames on the clip.** The clip runs from the
+  first sample of the recording. `p25 trunk` starts a voice pipeline only
+  on a grant, so a transmission already on the air when the recording
+  began is decoded on the clip and not in the full decode. On 852.7375
+  the clip decodes 98 frames in the first two seconds, where the full
+  decode has none until the first grant about 3 s in; the same accounts
+  for 853.1625, 852.575 and 853.6125.
+- **Acquisition: fewer frames on the clip.** The clip's pipeline starts
+  cold (unity-gain AGC, an unseeded Costas loop) and uses the control
+  channel's 1 s sync timeout. A voice pipeline in `p25 trunk` is seeded
+  with the control channel's Costas state and resets after 0.5 s. So on
+  851.825 and OLD 851.85 the clip misses an LDU or two at call starts.
+- **Calls** count voice transmissions on the clip, and calls of the call
+  tracker in the full decode, so they can differ by one.
+
+So use clips to compare parameter points with each other, and full
+decodes to measure the decoder.
+
+## Workflow: from a sweep to a default
+
+1. **Clips.** `p25 debug filter --clip-set tools/bench/srrcs_clips.json`
+   (or let the sweep cut them). Add clips to the set when a new
+   recording shows a new problem; give each recording a holdout.
+2. **Sweep.** Write a plan around the question (one stage's keys, a
+   coarse grid first, then a finer one around the best point) and run
+   `p25 debug sweep --plan PLAN > results.jsonl`. Iterate in seconds.
+3. **Pick a point.** Take the best accepted point. Prefer a point whose
+   neighbours in the grid are also good to a lone best; a narrow optimum
+   on one minute of audio is usually noise. Look at the per-clip table:
+   a point that wins on one clip and loses on the others is not a
+   default.
+4. **Change the compiled-in default.** Change the stage's constant (the
+   registry's default follows it), regenerate the table above with
+   `p25 debug params --format markdown`, and say in the commit which
+   sweep chose the value.
+5. **Confirm with full decodes through the cache.** Decode RUSH1M, OLD
+   and the CC sample with the new binary and the old one through
+   `tools/decode.py`, compare with `tools/score.py A B` (the TSBK check
+   must pass; look at the weak, good and control classes), then decode
+   RUSH once for acceptance and update the gold digest in
+   `rush_hour_gold.rs` with the reason. A new default changes production
+   output by design, so the gold changes in the same commit, never
+   silently.
+
+Never expose a swept parameter as a user option: the sweep's product is
+a constant in the code.

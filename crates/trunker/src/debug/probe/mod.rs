@@ -199,7 +199,10 @@ fn open_input(args: &ProbeArgs, params: &ReceiverParams) -> Result<ProbeInput> {
             center_frequency_hz: center,
             sample_rate_hz: sample_rate,
             start_sample: 0,
+            end_sample: None,
+            file_bytes: std::fs::metadata(path).map(|meta| meta.len()).ok(),
         }),
+        if_samples: None,
     };
     Ok(ProbeInput {
         samples,
@@ -235,10 +238,15 @@ fn open_clip(
 }
 
 /// A recording's samples and sample rate.
-type Recording = (Box<dyn Iterator<Item = Complex<f32>>>, u32);
+pub(crate) type Recording = (Box<dyn Iterator<Item = Complex<f32>>>, u32);
 
-/// Open a CF32, U8 or WAV recording.
-fn open_recording(path: &Path, format: IqFormat, sample_rate: Option<u32>) -> Result<Recording> {
+/// Open a CF32, U8 or WAV recording. A WAV gives its own rate; the
+/// others need `sample_rate`.
+pub(crate) fn open_recording(
+    path: &Path,
+    format: IqFormat,
+    sample_rate: Option<u32>,
+) -> Result<Recording> {
     if wav_reader::is_wav_file(path)? {
         let reader = WavIqReader::open(path)?;
         let rate = reader.sample_rate();
@@ -386,7 +394,7 @@ fn decode(
 }
 
 /// The channel's quality over the probe, as `--quality` measures it.
-struct ChannelTally {
+pub(crate) struct ChannelTally {
     voice: VoiceQualityTap,
     quality: CallQuality,
     /// Voice transmissions seen (an HDU or LDU after anything else).
@@ -395,7 +403,8 @@ struct ChannelTally {
 }
 
 impl ChannelTally {
-    fn new(sample_rate: u32) -> Self {
+    /// An empty tally for a pipeline fed at `sample_rate` (hertz).
+    pub(crate) fn new(sample_rate: u32) -> Self {
         Self {
             voice: VoiceQualityTap::new(sample_rate),
             quality: CallQuality::default(),
@@ -405,7 +414,7 @@ impl ChannelTally {
     }
 
     /// Count one pipeline event.
-    fn observe(&mut self, event: &ReceiverEvent, pipeline: &mut ChannelPipeline) {
+    pub(crate) fn observe(&mut self, event: &ReceiverEvent, pipeline: &mut ChannelPipeline) {
         if let ReceiverEvent::Nid(nid) = event {
             let voice = matches!(
                 nid.data_unit,
@@ -420,10 +429,22 @@ impl ChannelTally {
         }
     }
 
-    /// The channel's quality line: a voice channel if it carried voice.
-    fn channel(&self, sidecar: &ClipSidecar, pipeline: &mut ChannelPipeline) -> ChannelQuality {
+    /// Voice transmissions seen.
+    pub(crate) fn calls(&self) -> u64 {
+        self.calls
+    }
+
+    /// The quality sums so far, with the symbols the pipeline measured
+    /// since the last voice event.
+    pub(crate) fn quality(&self, pipeline: &mut ChannelPipeline) -> CallQuality {
         let mut quality = self.quality;
         quality.symbols.merge(&pipeline.take_symbol_quality());
+        quality
+    }
+
+    /// The channel's quality line: a voice channel if it carried voice.
+    fn channel(&self, sidecar: &ClipSidecar, pipeline: &mut ChannelPipeline) -> ChannelQuality {
+        let quality = self.quality(pipeline);
         let role = if quality.decoded_frames() > 0 {
             ChannelRole::Voice
         } else {
@@ -440,7 +461,7 @@ impl ChannelTally {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::pulse::{self, encode_tsbk, is_status_position, word_dibits};
     use super::taps::TapId;
     use super::*;
@@ -491,7 +512,7 @@ mod tests {
     /// `units` TSDUs back to back, modulated at `samples_per_symbol` with
     /// a raised cosine of `rolloff`, offset by `offset_hz` at
     /// `sample_rate`, at amplitude 0.3.
-    fn signal(
+    pub(crate) fn signal(
         units: u8,
         samples_per_symbol: usize,
         rolloff: f32,
@@ -510,7 +531,7 @@ mod tests {
     }
 
     /// Write `samples` as CF32 to `path`.
-    fn write_cf32(path: &Path, samples: &[Complex<f32>]) {
+    pub(crate) fn write_cf32(path: &Path, samples: &[Complex<f32>]) {
         let bytes: Vec<u8> = samples
             .iter()
             .flat_map(|s| s.re.to_le_bytes().into_iter().chain(s.im.to_le_bytes()))
@@ -532,6 +553,7 @@ mod tests {
                 "decimation.",
             ),
             source: None,
+            if_samples: Some(samples.len() as u64),
         };
         clip::write_sidecar(&path, &sidecar).unwrap();
         path
