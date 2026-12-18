@@ -1724,7 +1724,7 @@ mod tests {
                 manufacturer_id: crate::p25::consts::MFID_MOTOROLA,
             },
             payload: TsbkPayload::MotorolaGroupRegroupChannelGrant {
-                service_options: ServiceOptions::new(0),
+                service_options: 0,
                 channel: ChannelNumber::new(channel),
                 supergroup: TalkgroupId::new(supergroup),
                 source: SourceId::new(source),

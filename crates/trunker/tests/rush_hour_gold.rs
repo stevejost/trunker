@@ -102,18 +102,20 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // - 524 SYNC_BCST lose the "Z" from system_time and gain the decoded
 //   flags (all 0x00042A: system_time_unreliable, as IST = 1);
 // - 283 ACK_RSP_FNE gain emergency_alarm (all false);
-// - 80 MOT_GRG_CN_GRANT gain the named flags (all raw 0).
+// - 80 MOT_GRG_CN_GRANT are unchanged: their octet 2 has no public layout,
+//   so it stays the raw service_options byte and is not interpreted.
 // No TSBK is protected. tools/score.py reports "TSBKs of A in B: NO" with
-// 3,637 missing and 3,637 extra: its match key is every non-frequency
+// 3,557 missing and 3,557 extra: its match key is every non-frequency
 // field, so a line that gains fields no longer matches. No key is removed
 // and no line moves; the only changed values are system_time's "Z" and
 // receive_frequency going from null to set. The call_quality lines (not in the digest) gain
 // grant_options: 11 encrypted, exactly the 11 calls whose frames are
-// encrypted; 11 null (calls set up by grant updates only).
+// encrypted; 51 null (11 calls set up by grant updates only, and the 40
+// supergroup calls set up by MOT_GRG_CN_GRANT, which carry no options).
 // docs/DECODER.md ("Gold Baseline History") has the receiver round before.
 
 /// FNV-1a digest of the default JSON output (every line).
-const EXPECTED_DECODE_DIGEST: u64 = 0xafa2_841e_faac_9f26;
+const EXPECTED_DECODE_DIGEST: u64 = 0x65cb_15ee_152f_dd84;
 /// JSON lines in the default output.
 const EXPECTED_LINES: usize = 94_357;
 

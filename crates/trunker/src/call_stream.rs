@@ -670,18 +670,26 @@ fn grant_assignments(payload: &TsbkPayload) -> Vec<GrantAssignment> {
             channel,
             talkgroup,
             source,
-        }
-        | TsbkPayload::MotorolaGroupRegroupChannelGrant {
-            service_options,
-            channel,
-            supergroup: talkgroup,
-            source,
         } => vec![GrantAssignment {
             channel: *channel,
             talkgroup: *talkgroup,
             source: source.assignable(),
             kind: GrantKind::Explicit,
             service_options: Some(*service_options),
+        }],
+        // The vendor regroup grant's octet 2 has no public layout, so it
+        // gives the call no service options.
+        TsbkPayload::MotorolaGroupRegroupChannelGrant {
+            channel,
+            supergroup,
+            source,
+            ..
+        } => vec![GrantAssignment {
+            channel: *channel,
+            talkgroup: *supergroup,
+            source: source.assignable(),
+            kind: GrantKind::Explicit,
+            service_options: None,
         }],
         TsbkPayload::GroupVoiceChannelGrantUpdate {
             channel_a,
@@ -1932,35 +1940,36 @@ mod tests {
     fn voice_grants_motorola_grant_is_explicit_for_supergroup() {
         let grants = voice_grants(
             &tsbk(TsbkPayload::MotorolaGroupRegroupChannelGrant {
-                service_options: ServiceOptions::new(0),
+                service_options: 0,
                 channel: ChannelNumber::new(KNOWN_CHANNEL),
                 supergroup: TalkgroupId::new(100),
                 source: SourceId::new(4242),
             }),
             &ident_table(),
         );
-        assert_eq!(grants, [resolved_grant(100, 4242, ServiceOptions::new(0))]);
+        // The vendor octet has no public layout, so the call gets no options.
+        assert_eq!(grants, [grant(100, 4242)]);
     }
 
     #[test]
     fn voice_grants_motorola_grant_special_source_is_none() {
         let grants = voice_grants(
             &tsbk(TsbkPayload::MotorolaGroupRegroupChannelGrant {
-                service_options: ServiceOptions::new(0),
+                service_options: 0,
                 channel: ChannelNumber::new(KNOWN_CHANNEL),
                 supergroup: TalkgroupId::new(100),
                 source: SourceId::new(0xFF_FFFF),
             }),
             &ident_table(),
         );
-        assert_eq!(grants, [resolved_grant(100, 0, ServiceOptions::new(0))]);
+        assert_eq!(grants, [grant(100, 0)]);
     }
 
     #[test]
     fn voice_grants_motorola_grant_unresolvable_channel_is_skipped() {
         let grants = voice_grants(
             &tsbk(TsbkPayload::MotorolaGroupRegroupChannelGrant {
-                service_options: ServiceOptions::new(0),
+                service_options: 0,
                 channel: ChannelNumber::new(UNKNOWN_CHANNEL),
                 supergroup: TalkgroupId::new(100),
                 source: SourceId::new(4242),

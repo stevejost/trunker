@@ -502,10 +502,11 @@ pub enum TsbkPayload {
     /// Motorola group regroup channel grant (MOT_GRG_CN_GRANT, 0x02/$90):
     /// a supergroup call keyed up on a channel.
     MotorolaGroupRegroupChannelGrant {
-        /// Service options, assumed to be in the standard octet's place
-        /// and layout (AABC-E §2.3.24); no public text defines this
-        /// vendor message.
-        service_options: ServiceOptions,
+        /// Octet 2, raw. It sits where standard grants carry service
+        /// options, but no public text defines this vendor message, so
+        /// it is not interpreted (on SRRCS it reads as the reserved
+        /// priority 0 under the AABC-E §2.3.24 layout).
+        service_options: u8,
         /// Channel to tune to.
         channel: ChannelNumber,
         /// Supergroup for the conversation, used as its talkgroup.
@@ -1105,7 +1106,7 @@ fn parse_motorola_group_regroup_add(data: &[u8; 12]) -> TsbkPayload {
 /// Layout bytes 2-9: [opts(1), ch(2), supergroup(2), src(3)]
 fn parse_motorola_group_regroup_channel_grant(data: &[u8; 12]) -> TsbkPayload {
     TsbkPayload::MotorolaGroupRegroupChannelGrant {
-        service_options: ServiceOptions::new(data[2]),
+        service_options: data[2],
         channel: ChannelNumber::new(u16::from_be_bytes([data[3], data[4]])),
         supergroup: TalkgroupId::new(u16::from_be_bytes([data[5], data[6]])),
         source: SourceId::new(u32::from_be_bytes([0, data[7], data[8], data[9]])),
@@ -1404,7 +1405,7 @@ mod tests {
                 supergroup,
                 source,
             } => {
-                assert_eq!(service_options.raw(), 0);
+                assert_eq!(service_options, 0);
                 assert_eq!(channel.value(), 207);
                 assert_eq!(supergroup.value(), 3705);
                 assert_eq!(source.value(), 9_030_523);

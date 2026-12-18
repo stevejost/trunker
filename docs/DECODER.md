@@ -714,9 +714,11 @@ carries them: emergency (b7), protected, i.e. encrypted (b6), duplex (b5),
 packet mode (b4) and priority (b2-0: 1 lowest, 4 default, 7 highest; 0 is
 reserved but emitted as sent). The SNDCP grant's and announcement's data
 service options (§2.3.12) carry the NSAPI in b3-0 instead of a priority.
-MOT_GRG_CN_GRANT is a Motorola message with no public layout; reading its
-octet 2 as standard service options is an assumption (on RUSH every one
-reads $00, priority 0). SN-DATA_CHN_ANN_EXP's channel fields are valid only
+MOT_GRG_CN_GRANT is a Motorola message with no public layout, so its
+octet 2 is emitted raw as `service_options` and not interpreted; its calls
+carry no `grant_options`. (Read with the standard layout, every one on RUSH
+would be $00, the reserved priority 0, so the assumption would be wrong or
+meaningless.) SN-DATA_CHN_ANN_EXP's channel fields are valid only
 when AA = 1 (§5.2.7), so its frequencies are null without AA.
 
 **Time.** SYNC_BCST (§6.2.33) carries the system time to the 7.5 ms

@@ -438,10 +438,9 @@ pub enum TsbkFields {
     },
     /// Motorola group regroup channel grant (MOT_GRG_CN_GRANT).
     MotorolaGroupRegroupChannelGrant {
-        /// Service options, read with the standard §2.3.24 layout: an
-        /// assumption, as no public text defines this vendor message.
-        #[serde(flatten)]
-        service_options: ServiceOptionsJson,
+        /// Octet 2, raw and uninterpreted: no public text defines this
+        /// vendor message's layout.
+        service_options: u8,
         /// Channel number (raw 16-bit value).
         channel: u16,
         /// Frequency in MHz, or null if unresolvable.
@@ -809,7 +808,7 @@ pub fn to_json_value(nac: Nac, tsbk: &Tsbk, ident_table: &IdentTable) -> TsbkJso
             supergroup,
             source,
         } => TsbkFields::MotorolaGroupRegroupChannelGrant {
-            service_options: (*service_options).into(),
+            service_options: *service_options,
             channel: channel.value(),
             frequency: resolve_mhz(ident_table, *channel),
             slot: ident_table.resolve_slot(*channel),
@@ -1759,6 +1758,9 @@ mod tests {
         assert_eq!(v["name"], "MOT_GRG_CN_GRANT");
         assert_eq!(v["opcode"], "0x02");
         assert_eq!(v["service_options"], 0);
+        for flag in ["emergency", "encrypted", "duplex", "packet", "priority"] {
+            assert!(v.get(flag).is_none(), "vendor octet must stay raw: {v}");
+        }
         assert_eq!(v["channel"], 207);
         assert_eq!(v["frequency"], 852.3);
         assert_eq!(v["supergroup"], 3705);
