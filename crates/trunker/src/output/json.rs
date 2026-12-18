@@ -10,6 +10,7 @@ use crate::call_stream::EndedCallQuality;
 use crate::channel_manager::DroppedCall;
 use crate::decode::cc_follow::{CcAcquired, CcLost};
 use crate::decode::quality::{CallQuality, ChannelQuality, PROTECTED_BITS_PER_FRAME, percent};
+use crate::dsp::afc::LoError;
 use crate::p25::ident::IdentTable;
 use crate::p25::tsbk::{AcknowledgedAddress, Tsbk, TsbkPayload};
 use crate::p25::types::{Frequency, Nac, SourceId, TalkgroupId};
@@ -1120,7 +1121,7 @@ fn round_to(value: f64, decimals: i32) -> f64 {
 }
 
 /// An optional figure rounded to `decimals` decimal places.
-fn rounded(value: Option<f64>, decimals: i32) -> Option<f64> {
+pub(crate) fn rounded(value: Option<f64>, decimals: i32) -> Option<f64> {
     value.map(|value| round_to(value, decimals))
 }
 
@@ -1222,6 +1223,15 @@ pub struct ChannelQualityJson {
     /// channel or a channel never idle. High idle power means another
     /// carrier on the frequency.
     pub idle_power_dbfs: Option<f64>,
+    /// A control channel's carrier offset from its nominal frequency, in
+    /// hertz, as its AFC last measured it (#162). Absent for voice
+    /// channels, C4FM, and before the AFC knew it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carrier_offset_hz: Option<f64>,
+    /// The receiver's LO error that offset implies, in parts per million.
+    /// Present with `carrier_offset_hz`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lo_ppm: Option<f64>,
 }
 
 /// Serialize a channel's quality summary to a single JSON line.
@@ -1233,6 +1243,14 @@ pub fn channel_quality_line(channel: &ChannelQuality, modulation: Modulation) ->
         calls: channel.calls,
         figures: QualityFiguresJson::new(&channel.quality, modulation),
         idle_power_dbfs: rounded(channel.idle_power.dbfs(), 1),
+        carrier_offset_hz: rounded(channel.carrier_offset_hz, 1),
+        lo_ppm: rounded(
+            channel
+                .carrier_offset_hz
+                .and_then(|offset| LoError::from_offset(offset, channel.frequency))
+                .map(LoError::ppm),
+            4,
+        ),
     };
     // Numbers, options and static strings: serialization cannot fail.
     serde_json::to_string(&line).unwrap_or_default()
@@ -1296,6 +1314,12 @@ pub struct HeartbeatJson {
     pub active_voice_channels: u32,
     /// Whether the CC pipeline currently has frame sync.
     pub cc_sync: bool,
+    /// The control channel's carrier offset from its nominal frequency,
+    /// in hertz (#162); null until known.
+    pub cc_offset_hz: Option<f64>,
+    /// The receiver's LO error in parts per million, from that offset;
+    /// null until known.
+    pub lo_ppm: Option<f64>,
 }
 
 /// Serialize a heartbeat event to a single JSON line.
@@ -2035,6 +2059,7 @@ mod tests {
             calls: 7,
             quality: sample_call_quality(),
             idle_power,
+            carrier_offset_hz: None,
         };
         let line = channel_quality_line(&channel, Modulation::Cqpsk);
         assert!(
@@ -2045,6 +2070,23 @@ mod tests {
         );
         assert!(
             line.ends_with(r#""ldus_missed":5,"idle_power_dbfs":-70.0}"#),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn control_channel_quality_line_ends_with_carrier_offset_and_ppm() {
+        let channel = ChannelQuality {
+            frequency: Frequency::from_hz(853_450_000),
+            role: crate::decode::quality::ChannelRole::Control,
+            calls: 0,
+            quality: CallQuality::default(),
+            idle_power: crate::dsp::quality::PowerMeter::default(),
+            carrier_offset_hz: Some(446.04),
+        };
+        let line = channel_quality_line(&channel, Modulation::Cqpsk);
+        assert!(
+            line.ends_with(r#""idle_power_dbfs":null,"carrier_offset_hz":446.0,"lo_ppm":0.5226}"#),
             "{line}"
         );
     }

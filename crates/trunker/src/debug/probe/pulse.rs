@@ -91,8 +91,8 @@ pub struct SymbolRecord {
     pub dibit: Dibit,
     /// IF sample index of the symbol's on-time instant (fractional).
     pub if_time: f64,
-    /// Costas phase after the symbol: the carrier's rotation per symbol,
-    /// in radians.
+    /// The carrier's rotation per symbol after the symbol, in radians:
+    /// the AFC's offset plus the Costas phase.
     pub costas_phase: f32,
 }
 

@@ -431,10 +431,10 @@ pub struct ChannelPipeline {
     /// Voice channel this pipeline decodes; `None` for a control channel.
     /// Only used to label diagnostics.
     voice_frequency: Option<Frequency>,
-    /// Costas `(phase, frequency)` seed this pipeline was given, if any.
-    /// A seeded CQPSK pipeline re-applies it, and keeps its AGC, on a
-    /// sync-timeout reset. Control channel pipelines are never seeded.
-    costas_seed: Option<(f32, f32)>,
+    /// Whether the caller seeded the carrier offset
+    /// ([`seed_carrier_offset`](Self::seed_carrier_offset)): such a CQPSK
+    /// pipeline keeps its AGC on a sync-timeout reset.
+    carrier_seeded: bool,
     /// Decision error and power of the symbols decoded since the last
     /// [`take_symbol_quality`](Self::take_symbol_quality): only symbols
     /// inside a data unit (between frame sync and its end) are counted.
@@ -519,7 +519,7 @@ impl ChannelPipeline {
             coasted_syncs: 0,
             coasts_rejected: 0,
             voice_frequency: None,
-            costas_seed: None,
+            carrier_seeded: false,
             symbol_quality: SymbolQuality::default(),
             idle_from_sample: None,
             idle_power: PowerMeter::default(),
@@ -574,7 +574,10 @@ impl ChannelPipeline {
                 probe.c4fm(discriminator, baseband);
                 timing.process_probed(baseband, probe)
             }
-            DemodPath::Cqpsk { demod } => demod.process_probed(filtered, probe),
+            DemodPath::Cqpsk { demod } => {
+                demod.set_in_data_unit(self.framing != Framing::Idle);
+                demod.process_probed(filtered, probe)
+            }
         };
         self.handle_symbol_event(event?, probe)
     }
@@ -772,21 +775,29 @@ impl ChannelPipeline {
         self.costas_state().map_or(0.0, |(_, freq)| freq)
     }
 
-    /// Seed the Costas loop with phase (radians) and frequency
-    /// (radians per IF sample) from another locked pipeline (e.g., the
-    /// control channel).
-    ///
-    /// The seed is remembered: after a sync-timeout reset the pipeline
-    /// re-applies it and keeps its AGC gain, instead of restarting the
-    /// loop cold. Both channels see the same LO error, so the control
-    /// channel's phase puts the loop in the right quadrant from the
-    /// start, where a cold loop at phase 0 may lock 90 degrees off.
+    /// The carrier is known to lie `offset_hz` hertz from the channel
+    /// centre, usually 0 because the caller's NCO already corrects the
+    /// receiver's LO error (see [`LoError`](crate::dsp::afc::LoError)):
+    /// the AFC starts there with no coarse acquisition, and the pipeline
+    /// keeps its AGC gain on a sync-timeout reset.
     ///
     /// No-op for C4FM pipelines.
-    pub fn seed_costas(&mut self, phase: f32, frequency: f32) {
+    pub fn seed_carrier_offset(&mut self, offset_hz: f64) {
         if let DemodPath::Cqpsk { demod } = &mut self.demod_path {
-            demod.seed_costas(phase, frequency);
-            self.costas_seed = Some((phase, frequency));
+            demod.seed_carrier_offset(offset_hz);
+            self.carrier_seeded = true;
+        }
+    }
+
+    /// The carrier offset a CQPSK pipeline's AFC removes, in hertz,
+    /// once it is settled (seeded, or confirmed by a frame sync and then
+    /// tracked for 1.5 s). `None` before, and for C4FM.
+    pub fn carrier_offset_hz(&self) -> Option<f64> {
+        match &self.demod_path {
+            DemodPath::Cqpsk { demod } if demod.carrier_settled() => {
+                Some(demod.carrier_offset_hz())
+            }
+            _ => None,
         }
     }
 
@@ -814,8 +825,7 @@ impl ChannelPipeline {
     ///
     /// Clears decimation filter delay lines and all demodulator state
     /// so stale samples don't prevent the Costas loop from converging.
-    /// A seeded CQPSK pipeline keeps its AGC and restarts the Costas
-    /// loop from its seed rather than from (0, 0).
+    /// A CQPSK pipeline keeps its AFC, and a seeded one its AGC too.
     fn reset_tracking(&mut self) {
         // Log diagnostics BEFORE reset so we can see what state the demod was in.
         self.log_sync_timeout();
@@ -824,13 +834,8 @@ impl ChannelPipeline {
             filter.reset();
         }
         match &mut self.demod_path {
-            DemodPath::Cqpsk { demod } => match self.costas_seed {
-                Some((phase, frequency)) => {
-                    demod.reset_tracking_keep_agc();
-                    demod.seed_costas(phase, frequency);
-                }
-                None => demod.reset_tracking(),
-            },
+            DemodPath::Cqpsk { demod } if self.carrier_seeded => demod.reset_tracking_keep_agc(),
+            DemodPath::Cqpsk { demod } => demod.reset_tracking(),
             DemodPath::C4fm {
                 demod: _,
                 dc_block,
@@ -851,9 +856,15 @@ impl ChannelPipeline {
     /// demodulator diagnostics) for a control channel.
     fn log_sync_timeout(&self) {
         if let Some(frequency) = self.voice_frequency {
+            let (costas_phase, carrier_offset_hz) = match &self.demod_path {
+                DemodPath::Cqpsk { demod } => (demod.costas_state().0, demod.carrier_offset_hz()),
+                DemodPath::C4fm { .. } => (0.0, 0.0),
+            };
             tracing::debug!(
                 frequency = %frequency,
                 sample = self.sample_count,
+                costas_phase = format_args!("{costas_phase:.4}"),
+                carrier_offset_hz = format_args!("{carrier_offset_hz:.1}"),
                 "voice channel sync timeout: resetting demodulator"
             );
             return;
@@ -861,12 +872,14 @@ impl ChannelPipeline {
         match &self.demod_path {
             DemodPath::Cqpsk { demod } => {
                 let (agc_gain, costas_phase, costas_freq, locked) = demod.diagnostics();
+                let carrier_offset_hz = demod.carrier_offset_hz();
                 tracing::info!(
                     sample = self.sample_count,
                     unsynced_samples = self.unsynced_samples,
                     agc_gain = format_args!("{agc_gain:.2}"),
                     costas_phase = format_args!("{costas_phase:.4}"),
                     costas_freq = format_args!("{costas_freq:.6}"),
+                    carrier_offset_hz = format_args!("{carrier_offset_hz:.1}"),
                     locked,
                     "control channel sync timeout: resetting demodulator"
                 );
@@ -1451,22 +1464,27 @@ mod tests {
         assert_eq!(pipeline.idle_power().samples(), 0);
     }
 
-    // -- Costas seed (#116) --
+    // -- Carrier offset: AFC, Costas safeguards (#162, #108) --
 
     /// Differential-symbol rotation, in radians per symbol, from a
     /// receiver LO error of about 760 Hz at 4800 baud. It is above
-    /// pi/4, so a cold loop at phase 0 lies in the basin of the wrong
-    /// quadrant's stable point (1.0 - pi/2).
+    /// pi/4, so without the AFC a cold loop at phase 0 lies in the basin
+    /// of the wrong quadrant's stable point (1.0 - pi/2).
     const LO_ROTATION: f32 = 1.0;
+    /// [`LO_ROTATION`] as a carrier offset, in hertz.
+    const LO_OFFSET_HZ: f64 = LO_ROTATION as f64 * SYMBOL_RATE as f64 / std::f64::consts::TAU;
     /// Idle symbols before the first frame in the LO-offset tests.
     const SHORT_WARMUP_SYMBOLS: usize = 100;
     /// Latest symbol at which a seeded pipeline must decode its first
     /// NID: the end of the first synthetic frame.
     const MAX_SEEDED_NID_SYMBOL: usize = SHORT_WARMUP_SYMBOLS + FRAME_SYMBOLS;
+    /// Latest symbol at which a cold pipeline must decode its first NID:
+    /// 100 ms of coarse acquisition (480 symbols), then the next frame.
+    const MAX_COLD_NID_SYMBOL: usize = 480 + 2 * FRAME_SYMBOLS;
     /// Peak amplitude of the pseudo-random noise, against a unit signal.
     const NOISE_AMPLITUDE: f32 = 0.2;
-    /// Costas seed frequency (radians per symbol) for the reset tests.
-    const SEED_FREQUENCY: f32 = 0.002;
+    /// Carrier offset a pipeline is seeded with in the reset tests, Hz.
+    const SEED_OFFSET_HZ: f64 = 300.0;
 
     /// `signal` shifted by a carrier offset that rotates each symbol's
     /// differential phase by `rotation_per_symbol` radians.
@@ -1477,6 +1495,16 @@ mod tests {
             .enumerate()
             .map(|(n, sample)| sample * Complex::from_polar(1.0, step * n as f32))
             .collect()
+    }
+
+    /// The test signal (a short warmup, then synthetic frames) on a
+    /// carrier `offset_hz` off.
+    fn frames_off_by(offset_hz: f64) -> Vec<Complex<f32>> {
+        let rotation = std::f64::consts::TAU * offset_hz / SYMBOL_RATE as f64;
+        with_lo_offset(
+            synthetic_frames_after(SHORT_WARMUP_SYMBOLS),
+            rotation as f32,
+        )
     }
 
     /// The rotated test signal: a short warmup, then synthetic frames.
@@ -1518,7 +1546,7 @@ mod tests {
     #[test]
     fn seeded_pipeline_acquires_lo_rotated_signal() {
         let mut pipeline = cqpsk_pipeline(None);
-        pipeline.seed_costas(LO_ROTATION, 0.0);
+        pipeline.seed_carrier_offset(LO_OFFSET_HZ);
         let first = first_nid_symbol(&mut pipeline, &rotated_frames());
         assert!(
             first.is_some_and(|symbol| symbol <= MAX_SEEDED_NID_SYMBOL),
@@ -1526,17 +1554,87 @@ mod tests {
         );
     }
 
+    /// Without the AFC (#162) a cold pipeline locked a quadrant off at
+    /// these offsets and never matched a sync. The first sync can come
+    /// after a single coarse block (the timing loop acquires within the
+    /// preamble, #163), so the carrier estimate is checked at the end of
+    /// the signal, once the Costas loop and the AFC have tracked out the
+    /// rest.
     #[test]
-    fn cold_pipeline_locks_wrong_quadrant_on_lo_rotated_signal() {
-        let mut pipeline = cqpsk_pipeline(None);
-        let first = first_nid_symbol(&mut pipeline, &rotated_frames());
-        assert_eq!(first, None, "a 90 degree rotated loop never matches sync");
+    fn cold_pipeline_acquires_beyond_the_costas_quadrant() {
+        for offset_hz in [-1_150.0, -LO_OFFSET_HZ, LO_OFFSET_HZ, 1_150.0] {
+            let mut pipeline = cqpsk_pipeline(None);
+            let signal = frames_off_by(offset_hz);
+            let mut samples = signal.iter();
+            let first = samples
+                .position(|&sample| {
+                    matches!(pipeline.process_sample(sample),
+                        Some(ReceiverEvent::Nid(nid)) if nid.access_code == Nac::new(TEST_NAC))
+                })
+                .map(|index| index / SAMPLES_PER_SYMBOL);
+            assert!(
+                first.is_some_and(|symbol| symbol <= MAX_COLD_NID_SYMBOL),
+                "{offset_hz:.0} Hz: first NID at symbol {first:?}, want <= {MAX_COLD_NID_SYMBOL}"
+            );
+            for &sample in samples {
+                pipeline.process_sample(sample);
+            }
+            let estimate = carrier_estimate_hz(&pipeline);
+            assert!(
+                (estimate - offset_hz).abs() < 20.0,
+                "{offset_hz:.0} Hz estimated as {estimate:.1} Hz"
+            );
+        }
+    }
+
+    /// The whole carrier estimate of a CQPSK pipeline, in hertz.
+    fn carrier_estimate_hz(pipeline: &ChannelPipeline) -> f64 {
+        match &pipeline.demod_path {
+            DemodPath::Cqpsk { demod } => demod.carrier_estimate_hz(),
+            DemodPath::C4fm { .. } => panic!("C4FM pipeline has no carrier estimate"),
+        }
     }
 
     #[test]
-    fn seeded_reset_restores_seed_and_keeps_agc() {
+    fn carrier_offset_is_unknown_until_settled_or_seeded() {
+        let mut pipeline = cqpsk_pipeline(None);
+        assert_eq!(pipeline.carrier_offset_hz(), None);
+        assert!(first_nid_symbol(&mut pipeline, &rotated_frames()).is_some());
+        assert_eq!(
+            pipeline.carrier_offset_hz(),
+            None,
+            "synced, not yet settled"
+        );
+        let mut pipeline = cqpsk_pipeline(None);
+        pipeline.seed_carrier_offset(-12.5);
+        assert_eq!(pipeline.carrier_offset_hz(), Some(-12.5));
+        assert_eq!(c4fm_pipeline().carrier_offset_hz(), None);
+    }
+
+    /// A seed a quadrant off (1200 Hz, π/2 per symbol) is undone by the
+    /// first frame sync, which arrives rotated by 90° (#108).
+    #[test]
+    fn rotated_sync_steps_the_carrier_loop_into_the_right_quadrant() {
+        let quadrant_hz = SYMBOL_RATE as f64 / 4.0;
+        let mut pipeline = cqpsk_pipeline(None);
+        pipeline.seed_carrier_offset(LO_OFFSET_HZ - quadrant_hz);
+        let signal = rotated_frames();
+        let first = first_nid_symbol(&mut pipeline, &signal);
+        assert!(
+            first.is_some_and(|symbol| symbol <= MAX_SEEDED_NID_SYMBOL),
+            "first NID at symbol {first:?}, want <= {MAX_SEEDED_NID_SYMBOL}"
+        );
+        let decoded = count_nids(
+            &mut pipeline,
+            signal[(first.unwrap() + 1) * SAMPLES_PER_SYMBOL..].to_vec(),
+        );
+        assert!(decoded >= FRAMES - 2, "{decoded} more NIDs");
+    }
+
+    #[test]
+    fn seeded_reset_keeps_the_carrier_offset_and_agc() {
         let mut pipeline = cqpsk_pipeline(Some(SHORT_TIMEOUT));
-        pipeline.seed_costas(LO_ROTATION, SEED_FREQUENCY);
+        pipeline.seed_carrier_offset(SEED_OFFSET_HZ);
         for sample in noise(SHORT_TIMEOUT - 1) {
             assert!(pipeline.process_sample(sample).is_none());
         }
@@ -1545,7 +1643,8 @@ mod tests {
 
         pipeline.reset_tracking();
 
-        assert_eq!(pipeline.costas_state(), Some((LO_ROTATION, SEED_FREQUENCY)));
+        assert_eq!(pipeline.costas_state(), Some((0.0, 0.0)));
+        assert_eq!(pipeline.carrier_offset_hz(), Some(SEED_OFFSET_HZ));
         assert_eq!(agc_gain(&pipeline), gain);
     }
 
@@ -1559,6 +1658,7 @@ mod tests {
         pipeline.reset_tracking();
 
         assert_eq!(pipeline.costas_state(), Some((0.0, 0.0)));
+        assert_eq!(pipeline.carrier_offset_hz(), None);
         assert!((agc_gain(&pipeline) - 1.0).abs() < 1e-6);
     }
 
@@ -1568,7 +1668,7 @@ mod tests {
         // sync timeout fires, then the LO-rotated signal.
         let timeout = 12_000;
         let mut pipeline = cqpsk_pipeline(Some(timeout));
-        pipeline.seed_costas(LO_ROTATION, 0.0);
+        pipeline.seed_carrier_offset(LO_OFFSET_HZ);
         for sample in noise(timeout) {
             assert!(pipeline.process_sample(sample).is_none());
         }
@@ -1660,6 +1760,27 @@ mod tests {
         // keyup 30 dB above it. Longer noise lets the cold Costas loop
         // drift to its phase clamp (#108), which this does not test.
         first_nid_in_first_frame_at_every_phase(0.1);
+    }
+
+    /// On noise between transmissions the Costas loop of a confirmed
+    /// pipeline is held, so it keeps the state the last sync left (#108).
+    #[test]
+    fn idle_noise_does_not_move_a_held_carrier_loop() {
+        let mut pipeline = cqpsk_pipeline(None);
+        pipeline.seed_carrier_offset(LO_OFFSET_HZ);
+        assert!(first_nid_symbol(&mut pipeline, &rotated_frames()).is_some());
+        // 400 symbols of noise: past the hold threshold (360).
+        for sample in noise(2_000) {
+            pipeline.process_sample(sample);
+        }
+        let held = (pipeline.costas_state(), pipeline.carrier_offset_hz());
+        for sample in noise(24_000) {
+            pipeline.process_sample(sample);
+        }
+        assert_eq!(
+            (pipeline.costas_state(), pipeline.carrier_offset_hz()),
+            held
+        );
     }
 
     // -- Frame sync flywheel (#156) --

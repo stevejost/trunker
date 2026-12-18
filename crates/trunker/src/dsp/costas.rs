@@ -7,8 +7,17 @@
 //!
 //! The loop filter is a second-order proportional-integral controller
 //! that corrects both phase and frequency offsets.
+//!
+//! In the CQPSK demodulator the loop runs once per symbol on the
+//! differential products, so its "phase" is the rotation of each product
+//! by the residual carrier offset, θ₀ = 2π·Δf/4800 rad per symbol: a
+//! frequency estimate. The order-4 detector has stable points at
+//! θ₀ + k·π/2, and only θ₀ ± π/4 is the right one (#108). So the phase is
+//! limited to ± [`MAX_PHASE`] around a reference (the seed, or the phase
+//! at the last frame sync), the loop can be held between transmissions,
+//! and a rotated frame sync steps it by whole quadrants.
 
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::{FRAC_PI_4, PI, TAU};
 
 use num_complex::Complex;
 
@@ -26,11 +35,13 @@ const DEFAULT_ALPHA: f32 = 0.02234;
 /// stability.
 const DEFAULT_BETA: f32 = 0.000253;
 
-/// Maximum phase accumulator magnitude (radians).
+/// Largest distance of the phase from its reference, in radians: π/4.
 ///
-/// Limited to pi/2 to prevent cycle slipping. The loop can correct
-/// offsets within one quadrant; larger errors require re-acquisition.
-pub const MAX_PHASE: f32 = FRAC_PI_2;
+/// The right stable point lies within π/4 of the true rotation and the
+/// others π/2 apart (#108), so a phase limited to π/4 around a reference
+/// taken at a frame sync cannot walk into another quadrant's basin. The
+/// old limit, ±π/2 around 0, held two wrong basins on each side.
+pub const MAX_PHASE: f32 = FRAC_PI_4;
 
 /// Maximum frequency accumulator magnitude, in radians per update (one
 /// update per symbol in the CQPSK demodulator).
@@ -60,11 +71,17 @@ pub struct CostasLoop {
     beta: f32,
     /// Phase accumulator (radians).
     phase: f32,
+    /// The phase is limited to ± `max_phase` around this (radians): the
+    /// seed, or the phase at the last frame sync.
+    reference: f32,
+    /// Whether updates are suspended: the loop keeps its state and still
+    /// corrects its input.
+    held: bool,
     /// Frequency accumulator (radians per update).
     frequency: f32,
     /// Consecutive updates where frequency was clamped to ±max_frequency.
     clamp_count: u32,
-    /// Phase clamp, ± radians.
+    /// Phase limit around `reference`, ± radians.
     max_phase: f32,
     /// Frequency clamp, ± radians per update.
     max_frequency: f32,
@@ -98,6 +115,8 @@ impl CostasLoop {
             alpha: params.alpha,
             beta: params.beta,
             phase: 0.0,
+            reference: 0.0,
+            held: false,
             frequency: 0.0,
             clamp_count: 0,
             max_phase: params.max_phase,
@@ -112,13 +131,53 @@ impl CostasLoop {
     ///
     /// Returns the phase-corrected sample. The internal NCO tracks
     /// residual carrier offset so the output constellation is aligned.
+    /// A held loop corrects the sample but does not update.
     #[inline]
     pub fn process(&mut self, sample: Complex<f32>) -> Complex<f32> {
         let corrected = sample * Complex::from_polar(1.0, -self.phase);
         let error = self.detect(corrected);
         self.last_error = error;
-        self.advance(error);
+        if !self.held {
+            self.advance(error);
+        }
         corrected
+    }
+
+    /// Suspend (`true`) or resume (`false`) the loop's updates. A held
+    /// loop keeps its phase and frequency (#108).
+    pub fn set_held(&mut self, held: bool) {
+        self.held = held;
+    }
+
+    /// Whether the loop's updates are suspended.
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
+    /// The phase the loop is limited around, in radians.
+    pub fn reference(&self) -> f32 {
+        self.reference
+    }
+
+    /// A frame sync was just detected: the current phase is right, so it
+    /// becomes the reference the phase is limited around.
+    pub fn mark_sync(&mut self) {
+        self.reference = self.phase;
+    }
+
+    /// Move the phase and its reference by `radians`: a quadrant step
+    /// after a rotated frame sync, or the part of the phase the AFC takes
+    /// over into its rotator.
+    ///
+    /// The phase is a rotation per symbol, so it means the same modulo
+    /// 2π: the stepped phase is wrapped into (-π, π], and the reference
+    /// moves by the same amount. Two half-turn steps therefore return to
+    /// where they started rather than reaching 2π, which the AFC would
+    /// take for a carrier 4800 Hz further off.
+    pub fn step(&mut self, radians: f32) {
+        let stepped = wrap_to_pi(self.phase + radians);
+        self.reference += stepped - self.phase;
+        self.phase = stepped;
     }
 
     /// Return the current frequency estimate in radians per update.
@@ -136,13 +195,11 @@ impl CostasLoop {
         self.last_error
     }
 
-    /// Seed the loop with an initial phase and frequency estimate.
-    ///
-    /// Use this to pre-load the loop state from another locked Costas
-    /// loop (e.g., the control channel), reducing acquisition time from
-    /// ~22 frames to ~2-5 frames.
+    /// Seed the loop with an initial phase and frequency estimate. The
+    /// phase becomes the reference the phase is limited around.
     pub fn seed(&mut self, phase: f32, frequency: f32) {
-        self.phase = phase.clamp(-self.max_phase, self.max_phase);
+        self.phase = phase;
+        self.reference = phase;
         self.frequency = frequency.clamp(-self.max_frequency, self.max_frequency);
         self.clamp_count = 0;
     }
@@ -173,9 +230,10 @@ impl CostasLoop {
         signum(i) * q - signum(q) * i
     }
 
-    /// Reset phase and frequency to zero for re-acquisition.
+    /// Reset phase, reference and frequency to zero for re-acquisition.
     pub fn reset(&mut self) {
         self.phase = 0.0;
+        self.reference = 0.0;
         self.frequency = 0.0;
         self.clamp_count = 0;
     }
@@ -188,12 +246,12 @@ impl CostasLoop {
             .clamp(-self.max_frequency, self.max_frequency);
 
         // Detect clamp-wall: frequency pinned at the limit means the
-        // loop cannot track the signal and is stuck. Reset to allow
-        // re-acquisition.
+        // loop cannot track the signal and is stuck. Restart from the
+        // reference to allow re-acquisition.
         if self.frequency.abs() >= self.max_frequency {
             self.clamp_count += 1;
             if self.clamp_count >= self.clamp_wall {
-                self.phase = 0.0;
+                self.phase = self.reference;
                 self.frequency = 0.0;
                 self.clamp_count = 0;
                 return;
@@ -203,7 +261,10 @@ impl CostasLoop {
         }
 
         self.phase += self.frequency + self.alpha * error;
-        self.phase = self.phase.clamp(-self.max_phase, self.max_phase);
+        self.phase = self.phase.clamp(
+            self.reference - self.max_phase,
+            self.reference + self.max_phase,
+        );
     }
 }
 
@@ -218,10 +279,16 @@ fn signum(x: f32) -> f32 {
     if x >= 0.0 { 1.0 } else { -1.0 }
 }
 
+/// `radians` wrapped into (-π, π].
+fn wrap_to_pi(radians: f32) -> f32 {
+    let wrapped = (radians + PI).rem_euclid(TAU) - PI;
+    if wrapped == -PI { PI } else { wrapped }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f32::consts::PI;
+    use std::f32::consts::{FRAC_PI_2, PI};
 
     /// Generate a QPSK signal at the given frequency offset (Hz) and
     /// phase offset (radians), at `samples_per_symbol` samples per symbol.
@@ -408,11 +475,107 @@ mod tests {
         assert!((costas.frequency() - 0.001).abs() < 1e-6);
     }
 
+    /// Differential products at symbol rate: the ±45°/±135° points of a
+    /// pseudo-random dibit stream, each rotated by `rotation` rad.
+    fn differential_products(count: usize, rotation: f32) -> Vec<Complex<f32>> {
+        let points = [PI / 4.0, 3.0 * PI / 4.0, -3.0 * PI / 4.0, -PI / 4.0];
+        let mut state: u32 = 0x2545_F491;
+        (0..count)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let point = points[(state >> 30) as usize];
+                Complex::from_polar(1.0, point + rotation)
+            })
+            .collect()
+    }
+
     #[test]
-    fn seed_clamps_phase_to_max() {
+    fn seed_sets_the_reference_and_the_phase_stays_near_it() {
         let mut costas = CostasLoop::default();
-        costas.seed(3.0, 0.0); // exceeds MAX_PHASE (pi/2)
-        assert!(costas.phase() <= MAX_PHASE + 1e-6);
+        costas.seed(3.0, 0.0);
+        assert_eq!((costas.phase(), costas.reference()), (3.0, 3.0));
+        // Products rotated by 0.5 rad pull the loop towards 0.5 + k·π/2;
+        // the nearest such point to 3.0 is 0.5 + π = 3.64, within π/4.
+        for product in differential_products(2_000, 0.5) {
+            costas.process(product);
+            assert!((costas.phase() - 3.0).abs() <= MAX_PHASE + 1e-6);
+        }
+    }
+
+    #[test]
+    fn locks_to_the_rotation_of_differential_products() {
+        let mut costas = CostasLoop::new(0.008, 0.008 * 0.008 / 4.0);
+        for product in differential_products(2_000, 0.6) {
+            costas.process(product);
+        }
+        assert!((costas.phase() - 0.6).abs() < 0.02, "{}", costas.phase());
+    }
+
+    #[test]
+    fn phase_cannot_reach_a_wrong_quadrant() {
+        // The products are rotated by 1.2 rad, more than π/4 from the
+        // reference 0: the loop's nearest stable point, 1.2 - π/2 = -0.37,
+        // is the wrong quadrant, and the one at 1.2 is beyond the limit.
+        // The loop is held at the limit's edge instead of anywhere a
+        // quadrant away (the cure is the AFC, which keeps it near 0).
+        let mut costas = CostasLoop::new(0.008, 0.0);
+        for product in differential_products(2_000, 1.2) {
+            costas.process(product);
+            assert!(costas.phase().abs() <= MAX_PHASE + 1e-6);
+        }
+    }
+
+    #[test]
+    fn mark_sync_moves_the_limit_with_the_phase() {
+        let mut costas = CostasLoop::new(0.008, 0.0);
+        for product in differential_products(1_000, 0.6) {
+            costas.process(product);
+        }
+        costas.mark_sync();
+        assert_eq!(costas.reference(), costas.phase());
+        // Now the loop may follow the rotation up to 0.6 + π/4.
+        for product in differential_products(3_000, 1.2) {
+            costas.process(product);
+        }
+        assert!((costas.phase() - 1.2).abs() < 0.05, "{}", costas.phase());
+    }
+
+    #[test]
+    fn held_loop_keeps_its_state_and_still_corrects() {
+        let mut costas = CostasLoop::default();
+        costas.seed(0.4, 0.001);
+        costas.set_held(true);
+        assert!(costas.is_held());
+        for product in differential_products(500, -0.3) {
+            let corrected = costas.process(product);
+            assert!(
+                (corrected.arg() - (product * Complex::from_polar(1.0, -0.4)).arg()).abs() < 1e-5
+            );
+        }
+        assert_eq!((costas.phase(), costas.frequency()), (0.4, 0.001));
+        costas.set_held(false);
+        costas.process(differential_products(1, -0.3)[0]);
+        assert_ne!(costas.phase(), 0.4, "a released loop updates again");
+    }
+
+    #[test]
+    fn step_moves_phase_and_reference_together() {
+        let mut costas = CostasLoop::default();
+        costas.seed(0.2, 0.0);
+        costas.step(FRAC_PI_2);
+        assert!((costas.phase() - (0.2 + FRAC_PI_2)).abs() < 1e-6);
+        assert!((costas.reference() - (0.2 + FRAC_PI_2)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn steps_wrap_the_phase_so_two_half_turns_return() {
+        let mut costas = CostasLoop::default();
+        costas.seed(-0.02, 0.0);
+        costas.step(PI);
+        assert!((costas.phase() - (PI - 0.02)).abs() < 1e-6);
+        costas.step(PI);
+        assert!((costas.phase() + 0.02).abs() < 1e-5, "{}", costas.phase());
+        assert!((costas.reference() + 0.02).abs() < 1e-5);
     }
 
     #[test]
@@ -450,6 +613,7 @@ mod tests {
         costas.seed(0.5, 0.005);
         costas.reset();
         assert!((costas.phase()).abs() < 1e-6);
+        assert!((costas.reference()).abs() < 1e-6);
         assert!((costas.frequency()).abs() < 1e-6);
     }
 

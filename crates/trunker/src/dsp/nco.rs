@@ -37,6 +37,12 @@ impl Nco {
         }
     }
 
+    /// Retune to shift by `offset_hz` at `sample_rate` (hertz) from the
+    /// next sample on. The phase carries on, so the output has no jump.
+    pub fn set_offset(&mut self, offset_hz: f64, sample_rate: f64) {
+        self.phase_increment = -TAU * offset_hz / sample_rate;
+    }
+
     /// Advance the NCO phase by `n_samples` without computing sin/cos.
     ///
     /// Used to maintain phase coherence when IQ samples are dropped.
@@ -66,6 +72,23 @@ impl Nco {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_offset_retunes_without_a_phase_jump() {
+        let mut retuned = Nco::new(1_000.0, 48_000.0);
+        let mut reference = Nco::new(1_000.0, 48_000.0);
+        let input = Complex::new(1.0, 0.0);
+        for _ in 0..100 {
+            retuned.shift(input);
+            reference.shift(input);
+        }
+        retuned.set_offset(-500.0, 48_000.0);
+        // The next output continues from the same phase...
+        assert!((retuned.shift(input) - reference.shift(input)).norm() < 1e-6);
+        // ...then advances at the new rate.
+        let fresh = Nco::new(-500.0, 48_000.0);
+        assert!((retuned.phase_increment - fresh.phase_increment).abs() < 1e-15);
+    }
 
     #[test]
     fn tone_shifted_to_dc() {

@@ -1,7 +1,7 @@
 //! CQPSK demodulation pipeline for P25 simulcast.
 //!
 //! Assembles the CQPSK sub-blocks into a complete demodulation path:
-//! AGC -> receive filter -> Gardner -> DiffDecoder -> Costas -> arg -> rescale -> slicer
+//! AFC rotator -> AGC -> receive filter -> Gardner -> DiffDecoder -> Costas -> arg -> rescale -> slicer
 //!
 //! The receive filter is flat over the TIA-102.BAAA-B transmitted spectrum
 //! (see `cqpsk_rx_filter`, #155).
@@ -13,6 +13,7 @@ use std::f32::consts::FRAC_PI_4;
 
 use num_complex::Complex;
 
+use super::afc::{Afc, costas_offset_hz};
 use super::agc::Agc;
 use super::costas::CostasLoop;
 use super::cqpsk_rx_filter::{CqpskRxFilter, nominal_symbol_power, rx_filter_coefficients};
@@ -22,7 +23,7 @@ use super::probe::{NoProbe, Probe};
 use super::quality::level_error;
 use super::rrc_filter::ComplexRrcFilter;
 use super::slicer::DibitSlicer;
-use super::sync::SyncDetector;
+use super::sync::{QuadrantRotation, SyncDetector};
 use super::timing::SymbolEvent;
 use crate::params::ReceiverParams;
 
@@ -63,6 +64,12 @@ const RESCALE: f32 = 1.0 / FRAC_PI_4;
 pub struct CqpskDemodulator {
     /// The parameters every stage was built from, kept across resets.
     params: ReceiverParams,
+    /// Removes the carrier offset ahead of the AGC (#162); kept across
+    /// resets.
+    afc: Afc,
+    /// Whether the pipeline has a data unit open (set before each sample
+    /// by [`set_in_data_unit`](Self::set_in_data_unit)).
+    in_data_unit: bool,
     agc: Agc,
     rx_filter: ComplexRrcFilter,
     /// Group delay of the receive filter, in IF samples.
@@ -111,6 +118,8 @@ impl CqpskDemodulator {
 
         Self {
             params: *params,
+            afc: Afc::new(&params.afc),
+            in_data_unit: false,
             agc: Agc::new(params.agc.alpha, params.agc.reference),
             rx_filter_delay: (coefficients.len() - 1) as f32 / 2.0,
             rx_filter: ComplexRrcFilter::from_coefficients(coefficients),
@@ -159,13 +168,37 @@ impl CqpskDemodulator {
         (self.costas.phase(), self.costas.frequency())
     }
 
-    /// Seed the Costas loop with phase and frequency from another
-    /// locked demodulator (e.g., the control channel pipeline).
-    ///
-    /// This reduces acquisition time for new voice channels by giving
-    /// the loop a starting point close to the locked state.
-    pub fn seed_costas(&mut self, phase: f32, frequency: f32) {
-        self.costas.seed(phase, frequency);
+    /// The carrier is known to be `offset_hz` hertz from the channel
+    /// centre (the caller measured the receiver's LO error): start the
+    /// AFC there, with no coarse acquisition.
+    pub fn seed_carrier_offset(&mut self, offset_hz: f64) {
+        self.afc.seed(offset_hz);
+    }
+
+    /// The carrier offset the AFC's rotator removes, in hertz: once
+    /// [`carrier_settled`](Self::carrier_settled), the receiver's smooth
+    /// estimate of the carrier.
+    pub fn carrier_offset_hz(&self) -> f64 {
+        self.afc.offset_hz()
+    }
+
+    /// The whole carrier estimate at this symbol, in hertz: the rotator's
+    /// offset plus what the Costas loop holds (which jitters by tens of
+    /// hertz from symbol to symbol).
+    pub fn carrier_estimate_hz(&self) -> f64 {
+        self.afc.offset_hz() + costas_offset_hz(&self.costas)
+    }
+
+    /// Whether the rotator's offset is settled (see [`Afc::is_settled`]).
+    pub fn carrier_settled(&self) -> bool {
+        self.afc.is_settled()
+    }
+
+    /// Tell the demodulator whether a data unit is open: inside one the
+    /// Costas loop always runs and the AFC tracks it, outside one a
+    /// rotated frame sync is looked for and an idle loop is held (#108).
+    pub fn set_in_data_unit(&mut self, open: bool) {
+        self.in_data_unit = open;
     }
 
     /// Seed the timing loop with the receiver's sample clock error, in
@@ -192,16 +225,27 @@ impl CqpskDemodulator {
     /// for an extended period, indicating the carrier tracking has
     /// diverged. A full replacement guarantees identical state to a
     /// cold start — a cold AGC (its running mean starts again), bootstrap
-    /// slicer thresholds, clean
-    /// receive filter (of the same kind), fresh Costas + Gardner (the
-    /// Gardner back in acquisition, centred on the clock-error seed if
-    /// one was given).
+    /// slicer thresholds, clean receive filter (of the same kind), fresh
+    /// Costas + Gardner (the Gardner back in acquisition, centred on the
+    /// clock-error seed if one was given).
+    ///
+    /// The AFC is kept (see [`Afc::restart`]): the oscillator did not
+    /// jump.
     pub fn reset_tracking(&mut self) {
         let clock_error_ppm = self.clock_error_ppm;
+        let afc = self.take_afc();
         *self = Self::with_params(&self.params);
+        self.afc = afc;
         if let Some(ppm) = clock_error_ppm {
             self.seed_clock_error_ppm(ppm);
         }
+    }
+
+    /// The AFC, restarted for a reset, leaving a fresh one in its place.
+    fn take_afc(&mut self) -> Afc {
+        let mut afc = std::mem::replace(&mut self.afc, Afc::new(&self.params.afc));
+        afc.restart();
+        afc
     }
 
     /// Like [`reset_tracking`](Self::reset_tracking), but keep the AGC
@@ -234,11 +278,13 @@ impl CqpskDemodulator {
         sample: Complex<f32>,
         probe: &mut P,
     ) -> Option<SymbolEvent> {
-        // AGC -> receive filter -> Gardner (produces symbol-rate output).
-        let normalized = self.agc.process(sample);
+        // AFC -> AGC -> receive filter -> Gardner (symbol-rate output).
+        let derotated = self.afc.derotate(sample);
+        let normalized = self.agc.process(derotated);
         probe.agc(normalized, &self.agc);
         let filtered = self.rx_filter.process(normalized);
         probe.rx_filter(filtered);
+        self.afc.observe(filtered);
         let symbol = self.gardner.process(filtered)?;
         probe.gardner(
             &self.gardner,
@@ -247,8 +293,11 @@ impl CqpskDemodulator {
 
         // DiffDecoder(complex) -> Costas -> arg -> rescale.
         let diff_complex = self.diff_decoder.process_complex(symbol);
+        self.costas
+            .set_held(self.afc.holds_costas(self.in_data_unit));
         let corrected = self.costas.process(diff_complex);
-        probe.carrier(diff_complex, &self.costas);
+        probe.carrier(diff_complex, &self.costas, self.afc.offset_hz());
+        self.afc.on_symbol(&mut self.costas, self.in_data_unit);
         self.process_level(corrected.arg() * RESCALE, probe)
     }
 
@@ -269,8 +318,7 @@ impl CqpskDemodulator {
 
         // Feed to sync detector.
         if self.sync_detector.feed(dibit) {
-            self.locked = true;
-            self.gardner.on_lock();
+            self.on_sync();
             let sync = &self.params.sync;
             if sync.calibrate_slicer
                 && self.sync_detector.error_count() <= sync.calibration_max_bit_errors
@@ -279,12 +327,48 @@ impl CqpskDemodulator {
             }
             return Some(SymbolEvent::SyncDetected(dibit));
         }
+        if let Some(rotation) = self.rotated_sync() {
+            self.on_rotated_sync(rotation);
+            return Some(SymbolEvent::SyncDetected(dibit));
+        }
 
         if self.locked {
             return Some(SymbolEvent::Symbol(dibit));
         }
 
         None
+    }
+
+    /// A frame sync was detected: the carrier estimate is confirmed.
+    fn on_sync(&mut self) {
+        self.locked = true;
+        self.gardner.on_lock();
+        self.afc.on_sync();
+        self.costas.mark_sync();
+    }
+
+    /// The quadrant rotation of a frame sync just received rotated, if
+    /// one was, outside a data unit (#108).
+    fn rotated_sync(&self) -> Option<QuadrantRotation> {
+        if self.in_data_unit || !self.afc.accepts_rotated_sync() {
+            return None;
+        }
+        self.sync_detector.rotated_match()
+    }
+
+    /// A frame sync arrived rotated by `rotation`: the Costas loop locked
+    /// that far off. Step it back at once, and frame the data unit (its
+    /// NID decides whether it is real). The rotated sync symbols do not
+    /// recalibrate the slicer.
+    fn on_rotated_sync(&mut self, rotation: QuadrantRotation) {
+        tracing::debug!(
+            ?rotation,
+            costas_phase = self.costas.phase(),
+            carrier_offset_hz = self.afc.offset_hz(),
+            "rotated frame sync: stepping the Costas loop"
+        );
+        self.costas.step(rotation.radians());
+        self.on_sync();
     }
 
     /// Calibrate slicer thresholds from the sync pattern samples.
@@ -376,7 +460,7 @@ mod tests {
     fn reset_tracking_keep_agc_keeps_gain_and_resets_loops() {
         let mut demod = CqpskDemodulator::new();
         run_on_weak_tone(&mut demod);
-        demod.seed_costas(0.5, 0.01);
+        demod.costas.seed(0.5, 0.01);
         let (gain_before, ..) = demod.diagnostics();
         assert!(gain_before > 10.0, "weak tone gain: {gain_before}");
 
@@ -520,12 +604,13 @@ mod tests {
     /// receive filter's own ISI holds the phase error near 5 degrees,
     /// however clean the signal. (12° before #163: the timing loop's
     /// pattern jitter on the RRC's ISI, at six times today's effective
-    /// gain, more than doubled it.)
+    /// gain, more than doubled it. 5.8° with the AFC rotator ahead of
+    /// the AGC, #162.)
     #[test]
     fn rrc_chain_is_isi_limited_on_a_baaa_b_signal() {
         let rrc = phase_error_deg(40.0, CqpskRxFilter::Rrc, TransmitPulse::RaisedCosine(0.2));
         assert!(
-            (4.7..5.8).contains(&rrc),
+            (4.7..6.2).contains(&rrc),
             "RRC chain at 40 dB: {rrc:.2} deg"
         );
     }
@@ -619,6 +704,84 @@ mod tests {
         let (thresholds, synced) = thresholds_after(&scaled_sync_levels(&[0, 5, 9, 12]));
         assert!(synced);
         assert_eq!(thresholds, CqpskDemodulator::new().slicer_thresholds());
+    }
+
+    /// Random dibits with the measured on-air pulse at the IF, `offset_hz`
+    /// off, with white noise at 20 dB Es/N0, `seed` choosing the data.
+    fn offset_signal(offset_hz: f64, symbols: usize, seed: u64) -> Vec<Complex<f32>> {
+        use crate::dsp::cqpsk_mod::cqpsk_modulate_with;
+        use crate::p25::types::Dibit;
+        use rand::rngs::SmallRng;
+        use rand::{Rng, SeedableRng};
+        use rand_distr::{Distribution, Normal};
+
+        const SAMPLES_PER_SYMBOL: usize = 5;
+        const ESN0_DB: f64 = 20.0;
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let dibits: Vec<Dibit> = (0..symbols)
+            .map(|_| Dibit::new(rng.random_range(0..4)))
+            .collect();
+        let clean = cqpsk_modulate_with(&dibits, SAMPLES_PER_SYMBOL, TransmitPulse::MeasuredSrrcs);
+        let power = clean.iter().map(|c| f64::from(c.norm_sqr())).sum::<f64>() / clean.len() as f64;
+        let noise_power = power * SAMPLES_PER_SYMBOL as f64 / 10f64.powf(ESN0_DB / 10.0);
+        let noise = Normal::new(0.0, (noise_power / 2.0).sqrt()).unwrap();
+        clean
+            .into_iter()
+            .enumerate()
+            .map(|(n, sample)| {
+                let phase = std::f64::consts::TAU * offset_hz * n as f64 / 24_000.0;
+                let noisy =
+                    Complex::new(noise.sample(&mut rng) as f32, noise.sample(&mut rng) as f32);
+                sample * Complex::from_polar(1.0, phase as f32) + noisy
+            })
+            .collect()
+    }
+
+    /// IF samples in 100 ms.
+    const IF_SAMPLES_100_MS: usize = 2_400;
+    /// Largest error of the carrier estimate 100 ms after a cold start
+    /// (#162), in hertz.
+    const COLD_START_RESIDUAL_HZ: f64 = 20.0;
+
+    /// A cold demodulator acquires any carrier offset up to ±3 kHz, five
+    /// times the Costas loop's own ±600 Hz, and holds it within 20 Hz
+    /// 100 ms after it starts: 75 ms of coarse acquisition, then the
+    /// Costas loop takes the residual.
+    #[test]
+    fn cold_start_acquires_offsets_to_3_khz_within_100_ms() {
+        for step in -12..=12 {
+            let offset_hz = f64::from(step) * 250.0;
+            for seed in 0..4 {
+                let mut demod = CqpskDemodulator::new();
+                let signal = offset_signal(offset_hz, IF_SAMPLES_100_MS / 5, seed);
+                for sample in signal {
+                    demod.process(sample);
+                }
+                let error = demod.carrier_estimate_hz() - offset_hz;
+                assert!(
+                    error.abs() < COLD_START_RESIDUAL_HZ,
+                    "{offset_hz} Hz (data {seed}): {error:.1} Hz off after 100 ms"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resets_keep_the_carrier_estimate() {
+        let mut demod = CqpskDemodulator::new();
+        demod.seed_carrier_offset(-321.0);
+        demod.reset_tracking();
+        assert_eq!(demod.carrier_offset_hz(), -321.0);
+        assert!(demod.carrier_settled());
+        demod.reset_tracking_keep_agc();
+        assert_eq!(demod.carrier_offset_hz(), -321.0);
+        assert!(!demod.afc.is_acquiring());
+        let mut cold = CqpskDemodulator::new();
+        cold.reset_tracking();
+        assert!(
+            cold.afc.is_acquiring(),
+            "an unconfirmed estimate is acquired again"
+        );
     }
 
     #[test]

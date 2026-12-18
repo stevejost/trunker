@@ -89,10 +89,23 @@ pub enum DecoderEvent {
         active_voice_channels: u32,
         /// Whether the CC pipeline currently has frame sync.
         cc_sync: bool,
+        /// The control channel's latest carrier offset estimate (#162),
+        /// once known.
+        carrier: Option<CarrierEstimate>,
     },
 
     /// A decode error occurred (non-fatal).
     Error(P25Error),
+}
+
+/// A control channel's carrier offset, measured by its AFC (#162).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarrierEstimate {
+    /// The carrier's offset from its nominal frequency, in hertz.
+    pub offset_hz: f64,
+    /// The receiver's LO error that offset implies, in parts per million;
+    /// `None` when the channel's frequency is unknown.
+    pub lo_ppm: Option<f64>,
 }
 
 /// Trait for consuming decoder events.
@@ -174,6 +187,7 @@ mod tests {
             tsbk_rate: 2.5,
             active_voice_channels: 3,
             cc_sync: true,
+            carrier: None,
         };
         assert!(matches!(
             event,
