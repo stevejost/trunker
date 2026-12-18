@@ -7,6 +7,7 @@
 use crate::p25::consts::SYMBOL_RATE;
 use crate::p25::types::Dibit;
 
+use super::probe::Probe;
 use super::slicer::DibitSlicer;
 use super::sync::{C4FM_MAX_SYNC_BIT_ERRORS, SyncDetector};
 
@@ -28,7 +29,7 @@ const SYNC_NEGATIVE_INDICES: [usize; 13] = [5, 8, 9, 12, 13, 14, 15, 17, 19, 20,
 const SOFT_LEVELS_PER_THRESHOLD_SPREAD: f32 = 4.0;
 
 /// Maximum symbols to try at one timing offset before rotating.
-const SEARCH_WINDOW_SYMBOLS: usize = SYNC_DIBITS * 4;
+pub const SEARCH_WINDOW_SYMBOLS: usize = SYNC_DIBITS * 4;
 
 /// Symbol timing recovery and frame synchronization.
 ///
@@ -50,21 +51,36 @@ pub struct SymbolTiming {
     sync_samples: Vec<f32>,
     /// Baseband sample at the latest decision point. Measurement only.
     last_sample: f32,
+    /// Symbols tried at one sampling phase before moving to the next.
+    search_window_symbols: usize,
 }
 
 impl SymbolTiming {
     /// Create a new symbol timing recovery block.
     pub fn new() -> Self {
+        Self::with_params(SEARCH_WINDOW_SYMBOLS, C4FM_MAX_SYNC_BIT_ERRORS)
+    }
+
+    /// Create a symbol timing block that tries `search_window_symbols` at
+    /// each sampling phase and accepts frame syncs with at most
+    /// `max_sync_bit_errors` of 48 bits wrong.
+    pub fn with_params(search_window_symbols: usize, max_sync_bit_errors: u32) -> Self {
         Self {
             slicer: DibitSlicer::new(),
-            sync_detector: SyncDetector::new(C4FM_MAX_SYNC_BIT_ERRORS),
+            sync_detector: SyncDetector::new(max_sync_bit_errors),
             sample_count: 0,
             timing_offset: 0,
             locked: false,
             search_symbols: 0,
             sync_samples: Vec::with_capacity(SYNC_DIBITS),
             last_sample: 0.0,
+            search_window_symbols,
         }
+    }
+
+    /// Bit errors of the latest 24 dibits against the frame sync.
+    pub fn sync_bit_errors(&self) -> u32 {
+        self.sync_detector.error_count()
     }
 
     /// Return the output symbol rate in hertz.
@@ -113,6 +129,12 @@ impl SymbolTiming {
     /// Returns `Some(SymbolEvent)` when a symbol is extracted or
     /// frame sync is detected. Returns `None` for inter-symbol samples.
     pub fn process(&mut self, sample: f32) -> Option<SymbolEvent> {
+        self.process_probed(sample, &mut super::probe::NoProbe)
+    }
+
+    /// [`process`](Self::process), reporting each decision to `probe`.
+    #[inline]
+    pub fn process_probed<P: Probe>(&mut self, sample: f32, probe: &mut P) -> Option<SymbolEvent> {
         self.sample_count += 1;
 
         // Only process samples at the current timing offset.
@@ -122,6 +144,7 @@ impl SymbolTiming {
 
         self.last_sample = sample;
         let dibit = self.slicer.slice(sample);
+        probe.slicer(self.last_soft_level(), dibit);
         self.sync_samples.push(sample);
 
         if self.sync_detector.feed(dibit) {
@@ -141,7 +164,7 @@ impl SymbolTiming {
 
         // Search mode: rotate through timing offsets.
         self.search_symbols += 1;
-        if self.search_symbols >= SEARCH_WINDOW_SYMBOLS {
+        if self.search_symbols >= self.search_window_symbols {
             self.timing_offset = (self.timing_offset + 1) % SAMPLES_PER_SYMBOL;
             self.search_symbols = 0;
             self.sync_detector.reset();

@@ -12,24 +12,33 @@
 use num_complex::Complex;
 
 use super::interpolator::lagrange4_complex;
+use crate::params::GardnerParams;
 
 /// Nominal samples per symbol at 24 kHz IF rate with 4800 baud.
 const NOMINAL_OMEGA: f32 = 5.0;
 
 /// Proportional gain for the timing loop (controls mu).
-const GAIN_MU: f32 = 0.025;
+pub const GAIN_MU: f32 = 0.025;
 
 /// Integral gain for the timing loop (controls omega).
 ///
 /// OP25 CQPSK path uses `0.1 * gain_mu^2` = 0.0000625.
-const GAIN_OMEGA: f32 = 0.1 * GAIN_MU * GAIN_MU; // 0.000_062_5
+pub const GAIN_OMEGA: f32 = 0.1 * GAIN_MU * GAIN_MU; // 0.000_062_5
 
-/// Maximum relative deviation of omega from nominal.
-const OMEGA_RELATIVE_LIMIT: f32 = 0.002;
+/// Maximum deviation of omega from nominal, in samples per symbol. An
+/// absolute limit (±0.002 samples), despite the name.
+pub const OMEGA_RELATIVE_LIMIT: f32 = 0.002;
+
+/// The timing error is clipped to ± this.
+pub const ERROR_CLIP: f32 = 1.0;
 
 /// Size of the sample delay line. Must hold at least 2 * ceil(omega)
 /// samples for mid-point interpolation.
 const DELAY_LINE_SIZE: usize = 12;
+
+/// Whole samples from the newest input sample back to the first of the
+/// two samples the on-time point is interpolated between.
+const ON_TIME_OFFSET: usize = 2;
 
 /// Gardner timing error detector and PI loop filter.
 ///
@@ -51,12 +60,61 @@ pub struct GardnerTed {
     omega_mid: f32,
     /// Previous on-time symbol sample (for Gardner error computation).
     last_sample: Complex<f32>,
+    /// Proportional gain in force: the acquisition gain until
+    /// [`on_lock`](Self::on_lock), then `tracking_gain_mu`.
+    gain_mu: f32,
+    /// Proportional gain after the first frame sync.
+    tracking_gain_mu: f32,
+    /// Integral gain.
+    gain_omega: f32,
+    /// Largest deviation of omega from nominal, in samples.
+    omega_limit: f32,
+    /// The timing error is clipped to ± this.
+    error_clip: f32,
+    /// Symbol power estimate that normalises the error, if enabled.
+    ted_power: Option<TedPower>,
+    /// Timing error of the latest symbol before normalisation and the
+    /// clip. Measurement only.
+    last_raw_error: f32,
+    /// Timing error of the latest symbol as the loop used it.
+    last_error: f32,
+    /// Where the latest symbol was interpolated, 0..1 between its two
+    /// neighbouring samples. Measurement only.
+    last_fraction: f32,
+}
+
+/// Running symbol power that scales the timing error to a fixed level,
+/// so the loop gain does not depend on the input level.
+#[derive(Debug, Clone, Copy)]
+struct TedPower {
+    /// Smoothing factor per symbol.
+    alpha: f32,
+    /// Symbol power the error is scaled to.
+    reference: f32,
+    /// Running mean of |on-time sample|².
+    estimate: f32,
+}
+
+impl TedPower {
+    /// Update the estimate with `on_time`; return `error` and the
+    /// symbol magnitude, both scaled to the reference power.
+    fn normalize(&mut self, error: f32, on_time: Complex<f32>) -> (f32, f32) {
+        self.estimate = self.alpha * on_time.norm_sqr() + (1.0 - self.alpha) * self.estimate;
+        let scale = self.reference / self.estimate.max(f32::MIN_POSITIVE);
+        (error * scale, on_time.norm() * scale.sqrt())
+    }
 }
 
 impl GardnerTed {
     /// Create a new Gardner TED with default P25 parameters.
     pub fn new() -> Self {
+        Self::with_params(&GardnerParams::default())
+    }
+
+    /// Create a Gardner TED with the given loop parameters.
+    pub fn with_params(params: &GardnerParams) -> Self {
         let omega = NOMINAL_OMEGA;
+        let acquisition = params.acquisition_gain_mu;
         Self {
             delay_line: [Complex::new(0.0, 0.0); DELAY_LINE_SIZE],
             write_index: 0,
@@ -64,7 +122,35 @@ impl GardnerTed {
             omega,
             omega_mid: omega,
             last_sample: Complex::new(0.0, 0.0),
+            gain_mu: if acquisition > 0.0 {
+                acquisition
+            } else {
+                params.gain_mu
+            },
+            tracking_gain_mu: params.gain_mu,
+            gain_omega: params.gain_omega,
+            omega_limit: params.omega_limit,
+            error_clip: params.error_clip,
+            ted_power: (params.ted_power_alpha > 0.0).then_some(TedPower {
+                alpha: params.ted_power_alpha,
+                reference: params.ted_power_reference,
+                estimate: params.ted_power_reference,
+            }),
+            last_raw_error: 0.0,
+            last_error: 0.0,
+            last_fraction: 0.0,
         }
+    }
+
+    /// The demodulator found a frame sync: change from the acquisition
+    /// gain to the tracking gain.
+    pub fn on_lock(&mut self) {
+        self.gain_mu = self.tracking_gain_mu;
+    }
+
+    /// Proportional gain in force.
+    pub fn gain_mu(&self) -> f32 {
+        self.gain_mu
     }
 
     /// Current fractional sample offset within the symbol period.
@@ -79,9 +165,41 @@ impl GardnerTed {
     /// Current estimated samples per symbol.
     ///
     /// Tracks near the nominal value (5.0 for P25 at 24 kHz) and is
-    /// clamped to within 0.2% of nominal by the PI loop filter.
+    /// clamped to within the omega limit of nominal by the PI loop filter.
     pub fn omega(&self) -> f32 {
         self.omega
+    }
+
+    /// The latest symbol's on-time (interpolated) sample.
+    pub fn last_symbol(&self) -> Complex<f32> {
+        self.last_sample
+    }
+
+    /// The latest symbol's timing error before normalisation and the clip.
+    pub fn last_raw_error(&self) -> f32 {
+        self.last_raw_error
+    }
+
+    /// The latest symbol's timing error as the loop used it.
+    pub fn last_error(&self) -> f32 {
+        self.last_error
+    }
+
+    /// Where the latest symbol was interpolated: 0..1 between the two
+    /// samples around its on-time instant.
+    pub fn last_fraction(&self) -> f32 {
+        self.last_fraction
+    }
+
+    /// The timing error is clipped to ± this.
+    pub fn error_clip(&self) -> f32 {
+        self.error_clip
+    }
+
+    /// How far the latest symbol's on-time instant lies before the newest
+    /// input sample, in input samples.
+    pub fn on_time_delay(&self) -> f32 {
+        ON_TIME_OFFSET as f32 - self.last_fraction
     }
 
     /// Process one complex input sample.
@@ -101,8 +219,12 @@ impl GardnerTed {
         // Offset by 2 so the Lagrange 4-point interpolator has valid
         // samples on both sides of the interpolation point.
         let frac_mu = self.mu + self.mu.floor().abs();
-        let on_time = self.interpolate_at(2, frac_mu);
-        let midpoint = self.interpolate_at(2 + self.half_omega_whole(), self.half_omega_frac());
+        self.last_fraction = frac_mu;
+        let on_time = self.interpolate_at(ON_TIME_OFFSET, frac_mu);
+        let midpoint = self.interpolate_at(
+            ON_TIME_OFFSET + self.half_omega_whole(),
+            self.half_omega_frac(),
+        );
 
         // Gardner timing error: e = Re{(last - current) * conj(mid)}
         // Computed per-component and summed, matching OP25.
@@ -153,31 +275,34 @@ impl GardnerTed {
         lagrange4_complex(samples, mu)
     }
 
-    /// Compute the Gardner timing error.
+    /// Compute the Gardner timing error, unclipped.
     ///
     /// `e = (last_re - current_re) * mid_re + (last_im - current_im) * mid_im`
-    fn compute_error(&self, on_time: Complex<f32>, midpoint: Complex<f32>) -> f32 {
+    fn compute_error(&mut self, on_time: Complex<f32>, midpoint: Complex<f32>) -> f32 {
         let error_re = (self.last_sample.re - on_time.re) * midpoint.re;
         let error_im = (self.last_sample.im - on_time.im) * midpoint.im;
         let error = error_re + error_im;
-        if error.is_nan() {
-            0.0
-        } else {
-            error.clamp(-1.0, 1.0)
-        }
+        self.last_raw_error = error;
+        if error.is_nan() { 0.0 } else { error }
     }
 
-    /// Update omega and mu via the PI loop filter.
+    /// Update omega and mu via the PI loop filter, from the unclipped
+    /// error of the symbol `sample`.
     fn update_loop(&mut self, error: f32, sample: Complex<f32>) {
+        let (error, magnitude) = match self.ted_power.as_mut() {
+            Some(power) => power.normalize(error, sample),
+            None => (error, sample.norm()),
+        };
+        let error = error.clamp(-self.error_clip, self.error_clip);
+        self.last_error = error;
         // Integral path: adjust omega proportional to error * signal magnitude.
-        self.omega += GAIN_OMEGA * error * sample.norm();
-        // Clamp omega to within OMEGA_RELATIVE_LIMIT of nominal.
-        let deviation =
-            (self.omega - self.omega_mid).clamp(-OMEGA_RELATIVE_LIMIT, OMEGA_RELATIVE_LIMIT);
+        self.omega += self.gain_omega * error * magnitude;
+        // Clamp omega to within the omega limit of nominal.
+        let deviation = (self.omega - self.omega_mid).clamp(-self.omega_limit, self.omega_limit);
         self.omega = self.omega_mid + deviation;
 
         // Proportional path: adjust mu.
-        self.mu += self.omega + GAIN_MU * error;
+        self.mu += self.omega + self.gain_mu * error;
     }
 }
 
@@ -394,6 +519,88 @@ mod tests {
             gardner.omega() >= min_omega && gardner.omega() <= max_omega,
             "omega() out of bounds: {}",
             gardner.omega()
+        );
+    }
+
+    /// Pseudo-random ±1 ±j symbols at 5 samples per symbol, held
+    /// (rectangular pulses), scaled by `level`.
+    fn held_symbols(level: f32, symbols: usize) -> Vec<Complex<f32>> {
+        let mut state: u32 = 0x1234_5678;
+        (0..symbols)
+            .flat_map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let re = if state & 0x100 != 0 { level } else { -level };
+                let im = if state & 0x200 != 0 { level } else { -level };
+                std::iter::repeat_n(Complex::new(re, im), 5)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn acquisition_gain_holds_until_lock() {
+        let params = GardnerParams {
+            acquisition_gain_mu: 0.1,
+            ..GardnerParams::default()
+        };
+        let mut gardner = GardnerTed::with_params(&params);
+        assert_eq!(gardner.gain_mu(), 0.1);
+        gardner.on_lock();
+        assert_eq!(gardner.gain_mu(), GAIN_MU);
+        let mut plain = GardnerTed::new();
+        assert_eq!(plain.gain_mu(), GAIN_MU);
+        plain.on_lock();
+        assert_eq!(plain.gain_mu(), GAIN_MU);
+    }
+
+    #[test]
+    fn error_is_clipped_to_the_clip() {
+        let params = GardnerParams {
+            error_clip: 0.01,
+            ..GardnerParams::default()
+        };
+        let mut gardner = GardnerTed::with_params(&params);
+        let mut raw_beyond = false;
+        for sample in held_symbols(1.0, 400) {
+            if gardner.process(sample).is_some() {
+                assert!(gardner.last_error().abs() <= 0.01);
+                raw_beyond |= gardner.last_raw_error().abs() > 0.01;
+            }
+        }
+        assert!(raw_beyond, "the raw error reached past the clip");
+    }
+
+    /// Used over raw timing error of the last symbol whose raw error is
+    /// not negligible, after `samples`.
+    fn error_scale(params: &GardnerParams, samples: &[Complex<f32>]) -> f32 {
+        let mut gardner = GardnerTed::with_params(params);
+        let mut scale = 0.0;
+        for &sample in samples {
+            if gardner.process(sample).is_some() && gardner.last_raw_error().abs() > 1e-6 {
+                scale = gardner.last_error() / gardner.last_raw_error();
+            }
+        }
+        scale
+    }
+
+    #[test]
+    fn power_normalisation_scales_the_error_to_the_reference() {
+        let level = 0.1;
+        let samples = held_symbols(level, 600);
+        let unclipped = GardnerParams {
+            error_clip: 100.0,
+            ..GardnerParams::default()
+        };
+        assert_eq!(error_scale(&unclipped, &samples), 1.0, "off by default");
+        let normalized = GardnerParams {
+            ted_power_alpha: 0.05,
+            ..unclipped
+        };
+        // Symbols ±level ±j·level have power 2·level².
+        let expected = normalized.ted_power_reference / (2.0 * level * level);
+        let scale = error_scale(&normalized, &samples);
+        assert!(
+            (scale / expected - 1.0).abs() < 0.05,
+            "{scale} vs {expected}"
         );
     }
 }

@@ -13,6 +13,7 @@ pub mod gardner;
 pub mod gardner_timing;
 pub mod interpolator;
 pub mod nco;
+pub mod probe;
 pub mod quality;
 pub mod rrc_filter;
 pub mod slicer;

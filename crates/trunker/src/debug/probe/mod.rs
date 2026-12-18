@@ -1,0 +1,842 @@
+//! `p25 debug probe` and `p25 debug params`: the developer bench (#172).
+//!
+//! The probe decodes ONE channel, from a wideband recording or from a
+//! 24 kHz IF clip, with receiver parameters chosen on the command line,
+//! and records the test points asked for. Nothing here is reachable from
+//! `p25 cc`, `p25 trunk` or live mode: users get no RF knobs. See
+//! docs/TUNING.md.
+
+pub mod clip;
+pub mod pulse;
+mod recorder;
+mod stats;
+pub mod taps;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, bail};
+use clap::{Args, ValueEnum};
+use num_complex::Complex;
+use serde_json::json;
+
+use self::clip::{CLIP_FORMAT, ClipSidecar, ClipSource};
+use self::recorder::Recorder;
+use super::{DebugModulation, IqFormat};
+use crate::decode::quality::{CallQuality, ChannelQuality, ChannelRole, VoiceQualityTap};
+use crate::dsp::nco::Nco;
+use crate::output::event_handler;
+use crate::output::json::channel_quality_line;
+use crate::p25::ident::IdentTable;
+use crate::p25::nid::{DataUnit, NidIntegrityPolicy};
+use crate::p25::receiver::ReceiverEvent;
+use crate::p25::types::Frequency;
+use crate::params::ReceiverParams;
+use crate::params::registry;
+use crate::pipeline::{CHANNEL_RATE, ChannelPipeline, Modulation, PipelineConfig};
+use crate::sdr::cf32_reader::Cf32Reader;
+use crate::sdr::u8_reader::U8Reader;
+use crate::sdr::wav_reader::{self, WavIqReader};
+use crate::vocoder::ImbeDecoder;
+
+/// Arguments of `p25 debug probe`.
+#[derive(Debug, Args)]
+pub struct ProbeArgs {
+    /// Wideband recording: CF32, U8, or an SDRconnect WAV.
+    #[arg(short, long, required_unless_present = "clip", conflicts_with = "clip")]
+    pub input: Option<PathBuf>,
+
+    /// Sample format of --input (a WAV is recognised by its header).
+    #[arg(long, default_value = "cf32")]
+    pub format: IqFormat,
+
+    /// Sample rate of --input in hertz (a WAV header gives its own).
+    #[arg(short, long)]
+    pub sample_rate: Option<u32>,
+
+    /// Centre frequency of --input in hertz (an SDRconnect WAV name gives
+    /// its own).
+    #[arg(long)]
+    pub center_freq: Option<u64>,
+
+    /// Channel to decode, in hertz. Without it, the centre is decoded.
+    #[arg(short, long)]
+    pub frequency: Option<u64>,
+
+    /// A 24 kHz IF clip (CF32, with its sidecar `.json`) instead of
+    /// --input. TP1 writes such a clip.
+    #[arg(long)]
+    pub clip: Option<PathBuf>,
+
+    /// Modulation: cqpsk (default) or c4fm.
+    #[arg(short, long, default_value = "cqpsk")]
+    pub modulation: DebugModulation,
+
+    /// Set a receiver parameter, KEY=VALUE. Repeatable; applied after
+    /// --params. `p25 debug params` lists the keys.
+    #[arg(long = "set", value_name = "KEY=VALUE")]
+    pub set: Vec<String>,
+
+    /// Receiver parameters from a JSON file (flat or nested keys).
+    #[arg(long, value_name = "FILE")]
+    pub params: Option<PathBuf>,
+
+    /// Test points to record: TP1..TP10, their names, or all.
+    /// Comma-separated or repeated.
+    #[arg(long, value_delimiter = ',')]
+    pub tap: Vec<String>,
+
+    /// Directory for the tap files (created if missing).
+    #[arg(long, value_name = "DIR")]
+    pub tap_dir: Option<PathBuf>,
+
+    /// Print per-stage statistics for every second of IF, then a summary
+    /// and the channel's quality line.
+    #[arg(long)]
+    pub stats: bool,
+
+    /// Stop after this many seconds of input.
+    #[arg(long, value_name = "SECONDS")]
+    pub seconds: Option<f64>,
+}
+
+/// How `p25 debug params` prints the registry.
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub enum ParamsFormat {
+    /// One line per key: value, range, meaning.
+    #[default]
+    Text,
+    /// The parameters as one flat JSON object (a `--params` file).
+    Json,
+    /// The docs/TUNING.md table of keys, defaults and ranges.
+    Markdown,
+}
+
+/// The production parameters, with `file` and then `assignments` applied.
+pub fn load_params(assignments: &[String], file: Option<&Path>) -> Result<ReceiverParams> {
+    let mut params = ReceiverParams::production();
+    if let Some(file) = file {
+        registry::apply_file(&mut params, file)?;
+    }
+    for assignment in assignments {
+        registry::apply_assignment(&mut params, assignment)?;
+    }
+    registry::validate(&params)?;
+    Ok(params)
+}
+
+/// `p25 debug params`: print the registry with `params`' values.
+pub fn print_params(
+    params: &ReceiverParams,
+    format: ParamsFormat,
+    output: &mut impl Write,
+) -> Result<()> {
+    match format {
+        ParamsFormat::Json => writeln!(
+            output,
+            "{}",
+            serde_json::to_string_pretty(&registry::to_json(params))?
+        )?,
+        ParamsFormat::Markdown => write!(output, "{}", registry::markdown_table())?,
+        ParamsFormat::Text => {
+            for spec in registry::list() {
+                let value = spec.format(spec.get(params));
+                let range = format!("[{}, {}]", spec.format(spec.min), spec.format(spec.max));
+                writeln!(
+                    output,
+                    "{:<34} {value:>12}  {range:<20} {}",
+                    spec.key, spec.doc
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where the probe's samples come from.
+struct ProbeInput {
+    /// The samples, at `sample_rate`.
+    samples: Box<dyn Iterator<Item = Complex<f32>>>,
+    /// Sample rate in hertz.
+    sample_rate: u32,
+    /// Shifts the channel to 0 Hz (wideband input off the centre only).
+    nco: Option<Nco>,
+    /// What TP1's sidecar records: the samples' origin.
+    sidecar: ClipSidecar,
+    /// Whether the samples are already the 24 kHz IF (a clip).
+    at_if: bool,
+}
+
+/// Open `--clip` or `--input`.
+fn open_input(args: &ProbeArgs, params: &ReceiverParams) -> Result<ProbeInput> {
+    let modulation = Some(modulation_name(args.modulation.into()).to_string());
+    if let Some(clip) = &args.clip {
+        return open_clip(clip, modulation, params);
+    }
+    let Some(path) = &args.input else {
+        bail!("give --input FILE (with --frequency HZ) or --clip FILE");
+    };
+    let (samples, sample_rate) = open_recording(path, args.format, args.sample_rate)?;
+    let center = args
+        .center_freq
+        .or_else(|| wav_reader::center_frequency_from_filename(path));
+    let nco = match (args.frequency, center) {
+        (Some(frequency), Some(center)) if frequency != center => {
+            let offset_hz = frequency as f64 - center as f64;
+            Some(Nco::new(offset_hz, f64::from(sample_rate)))
+        }
+        (Some(_), None) => bail!("--frequency needs --center-freq: the file name does not give it"),
+        _ => None,
+    };
+    let sidecar = ClipSidecar {
+        format: CLIP_FORMAT.to_string(),
+        sample_rate_hz: CHANNEL_RATE,
+        frequency_hz: args.frequency.or(center),
+        modulation,
+        decimation_fingerprint: registry::fingerprint(params, "decimation."),
+        source: Some(ClipSource {
+            path: path.display().to_string(),
+            center_frequency_hz: center,
+            sample_rate_hz: sample_rate,
+            start_sample: 0,
+        }),
+    };
+    Ok(ProbeInput {
+        samples,
+        sample_rate,
+        nco,
+        sidecar,
+        at_if: false,
+    })
+}
+
+/// Open an IF clip; warn if other decimation parameters cut it.
+fn open_clip(
+    clip: &Path,
+    modulation: Option<String>,
+    params: &ReceiverParams,
+) -> Result<ProbeInput> {
+    let mut sidecar = clip::read_sidecar(clip)?;
+    if sidecar.decimation_fingerprint != registry::fingerprint(params, "decimation.") {
+        tracing::warn!(
+            clip = %clip.display(),
+            "the clip was cut by other decimation parameters; decimation.* keys do not \
+             apply to a clip"
+        );
+    }
+    sidecar.modulation = modulation;
+    Ok(ProbeInput {
+        samples: Box::new(Cf32Reader::open(clip, CHANNEL_RATE)?),
+        sample_rate: CHANNEL_RATE,
+        nco: None,
+        sidecar,
+        at_if: true,
+    })
+}
+
+/// A recording's samples and sample rate.
+type Recording = (Box<dyn Iterator<Item = Complex<f32>>>, u32);
+
+/// Open a CF32, U8 or WAV recording.
+fn open_recording(path: &Path, format: IqFormat, sample_rate: Option<u32>) -> Result<Recording> {
+    if wav_reader::is_wav_file(path)? {
+        let reader = WavIqReader::open(path)?;
+        let rate = reader.sample_rate();
+        return Ok((Box::new(reader), rate));
+    }
+    let Some(rate) = sample_rate else {
+        bail!("--sample-rate is needed for a {format:?} recording (only a WAV gives its own)");
+    };
+    Ok(match format {
+        IqFormat::Cf32 => (Box::new(Cf32Reader::open(path, rate)?), rate),
+        IqFormat::U8 => (Box::new(U8Reader::open(path, rate)?), rate),
+    })
+}
+
+/// The modulation's name in JSON.
+fn modulation_name(modulation: Modulation) -> &'static str {
+    match modulation {
+        Modulation::C4fm => "c4fm",
+        Modulation::Cqpsk => "cqpsk",
+    }
+}
+
+/// The channel pipeline for `input` with `params`: control-channel
+/// framing (strict NID, the `framing.sync_timeout_samples` timeout), and
+/// no decimator for a clip.
+fn build_pipeline(
+    input: &ProbeInput,
+    modulation: Modulation,
+    params: &ReceiverParams,
+) -> Result<ChannelPipeline> {
+    let config = PipelineConfig {
+        sample_rate: input.sample_rate,
+        modulation,
+        nid_integrity: NidIntegrityPolicy::Strict,
+        sync_timeout_samples: Some(params.framing.sync_timeout_samples),
+    };
+    Ok(if input.at_if {
+        ChannelPipeline::with_params_at_if(config, params)?
+    } else {
+        ChannelPipeline::with_params(config, params)?
+    })
+}
+
+/// `p25 debug probe`: decode, record the taps, print events (and, with
+/// `--stats`, statistics) to `output`.
+pub fn run(args: &ProbeArgs, output: &mut impl Write) -> Result<()> {
+    let params = load_params(&args.set, args.params.as_deref())?;
+    let modulation = Modulation::from(args.modulation);
+    let taps = taps::parse_taps(&args.tap, modulation)?;
+    let mut input = open_input(args, &params)?;
+    let mut pipeline = build_pipeline(&input, modulation, &params)?;
+    if let Some(dir) = &args.tap_dir {
+        std::fs::create_dir_all(dir)?;
+        taps::write_json(&dir.join("params.json"), &registry::to_json(&params))?;
+    }
+    let mut recorder = Recorder::new(args.tap_dir.as_deref(), &taps, args.stats)?;
+    let limit = args.seconds.map_or(u64::MAX, |seconds| {
+        (seconds * f64::from(input.sample_rate)) as u64
+    });
+    let tally = decode(&mut input, limit, &mut pipeline, &mut recorder, output)?;
+    if args.stats {
+        for line in recorder.summary() {
+            writeln!(output, "{line}")?;
+        }
+        let channel = tally.channel(&input.sidecar, &mut pipeline);
+        writeln!(output, "{}", channel_quality_line(&channel, modulation))?;
+    }
+    let extra = json!({
+        "modulation": modulation_name(modulation),
+        "frequency_hz": input.sidecar.frequency_hz,
+        "source": input.sidecar.source,
+        "params": registry::to_json(&params),
+        "changed": registry::changed(&params),
+    });
+    recorder.finish(&extra, serde_json::to_value(&input.sidecar)?)
+}
+
+/// The pipeline's framing counters at the last look.
+#[derive(Debug, Default)]
+struct Counters {
+    coasts: u64,
+    rejected: u64,
+    resets: u64,
+}
+
+impl Counters {
+    /// Report what changed since the last call to `recorder`.
+    fn update(&mut self, pipeline: &ChannelPipeline, recorder: &mut Recorder) {
+        let now = Self {
+            coasts: pipeline.coasted_syncs(),
+            rejected: pipeline.coasts_rejected(),
+            resets: pipeline.sync_timeout_resets(),
+        };
+        if (now.coasts, now.rejected, now.resets) != (self.coasts, self.rejected, self.resets) {
+            recorder.note_counters(
+                now.coasts - self.coasts,
+                now.rejected - self.rejected,
+                now.resets - self.resets,
+            );
+            *self = now;
+        }
+    }
+}
+
+/// Run up to `limit` input samples through the pipeline.
+fn decode(
+    input: &mut ProbeInput,
+    limit: u64,
+    pipeline: &mut ChannelPipeline,
+    recorder: &mut Recorder,
+    output: &mut impl Write,
+) -> Result<ChannelTally> {
+    let mut tally = ChannelTally::new(input.sample_rate);
+    let mut ident_table = IdentTable::new();
+    let mut tsbk_count = 0;
+    let mut decoder: Option<ImbeDecoder> = None;
+    let mut counters = Counters::default();
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    for sample in input.samples.by_ref().take(limit) {
+        let sample = match input.nco.as_mut() {
+            Some(nco) => nco.shift(sample),
+            None => sample,
+        };
+        let event = pipeline.process_sample_probed(sample, recorder);
+        counters.update(pipeline, recorder);
+        if let Some(event) = event {
+            recorder.note_event(&event);
+            tally.observe(&event, pipeline);
+            let nac = pipeline.current_nac();
+            event_handler::handle_receiver_event(
+                nac,
+                &mut ident_table,
+                &mut tsbk_count,
+                &mut decoder,
+                None,
+                event,
+                output,
+            );
+        }
+        for line in recorder.take_lines() {
+            writeln!(output, "{line}")?;
+        }
+    }
+    Ok(tally)
+}
+
+/// The channel's quality over the probe, as `--quality` measures it.
+struct ChannelTally {
+    voice: VoiceQualityTap,
+    quality: CallQuality,
+    /// Voice transmissions seen (an HDU or LDU after anything else).
+    calls: u64,
+    in_call: bool,
+}
+
+impl ChannelTally {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            voice: VoiceQualityTap::new(sample_rate),
+            quality: CallQuality::default(),
+            calls: 0,
+            in_call: false,
+        }
+    }
+
+    /// Count one pipeline event.
+    fn observe(&mut self, event: &ReceiverEvent, pipeline: &mut ChannelPipeline) {
+        if let ReceiverEvent::Nid(nid) = event {
+            let voice = matches!(
+                nid.data_unit,
+                DataUnit::VoiceHeader | DataUnit::VoiceLcFrameGroup | DataUnit::VoiceCcFrameGroup
+            );
+            self.calls += u64::from(voice && !self.in_call);
+            self.in_call = voice;
+        }
+        if let Some(mut quality) = self.voice.observe(event, pipeline.sample_count()) {
+            quality.symbols = pipeline.take_symbol_quality();
+            self.quality.add(&quality);
+        }
+    }
+
+    /// The channel's quality line: a voice channel if it carried voice.
+    fn channel(&self, sidecar: &ClipSidecar, pipeline: &mut ChannelPipeline) -> ChannelQuality {
+        let mut quality = self.quality;
+        quality.symbols.merge(&pipeline.take_symbol_quality());
+        let role = if quality.decoded_frames() > 0 {
+            ChannelRole::Voice
+        } else {
+            ChannelRole::Control
+        };
+        ChannelQuality {
+            frequency: Frequency::from_hz(sidecar.frequency_hz.unwrap_or(0)),
+            role,
+            calls: self.calls,
+            quality,
+            idle_power: pipeline.idle_power(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pulse::{self, encode_tsbk, is_status_position, word_dibits};
+    use super::taps::TapId;
+    use super::*;
+    use crate::dsp::cqpsk_mod::{cqpsk_modulate, nyquist_raised_cosine};
+    use crate::dsp::sync::sync_pattern_to_dibits;
+    use crate::p25::nid::NidWord;
+    use crate::p25::types::{Dibit, Nac};
+    use serde_json::Value;
+
+    /// NAC of the synthetic signal.
+    const TEST_NAC: u16 = 0x5FC;
+
+    /// A TSBK with a valid CRC, seeded.
+    fn tsbk_bytes(seed: u8, last_block: bool) -> [u8; 12] {
+        let mut bytes = [0u8; 12];
+        for (i, byte) in bytes.iter_mut().take(10).enumerate() {
+            *byte = seed
+                .wrapping_mul(37)
+                .wrapping_add((i as u8).wrapping_mul(53));
+        }
+        bytes[0] = (bytes[0] & 0x3F) | if last_block { 0x80 } else { 0 };
+        let crc = crate::p25::crc::crc16(&bytes[..10]);
+        bytes[10..].copy_from_slice(&crc.to_be_bytes());
+        bytes
+    }
+
+    /// One TSDU of two TSBKs: sync, NID, blocks, status symbols.
+    fn tsdu_dibits(seed: u8) -> Vec<Dibit> {
+        let nid = NidWord::encode(Nac::new(TEST_NAC), DataUnit::TrunkingSignaling).value();
+        let blocks = [
+            tsbk_bytes(seed, false),
+            tsbk_bytes(seed.wrapping_add(1), true),
+        ];
+        let mut data = word_dibits(nid, 32).chain(blocks.iter().flat_map(encode_tsbk));
+        let mut dibits = sync_pattern_to_dibits().to_vec();
+        loop {
+            if is_status_position(dibits.len()) {
+                dibits.push(Dibit::new(0b01));
+                continue;
+            }
+            match data.next() {
+                Some(dibit) => dibits.push(dibit),
+                None => return dibits,
+            }
+        }
+    }
+
+    /// `units` TSDUs back to back, modulated at `samples_per_symbol` with
+    /// a raised cosine of `rolloff`, offset by `offset_hz` at
+    /// `sample_rate`, at amplitude 0.3.
+    fn signal(
+        units: u8,
+        samples_per_symbol: usize,
+        rolloff: f32,
+        offset_hz: f64,
+    ) -> Vec<Complex<f32>> {
+        let dibits: Vec<Dibit> = (0..units).flat_map(|unit| tsdu_dibits(unit * 2)).collect();
+        let sample_rate = 4800.0 * samples_per_symbol as f64;
+        cqpsk_modulate(&dibits, samples_per_symbol, rolloff)
+            .into_iter()
+            .enumerate()
+            .map(|(n, sample)| {
+                let phase = std::f64::consts::TAU * offset_hz * n as f64 / sample_rate;
+                sample * 0.3 * Complex::from_polar(1.0, phase as f32)
+            })
+            .collect()
+    }
+
+    /// Write `samples` as CF32 to `path`.
+    fn write_cf32(path: &Path, samples: &[Complex<f32>]) {
+        let bytes: Vec<u8> = samples
+            .iter()
+            .flat_map(|s| s.re.to_le_bytes().into_iter().chain(s.im.to_le_bytes()))
+            .collect();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Write `samples` as an IF clip in `dir`.
+    fn write_clip(dir: &Path, samples: &[Complex<f32>]) -> PathBuf {
+        let path = dir.join("clip.cf32");
+        write_cf32(&path, samples);
+        let sidecar = ClipSidecar {
+            format: CLIP_FORMAT.to_string(),
+            sample_rate_hz: CHANNEL_RATE,
+            frequency_hz: Some(851_000_000),
+            modulation: None,
+            decimation_fingerprint: registry::fingerprint(
+                &ReceiverParams::production(),
+                "decimation.",
+            ),
+            source: None,
+        };
+        clip::write_sidecar(&path, &sidecar).unwrap();
+        path
+    }
+
+    fn args() -> ProbeArgs {
+        ProbeArgs {
+            input: None,
+            format: IqFormat::Cf32,
+            sample_rate: None,
+            center_freq: None,
+            frequency: None,
+            clip: None,
+            modulation: DebugModulation::Cqpsk,
+            set: Vec::new(),
+            params: None,
+            tap: Vec::new(),
+            tap_dir: None,
+            stats: false,
+            seconds: None,
+        }
+    }
+
+    /// Run the probe; its stdout as JSON values.
+    fn run_to_lines(args: &ProbeArgs) -> Vec<Value> {
+        let mut output = Vec::new();
+        run(args, &mut output).unwrap();
+        String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// The `records` of a stream tap's header.
+    fn records(dir: &Path, tap: TapId) -> u64 {
+        let header = std::fs::read_to_string(dir.join(format!("{}.json", tap.stem()))).unwrap();
+        let header: Value = serde_json::from_str(&header).unwrap();
+        header["records"].as_u64().unwrap()
+    }
+
+    /// Lines of an event tap.
+    fn events(dir: &Path, tap: TapId) -> Vec<Value> {
+        let text = std::fs::read_to_string(dir.join(format!("{}.jsonl", tap.stem()))).unwrap();
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn tsbk_lines(lines: &[Value]) -> usize {
+        lines
+            .iter()
+            .filter(|line| line.get("opcode").is_some())
+            .count()
+    }
+
+    #[test]
+    fn probe_writes_every_tap_with_consistent_lengths() {
+        let dir = tempfile::tempdir().unwrap();
+        let samples = signal(30, 5, 0.2, 0.0);
+        let taps = dir.path().join("taps");
+        let probe = ProbeArgs {
+            clip: Some(write_clip(dir.path(), &samples)),
+            tap: vec!["all".to_string()],
+            tap_dir: Some(taps.clone()),
+            stats: true,
+            ..args()
+        };
+        let lines = run_to_lines(&probe);
+        let if_samples = samples.len() as u64;
+        assert_eq!(records(&taps, TapId::If), if_samples);
+        let if_bytes = std::fs::metadata(taps.join("tp1_if.cf32")).unwrap().len();
+        assert_eq!(if_bytes, 8 * if_samples);
+        assert_eq!(records(&taps, TapId::Agc), if_samples);
+        assert_eq!(records(&taps, TapId::RxFilter), if_samples);
+        let symbols = records(&taps, TapId::Gardner);
+        assert!(symbols.abs_diff(if_samples / 5) < 20, "{symbols} symbols");
+        assert_eq!(records(&taps, TapId::Carrier), symbols);
+        assert_eq!(records(&taps, TapId::Slicer), symbols);
+        let slicer_bytes = std::fs::metadata(taps.join("tp7_slicer.bin"))
+            .unwrap()
+            .len();
+        assert_eq!(slicer_bytes, 5 * symbols);
+
+        let syncs = events(&taps, TapId::Sync);
+        assert!(syncs.len() >= 29, "{} syncs", syncs.len());
+        let framing = events(&taps, TapId::Framing);
+        let tsbks = framing.iter().filter(|e| e["event"] == "tsbk").count();
+        assert!(tsbks >= 56, "{tsbks} TSBKs in the framing tap");
+        assert_eq!(
+            tsbk_lines(&lines),
+            tsbks,
+            "stdout carries the decoded TSBKs"
+        );
+
+        let units = pulse::read_units(&taps).unwrap();
+        assert!(units.len() >= 28, "{} pulse units", units.len());
+        assert!(
+            units
+                .iter()
+                .all(|unit| unit.symbol_errors == 0 && unit.blocks == 2)
+        );
+
+        let kinds = |kind: &str| -> Vec<&Value> {
+            lines.iter().filter(|line| line["type"] == kind).collect()
+        };
+        let stages: Vec<&str> = kinds("probe_summary")
+            .iter()
+            .filter_map(|line| line["stage"].as_str())
+            .collect();
+        let expected = [
+            "if", "agc", "gardner", "carrier", "slicer", "sync", "framing", "pulse",
+        ];
+        assert_eq!(stages, expected);
+        assert!(kinds("probe_stats").iter().any(|line| line["second"] == 0));
+        assert_eq!(
+            kinds("probe_stats")
+                .iter()
+                .filter(|l| l["stage"] == "if")
+                .count(),
+            1
+        );
+        let quality: Vec<&Value> = lines
+            .iter()
+            .filter(|line| line["type"] == "channel_quality")
+            .collect();
+        assert_eq!(quality.len(), 1, "one channel quality line");
+        assert!(taps.join("params.json").exists());
+    }
+
+    #[test]
+    fn tp1_output_is_a_clip_that_decodes_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_taps = dir.path().join("first");
+        let first = ProbeArgs {
+            clip: Some(write_clip(dir.path(), &signal(6, 5, 0.2, 0.0))),
+            tap: vec!["if".to_string()],
+            tap_dir: Some(first_taps.clone()),
+            ..args()
+        };
+        let first_lines = run_to_lines(&first);
+        let again = ProbeArgs {
+            clip: Some(first_taps.join("tp1_if.cf32")),
+            ..args()
+        };
+        assert_eq!(run_to_lines(&again), first_lines);
+        assert!(tsbk_lines(&first_lines) >= 8, "{first_lines:?}");
+    }
+
+    #[test]
+    fn a_wild_agc_alpha_changes_the_agc_tap() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = write_clip(dir.path(), &signal(3, 5, 0.2, 0.0));
+        let agc_tap = |name: &str, set: Vec<String>| -> Vec<u8> {
+            let taps = dir.path().join(name);
+            let probe = ProbeArgs {
+                clip: Some(clip.clone()),
+                set,
+                tap: vec!["agc".to_string()],
+                tap_dir: Some(taps.clone()),
+                ..args()
+            };
+            run_to_lines(&probe);
+            std::fs::read(taps.join("tp2_agc.bin")).unwrap()
+        };
+        let default = agc_tap("default", Vec::new());
+        let wild = agc_tap("wild", vec!["agc.alpha=0.5".to_string()]);
+        assert_eq!(default.len(), wild.len());
+        assert_ne!(default, wild);
+        let header = std::fs::read_to_string(dir.path().join("wild/tp2_agc.json")).unwrap();
+        assert!(
+            header.contains("agc.alpha=0.5"),
+            "the header lists the change: {header}"
+        );
+    }
+
+    #[test]
+    fn a_channel_off_the_centre_of_a_recording_decodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.cf32");
+        write_cf32(&path, &signal(6, 10, 0.2, 5_000.0));
+        let probe = ProbeArgs {
+            input: Some(path),
+            sample_rate: Some(48_000),
+            center_freq: Some(851_000_000),
+            frequency: Some(851_005_000),
+            ..args()
+        };
+        assert!(tsbk_lines(&run_to_lines(&probe)) >= 10);
+    }
+
+    /// |H(f)| of a real FIR at the 24 kHz IF, in dB re DC.
+    fn fir_magnitude_db(taps: &[f32], hz: f64) -> f64 {
+        let w = std::f64::consts::TAU * hz / 24_000.0;
+        let response = |w: f64| -> f64 {
+            taps.iter()
+                .enumerate()
+                .map(|(i, &t)| Complex::from_polar(f64::from(t), -w * i as f64))
+                .sum::<Complex<f64>>()
+                .norm()
+        };
+        20.0 * (response(w) / response(0.0)).log10()
+    }
+
+    #[test]
+    fn the_pulse_tap_recovers_the_transmit_pulse_to_4_khz() {
+        // Roll-off 1 puts energy out to 4.8 kHz, so 4 kHz is measurable.
+        // On top of a 100 Hz offset, the carrier phase wanders ±2 rad at
+        // 8 Hz, as a simulcast carrier's does.
+        let dir = tempfile::tempdir().unwrap();
+        let taps = dir.path().join("taps");
+        let wander = |n: usize| 2.0 * (std::f32::consts::TAU * 8.0 * n as f32 / 24_000.0).sin();
+        let samples: Vec<Complex<f32>> = signal(12, 5, 1.0, 100.0)
+            .into_iter()
+            .enumerate()
+            .map(|(n, sample)| sample * Complex::from_polar(1.0, wander(n)))
+            .collect();
+        let probe = ProbeArgs {
+            clip: Some(write_clip(dir.path(), &samples)),
+            tap: vec!["pulse".to_string()],
+            tap_dir: Some(taps.clone()),
+            ..args()
+        };
+        run_to_lines(&probe);
+        let units = pulse::read_units(&taps).unwrap();
+        assert!(units.len() >= 10, "{} units", units.len());
+        let transmit = nyquist_raised_cosine(5, 1.0);
+        for unit in units.iter().skip(1) {
+            let cfo_hz = unit.cfo_rad_per_sample * 24_000.0 / std::f64::consts::TAU;
+            assert!((cfo_hz - 100.0).abs() < 50.0, "CFO estimate {cfo_hz} Hz");
+            let fit = pulse::fit_pulse(unit).unwrap();
+            assert!(fit.evm_db < -25.0, "EVM {} dB", fit.evm_db);
+            for hz in (0..=16).map(|i| f64::from(i) * 250.0) {
+                let expected = fir_magnitude_db(&transmit, hz);
+                let fitted = fit.magnitude_db(hz);
+                assert!(
+                    (fitted - expected).abs() < 0.5,
+                    "{hz} Hz: fitted {fitted:.2} dB, transmitted {expected:.2} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_probe_needs_an_input() {
+        let error = run(&args(), &mut Vec::new()).unwrap_err().to_string();
+        assert!(
+            error.contains("--input") && error.contains("--clip"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_frequency_needs_a_centre() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.cf32");
+        write_cf32(&path, &signal(1, 5, 0.2, 0.0));
+        let probe = ProbeArgs {
+            input: Some(path),
+            sample_rate: Some(24_000),
+            frequency: Some(851_000_000),
+            ..args()
+        };
+        let error = run(&probe, &mut Vec::new()).unwrap_err().to_string();
+        assert!(error.contains("--center-freq"), "{error}");
+    }
+
+    #[test]
+    fn taps_need_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = ProbeArgs {
+            clip: Some(write_clip(dir.path(), &signal(1, 5, 0.2, 0.0))),
+            tap: vec!["agc".to_string()],
+            ..args()
+        };
+        let error = run(&probe, &mut Vec::new()).unwrap_err().to_string();
+        assert!(error.contains("--tap-dir"), "{error}");
+    }
+
+    #[test]
+    fn an_unknown_key_is_refused_before_decoding() {
+        let probe = ProbeArgs {
+            set: vec!["agc.alpah=0.1".to_string()],
+            ..args()
+        };
+        let error = run(&probe, &mut Vec::new()).unwrap_err().to_string();
+        assert!(error.contains("did you mean agc.alpha"), "{error}");
+    }
+
+    #[test]
+    fn params_print_as_text_json_and_markdown() {
+        let params = load_params(&["agc.alpha=0.25".to_string()], None).unwrap();
+        let print = |format| {
+            let mut output = Vec::new();
+            print_params(&params, format, &mut output).unwrap();
+            String::from_utf8(output).unwrap()
+        };
+        let text = print(ParamsFormat::Text);
+        assert_eq!(text.lines().count(), registry::list().len());
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("agc.alpha") && line.contains("0.25"))
+        );
+        let json: Value = serde_json::from_str(&print(ParamsFormat::Json)).unwrap();
+        assert_eq!(json["agc.alpha"], 0.25);
+        assert_eq!(print(ParamsFormat::Markdown), registry::markdown_table());
+    }
+}

@@ -135,7 +135,7 @@ pub const MAX_COASTED_SYNCS: u32 = 2;
 /// later. If no sync is detected there (within
 /// [`SYNC_TOLERANCE_SYMBOLS`]), the caller can coast: take that position
 /// as the sync and let the NID decide whether a data unit is there.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SyncFlywheel {
     /// Symbols since the last frame sync's final symbol, detected or
     /// coasted.
@@ -144,12 +144,34 @@ pub struct SyncFlywheel {
     expected_length: Option<u32>,
     /// Frame syncs coasted through since the last detected one.
     coasted_syncs: u32,
+    /// How late a sync may be, in symbols, before the flywheel coasts.
+    tolerance_symbols: u32,
+    /// Most consecutive syncs coasted through.
+    max_coasted_syncs: u32,
+}
+
+impl Default for SyncFlywheel {
+    fn default() -> Self {
+        Self::new(SYNC_TOLERANCE_SYMBOLS, MAX_COASTED_SYNCS)
+    }
 }
 
 impl SyncFlywheel {
+    /// A flywheel that coasts when a sync is `tolerance_symbols` late,
+    /// at most `max_coasted_syncs` times in a row.
+    pub fn new(tolerance_symbols: u32, max_coasted_syncs: u32) -> Self {
+        Self {
+            symbols_since_sync: 0,
+            expected_length: None,
+            coasted_syncs: 0,
+            tolerance_symbols,
+            max_coasted_syncs,
+        }
+    }
+
     /// A frame sync was detected: count from here, with no sync due yet.
     pub fn on_sync(&mut self) {
-        *self = Self::default();
+        *self = Self::new(self.tolerance_symbols, self.max_coasted_syncs);
     }
 
     /// The data unit begun at the last sync is `length` symbols long and
@@ -174,23 +196,24 @@ impl SyncFlywheel {
     /// A symbol other than a frame sync's last arrived.
     ///
     /// Returns `true` if the expected frame sync was missed and the caller
-    /// should coast: take the sync as ending [`SYNC_TOLERANCE_SYMBOLS`]
-    /// before this symbol, so this symbol is the first after it. Never
-    /// more than [`MAX_COASTED_SYNCS`] times in a row.
+    /// should coast: take the sync as ending the tolerance (by default
+    /// [`SYNC_TOLERANCE_SYMBOLS`]) before this symbol, so this symbol is
+    /// the first after it. Never more than the coasting limit (by default
+    /// [`MAX_COASTED_SYNCS`]) times in a row.
     pub fn on_symbol(&mut self) -> bool {
         self.symbols_since_sync = self.symbols_since_sync.saturating_add(1);
         let Some(length) = self.expected_length else {
             return false;
         };
-        if self.symbols_since_sync < length + SYNC_TOLERANCE_SYMBOLS {
+        if self.symbols_since_sync < length + self.tolerance_symbols {
             return false;
         }
         self.expected_length = None;
-        if self.coasted_syncs >= MAX_COASTED_SYNCS {
+        if self.coasted_syncs >= self.max_coasted_syncs {
             return false;
         }
         self.coasted_syncs += 1;
-        self.symbols_since_sync = SYNC_TOLERANCE_SYMBOLS;
+        self.symbols_since_sync = self.tolerance_symbols;
         true
     }
 }
@@ -483,5 +506,21 @@ mod tests {
         flywheel.expect_next_after(LDU_SYMBOLS);
         flywheel.disarm();
         assert!(coasts_within(&mut flywheel, 2 * LDU_SYMBOLS).is_empty());
+    }
+
+    #[test]
+    fn flywheel_parameters_set_the_tolerance_and_the_bound() {
+        let mut late = SyncFlywheel::new(4, MAX_COASTED_SYNCS);
+        late.on_sync();
+        late.expect_next_after(LDU_SYMBOLS);
+        assert_eq!(
+            coasts_within(&mut late, 2 * LDU_SYMBOLS),
+            vec![LDU_SYMBOLS + 4]
+        );
+
+        let mut never = SyncFlywheel::new(SYNC_TOLERANCE_SYMBOLS, 0);
+        never.on_sync();
+        never.expect_next_after(LDU_SYMBOLS);
+        assert!(coasts_within(&mut never, 2 * LDU_SYMBOLS).is_empty());
     }
 }

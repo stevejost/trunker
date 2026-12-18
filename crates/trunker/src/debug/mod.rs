@@ -6,6 +6,7 @@
 
 mod filter;
 mod info;
+pub mod probe;
 
 use std::io::Write;
 use std::path::Path;
@@ -79,6 +80,25 @@ pub enum DebugAction {
         /// Write decoded audio to a WAV file (implies --decode-audio).
         #[arg(long)]
         audio_file: Option<String>,
+    },
+
+    /// Developer bench: decode one channel with chosen receiver parameters
+    /// and record its test points (see docs/TUNING.md).
+    Probe(probe::ProbeArgs),
+
+    /// Developer bench: list the receiver parameters `probe` accepts.
+    Params {
+        /// Show the values after KEY=VALUE (repeatable).
+        #[arg(long = "set", value_name = "KEY=VALUE")]
+        set: Vec<String>,
+
+        /// Show the values after a JSON parameter file.
+        #[arg(long, value_name = "FILE")]
+        params: Option<std::path::PathBuf>,
+
+        /// Output format: text, json (a --params file) or markdown.
+        #[arg(long, default_value = "text")]
+        format: probe::ParamsFormat,
     },
 
     /// Extract a narrowband channel: NCO shift + LPF + decimate to CF32.
@@ -375,6 +395,18 @@ pub fn run(action: DebugAction) -> Result<()> {
             audio_file.as_deref(),
             &mut std::io::stdout(),
         ),
+        DebugAction::Probe(args) => {
+            let mut stdout = std::io::LineWriter::new(std::io::stdout().lock());
+            probe::run(&args, &mut stdout)
+        }
+        DebugAction::Params {
+            set,
+            params,
+            format,
+        } => {
+            let params = probe::load_params(&set, params.as_deref())?;
+            probe::print_params(&params, format, &mut std::io::stdout())
+        }
         DebugAction::Filter {
             file,
             offset,

@@ -14,6 +14,9 @@
 ///
 /// At 24 kHz sample rate with alpha = 0.999, the -3dB cutoff is
 /// approximately 3.8 Hz, well below the 4800 baud symbol rate.
+/// Default pole: -3 dB at about 3.8 Hz at the 24 kHz IF.
+pub const DEFAULT_ALPHA: f32 = 0.999;
+
 #[derive(Debug)]
 pub struct DcBlocker {
     alpha: f32,
@@ -47,7 +50,7 @@ impl DcBlocker {
 
 impl Default for DcBlocker {
     fn default() -> Self {
-        Self::new(0.999)
+        Self::new(DEFAULT_ALPHA)
     }
 }
 

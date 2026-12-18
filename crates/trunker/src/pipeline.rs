@@ -12,18 +12,21 @@ use crate::dsp::cqpsk_demod::CqpskDemodulator;
 use crate::dsp::dc_block::DcBlocker;
 use crate::dsp::filter::DecimatingFilter;
 use crate::dsp::fm_demod::FmDemodulator;
+use crate::dsp::probe::{NoProbe, Probe, SyncTap};
 use crate::dsp::quality::{PowerMeter, SymbolQuality, level_error};
 use crate::dsp::rrc_filter::RrcFilter;
 use crate::dsp::sync::{HDU_SYMBOLS, LDU_SYMBOLS, SyncFlywheel};
 use crate::dsp::timing::{SymbolEvent, SymbolTiming};
+use crate::p25::consts::SYMBOL_RATE;
 use crate::p25::error::P25Error;
 use crate::p25::nid::{DataUnit, NetworkId, NidIntegrityPolicy};
 use crate::p25::receiver::{DataUnitReceiver, ReceiverEvent};
 use crate::p25::status::{StatusDeinterleaver, StreamSymbol};
 use crate::p25::types::{Dibit, Frequency, Nac};
+use crate::params::{DecimationParams, ReceiverParams};
 
 /// Target IF rate after all decimation: 24 kHz (5 samples/symbol at 4800 baud).
-const CHANNEL_RATE: u32 = 24_000;
+pub const CHANNEL_RATE: u32 = 24_000;
 
 /// IF samples (24 kHz) after a voice terminator before the channel's idle
 /// power is measured: 2,400 (100 ms), so the end of the transmitter's
@@ -47,7 +50,8 @@ pub const CC_SYNC_TIMEOUT_SAMPLES: u32 = 24_000;
 /// normalized cutoff from becoming so narrow that passband distortion
 /// disrupts the Costas PLL lock.
 const PRIMARY_REF_RATE: f32 = 2_400_000.0;
-const PRIMARY_REF_TAPS: f32 = 201.0;
+/// Taps of a first or final stage at [`PRIMARY_REF_RATE`].
+pub const PRIMARY_REF_TAPS: f32 = 201.0;
 
 /// Reference filter parameters for intermediate decimation stages.
 ///
@@ -55,7 +59,11 @@ const PRIMARY_REF_TAPS: f32 = 201.0;
 /// to rate) for stronger stopband attenuation. This is necessary for
 /// C4FM alias rejection at rates between the first and final stages.
 const INTERMEDIATE_REF_RATE: f32 = 240_000.0;
-const INTERMEDIATE_REF_TAPS: f32 = 61.0;
+/// Taps of an intermediate stage at [`INTERMEDIATE_REF_RATE`].
+pub const INTERMEDIATE_REF_TAPS: f32 = 61.0;
+
+/// Fewest taps of any decimation stage.
+pub const MIN_STAGE_TAPS: usize = 51;
 
 /// Low-pass filter cutoff frequency for all decimation stages (hertz).
 ///
@@ -64,12 +72,22 @@ const INTERMEDIATE_REF_TAPS: f32 = 61.0;
 /// 6250 Hz provides ample margin. Using the same cutoff for all stages
 /// is critical for CQPSK: wider intermediate cutoffs let adjacent-channel
 /// energy through that disrupts the Costas PLL phase tracking.
-const CHANNEL_CUTOFF_HZ: f32 = 6_250.0;
+pub const CHANNEL_CUTOFF_HZ: f32 = 6_250.0;
 
 /// Maximum decimation factor per stage. Kept at 10 to preserve CQPSK
 /// phase fidelity — stages larger than 10x create filters whose narrow
 /// normalized cutoff distorts phase, preventing the Costas loop from locking.
-const MAX_STAGE_FACTOR: usize = 10;
+pub const MAX_STAGE_FACTOR: usize = 10;
+
+/// Roll-off of the C4FM RRC receive filter.
+pub const C4FM_RRC_ROLLOFF: f32 = 0.2;
+
+/// Span of the C4FM RRC receive filter on each side, in symbols.
+pub const C4FM_RRC_SPAN_SYMBOLS: usize = 5;
+
+/// Deviation of the outer C4FM symbols (±3) the slicer starts from, in
+/// hertz (TIA-102.BAAA-B: ±1800 Hz).
+pub const C4FM_OUTER_DEVIATION_HZ: f32 = 1_800.0;
 
 /// Error type for decimation configuration.
 #[derive(Debug, thiserror::Error)]
@@ -88,11 +106,19 @@ pub enum DecimationError {
         /// Nearest valid rate above.
         nearest_higher: u32,
     },
-    /// Total decimation factor cannot be split into stages of 25x or less.
-    #[error("cannot factor total decimation {total}x into stages of 25x or less")]
+    /// Total decimation factor cannot be split into stages small enough.
+    #[error("cannot factor total decimation {total}x into stages of {max_stage}x or less")]
     NoValidFactoring {
         /// The unfactorable total decimation.
         total: usize,
+        /// The largest stage factor allowed.
+        max_stage: usize,
+    },
+    /// An IF pipeline was asked for at a rate other than the IF rate.
+    #[error("an IF clip must be at {CHANNEL_RATE} Hz, not {sample_rate} Hz")]
+    NotIfRate {
+        /// The rate given.
+        sample_rate: u32,
     },
 }
 
@@ -135,6 +161,16 @@ impl DecimationConfig {
     /// filter is required for demodulators like the CQPSK Costas loop that
     /// expect band-limited input.
     pub fn compute_to(sample_rate: u32, target_rate: u32) -> Result<Self, DecimationError> {
+        Self::compute_with(sample_rate, target_rate, &DecimationParams::default())
+    }
+
+    /// [`compute_to`](Self::compute_to) with the decimation parameters
+    /// `params` instead of the defaults.
+    pub fn compute_with(
+        sample_rate: u32,
+        target_rate: u32,
+        params: &DecimationParams,
+    ) -> Result<Self, DecimationError> {
         if sample_rate == 0 || target_rate == 0 {
             return Err(DecimationError::NotDivisible {
                 sample_rate,
@@ -157,7 +193,7 @@ impl DecimationConfig {
 
         let total = (sample_rate / target_rate) as usize;
 
-        let factors = factor_into_stages(total)?;
+        let factors = factor_into_stages(total, params.max_stage_factor)?;
         let stage_count = factors.len();
 
         let mut stages = Vec::with_capacity(stage_count);
@@ -165,15 +201,16 @@ impl DecimationConfig {
 
         for (i, &factor) in factors.iter().enumerate() {
             let is_intermediate = i > 0 && i < stage_count - 1;
-            let num_taps = if is_intermediate {
-                compute_taps(current_rate, INTERMEDIATE_REF_RATE, INTERMEDIATE_REF_TAPS)
+            let (ref_rate, ref_taps) = if is_intermediate {
+                (INTERMEDIATE_REF_RATE, params.intermediate_ref_taps)
             } else {
-                compute_taps(current_rate, PRIMARY_REF_RATE, PRIMARY_REF_TAPS)
+                (PRIMARY_REF_RATE, params.primary_ref_taps)
             };
+            let num_taps = compute_taps(current_rate, ref_rate, ref_taps, params.min_taps);
 
             stages.push(DecimationStage {
                 decimation_factor: factor,
-                cutoff_hz: CHANNEL_CUTOFF_HZ,
+                cutoff_hz: params.cutoff_hz,
                 num_taps,
                 input_rate: current_rate,
             });
@@ -193,23 +230,24 @@ impl DecimationConfig {
 /// Compute the number of FIR taps scaled proportionally from a reference.
 ///
 /// Maintains the same transition bandwidth as the reference configuration
-/// at different sample rates. Returns an odd number >= 51.
-fn compute_taps(input_rate: f32, ref_rate: f32, ref_taps: f32) -> usize {
+/// at different sample rates. Returns an odd number >= `min_taps` (by
+/// default [`MIN_STAGE_TAPS`]).
+fn compute_taps(input_rate: f32, ref_rate: f32, ref_taps: f32, min_taps: usize) -> usize {
     let scaled = ref_taps * input_rate / ref_rate;
     let rounded = scaled.round() as usize;
-    // Ensure odd and at least 51.
-    let at_least_51 = rounded.max(51);
-    if at_least_51.is_multiple_of(2) {
-        at_least_51 + 1
+    let at_least_min = rounded.max(min_taps);
+    if at_least_min.is_multiple_of(2) {
+        at_least_min + 1
     } else {
-        at_least_51
+        at_least_min
     }
 }
 
 /// Preferred factors, ordered by preference (largest first).
 const PREFERRED_FACTORS: &[usize] = &[10, 8, 5, 4, 3, 2];
 
-/// Factor a total decimation into stages where each factor is <= 10.
+/// Factor a total decimation into stages where each factor is at most
+/// `max_stage` (by default [`MAX_STAGE_FACTOR`], 10).
 ///
 /// Places the largest factors first (earliest stages) where the sample
 /// rate is highest. This minimizes total computation: a large first-stage
@@ -218,22 +256,22 @@ const PREFERRED_FACTORS: &[usize] = &[10, 8, 5, 4, 3, 2];
 ///
 /// - [3, 5, 10] (old): 303 taps / 3 = 101 MACs/sample → 438M MACs/sec
 /// - [10, 5, 3] (new): 303 taps / 10 = 30 MACs/sample → 117M MACs/sec
-fn factor_into_stages(total: usize) -> Result<Vec<usize>, DecimationError> {
-    if total <= MAX_STAGE_FACTOR {
+fn factor_into_stages(total: usize, max_stage: usize) -> Result<Vec<usize>, DecimationError> {
+    if total <= max_stage {
         return Ok(vec![total]);
     }
 
     for &f in PREFERRED_FACTORS {
-        if total.is_multiple_of(f) {
+        if f <= max_stage && total.is_multiple_of(f) {
             let remaining = total / f;
-            if let Ok(mut later) = factor_into_stages(remaining) {
+            if let Ok(mut later) = factor_into_stages(remaining, max_stage) {
                 later.insert(0, f);
                 return Ok(later);
             }
         }
     }
 
-    Err(DecimationError::NoValidFactoring { total })
+    Err(DecimationError::NoValidFactoring { total, max_stage })
 }
 
 /// Modulation type for demodulation path selection.
@@ -246,6 +284,11 @@ pub enum Modulation {
 }
 
 /// Demodulation path -- holds the DSP blocks specific to each modulation type.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one per pipeline, built once and never moved while decoding; \
+              boxing the CQPSK variant would add a pointer chase per sample"
+)]
 enum DemodPath {
     /// C4FM: FM discriminator -> DC block -> RRC matched filter -> symbol timing.
     C4fm {
@@ -256,6 +299,44 @@ enum DemodPath {
     },
     /// CQPSK: coherent demodulation (AGC, receive filter, Gardner, diff decoder).
     Cqpsk { demod: CqpskDemodulator },
+}
+
+impl DemodPath {
+    /// The demodulator for `modulation`, built from `params`, after
+    /// decimation to `output_rate` (hertz).
+    fn new(modulation: Modulation, params: &ReceiverParams, output_rate: f32) -> Self {
+        match modulation {
+            Modulation::C4fm => {
+                let c4fm = &params.c4fm;
+                let mut timing = c4fm_timing(params);
+                let expected_outer =
+                    2.0 * std::f32::consts::PI * c4fm.initial_outer_deviation_hz / output_rate;
+                timing.set_initial_thresholds(expected_outer, -expected_outer);
+                Self::C4fm {
+                    demod: FmDemodulator::new(),
+                    dc_block: DcBlocker::new(c4fm.dc_block_alpha),
+                    rrc: RrcFilter::new(
+                        SYMBOL_RATE as f32,
+                        output_rate,
+                        c4fm.rrc_rolloff,
+                        c4fm.rrc_span_symbols,
+                    ),
+                    timing,
+                }
+            }
+            Modulation::Cqpsk => Self::Cqpsk {
+                demod: CqpskDemodulator::with_params(params),
+            },
+        }
+    }
+}
+
+/// A fresh C4FM symbol timing block built from `params`.
+fn c4fm_timing(params: &ReceiverParams) -> SymbolTiming {
+    SymbolTiming::with_params(
+        params.c4fm.search_window_symbols,
+        params.sync.c4fm_max_bit_errors,
+    )
 }
 
 /// Where the pipeline is in framing a data unit (#156).
@@ -303,6 +384,8 @@ pub struct PipelineConfig {
 /// Does **not** contain the identifier table or NAC state -- those are
 /// managed by the orchestrator that owns this pipeline.
 pub struct ChannelPipeline {
+    /// The parameters the stages were built from, kept for resets.
+    params: ReceiverParams,
     filters: Vec<DecimatingFilter>,
     total_decimation: usize,
     demod_path: DemodPath,
@@ -328,6 +411,11 @@ pub struct ChannelPipeline {
     sync_timeout_samples: Option<u32>,
     /// Number of times the sync timeout has reset the demodulator.
     sync_timeout_resets: u64,
+    /// Frame syncs the flywheel coasted through.
+    coasted_syncs: u64,
+    /// Coasted data units dropped because their NID did not continue the
+    /// voice transmission.
+    coasts_rejected: u64,
     /// Voice channel this pipeline decodes; `None` for a control channel.
     /// Only used to label diagnostics.
     voice_frequency: Option<Frequency>,
@@ -351,13 +439,22 @@ pub struct ChannelPipeline {
 }
 
 impl ChannelPipeline {
-    /// Build a new pipeline with the given configuration.
+    /// Build a new pipeline with the given configuration and the
+    /// production parameters ([`ReceiverParams::production`]).
     ///
     /// Returns an error if the sample rate cannot be decimated to 24 kHz.
     pub fn new(config: PipelineConfig) -> Result<Self, DecimationError> {
-        let decimation = DecimationConfig::compute(config.sample_rate)?;
-        let output_rate = config.sample_rate as f32 / decimation.total_decimation() as f32;
+        Self::with_params(config, &ReceiverParams::production())
+    }
 
+    /// Build a pipeline whose stages take `params` instead of the
+    /// production parameters. For the developer bench only (#172).
+    pub fn with_params(
+        config: PipelineConfig,
+        params: &ReceiverParams,
+    ) -> Result<Self, DecimationError> {
+        let decimation =
+            DecimationConfig::compute_with(config.sample_rate, CHANNEL_RATE, &params.decimation)?;
         let filters: Vec<DecimatingFilter> = decimation
             .stages
             .iter()
@@ -370,46 +467,64 @@ impl ChannelPipeline {
                 )
             })
             .collect();
-
-        let demod_path = match config.modulation {
-            Modulation::C4fm => {
-                let mut timing = SymbolTiming::new();
-                let expected_outer = 2.0 * std::f32::consts::PI * 1800.0 / output_rate;
-                timing.set_initial_thresholds(expected_outer, -expected_outer);
-
-                DemodPath::C4fm {
-                    demod: FmDemodulator::new(),
-                    dc_block: DcBlocker::new(0.999),
-                    rrc: RrcFilter::new(4800.0, output_rate, 0.2, 5),
-                    timing,
-                }
-            }
-            Modulation::Cqpsk => DemodPath::Cqpsk {
-                demod: CqpskDemodulator::new(),
-            },
-        };
-
-        Ok(Self {
+        Ok(Self::build(
+            config,
+            params,
             filters,
-            total_decimation: decimation.total_decimation(),
-            demod_path,
+            decimation.total_decimation(),
+        ))
+    }
+
+    /// Build a pipeline for samples already at the 24 kHz IF (an IF clip
+    /// cut by the decimator): no decimation filter at all, so a clip
+    /// decodes exactly as the channel did inside the wideband decode.
+    pub fn with_params_at_if(
+        config: PipelineConfig,
+        params: &ReceiverParams,
+    ) -> Result<Self, DecimationError> {
+        if config.sample_rate != CHANNEL_RATE {
+            return Err(DecimationError::NotIfRate {
+                sample_rate: config.sample_rate,
+            });
+        }
+        Ok(Self::build(config, params, Vec::new(), 1))
+    }
+
+    /// A pipeline with the given decimation filters.
+    fn build(
+        config: PipelineConfig,
+        params: &ReceiverParams,
+        filters: Vec<DecimatingFilter>,
+        total_decimation: usize,
+    ) -> Self {
+        let output_rate = config.sample_rate as f32 / total_decimation as f32;
+        Self {
+            params: *params,
+            filters,
+            total_decimation,
+            demod_path: DemodPath::new(config.modulation, params, output_rate),
             status_deinterleaver: StatusDeinterleaver::new(),
             receiver: DataUnitReceiver::new(config.nid_integrity),
             framing: Framing::Idle,
-            flywheel: SyncFlywheel::default(),
+            flywheel: SyncFlywheel::new(
+                params.framing.sync_tolerance_symbols,
+                params.framing.max_coasted_syncs,
+            ),
             voice_nac: None,
             current_nac: Nac::new(0),
             sample_count: 0,
             unsynced_samples: 0,
             sync_timeout_samples: config.sync_timeout_samples,
             sync_timeout_resets: 0,
+            coasted_syncs: 0,
+            coasts_rejected: 0,
             voice_frequency: None,
             costas_seed: None,
             symbol_quality: SymbolQuality::default(),
             idle_from_sample: None,
             idle_power: PowerMeter::default(),
             symbol_span_power: PowerMeter::default(),
-        })
+        }
     }
 
     /// Process one IQ sample through the full pipeline.
@@ -417,6 +532,17 @@ impl ChannelPipeline {
     /// Returns decoded protocol events, if any. Most samples produce
     /// no events (decimation, inter-symbol samples, buffering).
     pub fn process_sample(&mut self, sample: Complex<f32>) -> Option<ReceiverEvent> {
+        self.process_sample_probed(sample, &mut NoProbe)
+    }
+
+    /// [`process_sample`](Self::process_sample), reporting every test
+    /// point to `probe` (see [`Probe`]).
+    #[inline]
+    pub fn process_sample_probed<P: Probe>(
+        &mut self,
+        sample: Complex<f32>,
+        probe: &mut P,
+    ) -> Option<ReceiverEvent> {
         self.sample_count += 1;
 
         // Chain through all decimation filter stages.
@@ -425,6 +551,7 @@ impl ChannelPipeline {
             current = filter.process(current)?;
         }
         let filtered = current;
+        probe.if_sample(filtered);
         self.measure_idle_power(filtered);
         self.symbol_span_power.add(filtered.norm_sqr());
 
@@ -447,20 +574,27 @@ impl ChannelPipeline {
                 rrc,
                 timing,
             } => {
-                let baseband = rrc.process(dc_block.process(demod.process(filtered)));
-                timing.process(baseband)
+                let discriminator = demod.process(filtered);
+                let baseband = rrc.process(dc_block.process(discriminator));
+                probe.c4fm(discriminator, baseband);
+                timing.process_probed(baseband, probe)
             }
-            DemodPath::Cqpsk { demod } => demod.process(filtered),
+            DemodPath::Cqpsk { demod } => demod.process_probed(filtered, probe),
         };
-        self.handle_symbol_event(event?)
+        self.handle_symbol_event(event?, probe)
     }
 
     /// Frame and decode one demodulated symbol.
-    fn handle_symbol_event(&mut self, event: SymbolEvent) -> Option<ReceiverEvent> {
+    fn handle_symbol_event<P: Probe>(
+        &mut self,
+        event: SymbolEvent,
+        probe: &mut P,
+    ) -> Option<ReceiverEvent> {
         match event {
             // A frame sync inside an open data unit is data: the unit's
             // length is known, so it cannot be a real sync (#156).
             SymbolEvent::SyncDetected(dibit) if self.data_unit_open() => {
+                probe.sync(&self.sync_tap(true));
                 tracing::debug!(
                     frequency = ?self.voice_frequency,
                     sample = self.sample_count,
@@ -470,12 +604,30 @@ impl ChannelPipeline {
                 self.receive_symbol(dibit)
             }
             SymbolEvent::SyncDetected(_) => {
+                probe.sync(&self.sync_tap(false));
                 self.unsynced_samples = 0;
                 self.symbol_span_power.take();
                 self.handle_sync();
                 None
             }
             SymbolEvent::Symbol(dibit) => self.receive_symbol(dibit),
+        }
+    }
+
+    /// What the probe records of a frame sync just detected; `ignored`
+    /// if it fell inside an open data unit.
+    fn sync_tap(&self, ignored: bool) -> SyncTap {
+        let (bit_errors, thresholds) = match &self.demod_path {
+            DemodPath::Cqpsk { demod } => (demod.sync_bit_errors(), demod.slicer_thresholds()),
+            DemodPath::C4fm { timing, .. } => {
+                (timing.sync_bit_errors(), timing.slicer_thresholds())
+            }
+        };
+        SyncTap {
+            bit_errors,
+            thresholds,
+            spacing_symbols: self.flywheel.symbols_since_sync().saturating_add(1),
+            ignored,
         }
     }
 
@@ -582,6 +734,22 @@ impl ChannelPipeline {
         self.sync_timeout_resets
     }
 
+    /// Frame syncs the voice flywheel coasted through.
+    pub fn coasted_syncs(&self) -> u64 {
+        self.coasted_syncs
+    }
+
+    /// Coasted data units dropped because their NID did not continue the
+    /// voice transmission (or did not decode).
+    pub fn coasts_rejected(&self) -> u64 {
+        self.coasts_rejected
+    }
+
+    /// Input samples per 24 kHz IF sample.
+    pub fn total_decimation(&self) -> usize {
+        self.total_decimation
+    }
+
     /// Mark this pipeline as decoding the voice channel at `frequency`.
     ///
     /// Voice channels reset routinely while idle, so their sync-timeout
@@ -665,9 +833,9 @@ impl ChannelPipeline {
                 rrc,
                 timing,
             } => {
-                *dc_block = DcBlocker::default();
+                *dc_block = DcBlocker::new(self.params.c4fm.dc_block_alpha);
                 rrc.reset();
-                *timing = SymbolTiming::new();
+                *timing = c4fm_timing(&self.params);
             }
         }
         self.unsynced_samples = 0;
@@ -765,6 +933,7 @@ impl ChannelPipeline {
     /// its NID decides, in [`track_voice_framing`](Self::track_voice_framing),
     /// whether the unit is there.
     fn coast(&mut self) {
+        self.coasted_syncs += 1;
         tracing::debug!(
             frequency = ?self.voice_frequency,
             sample = self.sample_count,
@@ -800,6 +969,7 @@ impl ChannelPipeline {
                 duid = ?nid.data_unit,
                 "coasted data unit rejected"
             );
+            self.coasts_rejected += 1;
             self.framing = Framing::Idle;
             self.flywheel.disarm();
             self.voice_nac = None;
@@ -844,6 +1014,7 @@ impl ChannelPipeline {
                 frequency = ?self.voice_frequency,
                 "coasted data unit rejected: NID failed"
             );
+            self.coasts_rejected += 1;
             self.framing = Framing::Idle;
             return None;
         }
@@ -1513,7 +1684,7 @@ mod tests {
                 } else {
                     SymbolEvent::Symbol(dibit)
                 };
-                pipeline.handle_symbol_event(event)
+                pipeline.handle_symbol_event(event, &mut NoProbe)
             })
             .collect();
         (events, syncs)
@@ -1878,7 +2049,7 @@ mod tests {
         ];
         for rate in rates {
             let total = (rate / CHANNEL_RATE) as usize;
-            let factors = factor_into_stages(total).unwrap_or_else(|e| {
+            let factors = factor_into_stages(total, MAX_STAGE_FACTOR).unwrap_or_else(|e| {
                 panic!("rate {rate} (total {total}) should factor: {e}");
             });
             for &f in &factors {
@@ -1887,5 +2058,63 @@ mod tests {
             let product: usize = factors.iter().product();
             assert_eq!(product, total, "rate {rate}: product mismatch");
         }
+    }
+
+    fn config(sample_rate: u32) -> PipelineConfig {
+        PipelineConfig {
+            sample_rate,
+            modulation: Modulation::Cqpsk,
+            nid_integrity: NidIntegrityPolicy::default(),
+            sync_timeout_samples: None,
+        }
+    }
+
+    #[test]
+    fn a_pipeline_at_the_if_has_no_decimator() {
+        let params = ReceiverParams::default();
+        let pipeline = ChannelPipeline::with_params_at_if(config(CHANNEL_RATE), &params).unwrap();
+        assert_eq!(pipeline.total_decimation(), 1);
+        let error = ChannelPipeline::with_params_at_if(config(48_000), &params).err();
+        assert!(
+            matches!(
+                error,
+                Some(DecimationError::NotIfRate {
+                    sample_rate: 48_000
+                })
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_stage_limit_that_cannot_factor_the_rate_is_an_error() {
+        let mut params = ReceiverParams::default();
+        params.decimation.max_stage_factor = 4;
+        // 2.4 MS/s is 100x: 5 is a factor, and no stage may exceed 4.
+        let error = ChannelPipeline::with_params(config(2_400_000), &params).err();
+        assert!(
+            matches!(
+                error,
+                Some(DecimationError::NoValidFactoring {
+                    total: 100,
+                    max_stage: 4
+                })
+            ),
+            "{error:?}"
+        );
+        let message = error.map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            message.contains("100") && message.contains('4'),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn default_params_build_the_production_decimator() {
+        let defaults =
+            ChannelPipeline::with_params(config(2_400_000), &ReceiverParams::default()).unwrap();
+        let production = ChannelPipeline::new(config(2_400_000)).unwrap();
+        assert_eq!(defaults.total_decimation(), production.total_decimation());
+        assert_eq!(defaults.filters.len(), production.filters.len());
     }
 }

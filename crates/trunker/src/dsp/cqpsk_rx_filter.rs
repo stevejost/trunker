@@ -22,6 +22,7 @@ use std::f32::consts::{FRAC_PI_4, PI};
 use std::sync::OnceLock;
 
 use super::rrc_filter::design_rrc;
+use crate::params::RxFilterParams;
 
 /// IF sample rate of the CQPSK demodulator, in hertz.
 const IF_SAMPLE_RATE_HZ: f32 = 24_000.0;
@@ -34,16 +35,16 @@ const SAMPLES_PER_SYMBOL: usize = 5;
 /// transmit filter reaches zero here (TIA-102.BAAA-B §8.3), so a receive
 /// filter flat to this edge passes the whole transmitted spectrum
 /// unchanged.
-const RX_PASSBAND_EDGE_HZ: f32 = 2880.0;
+pub const RX_PASSBAND_EDGE_HZ: f32 = 2880.0;
 
 /// Frequency where the receive filter's cosine taper reaches zero, in
 /// hertz. A design choice, not a BAAA-B figure: the taper is 960 Hz wide,
 /// as wide as the transmit filter's own taper (1920 to 2880 Hz).
-const RX_STOPBAND_EDGE_HZ: f32 = 3840.0;
+pub const RX_STOPBAND_EDGE_HZ: f32 = 3840.0;
 
 /// Taps of the receive filter at the 24 kHz IF: ±5 symbols, the same
 /// span and cost as the RRC it replaced.
-const RX_TAPS: usize = 51;
+pub const RX_TAPS: usize = 51;
 
 /// Equivalent noise bandwidth of the spec receive filter relative to the
 /// symbol rate, in dB: 6173 Hz against 4800 Hz. White noise reaches the
@@ -74,10 +75,23 @@ pub enum CqpskRxFilter {
 impl CqpskRxFilter {
     /// Unit-energy FIR coefficients at the 24 kHz IF ([`RX_TAPS`] taps).
     pub fn coefficients(self) -> Vec<f32> {
-        match self {
-            Self::Spec => design_spec_rx(),
-            Self::Rrc => design_rrc(SAMPLES_PER_SYMBOL, RRC_ROLLOFF, RX_TAPS),
-        }
+        rx_filter_coefficients(&RxFilterParams {
+            kind: self,
+            ..RxFilterParams::default()
+        })
+    }
+}
+
+/// Unit-energy FIR coefficients at the 24 kHz IF of the receive filter
+/// `params` describes.
+pub fn rx_filter_coefficients(params: &RxFilterParams) -> Vec<f32> {
+    match params.kind {
+        CqpskRxFilter::Spec => design_spec_rx(
+            params.passband_edge_hz,
+            params.stopband_edge_hz,
+            params.taps,
+        ),
+        CqpskRxFilter::Rrc => design_rrc(SAMPLES_PER_SYMBOL, RRC_ROLLOFF, params.taps),
     }
 }
 
@@ -133,19 +147,21 @@ fn chosen(cell: &OnceLock<CqpskRxFilter>) -> CqpskRxFilter {
 }
 
 /// Design the spec receive filter: a raised cosine response, flat to
-/// [`RX_PASSBAND_EDGE_HZ`] and zero from [`RX_STOPBAND_EDGE_HZ`],
-/// truncated to [`RX_TAPS`] with a Blackman window, at unit energy.
+/// `passband_edge_hz` and zero from `stopband_edge_hz` (by default
+/// [`RX_PASSBAND_EDGE_HZ`] and [`RX_STOPBAND_EDGE_HZ`]), truncated to
+/// `taps` with a Blackman window, at unit energy.
 ///
 /// A raised cosine of "symbol rate" R and roll-off α is flat to
-/// (1 − α)·R/2 and zero from (1 + α)·R/2, so R = 6720 Hz and α = 1/7.
-fn design_spec_rx() -> Vec<f32> {
-    let rate = RX_PASSBAND_EDGE_HZ + RX_STOPBAND_EDGE_HZ;
-    let rolloff = (RX_STOPBAND_EDGE_HZ - RX_PASSBAND_EDGE_HZ) / rate;
-    let centre = (RX_TAPS - 1) as f32 / 2.0;
-    let mut coefficients: Vec<f32> = (0..RX_TAPS)
+/// (1 − α)·R/2 and zero from (1 + α)·R/2, so by default R = 6720 Hz and
+/// α = 1/7.
+fn design_spec_rx(passband_edge_hz: f32, stopband_edge_hz: f32, taps: usize) -> Vec<f32> {
+    let rate = passband_edge_hz + stopband_edge_hz;
+    let rolloff = (stopband_edge_hz - passband_edge_hz) / rate;
+    let centre = (taps - 1) as f32 / 2.0;
+    let mut coefficients: Vec<f32> = (0..taps)
         .map(|i| {
             let t = (i as f32 - centre) * rate / IF_SAMPLE_RATE_HZ;
-            raised_cosine(t, rolloff) * blackman(i, RX_TAPS)
+            raised_cosine(t, rolloff) * blackman(i, taps)
         })
         .collect();
     normalize_energy(&mut coefficients);

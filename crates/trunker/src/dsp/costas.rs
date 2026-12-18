@@ -12,6 +12,8 @@ use std::f32::consts::FRAC_PI_2;
 
 use num_complex::Complex;
 
+use crate::params::CostasParams;
+
 /// Proportional gain for the loop filter.
 ///
 /// Controls how quickly the loop reacts to phase errors.
@@ -27,23 +29,22 @@ const DEFAULT_BETA: f32 = 0.000253;
 ///
 /// Limited to pi/2 to prevent cycle slipping. The loop can correct
 /// offsets within one quadrant; larger errors require re-acquisition.
-const MAX_PHASE: f32 = FRAC_PI_2;
+pub const MAX_PHASE: f32 = FRAC_PI_2;
 
-/// Maximum frequency accumulator magnitude (radians/sample).
+/// Maximum frequency accumulator magnitude, in radians per update (one
+/// update per symbol in the CQPSK demodulator).
 ///
 /// Prevents unbounded drift from noise or signal disruptions (e.g.,
-/// SDR overflows). 0.01 rad/sample corresponds to ±38 Hz at 24 kHz,
-/// well beyond the loop's ~15 Hz tracking bandwidth (with alpha=0.008,
-/// beta=0.000016). Without this clamp, the frequency accumulator can
+/// SDR overflows). Without this clamp, the frequency accumulator can
 /// grow until the phase is permanently pegged at its clamp limit.
-const MAX_FREQUENCY: f32 = 0.01;
+pub const MAX_FREQUENCY: f32 = 0.01;
 
-/// Number of consecutive samples at the frequency clamp limit before
+/// Number of consecutive updates at the frequency clamp limit before
 /// the loop resets to allow re-acquisition. When the frequency
-/// accumulator is pinned at ±MAX_FREQUENCY for this many samples,
+/// accumulator is pinned at ±MAX_FREQUENCY for this many updates,
 /// the loop is stuck ("clamp-walled") and cannot recover without
 /// a reset.
-const CLAMP_WALL_THRESHOLD: u32 = 100;
+pub const CLAMP_WALL_THRESHOLD: u32 = 100;
 
 /// Order-4 Costas loop for QPSK carrier recovery.
 ///
@@ -58,21 +59,46 @@ pub struct CostasLoop {
     beta: f32,
     /// Phase accumulator (radians).
     phase: f32,
-    /// Frequency accumulator (radians/sample).
+    /// Frequency accumulator (radians per update).
     frequency: f32,
-    /// Consecutive samples where frequency was clamped to ±MAX_FREQUENCY.
+    /// Consecutive updates where frequency was clamped to ±max_frequency.
     clamp_count: u32,
+    /// Phase clamp, ± radians.
+    max_phase: f32,
+    /// Frequency clamp, ± radians per update.
+    max_frequency: f32,
+    /// Updates at the frequency clamp before the loop resets.
+    clamp_wall: u32,
+    /// Divide the detector output by the sample's magnitude and clip it
+    /// to ±1.
+    normalize_detector: bool,
+    /// Detector output of the latest update. Measurement only.
+    last_error: f32,
 }
 
 impl CostasLoop {
     /// Create a new Costas loop with the given loop gains.
     pub fn new(alpha: f32, beta: f32) -> Self {
-        Self {
+        Self::with_params(&CostasParams {
             alpha,
             beta,
+            ..CostasParams::default()
+        })
+    }
+
+    /// Create a Costas loop with the given parameters.
+    pub fn with_params(params: &CostasParams) -> Self {
+        Self {
+            alpha: params.alpha,
+            beta: params.beta,
             phase: 0.0,
             frequency: 0.0,
             clamp_count: 0,
+            max_phase: params.max_phase,
+            max_frequency: params.max_frequency,
+            clamp_wall: params.clamp_wall_symbols,
+            normalize_detector: params.normalize_detector,
+            last_error: 0.0,
         }
     }
 
@@ -83,12 +109,13 @@ impl CostasLoop {
     #[inline]
     pub fn process(&mut self, sample: Complex<f32>) -> Complex<f32> {
         let corrected = sample * Complex::from_polar(1.0, -self.phase);
-        let error = Self::phase_error(corrected);
+        let error = self.detect(corrected);
+        self.last_error = error;
         self.advance(error);
         corrected
     }
 
-    /// Return the current frequency estimate in radians per sample.
+    /// Return the current frequency estimate in radians per update.
     pub fn frequency(&self) -> f32 {
         self.frequency
     }
@@ -98,15 +125,35 @@ impl CostasLoop {
         self.phase
     }
 
+    /// Detector output of the latest update.
+    pub fn last_error(&self) -> f32 {
+        self.last_error
+    }
+
     /// Seed the loop with an initial phase and frequency estimate.
     ///
     /// Use this to pre-load the loop state from another locked Costas
     /// loop (e.g., the control channel), reducing acquisition time from
     /// ~22 frames to ~2-5 frames.
     pub fn seed(&mut self, phase: f32, frequency: f32) {
-        self.phase = phase.clamp(-MAX_PHASE, MAX_PHASE);
-        self.frequency = frequency.clamp(-MAX_FREQUENCY, MAX_FREQUENCY);
+        self.phase = phase.clamp(-self.max_phase, self.max_phase);
+        self.frequency = frequency.clamp(-self.max_frequency, self.max_frequency);
         self.clamp_count = 0;
+    }
+
+    /// The detector output for `corrected`: the phase error, normalised
+    /// if the loop is set to.
+    fn detect(&self, corrected: Complex<f32>) -> f32 {
+        let error = Self::phase_error(corrected);
+        if !self.normalize_detector {
+            return error;
+        }
+        let magnitude = corrected.norm();
+        if magnitude > 0.0 {
+            (error / magnitude).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
     }
 
     /// QPSK phase error detector: `sgn(I)*Q - sgn(Q)*I`.
@@ -130,14 +177,16 @@ impl CostasLoop {
     /// Advance the loop filter and NCO by one sample.
     fn advance(&mut self, error: f32) {
         self.frequency += self.beta * error;
-        self.frequency = self.frequency.clamp(-MAX_FREQUENCY, MAX_FREQUENCY);
+        self.frequency = self
+            .frequency
+            .clamp(-self.max_frequency, self.max_frequency);
 
         // Detect clamp-wall: frequency pinned at the limit means the
         // loop cannot track the signal and is stuck. Reset to allow
         // re-acquisition.
-        if self.frequency.abs() >= MAX_FREQUENCY {
+        if self.frequency.abs() >= self.max_frequency {
             self.clamp_count += 1;
-            if self.clamp_count >= CLAMP_WALL_THRESHOLD {
+            if self.clamp_count >= self.clamp_wall {
                 self.phase = 0.0;
                 self.frequency = 0.0;
                 self.clamp_count = 0;
@@ -148,7 +197,7 @@ impl CostasLoop {
         }
 
         self.phase += self.frequency + self.alpha * error;
-        self.phase = self.phase.clamp(-MAX_PHASE, MAX_PHASE);
+        self.phase = self.phase.clamp(-self.max_phase, self.max_phase);
     }
 }
 
@@ -469,5 +518,39 @@ mod tests {
             }
         }
         symbol_count // didn't converge within signal length
+    }
+
+    #[test]
+    fn with_default_params_matches_new() {
+        let mut from_params = CostasLoop::with_params(&CostasParams::default());
+        let mut from_gains = CostasLoop::new(
+            crate::dsp::cqpsk_demod::COSTAS_ALPHA,
+            crate::dsp::cqpsk_demod::COSTAS_BETA,
+        );
+        for n in 0..500 {
+            let sample = Complex::from_polar(1.0, 0.3 + 0.01 * n as f32);
+            assert_eq!(from_params.process(sample), from_gains.process(sample));
+        }
+    }
+
+    #[test]
+    fn normalized_detector_is_bounded_and_level_free() {
+        let normalized = CostasParams {
+            normalize_detector: true,
+            ..CostasParams::default()
+        };
+        let sample = |level: f32| Complex::from_polar(level, std::f32::consts::FRAC_PI_4 + 0.2);
+        let detector = |params: &CostasParams, level: f32| {
+            let mut costas = CostasLoop::with_params(params);
+            costas.process(sample(level));
+            costas.last_error()
+        };
+        let plain = CostasParams::default();
+        assert!((detector(&plain, 10.0) / detector(&plain, 1.0) - 10.0).abs() < 1e-3);
+        let (strong, weak) = (detector(&normalized, 10.0), detector(&normalized, 1.0));
+        assert!(
+            (strong - weak).abs() < 1e-6 && strong.abs() <= 1.0,
+            "{strong} {weak}"
+        );
     }
 }

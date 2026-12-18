@@ -491,11 +491,13 @@ fn main() -> Result<()> {
     // Skip suppression if RUST_LOG is set so debug output is visible.
     // To view logs while piping: `p25 cc ... 2>decode.log | p25 monitor`
     // `p25 listen` is exempt: its stdout is always piped audio and its
-    // stderr carries the event stream.
+    // stderr carries the event stream. So is `p25 debug`: it reads files
+    // only, and its output is nearly always redirected, so suppressing
+    // stderr would hide its errors.
     let cli = Cli::parse();
     let rust_log_set = std::env::var_os("RUST_LOG").is_some();
-    let is_listen = matches!(cli.command, Command::Listen { .. });
-    if !std::io::stdout().is_terminal() && !rust_log_set && !is_listen {
+    let keeps_stderr = matches!(cli.command, Command::Listen { .. } | Command::Debug { .. });
+    if !std::io::stdout().is_terminal() && !rust_log_set && !keeps_stderr {
         suppress_stderr();
     }
 

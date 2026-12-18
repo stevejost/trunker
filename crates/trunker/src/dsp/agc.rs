@@ -14,10 +14,10 @@ use num_complex::Complex;
 /// to avoid injecting gain noise into the Costas loop during fades.
 /// Too fast (e.g., 0.45) pumps gain sample-by-sample and destabilizes
 /// CQPSK carrier recovery.
-const DEFAULT_ALPHA: f32 = 0.005;
+pub const DEFAULT_ALPHA: f32 = 0.005;
 
-/// Default target RMS amplitude after normalization.
-const DEFAULT_REFERENCE: f32 = 0.85;
+/// Default target RMS amplitude after normalization (full scale 1.0).
+pub const DEFAULT_REFERENCE: f32 = 0.85;
 
 /// Minimum RMS power estimate to avoid division by zero.
 const MIN_POWER: f32 = 1e-12;
