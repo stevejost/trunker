@@ -107,9 +107,16 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // talkgroup than its call's. The
 // control channel is unchanged (12,147 TSBK lines). Lines 93,495 ->
 // 93,948.
+//
+// Re-measured for the LSD fix (feat/nid-candidates): the low-speed data
+// no longer leaves voice frame 9 eight dibits early when its first code
+// word fails. 72 frame 9s change in place, so only the digest moves: 8
+// go from 14 or 15 errors to fewer than 10, and 63 of the other 64 sit
+// in LDUs whose other frames are noisy too (most at a call's end). Voice
+// frames, lines and the control channel are unchanged.
 
 /// FNV-1a digest of the default JSON output (every line).
-const EXPECTED_DECODE_DIGEST: u64 = 0xb7ba_ac68_a08e_3f87;
+const EXPECTED_DECODE_DIGEST: u64 = 0x68b4_0299_5bc1_5a7f;
 /// JSON lines in the default output.
 const EXPECTED_LINES: usize = 93_948;
 
