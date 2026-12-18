@@ -50,8 +50,8 @@ IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
 │  C4FM Demodulation Path       │ │  CQPSK Demodulation Path               │
 │  (fm_demod.rs, timing.rs)     │ │  (cqpsk_demod.rs)                      │
 │                               │ │                                        │
-│  IQ ──► FM Discriminator      │ │  IQ ──► AGC                            │
-│     ──► DC Blocker            │ │     ──► Receive Filter (flat to 2880)  │
+│  IQ ──► FM Discriminator      │ │  IQ ──► AFC rotator ──► AGC            │
+│     ──► DC Blocker            │ │     ──► Receive Filter (flat to 4000)  │
 │     ──► RRC Matched Filter    │ │     ──► Gardner TED + Interpolator     │
 │     ──► Symbol Timing (M&M)   │ │     ──► Differential Decoder           │
 │     ──► 4-Level Slicer        │ │     ──► Costas PLL                     │
@@ -237,29 +237,38 @@ Frame Sync ────────► Compares the 48-bit sync word bit by bit
 
 #### 3b. CQPSK Path
 
-**Files:** `dsp/cqpsk_demod.rs`, `dsp/agc.rs`, `dsp/cqpsk_rx_filter.rs`, `dsp/rrc_filter.rs`, `dsp/gardner.rs`, `dsp/costas.rs`, `dsp/diff_decoder.rs`, `dsp/interpolator.rs`, `dsp/slicer.rs`
+**Files:** `dsp/cqpsk_demod.rs`, `dsp/afc.rs`, `dsp/agc.rs`, `dsp/cqpsk_rx_filter.rs`, `dsp/rrc_filter.rs`, `dsp/gardner.rs`, `dsp/costas.rs`, `dsp/diff_decoder.rs`, `dsp/interpolator.rs`, `dsp/slicer.rs`
 
 ```
 IQ @ 24 kHz
     │
     ▼
-AGC ───────────────► Automatic gain control (normalizes power)
-    │
+AFC rotator ───────► Removes the carrier offset estimate (#162):
+    │                 alias resolution and tracking (see below)
     ▼
-Receive Filter ────► Flat to 2880 Hz, cosine taper to zero at 3840 Hz
+AGC ───────────────► Automatic gain control (normalizes power)
+    │                 Running mean from the first sample, then an EMA
+    │                 (α = 0.005 per sample)
+    ▼
+Receive Filter ────► Flat to 4000 Hz, cosine taper to zero at 6000 Hz
     │                 51 taps, Blackman window, operates on I+jQ
     ▼
 Gardner TED ───────► Gardner timing error detector
     │                 Interpolates between samples to find symbol center
-    │                 Uses cubic polynomial interpolation
+    │                 Uses 4-point Lagrange (cubic) interpolation
+    │                 Error normalised by symbol power; acquisition
+    │                 gain 0.1 until the first sync, then 0.012
     ▼
 Differential ──────► Decodes phase transitions (not absolute phase)
     Decoder            π/4 DQPSK differential mapping
     │
     ▼
-Costas PLL ────────► Carrier recovery loop
-    │                 α = 0.008, β = α²/4
-    │                 Tracks residual carrier offset and phase
+Costas PLL ────────► Carrier recovery loop at symbol rate
+    │                 α = 0.008, β = 0 (first order: the AFC rotator
+    │                 integrates), |z|-weighted detector clipped to ±1
+    │                 nominal |product|
+    │                 Tracks the residual rotation per symbol, limited
+    │                 to ±π/4 around its reference (#108)
     ▼
 arg() + Rescale ───► Converts complex point to angle (radians)
     │                 Rescale: 1/(π/4) maps ±π/4, ±3π/4 to ±1, ±3
@@ -270,30 +279,227 @@ arg() + Rescale ───► Converts complex point to angle (radians)
     ▼
 Frame Sync ────────► Same 48-bit comparison as C4FM
                       Threshold: ≤ 6 of 48 bits differ (#156)
+                      Also the sync rotated by ±90° or 180° (#108)
 ```
 
-The transmitter shapes CQPSK with the *full* Nyquist raised cosine of
-TIA-102.BAAA-B §8.3 and §8.5 (flat to 1920 Hz, zero from 2880 Hz), which
-has no intersymbol interference (ISI) on its own. So the receive filter
-must not shape the pulse again: it is flat wherever the transmitted
-spectrum is non-zero, and only rejects noise and adjacent energy above
-2880 Hz. BAAA-B does not specify a CQPSK receive filter. Until #155 we used
-a root raised cosine (α = 0.2), the matched filter for an RRC
-transmitter. After the BAAA-B transmitter that cascade leaves a symbol
-signal-to-ISI ratio of only 22 dB (44 dB with the spec filter), which
-held even clean channels at about 11° of phase error. Those figures are
-for the transmit and receive filters alone. The decimation filters ahead
-of the receive filter droop inside the signal band (at 2.4 MS/s about
--0.5 dB at 1920 Hz and -1.2 dB at 2880 Hz), and the #155 review measured
-the end-to-end figure at about 29.5 dB at 2.4 MS/s and 26.6 dB at 6 MS/s
-(20.2 and 19.4 dB with the RRC). Compensating that droop is open work. The hidden option
-`--cqpsk-rx-filter rrc` brings the old filter back, for live A/B
-comparison only. It reverts the receive filter alone. The sync flywheel, the LSD
-fix and NID candidates stay active, so the output is not the pre-#155
-decoder's. Phase error returns to the old level. Under rrc, `snr_est_db` in
-the `--quality` lines reads about 0.3 dB high on average (range -0.4 to
-+0.8 dB), because the SNR estimate's floor and noise bandwidth are those of
-the spec filter.
+**Carrier recovery (#162, #108).** After the differential decoder, a
+carrier `Δf` hertz off turns every symbol's product by
+θ = 2π·Δf/4800 rad. The Costas loop estimates θ, but its detector has a
+lock point every π/2 (order 4), so on its own it pulls in only within
+±π/4, ±600 Hz; beyond that it locks a quadrant off and no sync ever
+matches. `dsp/afc.rs` puts an AFC ahead of it:
+
+- **Cold start.** A fresh pipeline with nothing known about its carrier
+  relies on the Costas loop, which pulls in ±600 Hz alone, and on the
+  rotated frame syncs below, which correct a lock a quadrant off. Every
+  SRRCS receiver is within that (+346 to +600 Hz), and
+  `tests/cold_start_wideband.rs` acquires 640 of 640 cold starts this
+  way (median 0.08 s). Acquiring first would hold the Costas loop for
+  75 ms; on OLD that lost the control channel's first TSDU. A start
+  further off than 2400 Hz is moved by whole multiples of 4800 Hz after
+  its first 20 ms (alias resolution below), which holds nothing.
+- **Coarse acquisition.** Only a cold start that found no frame sync
+  within its sync timeout acquires, when the pipeline restarts its
+  tracking. It holds the Costas loop and estimates the offset from the
+  lag-one autocorrelation of the receive filter's output,
+  R(1) = Σ y[n]·y*[n−1], whose angle is 2π·Δf/24000: unambiguous to
+  ±12 kHz. Each 15 ms block retunes the rotator by its estimate; the
+  filter's skirt biases a block low, so the residual shrinks block by
+  block. The first three blocks take their whole estimate and the last
+  two are averaged in (gains 1/2, 1/3). Five blocks (75 ms) bring 3 kHz
+  to within about ±150 Hz, the data's own scatter, well inside the Costas
+  basin. A frame sync ends acquisition early. (A fourth-power estimator
+  on the symbol-rate products would alias at ±600 Hz, the problem itself;
+  an eighth power on the IF samples at ±1.5 kHz.) Coarse acquisition
+  never runs on the gold recordings, whose receivers are within
+  ±600 Hz, nor on the shifted recordings below: alias resolution brings
+  a far-off start into the Costas basin first. It stays as the fallback
+  for a start that finds no sync for any other reason; its unit test
+  acquires offsets up to ±10 kHz (12 ppm at 850 MHz).
+- **Alias resolution.** The symbol-rate detector (differential
+  products, Costas loop, rotated syncs) sees the carrier only modulo
+  4800 Hz: Δf and Δf ± 4800 Hz turn every product by the same angle. On
+  its own a receiver 3 kHz off synced as if 1.8 kHz off the other way,
+  with the signal 4.8 kHz off the receive filter's centre (QA: 95
+  TSBKs lost, a weak channel 54% impaired, and an LO error of the wrong
+  sign committed to every voice channel). The AFC therefore keeps a
+  lag-one estimate of the raw IF, R(1) over 20 ms (480 samples,
+  exponentially weighted) taken before the rotator and the receive
+  filter, unambiguous to ±12 kHz. It is biased towards 0 (about a fifth
+  low at 3 kHz: the decimator's droop, the noise and the DC spur are
+  symmetric about the channel centre), so it does not set the offset; it
+  only picks the branch. At every frame sync until the estimate settles,
+  the AFC takes the symbol-rate estimate (rotator plus Costas phase) and
+  moves the rotator by the multiple of 4800 Hz that brings it nearest
+  the lag-one estimate; that is right while the lag-one error is under
+  ±2400 Hz, which a fifth low allows to about ±12 kHz (tested to
+  ±10 kHz). At a cold start the same rule runs once after the first
+  20 ms, so a carrier more than 2400 Hz from the rotator is inside the
+  receive filter for the first sync. Both moves are whole turns per symbol: the Costas loop and the
+  symbols do not see them, and nothing is held. An estimate counts as
+  settled (and may become the LO error) only once a sync has resolved
+  its branch.
+
+  Measured by shifting whole recordings, as an LO error would
+  (`afc_hz` is the control channel's `carrier_offset_hz`):
+
+  | Recording (rate) | True offset | Before: `afc_hz`, TSBKs lost | After: `afc_hz`, `lo_ppm`, TSBKs lost | Voice frames |
+  |---|---|---|---|---|
+  | OLD 60 s (2.4 MS/s) | +555 (none) | 555.3, 0 | 555.3, 0.65, 0 | 4008 |
+  | | +2.56 kHz | −2248.6, 127 | 2555.3, 3.00, 3 | 3900 → 4008 |
+  | | +3.06 kHz | −1748.8, 95 | 3055.3, 3.58, 3 | 3900 → 4008 |
+  | | +4.56 kHz | −247.0, 38 | 4555.3, 5.34, 0 | 3900 → 4008 |
+  | | −3.44 kHz | 1370.6, 135 | −3444.6, −4.04, 3 | 3900 → 4008 |
+  | | +6.0 / −6.0 kHz | 1198.4 / −1189.5, 250 / 253 | ±6000, ±7.04, 3 | 3900 → 4008 |
+  | | ±8, ±10 kHz | not run | ±8000, ±10000, 3 | 4008 |
+  | RUSH1M 30 s (6 MS/s) | +450 (none) | | 452.4, 0.53, 0 | 9176 |
+  | | ±3 kHz | | ±3000, ±3.52, 0 | 9176 |
+  | | ±6 kHz | | ±6000, ±7.03, 0 | 9176 |
+
+  After the fix every shift keeps every voice frame of its unshifted
+  decode; a few frames' error counts move (impaired share within
+  ±0.5 points per channel). The 3 TSBKs lost on OLD are the capture's
+  first TSDU, which 12 of the 15 shifted cold starts miss (−1.94 kHz,
+  inside the old range, loses it too, before and after). The control
+  channel's phase error grows with the offset, faster at 6 MS/s, whose
+  decimator is steeper (−11 dB at 6 kHz against −5 dB at 2.4 MS/s):
+  2.8° unshifted and 8° at ±6 kHz on RUSH1M; 3.6° unshifted and 7.3° at
+  ±10 kHz on OLD. The tested range is ±10 kHz at 2.4 MS/s and ±6 kHz at
+  6 MS/s.
+- **Tracking.** Inside a data unit, each symbol moves 1/2400 of the
+  Costas phase into the rotator (time constant 0.5 s), so the rotator
+  carries the carrier offset and the Costas loop only the jitter. The
+  rotator's offset is the pipeline's smooth carrier estimate; it counts
+  as settled once seeded, or 1.5 s (three time constants) of tracking
+  after a sync.
+- **Costas safeguards.** The phase may move only ±π/4 around a
+  reference, the seed or the phase at the last sync, so noise cannot
+  walk it into the next quadrant. A confirmed loop is held (its state
+  kept) after 360 consecutive symbols outside a data unit, so the noise
+  between transmissions does not move it either. A frame sync that
+  arrives rotated by +90°, −90° or 180° (the sync pattern with every
+  dibit moved one, two or three places along the BAAA-B Table 20 order
+  00, 01, 11, 10) means the loop did lock a quadrant off: the Costas
+  phase steps by that rotation (wrapped into (−π, π]) and the data unit
+  is framed. A rotated match is not acted on within four LDUs (3456
+  symbols, 0.72 s) of a frame sync, where it can only be a false match,
+  nor in a demodulator's first 72 symbols, while the receive filter and
+  the timing loop settle. The hold measured neutral on the clips, RUSH1M
+  and OLD, where voice channels idle only briefly between calls; it is
+  kept as the #108 safeguard for long idle gaps, on which an unheld loop
+  random-walks.
+
+C4FM has no AFC: its discriminator does not care which quadrant.
+
+**LO error.** With the tuner and the sample clock on one reference, a
+channel at `f` arrives `ppm × f` off. In `p25 trunk` the control
+channel's settled offset (plus any correction its NCO already applies)
+gives one global estimate in ppm (`LoError`, updated while the control
+channel is locked). The control channel's offset counts only once it
+has settled, which needs a sync that resolved its 4800 Hz branch, so an
+aliased estimate is never applied to the other channels. Every new
+voice channel's NCO is tuned to `f + ppm × f`, and its pipeline starts
+settled at 0 Hz: on frequency, no coarse acquisition. A retune to another control channel corrects its NCO
+the same way. Before the control channel has settled (its first 1.5 s),
+voice channels start cold and acquire on their own. The offset and ppm
+are reported in the control channel's `channel_quality` line
+(`carrier_offset_hz`, `lo_ppm`) and in the heartbeat (`cc_offset_hz`,
+`lo_ppm`). `--ppm` stays a static coarse trim of the tuner. The same
+pipelines are seeded with the sample clock error
+(`LoError::clock_error_ppm`): the tuner and the ADC share one
+reference, so the clock error is the LO error negated, and the Gardner
+loop's omega is centred at 5·(1 − ppm·10⁻⁶) samples per symbol with
+that ppm. On RUSH the LO error is +0.52 ppm and the control channel's
+measured symbol period 4.9999974 IF samples, −0.51 ppm.
+
+TIA-102.BAAA-B §8.3 and §8.5 shape CQPSK with the *full* Nyquist raised
+cosine (flat to 1920 Hz, zero from 2880 Hz), which has no intersymbol
+interference (ISI) on its own, so the receive filter must not shape the
+pulse again: it must be flat wherever the transmitted spectrum is
+non-zero. BAAA-B does not specify a CQPSK receive filter. Until #155 we
+used a root raised cosine (α = 0.2), the matched filter for an RRC
+transmitter, which leaves a symbol signal-to-ISI ratio (SIR) of only
+22 dB after the BAAA-B pulse. #155 replaced it with a raised cosine
+shaped filter flat over the BAAA-B band (to 2880 Hz, zero at 3840 Hz).
+
+The SRRCS transmitters do not send the BAAA-B pulse. Measured on the
+air with the bench (#164: four recordings, two receivers, control and
+voice channels, all within 0.2 dB to 4 kHz), their pulse is linear and
+Gaussian with B·T 0.423: −3 dB at 2030 Hz, −11.7 dB at 4 kHz, −26 dB at
+6 kHz, then a cliff (−30 dB at 6.25 kHz). It is nearly Nyquist on its
+own (about −35 dB of ISI), so what creates ISI is a receive filter
+narrower than the pulse. Behind the decimators the #155 filter left only
+23 to 29 dB of SIR on it (at carrier offsets of 0 to 600 Hz). Since #165
+the filter keeps the raised cosine shape and 51 taps but is flat to
+4000 Hz and zero at 6000 Hz, edges taken from the measurement:
+
+| Symbol SIR against the measured pulse (decimator + receive filter) | 0 Hz offset | 600 Hz offset |
+|---|---|---|
+| #155 filter (2880/3840), 2.4 MS/s | 26.5 dB | 22.6 dB |
+| #155 filter (2880/3840), 6 MS/s | 28.8 dB | 23.4 dB |
+| #165 filter (4000/6000), 2.4 MS/s | 46.8 dB | 42.2 dB |
+| #165 filter (4000/6000), 6 MS/s | 43.1 dB | 38.1 dB |
+
+At every supported rate (2.4 to 9.6 MS/s) it is 37.6 dB or more up to
+600 Hz off. `dsp/cqpsk_rx_filter.rs` guards this (≥ 35 dB at 2.4 and
+6 MS/s, 0 and 600 Hz) with the pulse modelled in `dsp/cqpsk_mod.rs`
+(`TransmitPulse::MeasuredSrrcs`). The decimators' in-band droop needs no
+compensation: with the wider filter it acts as part of a near-matched
+response, and the loss against a matched filter is only 0.41 dB at
+2.4 MS/s and 0.24 dB at 6 MS/s. Against the BAAA-B pulse, which is not
+on the air, the same chain gives 25 to 31 dB, because that droop now
+falls inside a band the filter passes flat; the test keeps that case
+documented. On the clip bench the on-air optimum is flat between edges
+of 4000 and 5500 Hz; 4000/6000 ranks first over every SRRCS clip, and
+the old edges fail two holdout clips.
+
+##### Level plan and loop gains (#163, #116)
+
+The receive filter has gain in the signal band, so the loops after it
+see a mean |symbol|² of about 3.05 at the nominal level (`agc.reference`
+0.85) on the measured pulse. Each loop's gain is defined so that it does
+not depend on that level:
+
+- **AGC.** Its power estimate weights sample n (from 0) by
+  max(α, 1/(n+1)): the running mean until that would weight a sample
+  less than α, then the EMA. A channel at −44 dBFS gets its gain from
+  the first sample, where the old EMA, seeded at full scale, took about
+  80 ms to forget the seed (most of a header data unit).
+- **Gardner.** The error Re{(last − on) · conj(mid)} is divided by an
+  EMA of |on|² (0.01 per symbol) and clipped to ±1, so its slope is
+  about 0.68 per sample of timing error at any level. The proportional
+  gain 0.012 corrects 0.8% of a timing error per symbol (time constant
+  about 25 ms, noise bandwidth about 10 Hz); the integral gain 2e-6
+  gives the integrator a time constant of 1.25 s. Until the first frame
+  sync the loop acquires at 0.1 (within 0.25 sample in about 35 symbols
+  from half a symbol off) with omega held at its centre. Omega is
+  bounded to ±100 ppm of that centre, which is 5 samples per symbol or
+  a clock-error seed (`ChannelPipeline::seed_clock_error_ppm`). Before
+  #163 the error was not normalised and the effective gains were 6 and
+  about 170 times these: on weak channels omega swung across its whole
+  clamp and the loop slipped symbols. On the measured pulse at 8 dB
+  Es/N0 the loop now holds 100 000 symbols without a slip, its jitter
+  at 12 dB is 0.03 sample, and it follows a 50 ppm clock to the right
+  omega (tests in `dsp/gardner.rs`).
+- **Costas.** The detector sgn(I)·Q − sgn(Q)·I is about √2·|z|·φ for a
+  small phase error φ, so its slope is √2 times the mean |z|, about 4.3
+  per radian at the nominal level. With α = 0.008 that is a proportional
+  gain of about 0.035 per symbol. The loop is first order (β = 0, no
+  integrator): its phase is already a rotation per symbol, a frequency,
+  and the AFC rotator integrates it, taking 1/2400 of the phase per
+  symbol inside a data unit. The detector is clipped to ±1 nominal
+  |product| (`costas.error_clip`); the nominal is that of the BAAA-B
+  pulse (1.96), so on the measured pulse (3.05) a nominal-level symbol
+  is clipped beyond about 27° of phase error. Clips 0, 1 and 2 measured
+  neutral. The detector is not normalised by default, so the gain scales
+  with the level the AGC delivers.
+
+The hidden option `--cqpsk-rx-filter rrc` brings the RRC back, for live
+A/B comparison only. It reverts the receive filter alone: the sync
+flywheel, the LSD fix and NID candidates stay active, so the output is
+not the pre-#155 decoder's. Under rrc, `snr_est_db` in the `--quality`
+lines is not calibrated, because the SNR estimate's floor and noise
+bandwidth are those of the spec filter.
 
 #### 3c. Frame Sync Tolerance and the Flywheel (#156)
 
@@ -602,7 +808,9 @@ Wideband IQ @ input sample rate (e.g. 6 MS/s, covering 851.05–853.90 MHz)
     ├──► Voice thread 2: NCO(offset) ──► ChannelPipeline ──► IMBE ──┤
     └──► Voice thread N: NCO(offset) ──► ChannelPipeline ──► IMBE ──┤
                                                                     │
-         IQ goes to the threads in batches. File input is lossless  │
+         IQ goes to the threads in batches of 4096 samples (1.7 ms  │
+         at 2.4 MS/s; 512-sample batches spent a sixth of all CPU   │
+         waking the threads). File input is lossless                │
          (the reader waits); live input drops batches when a thread │
          lags, and counts them.                                     │
                                                                     ▼
@@ -620,8 +828,9 @@ Wideband IQ @ input sample rate (e.g. 6 MS/s, covering 851.05–853.90 MHz)
 
 Each voice channel:
   - NCO shifts the wideband signal to baseband for that channel
-  - Independent ChannelPipeline (decimation + demod + protocol), with the
-    Costas loop seeded from the control channel's phase and frequency
+  - Independent ChannelPipeline (decimation + demod + protocol); once the
+    LO error is known the NCO includes ppm × f and the AFC starts settled
+    at 0 Hz, otherwise the pipeline acquires its carrier cold (#162)
   - IMBE vocoder decodes voice frames
   - Expires once both the last grant and the last voice are older than
     call_timeout, or soon after the grant if no carrier ever appears.
@@ -736,6 +945,49 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   On RUSH1M the same check drops one LDU1 on 851.675 (TG 4059: 9 frames,
   its link control and low-speed data) and one TDULC link control word.
 
+- **#165 (receive filter matched to the measured on-air pulse):** voice
+  frames 59,143 → 59,278 (+135), all on channels that were impaired:
+  851.625 +54, 851.825 +27, 852.7375 +27, 853.1625 +9 (the weak four:
+  impaired 6.64% → 3.45%, LDUs missed 18 → 5) and 853.6125 +18 (2.93% →
+  1.84%; one more LDU found, frames expected +9). No channel loses a
+  frame; all voice channels together go from 1.97% to 1.23% impaired.
+  The recovered LDUs add 73 link control, 6 encryption sync and 16
+  low-speed data lines. The control channel gains one TSBK (an
+  RFSS_STS_BCST) and loses none: 12,147 → 12,148. Calls (331),
+  talkgroups (42) and voice frequencies (23) are unchanged. Phase error
+  drops by 1.3 to 3.2° on every channel. Lines 94,052 → 94,283.
+- **Receiver round (#162, #163, #108: AFC and LO error, normalised
+  Gardner with the clock seed, AGC cold start and timing gear-shift,
+  first-order Costas with a clipped detector):** voice frames 59,278 →
+  59,296 (+18), all on weak channels: 851.825 +9 (LDUs missed 1 → 0) and
+  853.1625 +9 (2 → 1). The weak four's impaired share falls 3.45% →
+  2.03% (851.625 2.43 → 0.99, 851.825 5.05 → 2.64, 852.7375 4.62 → 3.20,
+  853.1625 2.81 → 2.43) and 853.6125's 1.84% → 1.34%. Every other channel
+  keeps its frames and impaired share; phase error falls 0.1 to 0.9° on
+  all but 852.25. No channel loses a frame. The new lines are 38 link
+  control, 12 encryption sync, 2 low-speed data and 1 header. The control
+  channel gains 3 TSBKs at the start (12,148 → 12,151) and loses none.
+  Calls, talkgroups and voice frequencies are unchanged. Lines 94,283 →
+  94,357. 851.625 now measures 0.99% impaired, so the test tells the
+  weak channels from the good ones by phase error and SNR only.
+  On RUSH1M (no gold test) against main: voice frames 15,964 → 16,027
+  (+63), the weak four's impaired share 8.48% → 2.84% (LDUs missed
+  8 → 2), the good channels' 0.75% → 0.34% (1 → 0), and 2,415 → 2,418
+  TSBKs (one TSDU more at the start), none missing, moved or changed.
+  The loops alone (Track T, before the AFC was merged) decoded 16,036:
+  the integrated receiver misses one LDU of a call on 852.7375 MHz
+  (TG 3975, 9 frames) at a sync loss, where every other channel and
+  call keeps its frames. The round's A/B build with AFC tracking off
+  decodes that LDU (16,036 frames), so the loss is the AFC's tracking on
+  this weak simulcast channel, as the AFC track alone already showed
+  there (two LDUs lost to NID-failed coasts).
+- **Receiver round, review fixes (4800 Hz alias resolution, 4096-sample
+  IQ batches, per-sample trims in the trunked decoder):** the output is
+  byte-identical on RUSH, RUSH1M, OLD and the control channel recording
+  (CQPSK and C4FM); the change shows only on receivers more than 2.4 kHz
+  off (the table under carrier recovery). User CPU on OLD, four ABBA
+  pairs: main 44.6 s, this round 32.9 s (−26%), system 12 s → 3 s.
+
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 
 TSBKs:
@@ -748,6 +1000,9 @@ TSBKs:
 - **#156:** 9,900 → 9,903. The frame sync now tolerates 6 of 48 bit
   errors, and the TSDU at about 151 s (3 TSBKs) is back. No other TSBK
   changes.
+- **Receiver round (#162, #163, #108):** 9,903 → 9,906: the capture's
+  first TSDU (3 TSBKs), which the cold receiver missed while its AGC and
+  timing loop settled. No other TSBK changes.
 
 Voice frames:
 
@@ -764,3 +1019,10 @@ Voice frames:
   not correct (LDUs missed 5 → 4). The LSD fix changes 21 voice frame 9s
   in place (4 now decode with fewer than 10 errors) and adds none.
 - **Review (other-NAC check):** unchanged; the output is byte-identical.
+- **#165:** 11,601 → 11,628, on the two weak channels only: 851.85 MHz
+  +18 (impaired 12.48% → 8.30%, LDUs missed 4 → 2) and 853.1625 MHz +9
+  (one more LDU found; 3.21% → 1.45%). TSBKs unchanged (9,903, every line
+  identical). With the candidate list the first probe of 852.350 MHz now
+  acquires (at 1 s, against 3 s).
+- **Receiver round (#162, #163, #108):** unchanged (11,628); 851.85 MHz
+  impaired 8.30% → 7.43%.

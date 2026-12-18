@@ -13,10 +13,11 @@ use num_complex::Complex;
 use crate::call_stream::{CallEvent, CallInput, CallStream, voice_grants};
 use crate::channel_manager::{ChannelManager, ChannelManagerConfig, IqDelivery, VoiceChannelEvent};
 use crate::decode::cc_follow::{CcFollower, FollowEvent, FollowTimings};
-use crate::decode::control_channel::emit_heartbeat_event;
+use crate::decode::control_channel::{self, emit_heartbeat_event};
 use crate::decode::event::{DecoderEvent, EventSink};
 use crate::decode::heartbeat::HeartbeatState;
 use crate::decode::quality::QualityTally;
+use crate::dsp::afc::LoError;
 use crate::dsp::nco::Nco;
 use crate::output::call_recorder::{CallRecorder, CompletedRecording};
 use crate::output::call_writer::AudioFormat;
@@ -141,32 +142,77 @@ fn control_channel_candidates(config: &TrunkedDecoderConfig) -> Vec<Frequency> {
         .collect()
 }
 
-/// A fresh control channel pipeline for `frequency`, with the NCO that
-/// shifts it to baseband when it is off center (more than 0.1 Hz).
-fn control_channel_receiver(
-    config: &TrunkedDecoderConfig,
+/// A control channel receiver: its pipeline, the frequency it is tuned
+/// to, and the NCO that shifts it to baseband when it is off center (more
+/// than 0.1 Hz).
+struct ControlReceiver {
+    pipeline: ChannelPipeline,
+    /// Frequency `pipeline` is tuned to.
     frequency: Frequency,
-) -> anyhow::Result<(ChannelPipeline, Option<Nco>)> {
-    let pipeline = ChannelPipeline::new(PipelineConfig {
-        sample_rate: config.sample_rate,
-        modulation: config.modulation,
-        nid_integrity: config.nid_integrity,
-        sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
-    })?;
-    let offset_hz = frequency.hz() as f64 - config.center_frequency as f64;
-    let nco = (offset_hz.abs() > 0.1).then(|| Nco::new(offset_hz, f64::from(config.sample_rate)));
-    Ok((pipeline, nco))
+    nco: Option<Nco>,
+    /// Hertz the NCO adds to the nominal offset to correct the LO error
+    /// known when it was tuned; the pipeline's AFC removes the rest.
+    lo_correction_hz: f64,
+}
+
+impl ControlReceiver {
+    /// A fresh control channel receiver for `frequency`. With the LO error
+    /// known (`lo_error`, measured on an earlier control channel), its NCO
+    /// corrects it and the pipeline starts on frequency (#162); otherwise
+    /// the pipeline acquires the carrier on its own.
+    fn new(
+        config: &TrunkedDecoderConfig,
+        frequency: Frequency,
+        lo_error: Option<LoError>,
+    ) -> anyhow::Result<Self> {
+        let mut pipeline = ChannelPipeline::new(PipelineConfig {
+            sample_rate: config.sample_rate,
+            modulation: config.modulation,
+            nid_integrity: config.nid_integrity,
+            sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
+        })?;
+        let lo_correction_hz = lo_error.map_or(0.0, |lo| lo.offset_hz(frequency));
+        if let Some(lo_error) = lo_error {
+            pipeline.seed_lo_error(lo_error);
+        }
+        let offset_hz = frequency.hz() as f64 - config.center_frequency as f64 + lo_correction_hz;
+        let nco =
+            (offset_hz.abs() > 0.1).then(|| Nco::new(offset_hz, f64::from(config.sample_rate)));
+        Ok(Self {
+            pipeline,
+            frequency,
+            nco,
+            lo_correction_hz,
+        })
+    }
+
+    /// Shift one wideband sample to baseband and feed it to the pipeline.
+    fn process_sample(&mut self, iq_sample: Complex<f32>) -> Option<ReceiverEvent> {
+        let sample = match &mut self.nco {
+            Some(nco) => nco.shift(iq_sample),
+            None => iq_sample,
+        };
+        self.pipeline.process_sample(sample)
+    }
+
+    /// The carrier's offset from its nominal frequency in hertz (NCO
+    /// correction plus AFC estimate), once the pipeline knows it.
+    fn offset_hz(&self) -> Option<f64> {
+        let estimate = self.pipeline.carrier_offset_hz()?;
+        Some(self.lo_correction_hz + estimate)
+    }
+
+    /// The LO error the carrier's offset implies, once known.
+    fn lo_error(&self) -> Option<LoError> {
+        LoError::from_offset(self.offset_hz()?, self.frequency)
+    }
 }
 
 /// State of one trunked decode, from start-up to shutdown.
 struct TrunkedDecoder<'a, W: Write> {
     config: &'a TrunkedDecoderConfig,
-    /// Control channel pipeline, on the follower's frequency.
-    cc_pipeline: ChannelPipeline,
-    /// Frequency `cc_pipeline` is tuned to.
-    cc_frequency: Frequency,
-    /// Shifts the control channel to baseband, if it is off center.
-    cc_nco: Option<Nco>,
+    /// Control channel receiver, on the follower's frequency.
+    cc: ControlReceiver,
     /// Chooses and watches the control channel frequency.
     cc_follower: CcFollower,
     /// Follower events of the current step (reused buffer).
@@ -215,14 +261,11 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             &control_channel_candidates(config),
             FollowTimings::at_sample_rate(config.sample_rate),
         )?;
-        let cc_frequency = cc_follower.frequency();
-        let (cc_pipeline, cc_nco) = control_channel_receiver(config, cc_frequency)?;
+        let cc = ControlReceiver::new(config, cc_follower.frequency(), None)?;
         let sample_rate = u64::from(config.sample_rate);
         Ok(Self {
             config,
-            cc_pipeline,
-            cc_frequency,
-            cc_nco,
+            cc,
             cc_follower,
             follow_events: Vec::new(),
             ident_table: IdentTable::new(),
@@ -295,9 +338,12 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         if let Some(pacer) = &mut self.pacer {
             pacer.tick();
         }
-        // Accumulate raw IQ power for diagnostics.
-        self.stats.iq_power_sum += f64::from(iq_sample.norm_sqr());
-        self.stats.iq_power_count += 1;
+        // Accumulate raw IQ power for the stats line, which JSON output
+        // does not print.
+        if !self.config.json_output {
+            self.stats.iq_power_sum += f64::from(iq_sample.norm_sqr());
+            self.stats.iq_power_count += 1;
+        }
 
         if !self.process_cc_sample(iq_sample, sink.as_deref_mut())? {
             return Ok(false);
@@ -324,14 +370,10 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         iq_sample: Complex<f32>,
         mut sink: Option<&mut S>,
     ) -> anyhow::Result<bool> {
-        let cc_sample = match &mut self.cc_nco {
-            Some(nco) => nco.shift(iq_sample),
-            None => iq_sample,
-        };
-        let Some(event) = self.cc_pipeline.process_sample(cc_sample) else {
+        let Some(event) = self.cc.process_sample(iq_sample) else {
             return Ok(true);
         };
-        let nac = self.cc_pipeline.current_nac();
+        let nac = self.cc.pipeline.current_nac();
         if let ReceiverEvent::Tsbk(ref tsbk) = event {
             if !self.follow_tsbk(nac, tsbk) {
                 return Ok(true);
@@ -340,13 +382,16 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
                 return Ok(false);
             }
         }
-        // Keep voice channel Costas seed in sync with CC's locked state;
-        // a probing pipeline has no lock to seed from.
+        // Keep the LO error new voice channels correct up to date; a
+        // probing pipeline may be on another site's carrier.
         if self.cc_follower.is_locked() {
-            self.voice
-                .channel_manager
-                .update_costas_seed(&self.cc_pipeline);
+            self.update_lo_error();
         }
+        self.heartbeat
+            .record_carrier(control_channel::carrier_estimate(
+                self.cc.offset_hz(),
+                self.cc.frequency,
+            ));
         if matches!(event, ReceiverEvent::Nid(_)) && !self.record_cc_sync(sink.as_deref_mut()) {
             return Ok(false);
         }
@@ -373,6 +418,16 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             return Ok(false);
         }
         self.handle_follow_events(sink)
+    }
+
+    /// Measure the LO error on the locked control channel (#162): the
+    /// GPS-disciplined carrier is a frequency reference, so the offset of
+    /// it (NCO correction plus AFC estimate) over its frequency is the
+    /// receiver's error in ppm, which voice channels then correct.
+    fn update_lo_error(&mut self) {
+        if let Some(lo_error) = self.cc.lo_error() {
+            self.voice.channel_manager.set_lo_error(lo_error);
+        }
     }
 
     /// Count a control channel frame sync and report it to the sink.
@@ -407,18 +462,19 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         &mut self,
         mut sink: Option<&mut S>,
     ) -> anyhow::Result<bool> {
+        // Called on every wideband sample: return before taking the
+        // buffer when there is nothing to do.
+        if self.follow_events.is_empty() {
+            return Ok(true);
+        }
         let mut accepting = true;
-        for event in self.follow_events.drain(..) {
+        let mut events = std::mem::take(&mut self.follow_events);
+        for event in events.drain(..) {
             match event {
                 FollowEvent::Tune(frequency) => {
-                    note_control_quality(
-                        &mut self.cc_pipeline,
-                        self.cc_frequency,
-                        self.quality.as_mut(),
-                    );
-                    (self.cc_pipeline, self.cc_nco) =
-                        control_channel_receiver(self.config, frequency)?;
-                    self.cc_frequency = frequency;
+                    self.note_control_quality();
+                    let lo_error = self.voice.channel_manager.lo_error();
+                    self.cc = ControlReceiver::new(self.config, frequency, lo_error)?;
                 }
                 FollowEvent::Acquired(acquired) => {
                     if self.config.json_output {
@@ -435,6 +491,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
                 }
             }
         }
+        self.follow_events = events;
         Ok(accepting)
     }
 
@@ -483,7 +540,13 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
 
     /// Hand this step's voice events to every consumer. Returns `false` if
     /// the sink requested shutdown.
+    ///
+    /// This runs on every wideband sample, and almost every one has
+    /// nothing to hand on, so that case returns at once.
     fn dispatch_voice_events<S: EventSink + ?Sized>(&mut self, sink: Option<&mut S>) -> bool {
+        if self.voice_events.is_empty() && self.voice.is_idle() {
+            return true;
+        }
         dispatch_voice_events(
             &mut self.voice,
             &self.voice_events,
@@ -527,7 +590,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             self.total_elapsed_seconds,
             self.tsbk_count,
             &self.voice.channel_manager,
-            &self.cc_pipeline,
+            self.cc.offset_hz(),
             self.sdr_handles.as_ref(),
             quality,
         );
@@ -552,7 +615,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         self.report_channel_quality();
 
         tracing::info!(
-            samples = self.cc_pipeline.sample_count(),
+            samples = self.cc.pipeline.sample_count(),
             tsbks = self.tsbk_count,
             active_voice_channels,
             dropped_iq_batches = self.voice.channel_manager.dropped_iq_batches(),
@@ -575,11 +638,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
     /// run: `channel_quality` lines with `--json-output`, else a table on
     /// stderr.
     fn report_channel_quality(&mut self) {
-        note_control_quality(
-            &mut self.cc_pipeline,
-            self.cc_frequency,
-            self.quality.as_mut(),
-        );
+        self.note_control_quality();
         let Some(tally) = self.quality.as_ref() else {
             return;
         };
@@ -593,18 +652,16 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             let _ = writeln!(self.out, "{line}");
         }
     }
-}
 
-/// Take a control channel pipeline's symbol quality and, with
-/// `--quality`, add it to the tally for the channel at `frequency`.
-fn note_control_quality(
-    pipeline: &mut ChannelPipeline,
-    frequency: Frequency,
-    quality: Option<&mut QualityTally>,
-) {
-    let symbols = pipeline.take_symbol_quality();
-    if let Some(tally) = quality {
-        tally.note_control_symbols(frequency, &symbols);
+    /// Take the control channel pipeline's symbol quality and, with
+    /// `--quality`, add it to the tally for its frequency, with its
+    /// carrier offset.
+    fn note_control_quality(&mut self) {
+        let symbols = self.cc.pipeline.take_symbol_quality();
+        let offset_hz = self.cc.offset_hz();
+        if let Some(tally) = self.quality.as_mut() {
+            tally.note_control_symbols(self.cc.frequency, &symbols, offset_hz);
+        }
     }
 }
 
@@ -663,7 +720,6 @@ fn dispatch_voice_events<S: EventSink + ?Sized>(
         note_interval_quality(voice_events, tally);
     }
     voice.handle_call_inputs(voice_events);
-    // This runs on every wideband sample: check before draining.
     if voice.call_stream.has_ended_call_quality() {
         report_call_quality(&mut voice.call_stream, quality, json_output, out);
     }
@@ -819,6 +875,12 @@ impl VoiceCalls {
         }
     }
 
+    /// Whether there is nothing to hand on: no call events pending and no
+    /// ended call's quality to report.
+    fn is_idle(&self) -> bool {
+        self.call_events.is_empty() && !self.call_stream.has_ended_call_quality()
+    }
+
     /// End every open call (for shutdown).
     fn finish(&mut self) {
         self.call_stream.finish(&mut self.call_events);
@@ -857,7 +919,7 @@ fn report_stats(
     elapsed_seconds: u64,
     tsbk_count: u64,
     channel_manager: &ChannelManager,
-    cc_pipeline: &ChannelPipeline,
+    cc_offset_hz: Option<f64>,
     sdr_handles: Option<&SdrStatsHandles>,
     quality: Option<String>,
 ) {
@@ -875,7 +937,7 @@ fn report_stats(
         elapsed_seconds,
         tsbk_count,
         active_voices: channel_manager.active_channel_count(),
-        costas_freq: cc_pipeline.costas_frequency(),
+        cc_offset_hz,
         expired_timeout: channel_manager.expired_timeout(),
         expired_no_carrier: channel_manager.expired_no_carrier(),
         dropped_calls: channel_manager.dropped_calls(),
@@ -1005,7 +1067,8 @@ struct StatsSnapshot {
     elapsed_seconds: u64,
     tsbk_count: u64,
     active_voices: usize,
-    costas_freq: f32,
+    /// The control channel's carrier offset in hertz, once known.
+    cc_offset_hz: Option<f64>,
     expired_timeout: u64,
     expired_no_carrier: u64,
     /// Calls dropped at the voice channel cap so far.
@@ -1044,14 +1107,15 @@ impl TrunkStats {
         let _ = write!(
             out,
             "[{:>4}s] tsbks={} (+{}) voices={} frames={} cc_syncs={} \
-             costas_freq={:.4} iq_power={:.1}dB expired={} (no_carrier={})",
+             cc_offset={} iq_power={:.1}dB expired={} (no_carrier={})",
             snap.elapsed_seconds,
             snap.tsbk_count,
             tsbk_delta,
             snap.active_voices,
             self.voice_frames,
             self.cc_syncs,
-            snap.costas_freq,
+            snap.cc_offset_hz
+                .map_or_else(|| "-".to_string(), |hz| format!("{hz:.1}Hz")),
             snap.iq_power_db,
             expired_delta,
             no_carrier_delta,
@@ -1591,7 +1655,7 @@ mod tests {
             ["acquired 852000000", "lost 852000000"]
         );
         assert_eq!(decoder.cc_follower.frequency().hz(), ALTERNATE_CC_HZ);
-        assert!(decoder.cc_nco.is_some(), "retuned off center");
+        assert!(decoder.cc.nco.is_some(), "retuned off center");
         let out = String::from_utf8(decoder.out.clone()).unwrap();
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 2, "{out}");
@@ -1618,7 +1682,7 @@ mod tests {
     fn tune_event_moves_the_control_channel_pipeline() {
         let config = decoder_config(None);
         let mut decoder = decoder_with_call(&config);
-        assert!(decoder.cc_nco.is_none(), "the center needs no NCO");
+        assert!(decoder.cc.nco.is_none(), "the center needs no NCO");
 
         decoder
             .follow_events
@@ -1628,7 +1692,7 @@ mod tests {
                 .handle_follow_events::<CollectingSink>(None)
                 .unwrap()
         );
-        assert!(decoder.cc_nco.is_some());
+        assert!(decoder.cc.nco.is_some());
 
         decoder
             .follow_events
@@ -1640,8 +1704,62 @@ mod tests {
                 .handle_follow_events::<CollectingSink>(None)
                 .unwrap()
         );
-        assert!(decoder.cc_nco.is_none());
+        assert!(decoder.cc.nco.is_none());
         assert!(decoder.follow_events.is_empty());
+    }
+
+    #[test]
+    fn a_control_channel_tuned_with_the_lo_error_reports_its_whole_offset() {
+        // #162: with the LO error known, the NCO carries the correction and
+        // the pipeline starts at 0 Hz. The heartbeat, the quality line and
+        // the voice channels' LO error must all see the sum.
+        let config = decoder_config(None);
+        let frequency = Frequency::from_hz(ALTERNATE_CC_HZ);
+        let lo_error = LoError::from_offset(446.0, Frequency::from_hz(853_450_000)).unwrap();
+        let receiver = ControlReceiver::new(&config, frequency, Some(lo_error)).unwrap();
+
+        let offset_hz = lo_error.offset_hz(frequency);
+        assert_eq!(receiver.offset_hz(), Some(offset_hz));
+        let heartbeat = control_channel::carrier_estimate(receiver.offset_hz(), frequency).unwrap();
+        assert_eq!(heartbeat.offset_hz, offset_hz);
+        assert!((heartbeat.lo_ppm.unwrap() - lo_error.ppm()).abs() < 1e-12);
+        assert!((receiver.lo_error().unwrap().ppm() - lo_error.ppm()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn an_unknown_lo_error_leaves_the_offset_to_the_pipeline() {
+        let config = decoder_config(None);
+        let receiver =
+            ControlReceiver::new(&config, Frequency::from_hz(ALTERNATE_CC_HZ), None).unwrap();
+
+        assert_eq!(receiver.lo_correction_hz, 0.0);
+        assert_eq!(
+            receiver.offset_hz(),
+            None,
+            "a cold pipeline knows no offset"
+        );
+        assert_eq!(receiver.lo_error(), None);
+    }
+
+    #[test]
+    fn a_retune_carries_the_lo_error_to_the_new_control_channel() {
+        let config = decoder_config(None);
+        let mut decoder = decoder_with_call(&config);
+        let lo_error = LoError::from_offset(446.0, Frequency::from_hz(853_450_000)).unwrap();
+        decoder.voice.channel_manager.set_lo_error(lo_error);
+
+        decoder
+            .follow_events
+            .push(FollowEvent::Tune(Frequency::from_hz(ALTERNATE_CC_HZ)));
+        assert!(
+            decoder
+                .handle_follow_events::<CollectingSink>(None)
+                .unwrap()
+        );
+
+        let frequency = Frequency::from_hz(ALTERNATE_CC_HZ);
+        assert_eq!(decoder.cc.frequency, frequency);
+        assert_eq!(decoder.cc.offset_hz(), Some(lo_error.offset_hz(frequency)));
     }
 
     #[test]
@@ -1769,7 +1887,7 @@ mod tests {
             elapsed_seconds: 10,
             tsbk_count: 42,
             active_voices: 2,
-            costas_freq: 0.001,
+            cc_offset_hz: Some(446.04),
             expired_timeout: 1,
             expired_no_carrier: 0,
             dropped_calls: 0,
@@ -1782,6 +1900,7 @@ mod tests {
         let line = String::from_utf8(buf).unwrap();
         assert!(line.contains("tsbks=42"));
         assert!(line.contains("voices=2"));
+        assert!(line.contains("cc_offset=446.0Hz"), "{line}");
         assert!(line.ends_with('\n'));
     }
 
@@ -1794,7 +1913,7 @@ mod tests {
             elapsed_seconds: 10,
             tsbk_count: 42,
             active_voices: 0,
-            costas_freq: 0.0,
+            cc_offset_hz: None,
             expired_timeout: 0,
             expired_no_carrier: 0,
             dropped_calls: 0,
@@ -1816,7 +1935,7 @@ mod tests {
             elapsed_seconds: 10,
             tsbk_count: 0,
             active_voices: 0,
-            costas_freq: 0.0,
+            cc_offset_hz: None,
             expired_timeout: 0,
             expired_no_carrier: 0,
             dropped_calls: 0,
@@ -1836,7 +1955,7 @@ mod tests {
             elapsed_seconds: 10,
             tsbk_count: 0,
             active_voices: 0,
-            costas_freq: 0.0,
+            cc_offset_hz: None,
             expired_timeout: 0,
             expired_no_carrier: 0,
             dropped_calls,
@@ -1856,7 +1975,7 @@ mod tests {
             elapsed_seconds: 10,
             tsbk_count: 0,
             active_voices: 0,
-            costas_freq: 0.0,
+            cc_offset_hz: None,
             expired_timeout: 0,
             expired_no_carrier: 0,
             dropped_calls: 2,
@@ -1878,6 +1997,7 @@ mod tests {
         let mut stats = TrunkStats::new();
         let line = stats_line_with_dropped_calls(&mut stats, 0);
         assert!(!line.contains("dropped_calls"), "{line}");
+        assert!(line.contains("cc_offset=-"), "an unknown offset: {line}");
         assert!(line.ends_with("(no_carrier=0)\n"), "{line}");
 
         let line = stats_line_with_dropped_calls(&mut stats, 3);

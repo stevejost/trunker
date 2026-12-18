@@ -6,7 +6,7 @@
 
 use std::time::{Instant, SystemTime};
 
-use super::event::DecoderEvent;
+use super::event::{CarrierEstimate, DecoderEvent};
 
 /// Default heartbeat interval for live SDR mode (seconds).
 pub const DEFAULT_HEARTBEAT_INTERVAL_SECONDS: u64 = 10;
@@ -21,6 +21,8 @@ pub struct HeartbeatState {
     prev_tsbk_count: u64,
     /// Whether CC sync was observed during the current interval.
     cc_sync_seen: bool,
+    /// The latest control channel carrier estimate.
+    carrier: Option<CarrierEstimate>,
 }
 
 impl HeartbeatState {
@@ -31,12 +33,21 @@ impl HeartbeatState {
             samples_in_interval: 0,
             prev_tsbk_count: 0,
             cc_sync_seen: false,
+            carrier: None,
         }
     }
 
     /// Record a CC sync (NID event) during this interval.
     pub fn record_cc_sync(&mut self) {
         self.cc_sync_seen = true;
+    }
+
+    /// Record the control channel's latest carrier estimate; heartbeats
+    /// report the last one recorded.
+    pub fn record_carrier(&mut self, carrier: Option<CarrierEstimate>) {
+        if carrier.is_some() {
+            self.carrier = carrier;
+        }
     }
 
     /// Check if a heartbeat should be produced after processing one sample.
@@ -76,6 +87,7 @@ impl HeartbeatState {
             tsbk_rate,
             active_voice_channels,
             cc_sync: self.cc_sync_seen,
+            carrier: self.carrier,
         };
 
         self.prev_tsbk_count = tsbk_count;
@@ -174,6 +186,33 @@ mod tests {
         let event = state.maybe_produce(10, 1, 0, 0);
         match event {
             Some(DecoderEvent::Heartbeat { cc_sync, .. }) => assert!(!cc_sync),
+            _ => panic!("expected Heartbeat event"),
+        }
+    }
+
+    #[test]
+    fn heartbeat_reports_the_last_carrier_estimate() {
+        let mut state = HeartbeatState::new();
+        let estimate = CarrierEstimate {
+            offset_hz: 446.0,
+            lo_ppm: Some(0.5226),
+        };
+        state.record_carrier(Some(estimate));
+        state.record_carrier(None);
+        for _ in 0..9 {
+            state.maybe_produce(10, 1, 0, 0);
+        }
+        match state.maybe_produce(10, 1, 0, 0) {
+            Some(DecoderEvent::Heartbeat { carrier, .. }) => assert_eq!(carrier, Some(estimate)),
+            _ => panic!("expected Heartbeat event"),
+        }
+    }
+
+    #[test]
+    fn heartbeat_carrier_is_unknown_until_recorded() {
+        let mut state = HeartbeatState::new();
+        match state.maybe_produce(1, 1, 0, 0) {
+            Some(DecoderEvent::Heartbeat { carrier, .. }) => assert_eq!(carrier, None),
             _ => panic!("expected Heartbeat event"),
         }
     }

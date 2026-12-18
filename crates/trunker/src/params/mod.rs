@@ -13,7 +13,7 @@
 pub mod registry;
 
 use crate::dsp::cqpsk_rx_filter::{self, CqpskRxFilter};
-use crate::dsp::{agc, costas, cqpsk_demod, dc_block, gardner, sync, timing};
+use crate::dsp::{afc, agc, costas, cqpsk_demod, dc_block, gardner, sync, timing};
 use crate::pipeline;
 
 /// Every tunable of the receive chain, one struct per stage.
@@ -29,6 +29,8 @@ pub struct ReceiverParams {
     pub gardner: GardnerParams,
     /// CQPSK Costas carrier loop.
     pub costas: CostasParams,
+    /// CQPSK automatic frequency control (#162).
+    pub afc: AfcParams,
     /// Frame sync detection and slicer calibration.
     pub sync: SyncParams,
     /// Framing of data units after frame sync.
@@ -122,33 +124,28 @@ impl Default for RxFilterParams {
     }
 }
 
-/// CQPSK Gardner timing loop. By default its error is not normalised, so
-/// its gain depends on the level at its input (the AGC reference times
-/// the receive filter's gain).
+/// CQPSK Gardner timing loop. Its error is divided by the mean symbol
+/// power, so the gains are in units of a unit-power signal whatever the
+/// level at the loop's input (#163).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GardnerParams {
-    /// Proportional gain: samples of timing correction per unit of error.
+    /// Proportional gain after the first frame sync: samples of timing
+    /// correction per unit of normalised error.
     pub gain_mu: f32,
-    /// Integral gain: samples per symbol of rate correction per unit of
-    /// error times symbol magnitude.
+    /// Integral gain after the first frame sync: samples per symbol of
+    /// rate correction per unit of normalised error.
     pub gain_omega: f32,
-    /// Largest deviation of samples per symbol from 5, in samples.
+    /// Largest deviation of samples per symbol from its centre (5, or the
+    /// clock-error seed), in samples.
     pub omega_limit: f32,
-    /// The timing error is clipped to ± this.
+    /// The normalised timing error is clipped to ± this.
     pub error_clip: f32,
-    /// Proportional gain until the first frame sync, then `gain_mu`;
-    /// `None` keeps `gain_mu` throughout.
-    pub acquisition_gain_mu: Option<f32>,
-    /// Smoothing factor, per symbol, of the symbol power estimate that
-    /// normalises the timing error to `ted_power_reference`; `None` does
-    /// not normalise.
-    pub ted_power_alpha: Option<f32>,
-    /// Symbol power (|symbol|²) the normalised timing error is scaled
-    /// to; `None` is the nominal symbol power of the pipeline's AGC
-    /// reference and receive filter
-    /// ([`nominal_symbol_power`](cqpsk_rx_filter::nominal_symbol_power)),
-    /// so normalising leaves the loop gain unchanged at the nominal level.
-    pub ted_power_reference: Option<f32>,
+    /// Proportional gain until the first frame sync; omega is held at its
+    /// centre until then.
+    pub acquisition_gain_mu: f32,
+    /// Smoothing factor, per symbol, of the symbol power that normalises
+    /// the timing error.
+    pub power_alpha: f32,
 }
 
 impl Default for GardnerParams {
@@ -156,11 +153,10 @@ impl Default for GardnerParams {
         Self {
             gain_mu: gardner::GAIN_MU,
             gain_omega: gardner::GAIN_OMEGA,
-            omega_limit: gardner::OMEGA_RELATIVE_LIMIT,
+            omega_limit: gardner::OMEGA_LIMIT_SAMPLES,
             error_clip: gardner::ERROR_CLIP,
-            acquisition_gain_mu: None,
-            ted_power_alpha: None,
-            ted_power_reference: None,
+            acquisition_gain_mu: gardner::ACQUISITION_GAIN_MU,
+            power_alpha: gardner::POWER_ALPHA,
         }
     }
 }
@@ -173,7 +169,8 @@ pub struct CostasParams {
     pub alpha: f32,
     /// Integral gain, radians per symbol per unit of detector output.
     pub beta: f32,
-    /// The phase is clamped to ± this, in radians.
+    /// The phase is limited to ± this around its reference (the seed,
+    /// or the phase at the last frame sync), in radians.
     pub max_phase: f32,
     /// The frequency is clamped to ± this, in radians per symbol.
     pub max_frequency: f32,
@@ -186,6 +183,10 @@ pub struct CostasParams {
     /// so the loop gain stays as it is at the nominal level but no longer
     /// follows the level. Off by default.
     pub normalize_detector: bool,
+    /// The detector output is clipped to ± this many nominal product
+    /// magnitudes (0: no clip), so an AGC overshoot at a keyup cannot
+    /// kick the phase across a quadrant (#116).
+    pub error_clip: f32,
 }
 
 impl Default for CostasParams {
@@ -197,6 +198,36 @@ impl Default for CostasParams {
             max_frequency: costas::MAX_FREQUENCY,
             clamp_wall_symbols: costas::CLAMP_WALL_THRESHOLD,
             normalize_detector: false,
+            error_clip: costas::ERROR_CLIP,
+        }
+    }
+}
+
+/// CQPSK automatic frequency control at the 24 kHz IF (#162): coarse
+/// acquisition of a cold pipeline, tracking of the Costas phase, and when
+/// the Costas loop is held.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AfcParams {
+    /// IF samples per coarse acquisition block.
+    pub coarse_block_samples: u32,
+    /// Coarse acquisition blocks after a cold start finds no sync within
+    /// its timeout (0: no acquisition).
+    pub coarse_blocks: u32,
+    /// Share of the Costas phase moved into the rotator per symbol inside
+    /// a data unit (0: no tracking).
+    pub tracking_gain: f32,
+    /// Consecutive symbols outside any data unit after which a confirmed
+    /// pipeline holds its Costas loop (0: never held).
+    pub costas_hold_symbols: u32,
+}
+
+impl Default for AfcParams {
+    fn default() -> Self {
+        Self {
+            coarse_block_samples: afc::COARSE_BLOCK_SAMPLES,
+            coarse_blocks: afc::COARSE_BLOCKS,
+            tracking_gain: afc::TRACKING_GAIN,
+            costas_hold_symbols: afc::COSTAS_HOLD_SYMBOLS,
         }
     }
 }
@@ -306,13 +337,24 @@ mod tests {
         let rx_filter = params.rx_filter;
         assert_eq!(
             (rx_filter.passband_edge_hz, rx_filter.stopband_edge_hz),
-            (2880.0, 3840.0)
+            (4000.0, 6000.0)
         );
         assert_eq!(rx_filter.taps, 51);
-        assert_eq!(params.gardner.gain_mu, 0.025);
-        assert_eq!(params.gardner.gain_omega, 0.1 * 0.025 * 0.025);
+        let gardner = params.gardner;
+        assert_eq!((gardner.gain_mu, gardner.gain_omega), (0.012, 2e-6));
+        assert_eq!((gardner.omega_limit, gardner.error_clip), (5e-4, 1.0));
+        assert_eq!(
+            (gardner.acquisition_gain_mu, gardner.power_alpha),
+            (0.1, 0.01)
+        );
         assert_eq!(params.costas.alpha, 0.008);
-        assert_eq!(params.costas.beta, 0.008 * 0.008 / 4.0);
+        assert_eq!(params.costas.beta, 0.0);
+        assert_eq!(params.costas.error_clip, 1.0);
+        assert_eq!(params.costas.max_phase, std::f32::consts::FRAC_PI_4);
+        let afc = params.afc;
+        assert_eq!((afc.coarse_block_samples, afc.coarse_blocks), (360, 5));
+        assert_eq!(afc.tracking_gain, 1.0 / 2400.0);
+        assert_eq!(afc.costas_hold_symbols, 360);
         assert_eq!(params.sync.cqpsk_max_bit_errors, 6);
         assert_eq!(params.sync.c4fm_max_bit_errors, 3);
         assert_eq!(params.framing.cc_sync_timeout_samples, 24_000);
@@ -323,10 +365,6 @@ mod tests {
     #[test]
     fn the_experiments_are_off_by_default() {
         let params = ReceiverParams::default();
-        assert_eq!(params.gardner.acquisition_gain_mu, None);
-        assert_eq!(params.gardner.ted_power_alpha, None);
-        assert_eq!(params.gardner.ted_power_reference, None);
-        assert_eq!(params.gardner.error_clip, 1.0);
         assert!(!params.costas.normalize_detector);
         assert!(params.sync.calibrate_slicer);
     }

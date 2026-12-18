@@ -9,8 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::decode::DecoderEvent;
+use crate::decode::event::CarrierEstimate;
 use crate::decode::heartbeat::HeartbeatState;
 use crate::decode::quality::{CallQuality, ChannelQuality, ChannelRole};
+use crate::dsp::afc::LoError;
 use crate::dsp::nco::Nco;
 use crate::dsp::quality::PowerMeter;
 use crate::output::event_handler;
@@ -113,6 +115,10 @@ pub fn decode_control_channel(
             if matches!(event, ReceiverEvent::Nid(_)) {
                 heartbeat.record_cc_sync();
             }
+            heartbeat.record_carrier(carrier_estimate(
+                pipeline.carrier_offset_hz(),
+                config.channel_frequency,
+            ));
             let nac = pipeline.current_nac();
             event_handler::handle_receiver_event(
                 nac,
@@ -150,6 +156,20 @@ pub fn decode_control_channel(
     Ok(())
 }
 
+/// The carrier estimate of a control channel at `frequency` (zero when
+/// unknown: no ppm) whose whole carrier offset, NCO correction included,
+/// is `offset_hz` hertz, once it is known.
+pub(crate) fn carrier_estimate(
+    offset_hz: Option<f64>,
+    frequency: Frequency,
+) -> Option<CarrierEstimate> {
+    let offset_hz = offset_hz?;
+    Some(CarrierEstimate {
+        offset_hz,
+        lo_ppm: LoError::ppm_at(offset_hz, frequency),
+    })
+}
+
 /// With `--quality`, print the control channel's `channel_quality` line.
 fn report_control_quality(
     pipeline: &mut ChannelPipeline,
@@ -174,6 +194,7 @@ fn control_quality_line(pipeline: &mut ChannelPipeline, config: &ControlChannelC
             ..CallQuality::default()
         },
         idle_power: PowerMeter::default(),
+        carrier_offset_hz: pipeline.carrier_offset_hz(),
     };
     json::channel_quality_line(&channel, config.modulation)
 }
@@ -187,6 +208,7 @@ pub(crate) fn emit_heartbeat_event(event: &DecoderEvent, out: &mut impl Write) {
         tsbk_rate,
         active_voice_channels,
         cc_sync,
+        carrier,
     } = event
     {
         let heartbeat = json::HeartbeatJson {
@@ -197,6 +219,8 @@ pub(crate) fn emit_heartbeat_event(event: &DecoderEvent, out: &mut impl Write) {
             tsbk_rate: *tsbk_rate,
             active_voice_channels: *active_voice_channels,
             cc_sync: *cc_sync,
+            cc_offset_hz: json::rounded(carrier.map(|c| c.offset_hz), 1),
+            lo_ppm: json::rounded(carrier.and_then(|c| c.lo_ppm), 4),
         };
         let line = json::heartbeat_line(&heartbeat);
         let _ = writeln!(out, "{line}");
@@ -234,12 +258,48 @@ mod tests {
             tsbk_rate: 2.5,
             active_voice_channels: 0,
             cc_sync: true,
+            carrier: None,
         };
         let mut buf = Vec::new();
         emit_heartbeat_event(&event, &mut buf);
         let line = String::from_utf8(buf).unwrap();
         assert!(line.contains("\"type\":\"heartbeat\""));
+        assert!(line.contains("\"cc_offset_hz\":null,\"lo_ppm\":null"));
         assert!(line.ends_with('\n'));
+    }
+
+    #[test]
+    fn heartbeat_reports_the_carrier_offset_and_ppm() {
+        let event = DecoderEvent::Heartbeat {
+            timestamp: std::time::SystemTime::UNIX_EPOCH,
+            uptime_seconds: 1,
+            tsbk_count: 0,
+            tsbk_rate: 0.0,
+            active_voice_channels: 0,
+            cc_sync: true,
+            carrier: Some(CarrierEstimate {
+                offset_hz: 446.04,
+                lo_ppm: Some(0.522_632),
+            }),
+        };
+        let mut buf = Vec::new();
+        emit_heartbeat_event(&event, &mut buf);
+        let line = String::from_utf8(buf).unwrap();
+        assert!(
+            line.contains("\"cc_offset_hz\":446.0,\"lo_ppm\":0.5226"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn carrier_estimate_needs_a_known_offset_and_frequency_for_ppm() {
+        let frequency = Frequency::from_hz(853_450_000);
+        assert_eq!(carrier_estimate(None, frequency), None);
+        let estimate = carrier_estimate(Some(446.0), frequency).unwrap();
+        assert_eq!(estimate.offset_hz, 446.0);
+        assert!((estimate.lo_ppm.unwrap() - 0.5226).abs() < 1e-4);
+        let unknown = carrier_estimate(Some(446.0), Frequency::from_hz(0)).unwrap();
+        assert_eq!(unknown.lo_ppm, None);
     }
 
     #[test]

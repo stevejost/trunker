@@ -112,7 +112,7 @@ Merges of epic or round branches into `main` need the maintainer's OK.
   - 0x39 is SCCB.
   - Identifier updates are 0x3D IDEN_UP, 0x34 IDEN_UP_VU and 0x33 IDEN_UP_TDMA.
 - **Channel to frequency:** downlink = base + spacing × channel number. For TDMA identifiers the channel number is first divided by the slots per carrier. The transmit offset gives only the subscriber's *uplink*; we never tune it. In explicit grants, Channel (T) is the FNE transmit, i.e. the frequency we listen to (#180).
-- **CQPSK** is π/4-DQPSK, compatible with C4FM: ±45°/±135° map to ±1/±3. The transmitter sends a full raised cosine (α = 0.2), so the receive filter must not be an RRC (#155).
+- **CQPSK** is π/4-DQPSK, compatible with C4FM: ±45°/±135° map to ±1/±3. BAAA-B specifies a full raised cosine (α = 0.2), so the receive filter must not be an RRC (#155). But SRRCS's measured on-air pulse is a wider Gaussian (B·T ≈ 0.42, #164), and the receive filter is matched to that: flat to 4 kHz, zero at 6 kHz.
 - **IF rate** is fixed at 24 kHz (5 samples per symbol). Input sample rates must be multiples of 24 kHz.
 - **RTL-SDR U8** samples are centred on the byte midpoint (`sdr/u8_reader.rs`), not on 128. Even a small DC offset breaks CQPSK.
 - **SDRconnect WAVs** store the centre frequency only in the filename.

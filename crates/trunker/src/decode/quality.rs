@@ -434,6 +434,10 @@ pub struct ChannelQuality {
     pub quality: CallQuality,
     /// Power while the voice channel was idle (voice channels only).
     pub idle_power: PowerMeter,
+    /// A control channel's carrier offset from its nominal frequency at
+    /// the end of the run, in hertz, once its AFC knew it (#162); `None`
+    /// for voice channels and C4FM.
+    pub carrier_offset_hz: Option<f64>,
 }
 
 /// Voice quality per channel and per stats interval, for `--quality`.
@@ -442,8 +446,9 @@ pub struct QualityTally {
     modulation: Modulation,
     /// Calls ended per voice channel, and their summed quality.
     voice: BTreeMap<Frequency, (u64, CallQuality)>,
-    /// Symbols decoded per control channel.
-    control: BTreeMap<Frequency, SymbolQuality>,
+    /// Symbols decoded per control channel, and its latest known carrier
+    /// offset in hertz.
+    control: BTreeMap<Frequency, (SymbolQuality, Option<f64>)>,
     /// Voice quality per channel since the last stats line.
     interval: BTreeMap<Frequency, CallQuality>,
 }
@@ -476,9 +481,19 @@ impl QualityTally {
         quality.merge(&ended.quality);
     }
 
-    /// Add symbols decoded on the control channel at `frequency`.
-    pub fn note_control_symbols(&mut self, frequency: Frequency, symbols: &SymbolQuality) {
-        self.control.entry(frequency).or_default().merge(symbols);
+    /// Add symbols decoded on the control channel at `frequency`, and
+    /// note its carrier offset in hertz, if known.
+    pub fn note_control_symbols(
+        &mut self,
+        frequency: Frequency,
+        symbols: &SymbolQuality,
+        carrier_offset_hz: Option<f64>,
+    ) {
+        let (total, offset) = self.control.entry(frequency).or_default();
+        total.merge(symbols);
+        if carrier_offset_hz.is_some() {
+            *offset = carrier_offset_hz;
+        }
     }
 
     /// The stats line suffix for the interval since the last call, which
@@ -530,21 +545,23 @@ impl QualityTally {
                 calls,
                 quality,
                 idle_power: idle_power.get(&frequency).copied().unwrap_or_default(),
+                carrier_offset_hz: None,
             }
         });
-        let control = self
-            .control
-            .iter()
-            .map(|(&frequency, &symbols)| ChannelQuality {
-                frequency,
-                role: ChannelRole::Control,
-                calls: 0,
-                quality: CallQuality {
-                    symbols,
-                    ..CallQuality::default()
+        let control =
+            self.control.iter().map(
+                |(&frequency, &(symbols, carrier_offset_hz))| ChannelQuality {
+                    frequency,
+                    role: ChannelRole::Control,
+                    calls: 0,
+                    quality: CallQuality {
+                        symbols,
+                        ..CallQuality::default()
+                    },
+                    idle_power: PowerMeter::default(),
+                    carrier_offset_hz,
                 },
-                idle_power: PowerMeter::default(),
-            });
+            );
         let mut channels: Vec<ChannelQuality> = voice.chain(control).collect();
         channels.sort_by_key(|channel| (channel.frequency, channel.role));
         channels
@@ -902,7 +919,8 @@ mod tests {
         tally.note_ended_call(&ended(852_000_000, call));
         let mut symbols = SymbolQuality::default();
         symbols.add(0.1, 1e-4);
-        tally.note_control_symbols(Frequency::from_hz(851_500_000), &symbols);
+        tally.note_control_symbols(Frequency::from_hz(851_500_000), &symbols, Some(440.0));
+        tally.note_control_symbols(Frequency::from_hz(851_500_000), &symbols, None);
         let mut idle = BTreeMap::new();
         let mut meter = PowerMeter::default();
         meter.add(1e-6);
@@ -921,8 +939,14 @@ mod tests {
                 (853_000_000, ChannelRole::Voice, 0),
             ]
         );
-        assert_eq!(channels[0].quality.symbols.symbols(), 1);
+        assert_eq!(channels[0].quality.symbols.symbols(), 2);
+        assert_eq!(
+            channels[0].carrier_offset_hz,
+            Some(440.0),
+            "the last known offset"
+        );
         assert_eq!(channels[1].quality.clean, 2);
+        assert_eq!(channels[1].carrier_offset_hz, None);
         assert_eq!(channels[2].idle_power.samples(), 1);
     }
 

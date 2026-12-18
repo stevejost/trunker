@@ -97,6 +97,105 @@ impl SyncDetector {
     pub fn reset(&mut self) {
         *self = Self::new(self.max_bit_errors);
     }
+
+    /// The quadrant rotation of the frame sync that the last 24 dibits
+    /// match within the bit error limit, if any (see
+    /// [`rotated_frame_sync`]). A CQPSK receiver whose carrier loop locked
+    /// a quadrant off sees the sync this way (#108).
+    pub fn rotated_match(&self) -> Option<QuadrantRotation> {
+        if self.received < SYNC_DIBITS {
+            return None;
+        }
+        ROTATED_FRAME_SYNCS
+            .iter()
+            .find(|(_, sync)| (self.register ^ sync).count_ones() <= self.max_bit_errors)
+            .map(|&(rotation, _)| rotation)
+    }
+}
+
+/// Each quadrant rotation with the frame sync as it is received under it
+/// ([`rotated_frame_sync`]), computed once at compile time.
+const ROTATED_FRAME_SYNCS: [(QuadrantRotation, u64); 3] = [
+    (
+        QuadrantRotation::Plus90,
+        rotated_frame_sync(QuadrantRotation::Plus90),
+    ),
+    (
+        QuadrantRotation::Half,
+        rotated_frame_sync(QuadrantRotation::Half),
+    ),
+    (
+        QuadrantRotation::Minus90,
+        rotated_frame_sync(QuadrantRotation::Minus90),
+    ),
+];
+
+/// A rotation of every received CQPSK symbol by whole quadrants: what a
+/// Costas loop locked one of its other stable points produces (#108).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuadrantRotation {
+    /// Every symbol 90° counter-clockwise of its sent phase.
+    Plus90,
+    /// Every symbol 180° from its sent phase.
+    Half,
+    /// Every symbol 90° clockwise of its sent phase.
+    Minus90,
+}
+
+impl QuadrantRotation {
+    /// The three rotations, by quarter turns counter-clockwise.
+    pub const ALL: [Self; 3] = [Self::Plus90, Self::Half, Self::Minus90];
+
+    /// Quarter turns counter-clockwise: 1, 2 or 3.
+    const fn quarter_turns(self) -> u8 {
+        match self {
+            Self::Plus90 => 1,
+            Self::Half => 2,
+            Self::Minus90 => 3,
+        }
+    }
+
+    /// The rotation in radians, counter-clockwise positive: π/2, π or
+    /// -π/2. A Costas phase this much larger undoes it.
+    pub fn radians(self) -> f32 {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        match self {
+            Self::Plus90 => FRAC_PI_2,
+            Self::Half => PI,
+            Self::Minus90 => -FRAC_PI_2,
+        }
+    }
+}
+
+/// The dibits in counter-clockwise order of their CQPSK phase change,
+/// starting at +45°: +45° is 00, +135° is 01, -135° is 11 and -45° is 10
+/// (TIA-102.BAAA-B §8.2, Table 20). A quarter turn moves a dibit one
+/// place along.
+const DIBITS_BY_PHASE: [u8; 4] = [0b00, 0b01, 0b11, 0b10];
+
+/// `bits` (one dibit) after its phase change is turned `quarter_turns`
+/// counter-clockwise.
+const fn rotate_dibit(bits: u8, quarter_turns: u8) -> u8 {
+    let mut index = 0;
+    while DIBITS_BY_PHASE[index] != bits {
+        index += 1;
+    }
+    DIBITS_BY_PHASE[(index + quarter_turns as usize) % 4]
+}
+
+/// The frame sync as a CQPSK receiver slices it when every symbol is
+/// rotated by `rotation`: each sync dibit (all are ±135°) moved along
+/// [`DIBITS_BY_PHASE`].
+pub const fn rotated_frame_sync(rotation: QuadrantRotation) -> u64 {
+    let mut word = 0;
+    let mut i = 0;
+    while i < SYNC_DIBITS {
+        let shift = 2 * i;
+        let bits = ((FRAME_SYNC >> shift) & 0x03) as u8;
+        word |= (rotate_dibit(bits, rotation.quarter_turns()) as u64) << shift;
+        i += 1;
+    }
+    word
 }
 
 /// Convert the FRAME_SYNC constant to a dibit array, first sent first.
@@ -343,6 +442,89 @@ mod tests {
         let mut dibits: Vec<Dibit> = (0..50).map(|i| Dibit::new((i % 4) as u8)).collect();
         dibits.extend(sync_dibits());
         assert!(detects_on_last(&dibits));
+    }
+
+    /// The sync dibits sent as CQPSK phase changes, rotated by
+    /// `radians`, and sliced back by the Table 20 decision regions.
+    fn sync_received_rotated(radians: f32) -> Vec<Dibit> {
+        use crate::dsp::diff_decoder::phase_to_dibit;
+        use std::f32::consts::FRAC_PI_4;
+        sync_dibits()
+            .into_iter()
+            .map(|dibit| {
+                let sent = if dibit.bits() == 0b01 {
+                    3.0 * FRAC_PI_4
+                } else {
+                    -3.0 * FRAC_PI_4
+                };
+                let received = num_complex::Complex::from_polar(1.0, sent + radians);
+                phase_to_dibit(received.arg())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rotated_syncs_match_the_table_20_slicing_of_a_rotated_sync() {
+        for rotation in QuadrantRotation::ALL {
+            let mut detector = SyncDetector::new(0);
+            for dibit in sync_received_rotated(rotation.radians()) {
+                assert!(!detector.feed(dibit), "a rotated sync is not the sync");
+            }
+            assert_eq!(detector.error_count(), 24 * rotation_bit_distance(rotation));
+            assert_eq!(detector.rotated_match(), Some(rotation), "{rotation:?}");
+        }
+    }
+
+    /// Bits by which each sync dibit differs from itself rotated.
+    fn rotation_bit_distance(rotation: QuadrantRotation) -> u32 {
+        match rotation {
+            QuadrantRotation::Half => 2,
+            QuadrantRotation::Plus90 | QuadrantRotation::Minus90 => 1,
+        }
+    }
+
+    #[test]
+    fn plus_90_sync_maps_each_dibit_one_quadrant_on() {
+        // +135° (01) turns to -135° (11), -135° (11) to -45° (10).
+        let expected = sync_dibits().iter().fold(0u64, |word, dibit| {
+            let rotated = if dibit.bits() == 0b01 { 0b11 } else { 0b10 };
+            (word << 2) | rotated
+        });
+        assert_eq!(rotated_frame_sync(QuadrantRotation::Plus90), expected);
+    }
+
+    #[test]
+    fn rotated_match_accepts_bit_errors_up_to_the_limit() {
+        let mut dibits = sync_received_rotated(QuadrantRotation::Minus90.radians());
+        for i in [0, 4, 9, 13, 17, 22] {
+            dibits[i] = Dibit::new(dibits[i].bits() ^ 0b01);
+        }
+        let mut detector = SyncDetector::new(CQPSK_MAX_SYNC_BIT_ERRORS);
+        dibits.iter().for_each(|&dibit| {
+            detector.feed(dibit);
+        });
+        assert_eq!(detector.rotated_match(), Some(QuadrantRotation::Minus90));
+        detector.feed(Dibit::new(0));
+        assert_eq!(detector.rotated_match(), None, "shifted by one dibit");
+    }
+
+    #[test]
+    fn the_true_sync_and_partial_registers_are_not_rotated_matches() {
+        let mut detector = SyncDetector::new(CQPSK_MAX_SYNC_BIT_ERRORS);
+        let sync = sync_dibits();
+        for &dibit in &sync[..23] {
+            detector.feed(dibit);
+            assert_eq!(detector.rotated_match(), None);
+        }
+        assert!(detector.feed(sync[23]));
+        assert_eq!(detector.rotated_match(), None);
+    }
+
+    #[test]
+    fn rotations_in_radians() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let radians: Vec<f32> = QuadrantRotation::ALL.iter().map(|r| r.radians()).collect();
+        assert_eq!(radians, [FRAC_PI_2, PI, -FRAC_PI_2]);
     }
 
     #[test]

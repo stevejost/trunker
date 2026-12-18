@@ -61,37 +61,45 @@ const HEARTBEAT_SECONDS: u64 = 1;
 /// signal: a 1 s probe of 852.350 MHz, a 1 s probe of the silent
 /// candidate, then 852.350 MHz again.
 ///
-/// Raised from 3 for #155. This capture's LO offset (about 600 Hz) turns
+/// #155 raised this to 4: this capture's LO offset (about 600 Hz) turns
 /// the differential product by about pi/4, half-way between two Costas
-/// lock points, so a cold start can lock a quadrant off and find no
-/// sync until the next probe. With the spec receive filter the first
-/// probe here does so (acquired at 3 s, against 0 s with RRC). In 160
-/// cold starts across this capture, 9 failed to acquire within 1.5 s
-/// with the spec filter and 1 with RRC; on the rush-hour capture none
-/// failed with either. The fix is a frequency-locked loop ahead of the
-/// Costas loop, not the receive filter.
-const MAX_ACQUISITION_SECONDS: u32 = 4;
+/// lock points, so a cold start could lock a quadrant off and find no
+/// sync until the next probe (9 of 160 cold starts failed within 1.5 s).
+/// Restored to 3 by #162/#108: a rotated frame sync steps a Costas loop
+/// that locked a quadrant off into the right one, and a start that still
+/// finds no sync runs the AFC's coarse acquisition before it retries.
+/// `tests/cold_start_wideband.rs` checks 640 cold starts at offsets up to
+/// 2.1 kHz.
+const MAX_ACQUISITION_SECONDS: u32 = 3;
 
 /// TSBKs in a single-frequency run of the whole capture.
 ///
-/// Last changed by #156 (9,900 -> 9,903): the frame sync's tolerance
-/// brings back a TSDU at about 151 s. docs/DECODER.md ("Gold Baseline
-/// History") has the earlier changes.
-const BASELINE_TSBKS: usize = 9_903;
+/// Last changed by the receiver round (#162, #163, #108; 9,903 -> 9,906):
+/// three TSBKs in the first TSDU of the capture, which the cold receiver
+/// used to miss while its AGC and timing loop settled (#163). Every earlier
+/// TSBK is kept, in order and unchanged. #156 (9,900 -> 9,903) brought
+/// back a TSDU at about 151 s. docs/DECODER.md ("Gold Baseline History")
+/// has the earlier changes.
+const BASELINE_TSBKS: usize = 9_906;
 
 /// TSBKs the probes may cost (about 40 per second).
 ///
-/// Raised from 60 for #155, with [`MAX_ACQUISITION_SECONDS`]: acquiring
-/// at 3 s costs 120 (9,780 against 9,900).
-const MAX_TSBKS_LOST: usize = 140;
+/// Raised to 140 for #155 with [`MAX_ACQUISITION_SECONDS`], and restored
+/// to 60 with it by #162/#108.
+const MAX_TSBKS_LOST: usize = 60;
 
 /// Voice frames in a single-frequency run of the whole capture, which
 /// agrees with `p25 trunk --json-output`.
 ///
-/// Last changed by #157 (11,592 -> 11,601): one LDU2 on 851.85 MHz whose
-/// NID BCH could not correct. docs/DECODER.md ("Gold Baseline History")
-/// has the earlier changes.
-const BASELINE_VOICE_FRAMES: usize = 11_601;
+/// Last changed by #165 (11,601 -> 11,628): the receive filter matched to
+/// the measured on-air pulse recovers frames on the two weak channels
+/// only, 851.85 MHz +18 (impaired 12.48% -> 8.30%, LDUs missed 4 -> 2)
+/// and 853.1625 MHz +9 (one more LDU found; 3.21% -> 1.45%). No other
+/// channel changes, and the single-frequency run keeps all 9,903 TSBKs,
+/// in order and unchanged. The receiver round (#162, #163, #108) leaves
+/// the count unchanged and lowers 851.85 MHz's impaired share to 7.43%.
+/// docs/DECODER.md ("Gold Baseline History") has the earlier changes.
+const BASELINE_VOICE_FRAMES: usize = 11_628;
 
 /// Largest fraction of voice frames the probe may cost (one call is
 /// granted in the first 1.25 s).

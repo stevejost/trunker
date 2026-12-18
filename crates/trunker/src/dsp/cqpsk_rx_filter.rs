@@ -1,22 +1,35 @@
-//! CQPSK receive filter (#155).
+//! CQPSK receive filter (#155, #165).
 //!
 //! TIA-102.BAAA-B §8.5 filters the CQPSK I and Q signals with the Nyquist
 //! raised cosine filter of §8.3: |H(f)| = 1 to 1920 Hz, a cosine taper to
 //! zero at 2880 Hz (α = 0.2 at 4800 symbols/s). That *full* raised cosine
-//! is already free of intersymbol interference (ISI) on its own, so the
-//! receiver must not shape the pulse again. Its filter has to be flat
-//! wherever the transmitted spectrum is non-zero, up to 2880 Hz, and may
-//! only reject noise and adjacent energy above that. BAAA-B does not
-//! specify a CQPSK receive filter (§8.6 covers only the discriminator
-//! receiver).
+//! is free of intersymbol interference (ISI) on its own, so the receiver
+//! must not shape the pulse again. BAAA-B does not specify a CQPSK receive
+//! filter (§8.6 covers only the discriminator receiver).
 //!
-//! [`CqpskRxFilter::Spec`] is that filter: flat to 2880 Hz, then a cosine
-//! taper to zero at 3840 Hz. [`CqpskRxFilter::Rrc`] is the root raised
-//! cosine we used before #155. It is the matched filter for a *root*
-//! raised cosine transmitter, which P25 does not use. The cascade of the
-//! BAAA-B transmit filter and the RRC is not Nyquist: its symbol
-//! signal-to-ISI ratio is about 22 dB, against more than 40 dB with the
-//! spec filter. The RRC is kept only for live A/B comparison.
+//! The SRRCS transmitters do not send that pulse. Measured on the air
+//! (#164), their pulse is a Gaussian of B·T 0.423 (−3 dB at 2030 Hz,
+//! −11.7 dB at 4 kHz, −26 dB at 6 kHz, then a cliff), linear and the same
+//! on every recording, receiver and channel to 0.2 dB. A Gaussian that
+//! wide is nearly Nyquist on its own (about −35 dB of ISI behind a flat
+//! receiver, −41 dB without the cliff); a receive filter narrower than
+//! the pulse cuts its skirts and *creates* ISI. So the receive filter must be flat over the pulse,
+//! not over the BAAA-B band.
+//!
+//! [`CqpskRxFilter::Spec`] keeps the spec's raised cosine *shape* with
+//! edges taken from the measurement: flat to 4000 Hz, then a cosine taper
+//! to zero at 6000 Hz. Behind today's decimators its symbol
+//! signal-to-ISI ratio (SIR) against the measured pulse is 37.5 dB or
+//! more at every supported rate and at carrier offsets up to 600 Hz; the
+//! #155 edges (flat to 2880 Hz, zero at 3840 Hz, flat over the BAAA-B
+//! band) gave 23 to 29 dB. Against the BAAA-B pulse it gives 25 to 31 dB,
+//! because the decimators' droop inside the BAAA-B band (−1.2 dB at
+//! 2880 Hz at 2.4 MS/s) is no longer an edge of a flat response; that
+//! pulse is not on the air.
+//!
+//! [`CqpskRxFilter::Rrc`] is the root raised cosine we used before #155.
+//! It is the matched filter for a *root* raised cosine transmitter, which
+//! P25 does not use. It is kept only for live A/B comparison.
 
 use std::f32::consts::{FRAC_PI_4, PI};
 use std::sync::OnceLock;
@@ -33,26 +46,40 @@ const IF_SAMPLE_RATE_HZ: f32 = 24_000.0;
 /// symbols/s (TIA-102.BAAA-B §8.2).
 const SAMPLES_PER_SYMBOL: usize = 5;
 
-/// Upper edge of the receive filter's flat passband, in hertz. The
-/// transmit filter reaches zero here (TIA-102.BAAA-B §8.3), so a receive
-/// filter flat to this edge passes the whole transmitted spectrum
-/// unchanged.
-pub const RX_PASSBAND_EDGE_HZ: f32 = 2880.0;
+/// Upper edge of the receive filter's flat passband, in hertz. From the
+/// #164 measurement of the on-air pulse, not from BAAA-B: the pulse is
+/// still −11.7 dB at 4 kHz, and with this edge and
+/// [`RX_STOPBAND_EDGE_HZ`] the decimator and receive filter leave
+/// 37.5 dB or more of symbol SIR on it at every supported rate and at
+/// carrier offsets up to 600 Hz. On air, decoding is about equally good
+/// for passband edges from 4000 to 5500 Hz (#165).
+pub const RX_PASSBAND_EDGE_HZ: f32 = 4000.0;
 
 /// Frequency where the receive filter's cosine taper reaches zero, in
-/// hertz. A design choice, not a BAAA-B figure: the taper is 960 Hz wide,
-/// as wide as the transmit filter's own taper (1920 to 2880 Hz).
-pub const RX_STOPBAND_EDGE_HZ: f32 = 3840.0;
+/// hertz. From the #164 measurement: the on-air pulse is −26 dB here and
+/// falls off a cliff above it (−30 dB at 6.25 kHz).
+pub const RX_STOPBAND_EDGE_HZ: f32 = 6000.0;
 
 /// Taps of the receive filter at the 24 kHz IF: ±5 symbols, the same
 /// span and cost as the RRC it replaced.
 pub const RX_TAPS: usize = 51;
 
-/// Equivalent noise bandwidth of the spec receive filter relative to the
-/// symbol rate, in dB: 6173 Hz against 4800 Hz. White noise reaches the
-/// symbol decisions 1.09 dB stronger than through an RRC (whose noise
-/// bandwidth is the symbol rate), so the SNR estimate adds it back.
-pub const SPEC_RX_NOISE_BANDWIDTH_DB: f64 = 1.09;
+/// Effective noise bandwidth of the spec receive filter on the measured
+/// on-air pulse, relative to the symbol rate, in dB: 1/g₀², where g₀ is
+/// the peak of the unit-energy pulse convolved with the unit-energy
+/// filter (the loss against a matched filter). White noise reaches the
+/// differential phase decisions with a variance of this over Es/N0, so
+/// the SNR estimate adds it back.
+///
+/// The filter's own equivalent noise bandwidth is 9302 Hz, 2.87 dB over
+/// the symbol rate, and on the BAAA-B raised cosine it would lose
+/// 2.65 dB. The Gaussian on-air pulse (#164) is much closer to the
+/// filter's shape, so it loses only 0.73 dB. Before #165 the constant was
+/// 1.09 dB: the own noise bandwidth of the 2880/3840 Hz filter. This is
+/// the filter alone, as on an IF clip: in a wideband decode the
+/// decimators' droop brings it to 0.41 dB at 2.4 MS/s and 0.24 dB at
+/// 6 MS/s, so there the estimate reads 0.3 to 0.5 dB high.
+pub const RX_EFFECTIVE_NOISE_BANDWIDTH_DB: f64 = 0.73;
 
 /// Roll-off of the RRC receive filter used before #155 (as OP25).
 const RRC_ROLLOFF: f32 = 0.2;
@@ -69,12 +96,14 @@ const SINGULARITY_TOLERANCE: f32 = 1e-4;
 /// Receive filter of the CQPSK demodulator.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CqpskRxFilter {
-    /// Flat over the whole BAAA-B transmitted spectrum (to 2880 Hz),
-    /// tapering to zero at 3840 Hz. The default since #155.
+    /// Raised cosine shape, flat to [`RX_PASSBAND_EDGE_HZ`] and zero from
+    /// [`RX_STOPBAND_EDGE_HZ`]: flat over the measured on-air pulse
+    /// (#165). The default since #155 (with narrower edges until #165).
     #[default]
     Spec,
     /// Root raised cosine, α = 0.2: the filter used before #155. Its
-    /// cascade with the BAAA-B transmitter leaves about 22 dB of ISI.
+    /// cascade with the BAAA-B transmitter leaves about 22 dB of ISI, and
+    /// behind the decimators the measured pulse is left with 16 to 19 dB.
     /// For live A/B comparison only.
     Rrc,
 }
@@ -110,9 +139,18 @@ pub fn rx_filter_coefficients(params: &RxFilterParams) -> Vec<f32> {
 /// A unit-energy transmit pulse at 5 samples per symbol has mean power
 /// 1/5 per sample, so the AGC scales it by √5 · `agc_reference`; the
 /// symbol is then that times the peak of the transmit-receive cascade.
-/// About 2.94 with the defaults (`agc_reference` 0.85, spec filter): the
-/// spec filter passes the signal band with 6.1 dB of gain. On air the
-/// CC-sample clip measured 3.26, as noise inside the band adds to it.
+/// About 1.96 with the defaults (`agc_reference` 0.85, spec filter): the
+/// spec filter passes the BAAA-B signal band with 4.3 dB of gain (6.1 dB
+/// with the narrower #155 edges, when the CC-sample clip measured 3.26
+/// against 2.94, as noise inside the band adds to it).
+///
+/// This stays the BAAA-B pulse, although the SRRCS transmitters send a
+/// wider one (#164, about 3.05 here): it is the scale the Costas
+/// detector's clip and optional normalisation were measured against
+/// (`costas.error_clip` 0, 1 and 2 were neutral on the clips, RUSH1M and
+/// OLD), and a nominal from the measured pulse would move that clip
+/// without a measurement behind the move. Changing it is an RF decision
+/// with a gold re-measurement.
 pub fn nominal_symbol_power(agc_reference: f32, rx_coefficients: &[f32]) -> f32 {
     let transmit = nyquist_raised_cosine(SAMPLES_PER_SYMBOL, TX_ROLLOFF);
     let peak = (0..transmit.len() + rx_coefficients.len() - 1)
@@ -242,7 +280,7 @@ pub(crate) fn normalize_energy(coefficients: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsp::cqpsk_mod::cqpsk_modulate;
+    use crate::dsp::cqpsk_mod::{TransmitPulse, cqpsk_modulate, measured_pulse_response};
     use crate::dsp::rrc_filter::RrcFilter;
     use crate::p25::types::Dibit;
 
@@ -295,6 +333,160 @@ mod tests {
         );
     }
 
+    /// The #155 edges, flat over the BAAA-B spectrum (§8.3: zero from
+    /// 2880 Hz), the default until #165.
+    const BAAA_B_PASSBAND_EDGE_HZ: f32 = 2880.0;
+    const BAAA_B_STOPBAND_EDGE_HZ: f32 = 3840.0;
+
+    /// Frequency step of the full-chain response, in hertz.
+    const GRID_STEP_HZ: f64 = 10.0;
+
+    /// The full-chain response is computed to ± this, in hertz: neither
+    /// transmit pulse has energy above 7 kHz.
+    const GRID_EDGE_HZ: f64 = 8000.0;
+
+    /// Symbols each side of the centre counted as ISI.
+    const ISI_SPAN_SYMBOLS: i32 = 12;
+
+    /// Timing phases tried per symbol period.
+    const TIMING_PHASES: i32 = 50;
+
+    /// Amplitude response of the BAAA-B §8.3 raised cosine at `hz`.
+    fn baaa_b_response(hz: f64) -> f64 {
+        let f = hz.abs();
+        if f <= 1920.0 {
+            1.0
+        } else if f >= 2880.0 {
+            0.0
+        } else {
+            0.5 * (1.0 + (std::f64::consts::PI * (f - 1920.0) / 960.0).cos())
+        }
+    }
+
+    /// Zero-phase amplitude response at `hz` of symmetric FIR taps at
+    /// `sample_rate` (the filters' constant delay is left out).
+    fn zero_phase_response(taps: &[f32], sample_rate: f64, hz: f64) -> f64 {
+        let centre = (taps.len() - 1) as f64 / 2.0;
+        let w = 2.0 * std::f64::consts::PI * hz / sample_rate;
+        taps.iter()
+            .enumerate()
+            .map(|(n, &c)| f64::from(c) * (w * (n as f64 - centre)).cos())
+            .sum()
+    }
+
+    /// Symbol SIR, in dB, of the transmit pulse `pulse` (amplitude
+    /// response in hertz) through the production decimator for
+    /// `sample_rate` and the receive filter `rx`, with the carrier
+    /// `offset_hz` off the channel centre, at the best timing phase.
+    ///
+    /// The decimator and receive filter run before the Costas loop
+    /// removes the offset, so in the signal's own frame they act at
+    /// f + offset. Every filter is linear phase, so the cascade is
+    /// computed from zero-phase responses on a 10 Hz grid; no aliasing
+    /// enters, since the pulse is zero beyond 7 kHz.
+    fn full_chain_sir_db(
+        pulse: fn(f64) -> f64,
+        sample_rate: u32,
+        rx: &[f32],
+        offset_hz: f64,
+    ) -> f64 {
+        let decimation = crate::pipeline::DecimationConfig::compute(sample_rate).unwrap();
+        let stages: Vec<(Vec<f32>, f64)> = decimation
+            .filters()
+            .iter()
+            .zip(&decimation.stages)
+            .map(|(filter, stage)| (filter.coefficients().to_vec(), f64::from(stage.input_rate)))
+            .collect();
+        let cascade = |hz: f64| -> f64 {
+            let at = hz + offset_hz;
+            let decimator: f64 = stages
+                .iter()
+                .map(|(taps, rate)| zero_phase_response(taps, *rate, at))
+                .product();
+            pulse(hz) * decimator * zero_phase_response(rx, f64::from(IF_SAMPLE_RATE_HZ), at)
+        };
+        let points = (2.0 * GRID_EDGE_HZ / GRID_STEP_HZ) as usize + 1;
+        let spectrum: Vec<(f64, f64)> = (0..points)
+            .map(|k| {
+                let hz = -GRID_EDGE_HZ + k as f64 * GRID_STEP_HZ;
+                (hz, cascade(hz))
+            })
+            .collect();
+        let impulse = |seconds: f64| -> num_complex::Complex<f64> {
+            spectrum
+                .iter()
+                .map(|&(hz, h)| {
+                    num_complex::Complex::from_polar(h, 2.0 * std::f64::consts::PI * hz * seconds)
+                })
+                .sum()
+        };
+        let symbol = 1.0 / 4800.0;
+        (-TIMING_PHASES / 2..=TIMING_PHASES / 2)
+            .map(|phase| {
+                let t0 = f64::from(phase) * symbol / f64::from(TIMING_PHASES);
+                let isi: f64 = (-ISI_SPAN_SYMBOLS..=ISI_SPAN_SYMBOLS)
+                    .filter(|&k| k != 0)
+                    .map(|k| impulse(t0 + f64::from(k) * symbol).norm_sqr())
+                    .sum();
+                10.0 * (impulse(t0).norm_sqr() / isi).log10()
+            })
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// The #165 guard: against the pulse measured on the air (#164), the
+    /// decimator and the default receive filter leave at least 35 dB of
+    /// symbol SIR at 2.4 and 6 MS/s, with the carrier on the channel
+    /// centre and 600 Hz off it (the SRRCS recordings measure 450 to
+    /// 600 Hz). The #155 filter left 23 to 29 dB.
+    #[test]
+    fn full_chain_is_isi_free_on_the_measured_pulse() {
+        let rx = CqpskRxFilter::Spec.coefficients();
+        for sample_rate in [2_400_000, 6_000_000] {
+            for offset_hz in [0.0, 600.0] {
+                let sir = full_chain_sir_db(measured_pulse_response, sample_rate, &rx, offset_hz);
+                assert!(
+                    sir >= 35.0,
+                    "{sample_rate} S/s, {offset_hz} Hz off: SIR {sir:.1} dB"
+                );
+            }
+        }
+    }
+
+    /// Documents why #165 moved the edges: the #155 filter, flat only
+    /// over the BAAA-B band, cuts the measured pulse's skirts.
+    #[test]
+    fn baaa_b_edges_leave_isi_on_the_measured_pulse() {
+        let rx = design_spec_rx(BAAA_B_PASSBAND_EDGE_HZ, BAAA_B_STOPBAND_EDGE_HZ, RX_TAPS);
+        for sample_rate in [2_400_000, 6_000_000] {
+            for offset_hz in [0.0, 600.0] {
+                let sir = full_chain_sir_db(measured_pulse_response, sample_rate, &rx, offset_hz);
+                assert!(
+                    (20.0..30.0).contains(&sir),
+                    "{sample_rate} S/s, {offset_hz} Hz off: SIR {sir:.1} dB"
+                );
+            }
+        }
+    }
+
+    /// The spec case, documented: against the BAAA-B raised cosine (which
+    /// is not what SRRCS sends) the default filter leaves 25 to 31 dB.
+    /// The filter itself is flat over the BAAA-B band; what is left is the
+    /// decimators' droop inside it (-1.2 dB at 2880 Hz at 2.4 MS/s), which
+    /// the wider pulse hides.
+    #[test]
+    fn full_chain_on_the_baaa_b_pulse() {
+        let rx = CqpskRxFilter::Spec.coefficients();
+        for sample_rate in [2_400_000, 6_000_000] {
+            for offset_hz in [0.0, 600.0] {
+                let sir = full_chain_sir_db(baaa_b_response, sample_rate, &rx, offset_hz);
+                assert!(
+                    (24.0..33.0).contains(&sir),
+                    "{sample_rate} S/s, {offset_hz} Hz off: SIR {sir:.1} dB"
+                );
+            }
+        }
+    }
+
     /// Equivalent noise bandwidth of `coefficients` relative to the symbol
     /// rate, in dB.
     fn noise_bandwidth_db(coefficients: &[f32]) -> f64 {
@@ -304,18 +496,52 @@ mod tests {
         10.0 * (hertz / 4800.0).log10()
     }
 
+    /// Effective noise bandwidth, in dB, of the receive filter `rx` on
+    /// the transmit pulse `pulse`: 1/g₀², g₀ the peak of their unit-energy
+    /// convolution.
+    fn effective_noise_bandwidth_db(pulse: TransmitPulse, rx: &[f32]) -> f64 {
+        let transmit = pulse.taps(SAMPLES_PER_SYMBOL);
+        let peak = (0..transmit.len() + rx.len() - 1)
+            .map(|n| {
+                transmit
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| Some(f64::from(t * rx.get(n.checked_sub(i)?)?)))
+                    .sum::<f64>()
+                    .abs()
+            })
+            .fold(0.0, f64::max);
+        -20.0 * peak.log10()
+    }
+
     #[test]
-    fn noise_bandwidth_constant_matches_the_filters() {
-        let spec = noise_bandwidth_db(&CqpskRxFilter::Spec.coefficients());
+    fn effective_noise_bandwidth_constant_matches_the_filter_on_the_measured_pulse() {
+        let spec = CqpskRxFilter::Spec.coefficients();
+        let measured = effective_noise_bandwidth_db(TransmitPulse::MeasuredSrrcs, &spec);
         assert!(
-            (spec - SPEC_RX_NOISE_BANDWIDTH_DB).abs() < 0.01,
-            "spec: {spec:.3} dB"
+            (measured - RX_EFFECTIVE_NOISE_BANDWIDTH_DB).abs() < 0.01,
+            "measured pulse: {measured:.3} dB"
         );
-        let rrc = noise_bandwidth_db(&CqpskRxFilter::Rrc.coefficients());
+    }
+
+    /// The BAAA-B case, documented: the filter is flat over the raised
+    /// cosine, so the effective figure is the filter's own noise
+    /// bandwidth (2.87 dB) less the raised cosine's 1 - α/4 (0.22 dB).
+    /// A matched filter (the pulse itself) loses nothing.
+    #[test]
+    fn effective_noise_bandwidth_of_the_baaa_b_pulse_is_the_filters() {
+        let spec = CqpskRxFilter::Spec.coefficients();
+        let filter = noise_bandwidth_db(&spec);
+        assert!((filter - 2.87).abs() < 0.01, "filter: {filter:.3} dB");
+        let baaa_b = effective_noise_bandwidth_db(TransmitPulse::RaisedCosine(TX_ROLLOFF), &spec);
+        let expected = filter + 10.0 * (1.0 - f64::from(TX_ROLLOFF) / 4.0).log10();
         assert!(
-            rrc.abs() < 0.05,
-            "an RRC's noise bandwidth is the symbol rate: {rrc:.3} dB"
+            (baaa_b - expected).abs() < 0.02,
+            "{baaa_b:.3} vs {expected:.3} dB"
         );
+        let measured = TransmitPulse::MeasuredSrrcs.taps(SAMPLES_PER_SYMBOL);
+        let matched = effective_noise_bandwidth_db(TransmitPulse::MeasuredSrrcs, &measured);
+        assert!(matched.abs() < 0.01, "matched: {matched:.3} dB");
     }
 
     #[test]
@@ -346,7 +572,7 @@ mod tests {
             .collect();
         let measured = symbols.iter().sum::<f32>() / symbols.len() as f32;
         let nominal = nominal_symbol_power(0.85, &coefficients);
-        assert!((nominal - 2.94).abs() < 0.02, "nominal {nominal}");
+        assert!((nominal - 1.96).abs() < 0.02, "nominal {nominal}");
         assert!(
             (measured / nominal - 1.0).abs() < 0.01,
             "{measured} vs {nominal}"
@@ -373,15 +599,16 @@ mod tests {
         }
         let dc = magnitude(&coefficients, 0.0);
         let db = |hz| 20.0 * (magnitude(&coefficients, hz) / dc).log10();
-        // Flat where the transmitted spectrum is strong; the 51-tap window
-        // softens the edge (-0.2 dB at 2400 Hz, -1.6 dB at 2880 Hz, where
-        // the transmit filter is already at zero); over 60 dB of rejection
-        // from one symbol rate up.
-        assert!(db(1920.0).abs() < 0.05, "1920 Hz: {:.2} dB", db(1920.0));
-        assert!(db(2400.0) > -0.3, "2400 Hz: {:.2} dB", db(2400.0));
-        assert!(db(2880.0) > -2.0, "2880 Hz: {:.2} dB", db(2880.0));
-        for hz in [4800.0, 6000.0, 9000.0, 12_000.0] {
-            assert!(db(hz) < -60.0, "{hz} Hz: {:.2} dB", db(hz));
+        // Flat over the measured pulse to 3.5 kHz; the 51-tap window
+        // softens the edges (-0.5 dB at 4000 Hz, -25.6 dB at 6000 Hz,
+        // where the pulse itself is at -26 dB); over 80 dB of rejection
+        // from 7 kHz up.
+        assert!(db(2880.0).abs() < 0.05, "2880 Hz: {:.2} dB", db(2880.0));
+        assert!(db(3500.0) > -0.1, "3500 Hz: {:.2} dB", db(3500.0));
+        assert!(db(4000.0) > -1.0, "4000 Hz: {:.2} dB", db(4000.0));
+        assert!(db(6000.0) < -20.0, "6000 Hz: {:.2} dB", db(6000.0));
+        for hz in [7000.0, 9000.0, 12_000.0] {
+            assert!(db(hz) < -80.0, "{hz} Hz: {:.2} dB", db(hz));
         }
     }
 

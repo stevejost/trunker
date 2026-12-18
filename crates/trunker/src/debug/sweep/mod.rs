@@ -474,7 +474,10 @@ mod tests {
         let plan = Plan::load(&bench.join("agc_alpha_plan.json")).unwrap();
         assert_eq!(plan.points.len(), 4);
         assert_eq!(plan.clips.len(), 4);
+        let gains = Plan::load(&bench.join("gardner_gain_plan.json")).unwrap();
+        assert_eq!(gains.points.len(), 15);
         let set = clip_set::ClipSet::load(&bench.join("srrcs_clips.json")).unwrap();
+        assert_eq!(gains.clips.len(), set.clips.len(), "every clip of the set");
         for recording in set.recordings.keys() {
             let holdout = set
                 .clips

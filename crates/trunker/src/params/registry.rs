@@ -145,22 +145,6 @@ macro_rules! real {
     };
 }
 
-/// An optional real-valued (`Option<f32>`) parameter at `field`: the
-/// value 0 stands for `None`.
-macro_rules! optional {
-    ($key:literal, $($field:ident).+, $min:expr, $max:expr, $doc:literal) => {
-        ParamSpec {
-            key: $key,
-            doc: $doc,
-            min: $min,
-            max: $max,
-            kind: ValueKind::Real,
-            get: |p| p.$($field).+.map_or(0.0, f64::from),
-            set: |p, v| p.$($field).+ = (v != 0.0).then_some(v as f32),
-        }
-    };
-}
-
 /// A whole-number (usize or u32) parameter at `field`.
 macro_rules! integer {
     ($key:literal, $($field:ident).+, $min:expr, $max:expr, $doc:literal) => {
@@ -283,49 +267,42 @@ static REGISTRY: &[ParamSpec] = &[
         gardner.gain_mu,
         0.0,
         1.0,
-        "Timing loop proportional gain, samples per unit of error"
+        "Timing loop proportional gain after the first sync, samples per unit of normalised error"
     ),
     real!(
         "gardner.gain_omega",
         gardner.gain_omega,
         0.0,
         0.01,
-        "Timing loop integral gain, samples/symbol per unit of error x abs(symbol)"
+        "Timing loop integral gain after the first sync, samples/symbol per unit of normalised error"
     ),
     real!(
         "gardner.omega_limit",
         gardner.omega_limit,
         0.0,
-        1.0,
-        "Largest deviation of samples per symbol from 5, samples (absolute)"
+        0.5,
+        "Largest deviation of samples per symbol from its centre (5 or the clock seed), samples"
     ),
     real!(
         "gardner.error_clip",
         gardner.error_clip,
         0.01,
         100.0,
-        "Timing error clipped to +/- this"
+        "Normalised timing error clipped to +/- this"
     ),
-    optional!(
+    real!(
         "gardner.acquisition_gain_mu",
         gardner.acquisition_gain_mu,
         0.0,
         1.0,
-        "Proportional gain until the first frame sync; 0 = gain_mu throughout (off)"
+        "Timing loop proportional gain until the first sync (omega held until then)"
     ),
-    optional!(
-        "gardner.ted_power_alpha",
-        gardner.ted_power_alpha,
-        0.0,
+    real!(
+        "gardner.power_alpha",
+        gardner.power_alpha,
+        1e-6,
         1.0,
-        "Timing error normalisation: symbol power smoothing per symbol; 0 = off"
-    ),
-    optional!(
-        "gardner.ted_power_reference",
-        gardner.ted_power_reference,
-        0.0,
-        100.0,
-        "Timing error normalisation: symbol power the error is scaled to; 0 = nominal (gain-neutral)"
+        "Smoothing per symbol of the symbol power that normalises the timing error"
     ),
     real!(
         "costas.alpha",
@@ -346,7 +323,7 @@ static REGISTRY: &[ParamSpec] = &[
         costas.max_phase,
         0.01,
         std::f64::consts::PI,
-        "Costas phase clamp, +/- rad"
+        "Costas phase limit around its reference (seed or last sync), +/- rad"
     ),
     real!(
         "costas.max_frequency",
@@ -366,6 +343,41 @@ static REGISTRY: &[ParamSpec] = &[
         "costas.normalize_detector",
         costas.normalize_detector,
         "Costas detector over abs(product), times the nominal abs(product) (gain-neutral)"
+    ),
+    real!(
+        "costas.error_clip",
+        costas.error_clip,
+        0.0,
+        100.0,
+        "Costas detector clipped to +/- this many nominal abs(product); 0 = no clip"
+    ),
+    integer!(
+        "afc.coarse_block_samples",
+        afc.coarse_block_samples,
+        24.0,
+        24_000.0,
+        "AFC coarse acquisition: IF samples per block"
+    ),
+    integer!(
+        "afc.coarse_blocks",
+        afc.coarse_blocks,
+        0.0,
+        100.0,
+        "AFC coarse acquisition blocks after a cold start finds no sync within its timeout; 0 = none"
+    ),
+    real!(
+        "afc.tracking_gain",
+        afc.tracking_gain,
+        0.0,
+        1.0,
+        "AFC: share of the Costas phase moved into the rotator per symbol in a data unit; 0 = off"
+    ),
+    integer!(
+        "afc.costas_hold_symbols",
+        afc.costas_hold_symbols,
+        0.0,
+        1e6,
+        "Consecutive symbols outside a data unit before a confirmed Costas loop is held; 0 = never"
     ),
     integer!(
         "sync.cqpsk_max_bit_errors",
@@ -786,20 +798,6 @@ mod tests {
         );
         let error = apply_assignment(&mut params, "agc.alpha=fast").unwrap_err();
         assert!(error.to_string().contains("'fast'"), "{error}");
-    }
-
-    #[test]
-    fn zero_turns_an_optional_parameter_off() {
-        let mut params = ReceiverParams::default();
-        apply_assignment(&mut params, "gardner.ted_power_alpha=0.05").unwrap();
-        assert_eq!(params.gardner.ted_power_alpha, Some(0.05));
-        assert_eq!(
-            changed(&params),
-            vec!["gardner.ted_power_alpha=0.05".to_string()]
-        );
-        apply_assignment(&mut params, "gardner.ted_power_alpha=0").unwrap();
-        assert_eq!(params.gardner.ted_power_alpha, None);
-        assert_eq!(params, ReceiverParams::default());
     }
 
     #[test]

@@ -202,6 +202,7 @@ pub fn fields(tap: TapId) -> &'static [Field] {
             ("phase", F32),
             ("frequency", F32),
             ("detector", F32),
+            ("afc_hz", F32),
         ],
         TapId::Slicer => &[("level", F32), ("dibit", U8)],
         TapId::C4fm => &[("discriminator", F32), ("baseband", F32)],

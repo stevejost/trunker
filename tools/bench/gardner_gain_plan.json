@@ -1,0 +1,20 @@
+{
+  "note": "#163 timing loop gains, normalised error: the proportional gain across its flat range and the integral gain off or on, over every SRRCS clip (tune and holdout).",
+  "clip_set": "srrcs_clips.json",
+  "modulation": "cqpsk",
+  "grid": {
+    "gardner.gain_mu": [0.006, 0.012, 0.018, 0.025, 0.05],
+    "gardner.gain_omega": [0.0, 0.000002, 0.00001]
+  },
+  "objective": {
+    "terms": [
+      {"metric": "impaired_pct", "role": "voice", "weight": 1},
+      {"metric": "tsbks", "role": "control", "weight": 0.01}
+    ],
+    "tie_break": {"metric": "phase_error_rms_deg", "role": "any"}
+  },
+  "guards": [
+    {"metric": "impaired_pct", "role": "voice", "tolerance": 0.5},
+    {"metric": "tsbks", "role": "control", "tolerance": 0}
+  ]
+}

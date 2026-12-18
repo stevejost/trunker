@@ -14,6 +14,12 @@ use num_complex::Complex;
 /// to avoid injecting gain noise into the Costas loop during fades.
 /// Too fast (e.g., 0.45) pumps gain sample-by-sample and destabilizes
 /// CQPSK carrier recovery.
+///
+/// Kept by the #163 sweep: with the cold start fixed and the timing error
+/// normalised, 0.0005, 0.001, 0.002 and 0.005 are equal within the
+/// noise on the SRRCS clips (voice impaired 2.8 to 3.0%), and a slower
+/// AGC follows a keyup more slowly (to within 2× of the reference in 57
+/// samples at 0.005, 288 at 0.001).
 pub const DEFAULT_ALPHA: f32 = 0.005;
 
 /// Default target RMS amplitude after normalization (full scale 1.0).
@@ -22,19 +28,69 @@ pub const DEFAULT_REFERENCE: f32 = 0.85;
 /// Minimum RMS power estimate to avoid division by zero.
 const MIN_POWER: f32 = 1e-12;
 
+/// Mean power that needs no starting guess: the running mean of every
+/// sample so far until that would weight a new sample less than `alpha`,
+/// then an exponential moving average of smoothing factor `alpha`. In
+/// other words the weight of sample n (from 0) is max(alpha, 1/(n+1)).
+///
+/// A fixed seed is wrong by orders of magnitude on a real channel (about
+/// -44 dBFS against a seed of 0 dB), and an EMA of alpha 0.005 needs
+/// about 2000 samples (81 ms at the 24 kHz IF) to forget it (#116); the
+/// running mean is right from the first sample and as smooth as the EMA
+/// after 1/alpha samples.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WarmStartPower {
+    /// Smoothing factor of the EMA, per sample (0..1].
+    alpha: f32,
+    /// Samples averaged so far; stops counting once the EMA takes over.
+    samples: u32,
+    /// Samples whose running-mean weight 1/n is above `alpha`.
+    running_mean_samples: u32,
+    /// The estimate, or the seed before the first sample.
+    estimate: f32,
+}
+
+impl WarmStartPower {
+    /// An estimate that reads `seed` until the first sample.
+    pub(crate) fn new(alpha: f32, seed: f32) -> Self {
+        Self {
+            alpha,
+            samples: 0,
+            running_mean_samples: ((1.0 / alpha).ceil() as u32).saturating_sub(1),
+            estimate: seed,
+        }
+    }
+
+    /// Add one sample's `power`; return the new estimate.
+    #[inline]
+    pub(crate) fn update(&mut self, power: f32) -> f32 {
+        let weight = if self.samples < self.running_mean_samples {
+            self.samples += 1;
+            1.0 / self.samples as f32
+        } else {
+            self.alpha
+        };
+        self.estimate += weight * (power - self.estimate);
+        self.estimate
+    }
+
+    /// The current estimate.
+    pub(crate) fn value(&self) -> f32 {
+        self.estimate
+    }
+}
+
 /// RMS-based automatic gain control for complex samples.
 ///
-/// Tracks the input signal power with an exponential moving average
-/// and scales samples so the output RMS converges to the reference
-/// level.
+/// Tracks the input signal power (see [`WarmStartPower`]: the running
+/// mean, then an exponential moving average) and scales samples so the
+/// output RMS converges to the reference level.
 #[derive(Debug)]
 pub struct Agc {
-    /// Smoothing factor for power estimate (0..1).
-    alpha: f32,
     /// Target RMS amplitude.
     reference: f32,
-    /// Exponential moving average of |sample|^2.
-    power_estimate: f32,
+    /// Mean of |sample|^2.
+    power: WarmStartPower,
 }
 
 impl Agc {
@@ -43,20 +99,22 @@ impl Agc {
     /// * `alpha` - Smoothing factor for power tracking (0..1). Higher
     ///   values adapt faster.
     /// * `reference` - Target RMS amplitude for the output signal.
+    ///
+    /// The gain is unity until the first sample, which sets it.
     pub fn new(alpha: f32, reference: f32) -> Self {
         Self {
-            alpha,
             reference,
-            power_estimate: reference * reference,
+            power: WarmStartPower::new(alpha, reference * reference),
         }
     }
 
-    /// Reset the power estimate to its initial value.
+    /// Restart the power estimate: the next sample sets the gain again,
+    /// as after [`new`](Self::new).
     ///
     /// Call this when the signal path is being reset for re-acquisition
     /// so the AGC starts fresh instead of holding stale gain.
     pub fn reset(&mut self) {
-        self.power_estimate = self.reference * self.reference;
+        *self = Self::new(self.power.alpha, self.reference);
     }
 
     /// Current gain factor applied to input samples.
@@ -64,16 +122,14 @@ impl Agc {
     /// Computed as `reference / sqrt(power_estimate)`. Higher values
     /// indicate weaker input signal being boosted.
     pub fn gain(&self) -> f32 {
-        self.reference / self.power_estimate.max(MIN_POWER).sqrt()
+        self.reference / self.power.value().max(MIN_POWER).sqrt()
     }
 
     /// Process one complex sample, returning the gain-normalized output.
     #[inline]
     pub fn process(&mut self, sample: Complex<f32>) -> Complex<f32> {
-        let power = sample.norm_sqr();
-        self.power_estimate = self.alpha * power + (1.0 - self.alpha) * self.power_estimate;
-        let gain = self.reference / self.power_estimate.max(MIN_POWER).sqrt();
-        sample * gain
+        self.power.update(sample.norm_sqr());
+        sample * self.gain()
     }
 }
 
@@ -197,7 +253,7 @@ mod tests {
     #[test]
     fn default_uses_expected_constants() {
         let agc = Agc::default();
-        assert!((agc.alpha - DEFAULT_ALPHA).abs() < 1e-6);
+        assert!((agc.power.alpha - DEFAULT_ALPHA).abs() < 1e-6);
         assert!((agc.reference - DEFAULT_REFERENCE).abs() < 1e-6);
     }
 
@@ -248,6 +304,71 @@ mod tests {
         assert!(
             slow_var < fast_var,
             "slow AGC should have less gain variance: slow={slow_var:.6}, fast={fast_var:.6}"
+        );
+    }
+
+    /// Amplitude of a -44 dBFS channel, the level of a real SRRCS voice
+    /// channel at the IF (#116).
+    const WEAK_CHANNEL_AMPLITUDE: f32 = 0.0063;
+
+    #[test]
+    fn cold_start_gain_is_right_from_the_first_sample() {
+        let mut agc = Agc::default();
+        assert_eq!(agc.gain(), 1.0, "unity until the first sample");
+        let output = agc.process(Complex::new(WEAK_CHANNEL_AMPLITUDE, 0.0));
+        assert!(
+            (output.norm() - DEFAULT_REFERENCE).abs() < 1e-4,
+            "{}",
+            output.norm()
+        );
+    }
+
+    #[test]
+    fn cold_start_is_the_running_mean_until_alpha_takes_over() {
+        let mut power = WarmStartPower::new(0.25, 100.0);
+        // Weights 1, 1/2, 1/3: the mean of 1, 2 and 6, whatever the seed.
+        for sample in [1.0, 2.0, 6.0] {
+            power.update(sample);
+        }
+        assert!((power.value() - 3.0).abs() < 1e-6, "{}", power.value());
+        // From the fourth sample on 1/(n+1) = 0.25 is not above alpha:
+        // the EMA.
+        power.update(7.0);
+        assert!((power.value() - 4.0).abs() < 1e-6, "{}", power.value());
+        power.update(0.0);
+        assert!((power.value() - 3.0).abs() < 1e-6, "{}", power.value());
+    }
+
+    #[test]
+    fn reset_restarts_the_running_mean() {
+        let mut agc = Agc::default();
+        for _ in 0..SETTLE_SAMPLES {
+            agc.process(Complex::new(1.0, 0.0));
+        }
+        agc.reset();
+        assert_eq!(agc.gain(), 1.0);
+        let output = agc.process(Complex::new(WEAK_CHANNEL_AMPLITUDE, 0.0));
+        assert!((output.norm() - DEFAULT_REFERENCE).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_keyup_after_noise_is_followed_at_alpha() {
+        // 30 dB of step after the running mean has handed over to the
+        // EMA: the gain falls at the EMA's rate, so the output overshoots
+        // for a while (the cost of a smooth gain during fades).
+        let mut agc = Agc::default();
+        for _ in 0..SETTLE_SAMPLES {
+            agc.process(Complex::new(WEAK_CHANNEL_AMPLITUDE / 31.6, 0.0));
+        }
+        let keyup = Complex::new(WEAK_CHANNEL_AMPLITUDE, 0.0);
+        let first = agc.process(keyup).norm();
+        assert!(first > 10.0 * DEFAULT_REFERENCE, "{first}");
+        // Within 2x of the reference after ln(0.75)/ln(1 - alpha) ≈ 57
+        // samples.
+        let overshoot = (0..60).map(|_| agc.process(keyup).norm()).last();
+        assert!(
+            overshoot.is_some_and(|level| level < 2.0 * DEFAULT_REFERENCE),
+            "{overshoot:?}"
         );
     }
 

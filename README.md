@@ -558,9 +558,9 @@ trunker/
 │   │   ├── fm_demod.rs          # C4FM FM discriminator
 │   │   ├── cqpsk_demod.rs       # CQPSK coherent demodulator (simulcast)
 │   │   ├── cqpsk_mod.rs         # CQPSK modulator (test signal generation)
+│   │   ├── afc.rs               # CQPSK automatic frequency control, LO error (ppm)
 │   │   ├── costas.rs            # Costas PLL for carrier recovery
-│   │   ├── gardner.rs           # Gardner timing error detector
-│   │   ├── gardner_timing.rs    # Gardner clock recovery loop
+│   │   ├── gardner.rs           # Gardner timing error detector and clock recovery loop
 │   │   ├── timing.rs            # Symbol timing recovery (C4FM path)
 │   │   ├── slicer.rs            # Dibit decision slicer
 │   │   ├── filter.rs            # FIR decimating low-pass filter

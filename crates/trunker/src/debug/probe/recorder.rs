@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::pulse::{CarrierTrack, PulseCollector, PulseUnit, PulseWriter, SymbolRecord, fit_pulse};
 use super::stats::Stats;
 use super::taps::{EventTap, StreamTap, TapId};
+use crate::dsp::afc::rotation_per_symbol;
 use crate::dsp::agc::Agc;
 use crate::dsp::costas::CostasLoop;
 use crate::dsp::gardner::GardnerTed;
@@ -56,8 +57,9 @@ pub struct Recorder {
     lines: Vec<Value>,
     /// IF instant of the symbol being decided (from the Gardner tap).
     symbol_if_time: f64,
-    /// Costas phase after the symbol being decided.
-    symbol_costas_phase: f32,
+    /// Carrier rotation (AFC offset plus Costas phase) after the symbol
+    /// being decided, in radians per symbol.
+    symbol_carrier_rotation: f32,
     /// How pulse fits remove the carrier.
     track: CarrierTrack,
 }
@@ -81,7 +83,7 @@ impl Recorder {
             stats: stats.then(Stats::default),
             lines: Vec::new(),
             symbol_if_time: 0.0,
-            symbol_costas_phase: 0.0,
+            symbol_carrier_rotation: 0.0,
             track,
         };
         if taps.is_empty() {
@@ -316,18 +318,22 @@ impl Probe for Recorder {
         }
     }
 
-    fn carrier(&mut self, product: Complex<f32>, costas: &CostasLoop) {
-        self.symbol_costas_phase = costas.phase();
+    fn carrier(&mut self, product: Complex<f32>, costas: &CostasLoop, afc_offset_hz: f64) {
+        // The whole rotation per symbol: the AFC's offset plus what the
+        // Costas loop holds.
+        let rotation = f64::from(costas.phase()) + rotation_per_symbol(afc_offset_hz);
+        self.symbol_carrier_rotation = rotation as f32;
         if let Some(tap) = self.streams.carrier.as_mut() {
             tap.f32(product.re)
                 .f32(product.im)
                 .f32(costas.phase())
                 .f32(costas.frequency())
                 .f32(costas.last_error())
+                .f32(afc_offset_hz as f32)
                 .end();
         }
         if let Some(stats) = self.stats.as_mut() {
-            stats.current.costas_phase.add(f64::from(costas.phase()));
+            stats.current.carrier_rotation.add(rotation);
             stats
                 .current
                 .costas_detector
@@ -352,7 +358,7 @@ impl Probe for Recorder {
             pulse.collector.symbol(SymbolRecord {
                 dibit,
                 if_time: self.symbol_if_time,
-                costas_phase: self.symbol_costas_phase,
+                carrier_rotation: self.symbol_carrier_rotation,
             });
         }
         self.symbol_count += 1;

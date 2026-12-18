@@ -3,10 +3,7 @@
 use serde_json::{Value, json};
 
 use super::pulse::{PulseFit, REPORT_FREQUENCIES_HZ};
-use crate::p25::consts::SYMBOL_RATE;
-
-/// P25 symbol rate, for converting the Costas rotation to hertz.
-const SYMBOL_RATE_HZ: f64 = SYMBOL_RATE as f64;
+use crate::dsp::afc::rotation_offset_hz;
 
 /// Degrees of phase per level of the CQPSK slicer (±1 and ±3 are ±45°
 /// and ±135°).
@@ -78,8 +75,9 @@ pub struct Interval {
     pub(super) gardner_clipped: u64,
     /// TP4: samples per symbol minus 5.
     pub(super) omega_deviation: Moments,
-    /// TP6: Costas phase, radians per symbol.
-    pub(super) costas_phase: Moments,
+    /// TP6: carrier rotation (AFC offset plus Costas phase), radians per
+    /// symbol.
+    pub(super) carrier_rotation: Moments,
     /// TP6: Costas detector output.
     pub(super) costas_detector: Moments,
     /// TP7: level error of each decision, in levels.
@@ -115,7 +113,7 @@ impl Interval {
             (&mut self.agc_output_power, &other.agc_output_power),
             (&mut self.gardner_error, &other.gardner_error),
             (&mut self.omega_deviation, &other.omega_deviation),
-            (&mut self.costas_phase, &other.costas_phase),
+            (&mut self.carrier_rotation, &other.carrier_rotation),
             (&mut self.costas_detector, &other.costas_detector),
             (&mut self.level_error, &other.level_error),
             (&mut self.sync_bit_errors, &other.sync_bit_errors),
@@ -178,13 +176,10 @@ impl Interval {
     }
 
     fn carrier_line(&self) -> Option<Value> {
-        (self.costas_phase.count() > 0).then(|| {
-            let cfo_hz = self
-                .costas_phase
-                .mean()
-                .map(|phase| phase * SYMBOL_RATE_HZ / std::f64::consts::TAU);
-            json!({"stage": "carrier", "phase_mean_rad": self.costas_phase.mean(),
-                   "phase_std_rad": self.costas_phase.std(), "cfo_hz": cfo_hz,
+        (self.carrier_rotation.count() > 0).then(|| {
+            let cfo_hz = self.carrier_rotation.mean().map(rotation_offset_hz);
+            json!({"stage": "carrier", "phase_mean_rad": self.carrier_rotation.mean(),
+                   "phase_std_rad": self.carrier_rotation.std(), "cfo_hz": cfo_hz,
                    "detector_rms": self.costas_detector.rms()})
         })
     }

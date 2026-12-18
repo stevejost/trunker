@@ -91,9 +91,9 @@ pub struct SymbolRecord {
     pub dibit: Dibit,
     /// IF sample index of the symbol's on-time instant (fractional).
     pub if_time: f64,
-    /// Costas phase after the symbol: the carrier's rotation per symbol,
-    /// in radians.
-    pub costas_phase: f32,
+    /// The carrier's rotation per symbol after the symbol, in radians:
+    /// the AFC's offset plus the Costas phase.
+    pub carrier_rotation: f32,
 }
 
 /// One re-encoded TSDU and the IF it was received in.
@@ -336,7 +336,7 @@ impl UnitInProgress {
         let mean_phase = self
             .symbols
             .iter()
-            .map(|r| f64::from(r.costas_phase))
+            .map(|r| f64::from(r.carrier_rotation))
             .sum::<f64>()
             / self.symbols.len() as f64;
         let margin = SEGMENT_MARGIN_SAMPLES as f64;
@@ -799,7 +799,7 @@ mod tests {
         let record = |k: usize, jitter: f64| SymbolRecord {
             dibit: Dibit::new(0),
             if_time: 12.25 + 5.0 * k as f64 + jitter,
-            costas_phase: 0.0,
+            carrier_rotation: 0.0,
         };
         let symbols: Vec<SymbolRecord> = (0..100)
             .map(|k| record(k, if k % 2 == 0 { 0.1 } else { -0.1 }))
