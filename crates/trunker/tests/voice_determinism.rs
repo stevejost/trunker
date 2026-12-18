@@ -32,14 +32,13 @@ use trunker::call_stream::{CallEvent, CallInput, voice_grants};
 use trunker::channel_manager::{ChannelManager, ChannelManagerConfig, IqDelivery};
 use trunker::decode::trunked::{self, TrunkedDecoderConfig};
 use trunker::decode::{DecoderEvent, EventSink};
-use trunker::dsp::channelizer::{Channelizer, FrontEnd};
+use trunker::dsp::channelizer::FrontEnd;
 use trunker::dsp::cqpsk_mod::cqpsk_modulate;
 use trunker::output::call_writer::AudioFormat;
 use trunker::p25::ident::IdentTable;
 use trunker::p25::nid::{DataUnit, NidIntegrityPolicy, NidWord};
 use trunker::p25::tsbk::{Tsbk, TsbkHeader, TsbkOpcode, TsbkPayload};
 use trunker::p25::types::{ChannelNumber, Dibit, Frequency, Nac, SourceId, TalkgroupId};
-use trunker::params::DecimationParams;
 use trunker::pipeline::Modulation;
 use trunker::sdr::cf32_reader::Cf32Reader;
 use trunker::sdr::sample_source::SampleSource;
@@ -208,14 +207,7 @@ fn decode_synthetic(signal: &[Complex<f32>], front_end: FrontEnd) -> Vec<String>
         max_channels: None,
         iq_delivery: IqDelivery::Lossless,
     };
-    let mut manager = match front_end {
-        FrontEnd::Channelizer => {
-            let channelizer =
-                Channelizer::new(SYNTHETIC_RATE, &DecimationParams::default()).unwrap();
-            ChannelManager::with_channelizer(config, channelizer)
-        }
-        FrontEnd::Ddc => ChannelManager::new(config),
-    };
+    let mut manager = ChannelManager::with_front_end(config, front_end).unwrap();
     let table = ident_table();
     for (talkgroup, channel) in (100..).zip(CHANNELS) {
         manager.handle_grants(&voice_grants(&grant(channel, talkgroup), &table));

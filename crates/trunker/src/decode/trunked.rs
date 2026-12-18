@@ -28,7 +28,6 @@ use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::tsbk::{Tsbk, TsbkPayload};
 use crate::p25::types::{Frequency, Nac};
-use crate::params::DecimationParams;
 use crate::pipeline::{self, ChannelPipeline, PipelineConfig};
 use crate::sdr::pacer::Pacer;
 use crate::sdr::sample_source::{SampleSource, SdrStatsHandles};
@@ -187,13 +186,11 @@ impl ControlReceiver {
             nid_integrity: config.nid_integrity,
             sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
         };
-        let mut pipeline = match channelizer {
-            Some(_) => ChannelPipeline::new_at_if(PipelineConfig {
-                sample_rate: pipeline::CHANNEL_RATE,
-                ..pipeline_config
-            })?,
-            None => ChannelPipeline::new(pipeline_config)?,
+        let front_end = match channelizer {
+            Some(_) => FrontEnd::Channelizer,
+            None => FrontEnd::Ddc,
         };
+        let mut pipeline = ChannelPipeline::for_front_end(pipeline_config, front_end)?;
         let lo_correction_hz = lo_error.map_or(0.0, |lo| lo.offset_hz(frequency));
         if let Some(lo_error) = lo_error {
             pipeline.seed_lo_error(lo_error);
@@ -434,8 +431,8 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
 
     /// When the sample just fed completed a channelizer block, run the
     /// control channel's IF of it through its pipeline and handle each
-    /// event. A retune in mid block ends the block for the old channel;
-    /// the new one starts with the next. Returns `Ok(false)` if the sink
+    /// event. A retune in mid block, asked for or done, ends the block for
+    /// the old channel; the new one starts with the next. Returns `Ok(false)` if the sink
     /// requested shutdown.
     fn process_cc_block<S: EventSink + ?Sized>(
         &mut self,
@@ -450,7 +447,12 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         let tunes = self.cc_tunes;
         let mut accepting = true;
         for &sample in &if_samples {
-            if self.cc_tunes != tunes {
+            // The rest of the block is the old channel's once the
+            // follower has moved on: a TSBK that rejects the channel asks
+            // for a retune, which happens after the block, or at the next
+            // used TSBK.
+            let retuning = self.cc_follower.frequency() != self.cc.frequency;
+            if retuning || self.cc_tunes != tunes {
                 break;
             }
             if let Some(event) = self.cc.pipeline.process_sample(sample)
@@ -945,14 +947,7 @@ impl VoiceCalls {
             max_channels: config.max_voices,
             iq_delivery,
         };
-        let channel_manager = match config.front_end {
-            FrontEnd::Channelizer => {
-                let channelizer =
-                    Channelizer::new(config.sample_rate, &DecimationParams::default())?;
-                ChannelManager::with_channelizer(manager_config, channelizer)
-            }
-            FrontEnd::Ddc => ChannelManager::new(manager_config),
-        };
+        let channel_manager = ChannelManager::with_front_end(manager_config, config.front_end)?;
         let recorder = config
             .output_dir
             .as_deref()
@@ -1277,6 +1272,7 @@ mod tests {
     use crate::p25::types::{ChannelNumber, Nac, SourceId, TalkgroupId};
     use crate::p25::voice::control::LinkControlFields;
     use crate::p25::voice::frame::VoiceFrame;
+    use crate::params::ReceiverParams;
     use crate::vocoder::FrameClass;
     use num_complex::Complex;
 
@@ -1866,6 +1862,42 @@ mod tests {
         assert_eq!(decoder.cc.pipeline.sample_count(), per_block);
     }
 
+    /// Once the follower has asked for another control channel, the old
+    /// channel's pipeline gets no more of the block; the new channel's
+    /// starts with the next block, whole.
+    #[test]
+    fn a_retune_asked_for_ends_the_block_for_the_old_channel() {
+        let config = decoder_config(None);
+        let mut decoder = decoder_with_call(&config);
+        let block = decoder
+            .voice
+            .channel_manager
+            .channelizer()
+            .unwrap()
+            .samples_per_block();
+        // The follower has moved to the alternate; the Tune is pending.
+        decoder.cc_follower = CcFollower::new(
+            Frequency::from_hz(config.center_frequency),
+            config.sample_rate,
+            &[Frequency::from_hz(ALTERNATE_CC_HZ)],
+            FollowTimings::at_sample_rate(config.sample_rate),
+        )
+        .unwrap();
+        let mut sink = CollectingSink::new();
+        let running = AtomicBool::new(true);
+        decoder
+            .decode_samples(silence(block), &running, Some(&mut sink))
+            .unwrap();
+        assert_eq!(decoder.cc.pipeline.sample_count(), 0, "old channel");
+
+        retune(&mut decoder, ALTERNATE_CC_HZ);
+        decoder
+            .decode_samples(silence(block), &running, Some(&mut sink))
+            .unwrap();
+        assert_eq!(decoder.cc.frequency.hz(), ALTERNATE_CC_HZ);
+        assert_eq!(decoder.cc.pipeline.sample_count(), block as u64 / 100);
+    }
+
     #[test]
     fn a_control_channel_tuned_with_the_lo_error_reports_its_whole_offset() {
         // #162: with the LO error known, the NCO carries the correction and
@@ -1875,7 +1907,7 @@ mod tests {
         let frequency = Frequency::from_hz(ALTERNATE_CC_HZ);
         let lo_error = LoError::from_offset(446.0, Frequency::from_hz(853_450_000)).unwrap();
         let channelizer =
-            Channelizer::new(config.sample_rate, &DecimationParams::default()).unwrap();
+            Channelizer::new(config.sample_rate, &ReceiverParams::production().decimation).unwrap();
         let receiver =
             ControlReceiver::new(&config, frequency, Some(lo_error), Some(&channelizer)).unwrap();
 

@@ -15,9 +15,17 @@
 //! each D input samples at which the IF is sampled differs (n = mD here,
 //! mD − 1 in the DDC), and each block's IF arrives when the block is
 //! complete: L / Fs later, 4.5 ms at 6 MS/s and 5.0 ms at 2.4 MS/s, on
-//! top of the filter's own delay, which the DDC had too. The samples of a
-//! block the input ends in are never filtered, as the DDC never emitted
-//! its filter's tail.
+//! top of the filter's own delay, which the DDC had too. The input's last
+//! partial block is not filtered: up to L − 1 samples at the end of a
+//! file (about 5 ms) are not decoded, where the DDC decoded all but the
+//! last D − 1.
+//!
+//! The forward and inverse FFTs are rustfft's, whose planner picks SIMD
+//! kernels for the CPU at run time (AVX and FMA, SSE4.1, NEON or scalar).
+//! Their rounding differs, so a decode is byte for byte repeatable on one
+//! machine, but another CPU may differ in the last bits of the IF and so
+//! in a few marginal frames: the gold digests are those of an x86_64
+//! host with AVX and FMA.
 //!
 //! # Method (overlap-save)
 //!
@@ -45,10 +53,13 @@
 //!   there has images around ±240 kHz that its first stage leaves at
 //!   −75 dB, and the DDC folded those in too.
 //! - **Phase.** The inverse FFT leaves the channel at δ and restarts the
-//!   phase of the k_c·Δ shift every block. A rotation per IF sample,
-//!   computed from the absolute sample index, puts both right: the output
-//!   is exp(−j2π·f_c·n / Fs)·(h ∗ x)[n] at n = b·L + m·D (block b, IF
-//!   sample m), as the NCO and cascade computed it.
+//!   phase of the k_c·Δ shift every block. A rotation per IF sample puts
+//!   both right: the output is exp(−j2π·f_c·n / Fs)·(h ∗ x)[n] at
+//!   n = b·L + m·D (block b, IF sample m), as the NCO and cascade
+//!   computed it. The phase at a block's start is f_c·b·L / Fs turns =
+//!   k_c·b·L / N + δ·b·L / Fs: the first part is computed exactly in
+//!   integers and the second is small, so the phase stays continuous
+//!   from block to block (to about 1e-7 turns after a year live).
 //!
 //! The derivation: with C = U·H, the block's circular convolution at its
 //! valid samples is
@@ -78,11 +89,11 @@ use crate::pipeline::{CHANNEL_RATE, DecimationConfig, DecimationError};
 /// Every count gives the same output; this one keeps a block short
 /// (4.5 ms of new samples at 6 MS/s) while the overlap stays a small
 /// share of it (15% at 6 MS/s, 5% at 2.4 MS/s).
-pub const MIN_CHANNEL_BINS: usize = 128;
+const MIN_CHANNEL_BINS: usize = 128;
 
 /// Filter response, relative to 0 Hz, below which a bin is not folded
 /// into a channel's IF: −120 dB.
-pub const FOLD_FLOOR: f32 = 1e-6;
+const FOLD_FLOOR: f32 = 1e-6;
 
 /// How channels get from the wideband stream to their 24 kHz IF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -92,7 +103,12 @@ pub enum FrontEnd {
     Channelizer,
     /// The per-channel NCO and decimation cascade used before #145, kept
     /// for A/B comparison until the channelizer is validated live (the
-    /// hidden `--front-end ddc`).
+    /// hidden `--front-end ddc`). Once the live ABBA comparison is done,
+    /// this variant, the flag, the NCO paths of the channel manager and
+    /// the trunked and control channel decoders, and the manager's
+    /// wideband batching go, and the bench (`p25 debug filter`, `probe`)
+    /// moves onto [`SingleChannel`] so its clips are bit-exact with
+    /// production again.
     Ddc,
 }
 
@@ -144,11 +160,13 @@ impl Channelizer {
         let forward = planner.plan_fft_forward(block_len);
         let inverse = planner.plan_fft_inverse(channel_bins);
         let scratch = vec![Complex::default(); forward.get_inplace_scratch_len()];
-        let mut channelizer = Self {
-            sample_rate: f64::from(sample_rate),
+        let sample_rate = f64::from(sample_rate);
+        let response = shifted_response(&prototype, forward.as_ref(), sample_rate, 0.0);
+        Ok(Self {
+            sample_rate,
             decimation,
             channel_bins,
-            folded_bins: block_len,
+            folded_bins: bins_to_fold(&response, channel_bins),
             new_per_block: decimation * (channel_bins - overlap_if),
             prototype,
             forward,
@@ -158,27 +176,7 @@ impl Channelizer {
             spectrum: vec![Complex::default(); block_len],
             scratch,
             blocks: 0,
-        };
-        channelizer.folded_bins = channelizer.bins_to_fold();
-        Ok(channelizer)
-    }
-
-    /// The bins a channel folds: the M around it, and M more on each side
-    /// until the filter is below [`FOLD_FLOOR`]; at most all N.
-    fn bins_to_fold(&self) -> usize {
-        let response = self.shifted_response(0.0);
-        let block_len = response.len();
-        let widest = (0..block_len / 2)
-            .filter(|&r| {
-                response[r].norm() > FOLD_FLOOR || response[block_len - 1 - r].norm() > FOLD_FLOOR
-            })
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let windows_each_side = widest
-            .saturating_sub(self.channel_bins / 2)
-            .div_ceil(self.channel_bins);
-        ((2 * windows_each_side + 1) * self.channel_bins).min(block_len)
+        })
     }
 
     /// Add one wideband sample. Returns `true` when it completes a block,
@@ -226,59 +224,99 @@ impl Channelizer {
         self.decimation
     }
 
-    /// Slots of a channel's inverse FFT (M).
-    pub fn channel_bins(&self) -> usize {
-        self.channel_bins
-    }
-
-    /// Bins folded into each channel's IF.
-    pub fn folded_bins(&self) -> usize {
-        self.folded_bins
-    }
-
     /// Index (from 0) of the first input sample of the last complete
     /// block: IF sample m of that block is the filter output at input
     /// sample `block_start() + m·D`.
     pub fn block_start(&self) -> u64 {
-        self.blocks.saturating_sub(1) * self.new_per_block as u64
+        self.last_block() * self.new_per_block as u64
+    }
+
+    /// Index (from 0) of the last complete block.
+    fn last_block(&self) -> u64 {
+        self.blocks.saturating_sub(1)
+    }
+
+    /// Slots of a channel's inverse FFT (M).
+    #[cfg(test)]
+    fn channel_bins(&self) -> usize {
+        self.channel_bins
     }
 
     /// The channel filter at the input rate, unit gain at 0 Hz.
-    pub fn prototype(&self) -> &[f32] {
+    #[cfg(test)]
+    pub(crate) fn prototype(&self) -> &[f32] {
         &self.prototype
     }
+}
 
-    /// The N-point DFT of the channel filter shifted by `residual_hz`:
-    /// h[j]·exp(j2π·δ·j / Fs), zero-padded to the block length.
-    fn shifted_response(&self, residual_hz: f64) -> Vec<Complex<f32>> {
-        let step = TAU * residual_hz / self.sample_rate;
-        let mut response = vec![Complex::default(); self.spectrum.len()];
-        for (j, (out, &tap)) in response.iter_mut().zip(&self.prototype).enumerate() {
-            *out = to_f32(Complex::from_polar(f64::from(tap), step * j as f64));
-        }
-        let mut scratch = vec![Complex::default(); self.forward.get_inplace_scratch_len()];
-        self.forward
-            .process_with_scratch(&mut response, &mut scratch);
-        response
+/// The N-point DFT (`forward`) of the channel filter `prototype` at
+/// `sample_rate` hertz, shifted by `residual_hz`: h[j]·exp(j2π·δ·j / Fs),
+/// zero-padded to the block length.
+fn shifted_response(
+    prototype: &[f32],
+    forward: &dyn Fft<f32>,
+    sample_rate: f64,
+    residual_hz: f64,
+) -> Vec<Complex<f32>> {
+    let step = TAU * residual_hz / sample_rate;
+    let mut response = vec![Complex::default(); forward.len()];
+    for (j, (out, &tap)) in response.iter_mut().zip(prototype).enumerate() {
+        *out = to_f32(Complex::from_polar(f64::from(tap), step * j as f64));
     }
+    let mut scratch = vec![Complex::default(); forward.get_inplace_scratch_len()];
+    forward.process_with_scratch(&mut response, &mut scratch);
+    response
+}
+
+/// The bins a channel folds, given the filter's unshifted `response`
+/// over the block: the `channel_bins` (M) around it, and M more on each
+/// side until the filter is below [`FOLD_FLOOR`]; at most all N.
+fn bins_to_fold(response: &[Complex<f32>], channel_bins: usize) -> usize {
+    let block_len = response.len();
+    let widest = (0..block_len / 2)
+        .filter(|&r| {
+            response[r].norm() > FOLD_FLOOR || response[block_len - 1 - r].norm() > FOLD_FLOOR
+        })
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let windows_each_side = widest
+        .saturating_sub(channel_bins / 2)
+        .div_ceil(channel_bins);
+    ((2 * windows_each_side + 1) * channel_bins).min(block_len)
+}
+
+/// One bin of the spectrum a channel folds into its IF.
+struct FoldedBin {
+    /// Index of the bin in the block's spectrum.
+    bin: usize,
+    /// Slot of the channel's inverse FFT it adds into.
+    slot: usize,
+    /// The channel filter there, times the overlap phase and the 1/N of
+    /// the inverse transform.
+    weight: Complex<f32>,
 }
 
 /// One channel's half of the channelizer: its bins, weights and phase.
 pub struct ChannelTap {
     /// Offset of the channel from the centre, hertz.
+    #[cfg(test)]
     offset_hz: f64,
-    /// Offset left after the nearest bin (δ), hertz.
-    residual_hz: f64,
-    /// For each folded bin: its index in the spectrum, its slot in the
-    /// inverse FFT, and its weight (the channel filter, the overlap
-    /// phase and the 1/N of the inverse transform).
-    bins: Vec<(usize, usize, Complex<f32>)>,
+    /// The bins folded into the channel's IF.
+    bins: Vec<FoldedBin>,
+    /// k_c·L mod N: the whole turns of the k_c·Δ shift per block, in
+    /// N-ths of a turn (exact).
+    bin_phase_per_block: u64,
+    /// Block length (N).
+    block_len: u64,
+    /// The residual δ's turns per block, δ·L / Fs.
+    residual_turns_per_block: f64,
+    /// The residual δ's turns per IF sample, δ·D / Fs.
+    residual_turns_per_sample: f64,
     inverse: Arc<dyn Fft<f32>>,
     work: Vec<Complex<f32>>,
     scratch: Vec<Complex<f32>>,
-    /// Copied from the channelizer.
-    sample_rate: f64,
-    decimation: usize,
+    /// IF samples per block, copied from the channelizer.
     if_per_block: usize,
 }
 
@@ -287,35 +325,46 @@ impl ChannelTap {
     fn new(channelizer: &Channelizer, offset_hz: f64) -> Self {
         let block_len = channelizer.spectrum.len() as i64;
         let slots = channelizer.channel_bins as i64;
-        let bin_hz = channelizer.sample_rate / block_len as f64;
+        let sample_rate = channelizer.sample_rate;
+        let bin_hz = sample_rate / block_len as f64;
         let centre_bin = (offset_hz / bin_hz).round() as i64;
         let residual_hz = offset_hz - centre_bin as f64 * bin_hz;
-        let response = channelizer.shifted_response(residual_hz);
-        let overlap = block_len - channelizer.new_per_block as i64;
+        let response = shifted_response(
+            &channelizer.prototype,
+            channelizer.forward.as_ref(),
+            sample_rate,
+            residual_hz,
+        );
+        let new_per_block = channelizer.new_per_block as i64;
+        let overlap = block_len - new_per_block;
         let half = channelizer.folded_bins as i64 / 2;
         let bins = (-half..channelizer.folded_bins as i64 - half)
             .map(|r| {
-                let bin = (centre_bin + r).rem_euclid(block_len);
                 // exp(j2π(k_c + r)V/N), from an exact integer phase.
                 let turns = ((centre_bin + r) * overlap).rem_euclid(block_len) as f64;
                 let overlap_phase =
                     Complex::from_polar(1.0 / block_len as f64, TAU * turns / block_len as f64);
                 let filter = response[r.rem_euclid(block_len) as usize];
-                let weight = to_f32(to_f64(filter) * overlap_phase);
-                (bin as usize, r.rem_euclid(slots) as usize, weight)
+                FoldedBin {
+                    bin: (centre_bin + r).rem_euclid(block_len) as usize,
+                    slot: r.rem_euclid(slots) as usize,
+                    weight: to_f32(to_f64(filter) * overlap_phase),
+                }
             })
             .collect();
         let inverse = Arc::clone(&channelizer.inverse);
         let scratch = vec![Complex::default(); inverse.get_inplace_scratch_len()];
         Self {
+            #[cfg(test)]
             offset_hz,
-            residual_hz,
             bins,
+            bin_phase_per_block: (centre_bin * new_per_block).rem_euclid(block_len) as u64,
+            block_len: block_len as u64,
+            residual_turns_per_block: residual_hz * new_per_block as f64 / sample_rate,
+            residual_turns_per_sample: residual_hz * channelizer.decimation as f64 / sample_rate,
             inverse,
             work: vec![Complex::default(); channelizer.channel_bins],
             scratch,
-            sample_rate: channelizer.sample_rate,
-            decimation: channelizer.decimation,
             if_per_block: channelizer.if_samples_per_block(),
         }
     }
@@ -325,28 +374,39 @@ impl ChannelTap {
     /// [`Channelizer::if_samples_per_block`] samples at 24 kHz.
     pub fn extract(&mut self, channelizer: &Channelizer, out: &mut Vec<Complex<f32>>) {
         self.work.fill(Complex::default());
-        for &(bin, slot, weight) in &self.bins {
-            self.work[slot] += channelizer.spectrum[bin] * weight;
+        for folded in &self.bins {
+            self.work[folded.slot] += channelizer.spectrum[folded.bin] * folded.weight;
         }
         self.inverse
             .process_with_scratch(&mut self.work, &mut self.scratch);
         // Phase of exp(−j2π·f_c·n/Fs) at the block's first sample, then
         // the residual's advance per IF sample, in turns.
-        let start = channelizer.block_start() as f64;
-        let start_turns = (self.offset_hz * start / self.sample_rate).rem_euclid(1.0);
-        let step_turns = self.residual_hz * self.decimation as f64 / self.sample_rate;
+        let start_turns = self.block_start_turns(channelizer.last_block());
         let rotated = self.work[..self.if_per_block]
             .iter()
             .enumerate()
             .map(|(m, &value)| {
-                let turns = start_turns + m as f64 * step_turns;
+                let turns = start_turns + m as f64 * self.residual_turns_per_sample;
                 value * to_f32(Complex::from_polar(1.0, -TAU * turns))
             });
         out.extend(rotated);
     }
 
+    /// The phase f_c·b·L / Fs of the channel's shift at the start of
+    /// block b, in turns from 0 to 1: k_c·b·L / N exactly, plus
+    /// δ·b·L / Fs (|δ| ≤ Δ/2), whose rounding error is about 1e-7 turns
+    /// after a year of blocks (the absolute sample index cost 0.004 turns
+    /// by then).
+    fn block_start_turns(&self, block: u64) -> f64 {
+        // Both factors are below N, so the product fits.
+        let bin_turns = (self.bin_phase_per_block * (block % self.block_len)) % self.block_len;
+        let residual_turns = (self.residual_turns_per_block * block as f64).rem_euclid(1.0);
+        (bin_turns as f64 / self.block_len as f64 + residual_turns).rem_euclid(1.0)
+    }
+
     /// Offset of the channel from the centre, hertz.
-    pub fn offset_hz(&self) -> f64 {
+    #[cfg(test)]
+    pub(crate) fn offset_hz(&self) -> f64 {
         self.offset_hz
     }
 }
@@ -397,7 +457,7 @@ impl SingleChannel {
 /// taps convolved, each spread to the rate it runs at. By the noble
 /// identity, filtering with it and keeping every D-th sample is the
 /// cascade.
-pub fn cascade_impulse_response(config: &DecimationConfig) -> Vec<f32> {
+fn cascade_impulse_response(config: &DecimationConfig) -> Vec<f32> {
     let mut response = vec![1.0_f64];
     let mut stride = 1;
     for (filter, stage) in config.filters().iter().zip(&config.stages) {
@@ -519,9 +579,14 @@ mod tests {
     fn folding_reaches_the_filter_floor() {
         for rate in [RATE_2M4, RATE_6M, 48_000] {
             let channelizer = channelizer(rate);
-            let folded = channelizer.folded_bins();
+            let folded = channelizer.folded_bins;
             let block_len = channelizer.decimation() * channelizer.channel_bins();
-            let response = channelizer.shifted_response(0.0);
+            let response = shifted_response(
+                channelizer.prototype(),
+                channelizer.forward.as_ref(),
+                channelizer.sample_rate,
+                0.0,
+            );
             let outside = (folded / 2 + 1..block_len - folded / 2)
                 .map(|k| response[k].norm())
                 .fold(0.0_f32, f32::max);
@@ -705,6 +770,36 @@ mod tests {
             out.extend_from_slice(single.push(sample));
         }
         assert_eq!(out, run(RATE_6M, OFFSETS_HZ[1], &input));
+    }
+
+    /// Blocks in a year of live input at 6 MS/s.
+    const BLOCKS_PER_YEAR_6M: u64 = 365 * 86_400 * RATE_6M as u64 / 27_250;
+
+    /// The phase at a block's start matches f_c·b·L mod Fs (in integers,
+    /// for a whole-hertz offset), and advances by f_c·L / Fs from one
+    /// block to the next, to within 1e-6 turns (0.0004°) after a year of
+    /// blocks. From the absolute sample index in f64 it was 0.004 turns
+    /// off by then.
+    #[test]
+    fn the_block_phase_stays_exact_and_continuous_for_a_year() {
+        let channelizer = channelizer(RATE_6M);
+        let offset_hz: u64 = 853_450_000 - 852_771_968;
+        let tap = channelizer.tap(offset_hz as f64);
+        let new_per_block = channelizer.samples_per_block() as u128;
+        // The shift's turns per block, f_c·L / Fs.
+        let per_block = (offset_hz as f64 * new_per_block as f64 / f64::from(RATE_6M)).fract();
+        for block in [0, 1, 12_345, BLOCKS_PER_YEAR_6M, BLOCKS_PER_YEAR_6M + 1] {
+            let exact =
+                (u128::from(offset_hz) * u128::from(block) * new_per_block) % u128::from(RATE_6M);
+            let exact_turns = exact as f64 / f64::from(RATE_6M);
+            let turns = tap.block_start_turns(block);
+            let error = (turns - exact_turns + 0.5).rem_euclid(1.0) - 0.5;
+            assert!(error.abs() < 1e-6, "block {block}: off by {error:e} turns");
+
+            let run_on = tap.block_start_turns(block) + per_block;
+            let jump = (tap.block_start_turns(block + 1) - run_on + 0.5).rem_euclid(1.0) - 0.5;
+            assert!(jump.abs() < 1e-6, "block {block}: jumps {jump:e} turns");
+        }
     }
 
     #[test]

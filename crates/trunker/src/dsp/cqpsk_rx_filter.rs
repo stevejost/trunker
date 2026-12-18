@@ -392,7 +392,7 @@ mod tests {
         rx: &[f32],
         offset_hz: f64,
     ) -> f64 {
-        let params = crate::params::DecimationParams::default();
+        let params = crate::params::ReceiverParams::production().decimation;
         let channelizer = crate::dsp::channelizer::Channelizer::new(sample_rate, &params).unwrap();
         let front_end = channelizer.prototype();
         let cascade = |hz: f64| -> f64 {

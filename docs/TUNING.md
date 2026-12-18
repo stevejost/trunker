@@ -152,6 +152,12 @@ reads channels with the DDC. Its IF is the channelizer's to within 1e-4 of
 the RMS, sampled at other instants, so a clip decodes as the channel did
 in production up to that difference, not bit for bit.
 
+Exit plan: once the live ABBA comparison has validated the channelizer,
+`FrontEnd::Ddc`, this option, the NCO paths of the channel manager and
+the trunked and control channel decoders, and the manager's wideband
+batching are deleted, and the bench moves onto the channelizer
+(`SingleChannel`) so its clips are bit-exact with production again.
+
 ## Receiver parameters
 
 Every number the receive chain is tuned by lives in one plain struct,

@@ -103,7 +103,10 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // 94,397. docs/DECODER.md ("Gold Baseline History") keeps the receiver
 // round's account.
 
-/// FNV-1a digest of the default JSON output (every line).
+/// FNV-1a digest of the default JSON output (every line), on an x86_64
+/// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for
+/// the CPU at run time, and another CPU's rounding may change a few
+/// marginal frames.
 const EXPECTED_DECODE_DIGEST: u64 = 0x886a_5451_39a7_0b61;
 /// JSON lines in the default output.
 const EXPECTED_LINES: usize = 94_397;

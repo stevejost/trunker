@@ -9,6 +9,7 @@
 use num_complex::Complex;
 
 use crate::dsp::afc::LoError;
+use crate::dsp::channelizer::FrontEnd;
 use crate::dsp::cqpsk_demod::CqpskDemodulator;
 use crate::dsp::dc_block::DcBlocker;
 use crate::dsp::filter::{self, DecimatingFilter};
@@ -476,11 +477,25 @@ impl ChannelPipeline {
         ))
     }
 
-    /// Build a pipeline for samples already at the 24 kHz IF (from the
-    /// channelizer, #145) with the production parameters: no decimation
-    /// filter at all. `config.sample_rate` must be [`CHANNEL_RATE`].
-    pub fn new_at_if(config: PipelineConfig) -> Result<Self, DecimationError> {
-        Self::with_params_at_if(config, &ReceiverParams::production())
+    /// Build a pipeline with the production parameters for a channel of
+    /// wideband input at `config.sample_rate` that reaches its IF through
+    /// `front_end`: fed the 24 kHz IF by the channelizer (#145), so with
+    /// no decimation filter, or fed the NCO-shifted wideband samples and
+    /// decimating them itself (the per-channel DDC).
+    pub fn for_front_end(
+        config: PipelineConfig,
+        front_end: FrontEnd,
+    ) -> Result<Self, DecimationError> {
+        match front_end {
+            FrontEnd::Channelizer => Self::with_params_at_if(
+                PipelineConfig {
+                    sample_rate: CHANNEL_RATE,
+                    ..config
+                },
+                &ReceiverParams::production(),
+            ),
+            FrontEnd::Ddc => Self::new(config),
+        }
     }
 
     /// Build a pipeline for samples already at the 24 kHz IF (an IF clip
@@ -1709,7 +1724,7 @@ mod tests {
     /// `signal` (at the 48 kHz test rate) through the channelizer, at the
     /// 24 kHz IF, as production feeds a pipeline since #145.
     fn channelized(signal: &[Complex<f32>]) -> Vec<Complex<f32>> {
-        let params = crate::params::DecimationParams::default();
+        let params = ReceiverParams::production().decimation;
         let mut channel =
             crate::dsp::channelizer::SingleChannel::new(TEST_RATE, 0.0, &params).unwrap();
         signal
@@ -1720,13 +1735,13 @@ mod tests {
 
     /// A CQPSK pipeline at the IF, as the channelizer feeds it.
     fn cqpsk_pipeline_at_if(sync_timeout_samples: Option<u32>) -> ChannelPipeline {
-        ChannelPipeline::new_at_if(PipelineConfig {
-            sample_rate: CHANNEL_RATE,
+        let config = PipelineConfig {
+            sample_rate: TEST_RATE,
             modulation: Modulation::Cqpsk,
             nid_integrity: NidIntegrityPolicy::default(),
             sync_timeout_samples,
-        })
-        .unwrap()
+        };
+        ChannelPipeline::for_front_end(config, FrontEnd::Channelizer).unwrap()
     }
 
     /// The carrier acquisition tests above, behind the channelizer (#145):
@@ -2495,9 +2510,12 @@ mod tests {
         let params = ReceiverParams::default();
         let pipeline = ChannelPipeline::with_params_at_if(config(CHANNEL_RATE), &params).unwrap();
         assert_eq!(pipeline.total_decimation(), 1);
-        let production = ChannelPipeline::new_at_if(config(CHANNEL_RATE)).unwrap();
+        let production =
+            ChannelPipeline::for_front_end(config(2_400_000), FrontEnd::Channelizer).unwrap();
         assert_eq!(production.total_decimation(), 1);
-        assert!(ChannelPipeline::new_at_if(config(48_000)).is_err());
+        let ddc = ChannelPipeline::for_front_end(config(2_400_000), FrontEnd::Ddc).unwrap();
+        assert_eq!(ddc.total_decimation(), 100);
+        assert!(ChannelPipeline::for_front_end(config(2_000_000), FrontEnd::Ddc).is_err());
         let error = ChannelPipeline::with_params_at_if(config(48_000), &params).err();
         assert!(
             matches!(

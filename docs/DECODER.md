@@ -487,8 +487,9 @@ At every supported rate (2.4 to 9.6 MS/s) it is 37.6 dB or more up to
 6 MS/s, 0 and 600 Hz) with the pulse modelled in `dsp/cqpsk_mod.rs`
 (`TransmitPulse::MeasuredSrrcs`). Since #145 the guard computes it through
 the channelizer's channel filter, and the figures are unchanged: 46.8 and
-42.2 dB at 2.4 MS/s, 43.1 and 38.1 dB at 6 MS/s. The decimators' in-band droop needs no
-compensation: with the wider filter it acts as part of a near-matched
+42.2 dB at 2.4 MS/s, 43.1 and 38.1 dB at 6 MS/s. The decimators' in-band
+droop needs no compensation: with the wider filter it acts as part of a
+near-matched
 response, and the loss against a matched filter is only 0.41 dB at
 2.4 MS/s and 0.24 dB at 6 MS/s. Against the BAAA-B pulse, which is not
 on the air, the same chain gives 25 to 31 dB, because that droop now
@@ -1044,13 +1045,21 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   94,397. On RUSH1M: the same frames, calls and TSBKs, 5 new GRP_V_CH_USR
   lines and 5 frames changed in place. On OLD: the same frames, calls and
   TSBKs, 4 new link control lines and 4 frames changed in place (851.85).
-  The control channel recording decodes the same 1,226 TSBKs (CQPSK).
-  Under C4FM it gives 785 TSBK lines instead of 741, 38 of the old ones
-  missing: a C4FM decode of this CQPSK recording depends on where its
-  first IF sample falls, and the per-channel DDC with 99 zero samples put
-  before the recording (so its IF falls on the channelizer's instants)
-  decodes the same distinct TSBKs as the channelizer, where 1 or 2 zero
-  samples change almost nothing.
+  The control channel recording decodes the same 1,226 TSBKs (CQPSK); its
+  quality line counts 14 fewer symbols (136,983 → 136,969), as the
+  input's last partial block (up to 5 ms) is not filtered. Under C4FM it
+  gives 785 TSBK lines instead of 741, 38 of the old ones missing: a C4FM
+  decode of this CQPSK recording depends on where its first IF sample
+  falls. Main's DDC with 99 zero samples put before the recording (so
+  its IF falls on the channelizer's instants) decodes the identical
+  sequence, 785 TSBK lines in order (`tools/score.py`: none missing,
+  moved, extra or changed), where 1 or 2 zero samples change almost
+  nothing and a 1 Hz NCO offset changes nothing: the C4FM chain is
+  sensitive to its timing phase, about 5% of its TSBKs flipping for
+  1/500 of a symbol, which is a C4FM issue, not the channelizer's.
+  The FFTs pick SIMD kernels for the CPU at run time, so the gold digest
+  is that of an x86_64 host with AVX and FMA; another CPU may differ in
+  a few marginal frames.
   Wall time on RUSH (idle machine, `--max-voices 0`): 104.3 s → 26.2 s
   (11.6× real time), user CPU 579 s → 29 s; RUSH1M 21.3 s → 5.5 s.
 - **Receiver round, review fixes (4800 Hz alias resolution, 4096-sample

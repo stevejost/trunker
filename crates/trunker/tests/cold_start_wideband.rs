@@ -14,8 +14,9 @@
 //! Each start is a fresh CQPSK control channel, as `p25 trunk` builds
 //! one (a channelizer tap and a pipeline at the IF, #145), fed from a
 //! different point of the capture. Acquisition is its first CRC-valid
-//! TSBK, counted at the end of the channelizer block it came from. Since #165's receive filter the capture's own
-//! offset rarely defeats a cold Costas loop, so the starts are repeated
+//! TSBK, counted at the end of the channelizer block it came from. Since
+//! #165's receive filter the capture's own offset rarely defeats a cold
+//! Costas loop, so the starts are repeated
 //! with the capture shifted further, as a worse oscillator would put it:
 //! to about 1.2 kHz (a whole quadrant), 2.1 kHz and -1.2 kHz.
 //!
@@ -43,10 +44,10 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use num_complex::Complex;
-use trunker::dsp::channelizer::SingleChannel;
+use trunker::dsp::channelizer::{FrontEnd, SingleChannel};
 use trunker::p25::nid::NidIntegrityPolicy;
 use trunker::p25::receiver::ReceiverEvent;
-use trunker::params::DecimationParams;
+use trunker::params::ReceiverParams;
 use trunker::pipeline::{self, ChannelPipeline, Modulation, PipelineConfig};
 
 use common::{Sample, require_sample};
@@ -81,15 +82,17 @@ const CHUNK_SAMPLES: usize = 65_536;
 /// first CRC-valid TSBK, or `None` if it decodes none within `limit`
 /// samples.
 fn acquisition_samples(path: &Path, start: u64, limit: u64, added_hz: f64) -> Option<u64> {
-    let mut channel = SingleChannel::new(SAMPLE_RATE, 0.0, &DecimationParams::default())
-        .expect("2.4 MS/s is a valid rate");
-    let mut pipeline = ChannelPipeline::new_at_if(PipelineConfig {
-        sample_rate: pipeline::CHANNEL_RATE,
+    let decimation = ReceiverParams::production().decimation;
+    let mut channel =
+        SingleChannel::new(SAMPLE_RATE, 0.0, &decimation).expect("2.4 MS/s is a valid rate");
+    let config = PipelineConfig {
+        sample_rate: SAMPLE_RATE,
         modulation: Modulation::Cqpsk,
         nid_integrity: NidIntegrityPolicy::Strict,
         sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
-    })
-    .expect("the IF rate is valid");
+    };
+    let mut pipeline = ChannelPipeline::for_front_end(config, FrontEnd::Channelizer)
+        .expect("the IF rate is valid");
     let mut file = File::open(path).expect("open the capture");
     file.seek(SeekFrom::Start(start * BYTES_PER_SAMPLE))
         .expect("seek in the capture");
