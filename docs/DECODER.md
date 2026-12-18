@@ -447,6 +447,11 @@ LDU2 (DUID 0xA):
 | Reed-Solomon(24,16,9) | Voice header (HDU) |
 | Cyclic(16,8,5) | Low-speed data |
 
+The low-speed data between voice frames 8 and 9 is two cyclic code words
+(16 dibits). Both are always read before either is decoded, so a failed
+word cannot leave voice frame 9 eight dibits early (it then decoded, as
+Golay and Hamming are perfect codes, into a frame with 14 or 15 errors).
+
 ### 8. IMBE Vocoder
 
 **File:** `vocoder/decode.rs` — `ImbeDecoder`
