@@ -27,8 +27,13 @@ The first target system is Sacramento SRRCS: P25 Phase 1, CQPSK simulcast, NAC 0
 - **Clean room.** OP25, SDRTrunk and DSD-FME are GPL. Read them only to compare *behaviour*; never transcribe their code. Derive from the TIA-102 specs and your own reasoning. DSD+ is excluded entirely, as a reference and as a benchmark. The project is MIT OR Apache-2.0.
 - **Licensed specs stay private.** TIA-102 PDFs live in the private submodule `docs/external-refs` (stevejost/trunker-refs; run `git submodule update --init`). Never commit a PDF to this public repo. Cite section and table numbers, not long passages.
 - **No user RF knobs.** Users get no calibration or tuning settings. RF parameters are compiled-in defaults chosen by measurement and adaptive loops. Tuning tools live under `p25 debug` and hidden flags, documented in `docs/TUNING.md` only, never in README or user help.
-- **Encryption: detect, label, stay silent.** Never decrypt, and make no legal claims in docs.
+- **Encryption: detect, label, stay silent.** Never decrypt, and make no legal claims in docs. This wins over every other rule, research included.
 - **Privacy.** Never put personal details (names, emails, radio serial numbers, addresses) in public issues, commits or docs. `--serve` has no authentication: it is LAN only, so never suggest exposing it to the internet.
+- **Location data.** Never decode, log, label or emit unit location, and never write down how or where it is carried: that helps forks unmask it. If you find data that is, or probably is, location, finish the immediate task, put the details in a file outside the repo, and ask the maintainer without quoting them. Location research happens only in the maintainer's private, access-controlled fork.
+- **Other sensitive data.** Stop and ask the same way for any unexpected personal content (text or status messages, anything tied to a person). Never ship or help build a table from unit IDs to people; talkgroup names are fine. Committed tests and docs use synthetic unit IDs. Never build transmitter geolocation (signal strength, arrival time or similar).
+- **Research scope needs the maintainer's approval first:** receiving the subscriber uplink, and decoding data-channel contents. The location rule applies inside it.
+- **Competitor outputs:** the benchmark keeps only control-channel messages, voice and calls from other decoders. Anything else they emit is discarded and never reported.
+- **Observation logs** with unit IDs stay on CI lab machines, with no cloud sync or backup, and are deleted when the study ends. Only aggregate findings are published.
 - **Correct output beats more output.** A decoder that emits wrong data is worse than one that emits nothing. Every RF or protocol change is checked against the spec text and measured on the gold recordings before it lands.
 
 ## Workspace
