@@ -71,8 +71,8 @@ pub struct IdentifierEntry {
     pub base_frequency: u64,
     /// Channel spacing in hertz.
     pub channel_spacing: u32,
-    /// Transmit offset in hertz.
-    pub transmit_offset: i64,
+    /// Transmit offset in hertz, or None when the identifier has none.
+    pub transmit_offset: Option<i64>,
     /// Slots per carrier: 1 for FDMA, 2 or 4 for TDMA.
     pub slots_per_carrier: u8,
 }
@@ -468,7 +468,7 @@ mod tests {
         let entry = state.identifiers[6].unwrap();
         assert_eq!(entry.base_frequency, 851006250);
         assert_eq!(entry.channel_spacing, 6250);
-        assert_eq!(entry.transmit_offset, -45000000);
+        assert_eq!(entry.transmit_offset, Some(-45000000));
     }
 
     #[test]
@@ -563,7 +563,7 @@ mod tests {
         state.identifiers[6] = Some(IdentifierEntry {
             base_frequency: 851_000_000,
             channel_spacing: 12_500,
-            transmit_offset: 0,
+            transmit_offset: Some(0),
             slots_per_carrier: 1,
         });
 
@@ -599,7 +599,7 @@ mod tests {
         state.identifiers[0] = Some(IdentifierEntry {
             base_frequency: 851_000_000,
             channel_spacing: 12_500,
-            transmit_offset: 0,
+            transmit_offset: Some(0),
             slots_per_carrier: 1,
         });
 

@@ -121,9 +121,6 @@ pub struct CallStart {
     pub source: Option<SourceId>,
     /// Voice channel receive frequency.
     pub frequency: Frequency,
-    /// Service options of the grant that set up the call, if one carried
-    /// them.
-    pub service_options: Option<ServiceOptions>,
     /// Wall-clock time of the first voice frame.
     pub timestamp: SystemTime,
 }
@@ -620,11 +617,15 @@ impl CallStream {
 pub fn voice_grants(tsbk: &Tsbk, ident_table: &IdentTable) -> Vec<VoiceGrant> {
     grant_assignments(&tsbk.payload)
         .into_iter()
-        .filter(|assignment| ident_table.resolve_slot(assignment.channel).is_none())
         .filter_map(|assignment| {
-            let frequency = ident_table.resolve_frequency(assignment.channel)?;
+            let channel = assignment.channel;
+            let entry = ident_table.get(channel.identifier())?;
+            // TDMA channels have a slot; Phase 2 voice is not decoded.
+            if entry.slot(channel.index()).is_some() {
+                return None;
+            }
             Some(VoiceGrant {
-                frequency,
+                frequency: entry.receive_frequency(channel.index()),
                 talkgroup: assignment.talkgroup,
                 source: assignment.source,
                 kind: assignment.kind,
@@ -726,7 +727,6 @@ fn call_start(call: &Call) -> CallStart {
         talkgroup: call.talkgroup,
         source: call.source.assignable(),
         frequency: call.frequency,
-        service_options: call.service_options,
         timestamp: SystemTime::now(),
     }
 }
@@ -1691,29 +1691,23 @@ mod tests {
         }
     }
 
-    /// The service options of every call start in `events`.
-    fn started_options(events: &[CallEvent]) -> Vec<Option<u8>> {
-        events
-            .iter()
-            .filter_map(|event| match event {
-                CallEvent::Started(start) => Some(start.service_options.map(ServiceOptions::raw)),
-                _ => None,
-            })
+    /// End the call on the test frequency and return the service options
+    /// of every call that has ended, in end order.
+    fn ended_options(stream: &mut CallStream) -> Vec<Option<u8>> {
+        stream.handle_voice_event(&terminator(), &mut Vec::new());
+        stream
+            .drain_call_quality()
+            .map(|ended| ended.service_options.map(ServiceOptions::raw))
             .collect()
     }
 
     #[test]
-    fn call_start_carries_the_grant_service_options() {
+    fn ended_call_carries_the_grant_service_options() {
         let mut stream = CallStream::new();
         let mut out = Vec::new();
         stream.handle_grant(grant_with_options(100, 4242, 0xC4), &mut out);
         stream.handle_voice_event(&frame_with_audio(), &mut out);
-        assert_eq!(started_options(&out), [Some(0xC4)]);
-        let CallEvent::Started(start) = &out[0] else {
-            panic!("expected a start: {out:?}");
-        };
-        let options = start.service_options.unwrap();
-        assert!(options.emergency() && options.protected());
+        assert_eq!(ended_options(&mut stream), [Some(0xC4)]);
     }
 
     #[test]
@@ -1722,7 +1716,7 @@ mod tests {
         let mut out = Vec::new();
         stream.handle_grant(update(100), &mut out);
         stream.handle_voice_event(&frame_with_audio(), &mut out);
-        assert_eq!(started_options(&out), [None]);
+        assert_eq!(ended_options(&mut stream), [None]);
     }
 
     #[test]
@@ -1732,7 +1726,7 @@ mod tests {
         stream.handle_grant(grant_with_options(100, 4242, 0x84), &mut out);
         stream.handle_grant(update(100), &mut out);
         stream.handle_voice_event(&frame_with_audio(), &mut out);
-        assert_eq!(started_options(&out), [Some(0x84)]);
+        assert_eq!(ended_options(&mut stream), [Some(0x84)]);
     }
 
     #[test]
@@ -1743,10 +1737,7 @@ mod tests {
         stream.handle_voice_event(&frame_with_audio(), &mut out);
         // A repeat of the grant now flags an emergency.
         stream.handle_grant(grant_with_options(100, 4242, 0x84), &mut out);
-        stream.handle_voice_event(&terminator(), &mut out);
-        let ended: Vec<_> = stream.drain_call_quality().collect();
-        assert_eq!(ended.len(), 1);
-        assert_eq!(ended[0].service_options, Some(ServiceOptions::new(0x84)));
+        assert_eq!(ended_options(&mut stream), [Some(0x84)]);
     }
 
     #[test]
@@ -1755,7 +1746,7 @@ mod tests {
         let mut out = active_call(&mut stream, 1);
         stream.handle_grant(grant_with_options(200, 7, 0x44), &mut out);
         stream.handle_voice_event(&frame_with_audio(), &mut out);
-        assert_eq!(started_options(&out), [None, Some(0x44)]);
+        assert_eq!(ended_options(&mut stream), [None, Some(0x44)]);
     }
 
     // -- voice_grants --
@@ -1921,7 +1912,10 @@ mod tests {
     fn voice_grants_explicit_update_with_implicit_channel_r() {
         // Channel (R) = $FFFF is implicit pairing, not an invalid grant.
         let grants = voice_grants(
-            &tsbk(explicit_update(KNOWN_CHANNEL, ChannelNumber::IMPLICIT)),
+            &tsbk(explicit_update(
+                KNOWN_CHANNEL,
+                ChannelNumber::IMPLICIT.value(),
+            )),
             &ident_table(),
         );
         assert_eq!(grants.len(), 1);

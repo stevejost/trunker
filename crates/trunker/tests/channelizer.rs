@@ -12,6 +12,7 @@ use trunker::channel_manager::{
 use trunker::dsp::nco::Nco;
 use trunker::p25::ident::IdentTable;
 use trunker::p25::nid::NidIntegrityPolicy;
+use trunker::p25::service_options::ServiceOptions;
 use trunker::p25::tsbk::{Tsbk, TsbkHeader, TsbkOpcode, TsbkPayload};
 use trunker::p25::types::{ChannelNumber, Frequency, SourceId, TalkgroupId};
 use trunker::pipeline::{ChannelPipeline, Modulation, PipelineConfig};
@@ -118,7 +119,7 @@ fn make_grant(channel: u16, talkgroup: u16, source: u32) -> Tsbk {
             manufacturer_id: 0,
         },
         payload: TsbkPayload::GroupVoiceChannelGrant {
-            service_options: trunker::p25::service_options::ServiceOptions::new(0x04),
+            service_options: ServiceOptions::new(0x04),
             channel: ChannelNumber::new(channel),
             talkgroup: TalkgroupId::new(talkgroup),
             source: SourceId::new(source),

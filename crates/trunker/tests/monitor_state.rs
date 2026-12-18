@@ -101,7 +101,7 @@ fn identifier_values_correct() {
     let entry = state.identifiers[0].expect("identifier 0 should exist");
     assert_eq!(entry.base_frequency, 851006250);
     assert_eq!(entry.channel_spacing, 6250);
-    assert_eq!(entry.transmit_offset, -45000000);
+    assert_eq!(entry.transmit_offset, Some(-45000000));
 }
 
 #[test]
@@ -289,7 +289,7 @@ fn parse_real_iden_up_tdma() {
             assert_eq!(identifier, 4);
             assert_eq!(base_frequency, 935012500);
             assert_eq!(channel_spacing, 12500);
-            assert_eq!(transmit_offset, -39000000);
+            assert_eq!(transmit_offset, Some(-39000000));
         }
         other => panic!("expected IdentifierUpdateTdma, got {other:?}"),
     }

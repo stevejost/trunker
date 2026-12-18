@@ -459,10 +459,8 @@ mod tests {
     fn implicit_channel_r_is_channel_t_uplink() {
         let mut table = IdentTable::new();
         table.update(&fdma_update(0, 851_006_250, 6_250, OFFSET_800_HZ));
-        let receive = table.resolve_fne_receive(
-            ChannelNumber::new(0x0007),
-            ChannelNumber::new(ChannelNumber::IMPLICIT),
-        );
+        let receive =
+            table.resolve_fne_receive(ChannelNumber::new(0x0007), ChannelNumber::IMPLICIT);
         assert_eq!(receive.unwrap().hz(), 806_050_000);
     }
 
@@ -470,7 +468,7 @@ mod tests {
     fn implicit_channel_r_needs_a_transmit_offset() {
         let mut table = IdentTable::new();
         table.update(&ident_update(0, 851_006_250, 6_250, None, None));
-        let implicit = ChannelNumber::new(ChannelNumber::IMPLICIT);
+        let implicit = ChannelNumber::IMPLICIT;
         assert!(
             table
                 .resolve_fne_receive(ChannelNumber::new(0x0007), implicit)

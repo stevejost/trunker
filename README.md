@@ -110,10 +110,10 @@ what the listener hears (frames clean, corrected, repeated, muted or lost)
 and what caused it (EVM, phase error, SNR estimate, received power, and the
 idle power between calls). A `call_quality` line also has `grant_options`:
 the service options (emergency, encrypted, priority) of the call's latest
-grant, or `null` when only grant updates, which carry none, set it up. In stats mode it adds a `quality:` part to each
-stats line and prints a per-channel table on stderr. `p25 cc --quality`
-prints the control channel's figures. Without the flag the output is
-unchanged. See [docs/QUALITY.md](docs/QUALITY.md) for every field.
+grant, or `null` when only grant updates, which carry none, set it up. In
+stats mode it adds a `quality:` part to each stats line and prints a
+per-channel table on stderr. `p25 cc --quality` prints the control
+channel's figures. Without the flag the output is unchanged. See [docs/QUALITY.md](docs/QUALITY.md) for every field.
 
 ```bash
 # The ten worst channels of a run, by impaired frames
@@ -267,16 +267,16 @@ All messages include fields suitable for filtering with `jq` or any JSON-aware t
 | `talkgroup` | `GRP_V_CH_GRANT`, `GRP_V_CH_GRANT_UPDT_EXP` |
 | `source` | `GRP_V_CH_GRANT`, `UNT_TO_UNT_ANS_REQ`, `U_DE_REG_ACK`, `ACK_RSP_FNE` |
 | `frequency_1`, `frequency_2` | `SCCB` (the site's alternate control channels, MHz) |
-| `service_options`, `emergency`, `encrypted`, `duplex`, `packet`, `priority` | Every grant that carries service options: `GRP_V_CH_GRANT`, `GRP_V_CH_GRANT_UPDT_EXP`, `UNT_TO_UNT_ANS_REQ`, `TELE_INT_CH_GRANT_UPDT`, `MOT_GRG_CN_GRANT`. `service_options` is the raw octet; `encrypted` is its protected bit |
-| `nsapi` | `SNDCP_DATA_CH_GRANT` (with `service_options`, `emergency`, `encrypted`, `duplex`, `packet`) |
+| `service_options`, `emergency`, `encrypted`, `duplex`, `packet`, `priority` | Every grant that carries service options: `GRP_V_CH_GRANT`, `GRP_V_CH_GRANT_UPDT_EXP`, `UNT_TO_UNT_ANS_REQ`, `TELE_INT_CH_GRANT_UPDT`, `MOT_GRG_CN_GRANT`. `service_options` is the raw octet; `encrypted` is its protected bit. `priority` is 0-7: 1 lowest, 4 default, 7 highest, 0 reserved but shown as sent. `MOT_GRG_CN_GRANT` is a Motorola message; its flags assume the standard service options layout |
+| `nsapi` | `SNDCP_DATA_CH_GRANT`, `SNDCP_DATA_CH_ANN_EXP` (with `service_options`, `emergency`, `encrypted`, `duplex`, `packet`) |
 | `slot` (`slot_a`, `slot_b`) | Grants on a TDMA channel only: the slot, whose carrier `frequency` gives |
-| `transmit_frequency`, `receive_frequency` | Explicit channel pairs. `transmit_frequency` is the frequency to listen to; `receive_frequency` is the subscriber uplink (with `receive_channel` 65535 it is the implicit pair of the transmit channel) |
+| `transmit_frequency`, `receive_frequency` | Explicit channel pairs. `transmit_frequency` is the frequency to listen to; `receive_frequency` is the subscriber uplink (with `receive_channel` 65535 it is the implicit pair of the transmit channel). On `SNDCP_DATA_CH_ANN_EXP` both are `null` unless `autonomous_access` is set, as the channel fields are valid only then |
 | `bandwidth`, `transmit_offset` | `IDEN_UP`, `IDEN_UP_VU`, `IDEN_UP_TDMA`. `null` for a reserved bandwidth, or for an identifier with no transmit offset |
 | `channel_type`, `slots_per_carrier` | `IDEN_UP_TDMA` |
 | `emergency_alarm` | `ACK_RSP_FNE` (the acknowledged service is an emergency alarm) |
 | `system_time` | `SYNC_BCST`, in the system's own time base, which need not be UTC, so it carries no zone (e.g. `"2026-02-17T04:17:53.700"`). `system_time_unreliable` is `true` when the system says its time may be wrong. Also `tdma_unsynced`, `microslot_unlocked`, `minute_correction_us`, `local_time_offset_minutes` |
 | `utc_date`, `utc_time`, `local_time_offset_minutes` | `TIME_DATE_ANN`: UTC, each `null` unless the system marks it valid. Prefer it to `SYNC_BCST` when a system sends both |
-| `protected`, `data` | `PROTECTED`: a TSBK whose opcode and arguments are encrypted. Its `opcode` is shown raw; nothing else is decoded |
+| `data` | `PROTECTED` (the name of every protected line): a TSBK whose opcode and arguments are encrypted. Its `opcode` is shown raw; nothing else is decoded. `UNKNOWN` lines also carry the raw `data` |
 
 **Fields present on every voice event:**
 

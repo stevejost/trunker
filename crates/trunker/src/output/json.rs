@@ -40,51 +40,63 @@ pub struct TsbkJson {
     pub fields: TsbkFields,
 }
 
-/// The Service Options octet (TIA-102.AABC-E §2.3.24): the raw byte and
-/// its named flags.
+/// The raw octet and the four flags that Service Options (TIA-102.AABC-E
+/// §2.3.24) and Data Service Options (§2.3.12) share.
 #[derive(Debug, Serialize)]
-pub struct ServiceOptionsJson {
+pub struct ServiceFlagsJson {
     /// The raw octet.
     pub service_options: u8,
     /// Emergency service.
     pub emergency: bool,
-    /// Protected (encrypted) call resources.
+    /// Protected (encrypted) call or data channel resources.
     pub encrypted: bool,
     /// Full duplex.
     pub duplex: bool,
     /// Packet mode (circuit mode when false).
     pub packet: bool,
-    /// Priority level, 1 (lowest) to 7 (highest); 4 is the default.
+}
+
+impl ServiceFlagsJson {
+    /// The flags of `flags`, reported with the octet `raw` they came from.
+    fn new(raw: u8, flags: ServiceOptions) -> Self {
+        Self {
+            service_options: raw,
+            emergency: flags.emergency(),
+            encrypted: flags.protected(),
+            duplex: flags.full_duplex(),
+            packet: flags.packet_switched(),
+        }
+    }
+}
+
+/// The Service Options octet (TIA-102.AABC-E §2.3.24): the raw byte and
+/// its named fields.
+#[derive(Debug, Serialize)]
+pub struct ServiceOptionsJson {
+    /// The raw octet and its flags.
+    #[serde(flatten)]
+    pub flags: ServiceFlagsJson,
+    /// Priority level, 0-7: 1 is the lowest, 4 the default and 7 the
+    /// highest; 0 is reserved (Table 2.3.24-1) but is emitted as sent.
     pub priority: u8,
 }
 
 impl From<ServiceOptions> for ServiceOptionsJson {
     fn from(options: ServiceOptions) -> Self {
         Self {
-            service_options: options.raw(),
-            emergency: options.emergency(),
-            encrypted: options.protected(),
-            duplex: options.full_duplex(),
-            packet: options.packet_switched(),
+            flags: ServiceFlagsJson::new(options.raw(), options),
             priority: options.priority(),
         }
     }
 }
 
-/// The Data Service Options octet of an SNDCP grant (TIA-102.AABC-E
-/// §2.3.12): the raw byte and its named fields.
+/// The Data Service Options octet of an SNDCP grant or announcement
+/// (TIA-102.AABC-E §2.3.12): the raw byte and its named fields.
 #[derive(Debug, Serialize)]
 pub struct DataServiceOptionsJson {
-    /// The raw octet.
-    pub service_options: u8,
-    /// Emergency service.
-    pub emergency: bool,
-    /// Protected (encrypted) data channel.
-    pub encrypted: bool,
-    /// Full duplex.
-    pub duplex: bool,
-    /// Packet mode (circuit mode when false).
-    pub packet: bool,
+    /// The raw octet and its flags.
+    #[serde(flatten)]
+    pub flags: ServiceFlagsJson,
     /// SNDCP Network Service Access Point ID.
     pub nsapi: u8,
 }
@@ -92,11 +104,7 @@ pub struct DataServiceOptionsJson {
 impl From<DataServiceOptions> for DataServiceOptionsJson {
     fn from(options: DataServiceOptions) -> Self {
         Self {
-            service_options: options.raw(),
-            emergency: options.emergency(),
-            encrypted: options.protected(),
-            duplex: options.full_duplex(),
-            packet: options.packet_switched(),
+            flags: ServiceFlagsJson::new(options.raw(), options.flags()),
             nsapi: options.nsapi(),
         }
     }
@@ -230,7 +238,12 @@ pub enum TsbkFields {
     },
     /// SNDCP data channel announcement - explicit.
     SndcpDataChannelAnnouncementExplicit {
-        /// Autonomous access flag.
+        /// Data service options.
+        #[serde(flatten)]
+        service_options: DataServiceOptionsJson,
+        /// Autonomous access flag. The channel fields are valid only when
+        /// it is set (AABC-E §5.2.7), so both frequencies are null without
+        /// it.
         autonomous_access: bool,
         /// Requested access flag.
         requested_access: bool,
@@ -425,7 +438,8 @@ pub enum TsbkFields {
     },
     /// Motorola group regroup channel grant (MOT_GRG_CN_GRANT).
     MotorolaGroupRegroupChannelGrant {
-        /// Service options.
+        /// Service options, read with the standard §2.3.24 layout: an
+        /// assumption, as no public text defines this vendor message.
         #[serde(flatten)]
         service_options: ServiceOptionsJson,
         /// Channel number (raw 16-bit value).
@@ -462,10 +476,8 @@ pub enum TsbkFields {
         supergroup_b: u16,
     },
     /// Protected TSBK (P = 1): the opcode and arguments are encrypted and
-    /// not decoded.
+    /// not decoded. Its name is "PROTECTED".
     Protected {
-        /// Always true.
-        protected: bool,
         /// Raw argument bytes (octets 2-9) as a hex string.
         data: String,
     },
@@ -622,24 +634,33 @@ pub fn to_json_value(nac: Nac, tsbk: &Tsbk, ident_table: &IdentTable) -> TsbkJso
         },
 
         TsbkPayload::SndcpDataChannelAnnouncementExplicit {
+            service_options,
             autonomous_access,
             requested_access,
             transmit_channel,
             receive_channel,
             data_access_control,
-        } => TsbkFields::SndcpDataChannelAnnouncementExplicit {
-            autonomous_access: *autonomous_access,
-            requested_access: *requested_access,
-            transmit_channel: transmit_channel.value(),
-            transmit_frequency: resolve_mhz(ident_table, *transmit_channel),
-            receive_channel: receive_channel.value(),
-            receive_frequency: resolve_fne_receive_mhz(
-                ident_table,
-                *transmit_channel,
-                *receive_channel,
-            ),
-            data_access_control: *data_access_control,
-        },
+        } => {
+            // The channel fields are valid only with AA = 1 (§5.2.7).
+            let (transmit_frequency, receive_frequency) = if *autonomous_access {
+                (
+                    resolve_mhz(ident_table, *transmit_channel),
+                    resolve_fne_receive_mhz(ident_table, *transmit_channel, *receive_channel),
+                )
+            } else {
+                (None, None)
+            };
+            TsbkFields::SndcpDataChannelAnnouncementExplicit {
+                service_options: (*service_options).into(),
+                autonomous_access: *autonomous_access,
+                requested_access: *requested_access,
+                transmit_channel: transmit_channel.value(),
+                transmit_frequency,
+                receive_channel: receive_channel.value(),
+                receive_frequency,
+                data_access_control: *data_access_control,
+            }
+        }
 
         TsbkPayload::AcknowledgeResponseFne {
             additional_info_valid,
@@ -812,10 +833,7 @@ pub fn to_json_value(nac: Nac, tsbk: &Tsbk, ident_table: &IdentTable) -> TsbkJso
             supergroup_b: supergroup_b.value(),
         },
 
-        TsbkPayload::Protected { data } => TsbkFields::Protected {
-            protected: true,
-            data: hex(data),
-        },
+        TsbkPayload::Protected { data } => TsbkFields::Protected { data: hex(data) },
 
         TsbkPayload::Unknown { data } => TsbkFields::Unknown { data: hex(data) },
     };
@@ -1872,7 +1890,6 @@ mod tests {
 
         assert_eq!(v["name"], "PROTECTED");
         assert_eq!(v["opcode"], "0x00");
-        assert_eq!(v["protected"], true);
         assert_eq!(v["data"], "0401590DF98981EA");
         for field in ["channel", "frequency", "talkgroup", "source", "emergency"] {
             assert!(v.get(field).is_none(), "{field} must not be decoded: {v}");
@@ -1880,10 +1897,11 @@ mod tests {
     }
 
     #[test]
-    fn json_clear_tsbk_has_no_protected_field() {
+    fn json_clear_tsbk_is_decoded() {
         let data = [0x80, 0x00, 0x04, 0x01, 0x59, 0x0D, 0xF9, 0x89, 0x81, 0xEA];
         let v = json_value(&data, &srrcs_ident_table());
-        assert!(v.get("protected").is_none(), "{v}");
+        assert_eq!(v["name"], "GRP_V_CH_GRANT");
+        assert!(v.get("data").is_none(), "{v}");
     }
 
     #[test]
@@ -1924,6 +1942,37 @@ mod tests {
         assert_eq!(v["transmit_frequency"], 851.05);
         assert_eq!(v["receive_frequency"], 806.05);
         assert_eq!(v["data_access_control"], 1);
+        assert_eq!(v["service_options"], 0);
+        assert_eq!(v["encrypted"], false);
+        assert_eq!(v["nsapi"], 0);
+        assert!(v.get("priority").is_none(), "data options carry an NSAPI");
+    }
+
+    #[test]
+    fn json_sndcp_announcement_names_the_data_service_options() {
+        // Octet 2 = $55: protected, packet mode, NSAPI 5 (Figure 5.2.7-1).
+        let data = [0x96, 0x00, 0x55, 0xC0, 0x00, 0x07, 0xFF, 0xFF, 0x00, 0x01];
+        let v = json_value(&data, &srrcs_ident_table());
+
+        assert_eq!(v["service_options"], 0x55);
+        assert_eq!(v["emergency"], false);
+        assert_eq!(v["encrypted"], true);
+        assert_eq!(v["duplex"], false);
+        assert_eq!(v["packet"], true);
+        assert_eq!(v["nsapi"], 5);
+    }
+
+    #[test]
+    fn json_sndcp_announcement_without_autonomous_access_has_no_frequencies() {
+        // AA = 0, RA = 1, Channel (T) 7 resolves: the channel fields are
+        // not valid without AA (AABC-E §5.2.7), so no frequency is given.
+        let data = [0x96, 0x00, 0x00, 0x40, 0x00, 0x07, 0xFF, 0xFF, 0x00, 0x01];
+        let v = json_value(&data, &srrcs_ident_table());
+
+        assert_eq!(v["autonomous_access"], false);
+        assert_eq!(v["transmit_channel"], 7);
+        assert!(v["transmit_frequency"].is_null());
+        assert!(v["receive_frequency"].is_null());
     }
 
     #[test]

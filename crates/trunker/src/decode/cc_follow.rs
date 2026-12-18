@@ -475,6 +475,7 @@ fn announced_site(tsbk: &Tsbk) -> Option<SiteIdentity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::p25::service_options::ServiceOptions;
     use crate::p25::tsbk::{SecondaryControlChannel, TsbkHeader, TsbkOpcode};
     use crate::p25::types::{ChannelNumber, SourceId, SystemServiceClass, TalkgroupId};
 
@@ -544,7 +545,7 @@ mod tests {
         tsbk(
             TsbkOpcode::GroupVoiceChannelGrant,
             TsbkPayload::GroupVoiceChannelGrant {
-                service_options: crate::p25::service_options::ServiceOptions::new(0x04),
+                service_options: ServiceOptions::new(0x04),
                 channel: channel(851_800_000),
                 talkgroup: TalkgroupId::new(3605),
                 source: SourceId::new(1234),

@@ -87,27 +87,33 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // same; only TSBK fields change, so voice frames (59,296), calls (331),
 // talkgroups, voice frequencies, TSBK lines (12,151) and lines (94,357)
 // are unchanged, and every TSBK is in its old place. Of the 94,357
-// default lines, 3,624 change, all on TSBKs and each one of these:
+// default lines, 3,637 change, all on TSBKs and each one of these:
 // - 785 IDEN_UP_TDMA gain channel_type 3 and slots_per_carrier 2
 //   (identifiers 2, 3 and 5; bandwidth stays 12,500 Hz, now from the
 //   Channel Type instead of the spacing);
 // - 735 SNDCP_DATA_CH_GRANT gain the data service options (raw 0 or 1:
 //   NSAPI 0 or 1, no flag set) and their Channel (R) = $FFFF
 //   receive_frequency, null before, is now the implicit uplink (806.x);
-// - 649 SNDCP_DATA_CH_ANN_EXP likewise fill receive_frequency;
+// - 662 SNDCP_DATA_CH_ANN_EXP gain the data service options from octet 2
+//   (all raw 0); the 649 with AA = 1 likewise fill receive_frequency,
+//   and the 13 with AA = 0 (Channel (T) $FFFF) keep null frequencies;
 // - 568 GRP_V_CH_GRANT gain service_options and its named flags (546
 //   raw 0x04, 22 raw 0x44 = encrypted, all TG 947; no emergency);
 // - 524 SYNC_BCST lose the "Z" from system_time and gain the decoded
 //   flags (all 0x00042A: system_time_unreliable, as IST = 1);
 // - 283 ACK_RSP_FNE gain emergency_alarm (all false);
 // - 80 MOT_GRG_CN_GRANT gain the named flags (all raw 0).
-// No TSBK is protected. The call_quality lines (not in the digest) gain
+// No TSBK is protected. tools/score.py reports "TSBKs of A in B: NO" with
+// 3,637 missing and 3,637 extra: its match key is every non-frequency
+// field, so a line that gains fields no longer matches. No key is removed
+// and no line moves; the only changed values are system_time's "Z" and
+// receive_frequency going from null to set. The call_quality lines (not in the digest) gain
 // grant_options: 11 encrypted, exactly the 11 calls whose frames are
 // encrypted; 11 null (calls set up by grant updates only).
 // docs/DECODER.md ("Gold Baseline History") has the receiver round before.
 
 /// FNV-1a digest of the default JSON output (every line).
-const EXPECTED_DECODE_DIGEST: u64 = 0xb722_ca1d_49c0_4176;
+const EXPECTED_DECODE_DIGEST: u64 = 0xafa2_841e_faac_9f26;
 /// JSON lines in the default output.
 const EXPECTED_LINES: usize = 94_357;
 

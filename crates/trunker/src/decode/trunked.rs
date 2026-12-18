@@ -448,7 +448,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             tracing::debug!(
                 frequency = %self.cc_follower.frequency(),
                 nac = %nac,
-                opcode = tsbk.header.opcode.name(),
+                message = tsbk.header.message_name(),
                 "TSBK held back: control channel not locked"
             );
         }
@@ -1159,6 +1159,7 @@ mod tests {
     use crate::call_tracker::EndReason;
     use crate::decode::quality::{EventQuality, FrameQuality};
     use crate::p25::nid::{DataUnit, NetworkId};
+    use crate::p25::service_options::ServiceOptions;
     use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
     use crate::p25::types::{ChannelNumber, Nac, SourceId, TalkgroupId};
     use crate::p25::voice::control::LinkControlFields;
@@ -1220,7 +1221,7 @@ mod tests {
         tsbk(
             TsbkOpcode::GroupVoiceChannelGrant,
             TsbkPayload::GroupVoiceChannelGrant {
-                service_options: crate::p25::service_options::ServiceOptions::new(0x04),
+                service_options: ServiceOptions::new(0x04),
                 channel: ChannelNumber::new(channel),
                 talkgroup: TalkgroupId::new(talkgroup),
                 source: SourceId::new(source),
@@ -1245,9 +1246,9 @@ mod tests {
         tsbk(
             TsbkOpcode::GroupVoiceChannelGrantUpdateExplicit,
             TsbkPayload::GroupVoiceChannelGrantUpdateExplicit {
-                service_options: crate::p25::service_options::ServiceOptions::new(0x04),
+                service_options: ServiceOptions::new(0x04),
                 transmit_channel: ChannelNumber::new(channel),
-                receive_channel: ChannelNumber::new(ChannelNumber::IMPLICIT),
+                receive_channel: ChannelNumber::IMPLICIT,
                 talkgroup: TalkgroupId::new(talkgroup),
             },
         )

@@ -1518,6 +1518,7 @@ mod tests {
     use crate::call_stream::{CallEvent, CallStream, GrantKind, VoiceGrant, voice_grants};
     use crate::p25::ident::IdentTable;
     use crate::p25::nid::DataUnit;
+    use crate::p25::service_options::ServiceOptions;
     use crate::p25::tsbk::{Tsbk, TsbkHeader, TsbkOpcode, TsbkPayload};
     use crate::vocoder::FrameClass;
     use std::sync::atomic::Ordering as AtomicOrdering;
@@ -1587,7 +1588,7 @@ mod tests {
                 manufacturer_id: 0,
             },
             payload: TsbkPayload::GroupVoiceChannelGrant {
-                service_options: crate::p25::service_options::ServiceOptions::new(0x04),
+                service_options: ServiceOptions::new(0x04),
                 channel: ChannelNumber::new(channel),
                 talkgroup: TalkgroupId::new(talkgroup),
                 source: SourceId::new(source),
@@ -1723,7 +1724,7 @@ mod tests {
                 manufacturer_id: crate::p25::consts::MFID_MOTOROLA,
             },
             payload: TsbkPayload::MotorolaGroupRegroupChannelGrant {
-                service_options: crate::p25::service_options::ServiceOptions::new(0),
+                service_options: ServiceOptions::new(0),
                 channel: ChannelNumber::new(channel),
                 supergroup: TalkgroupId::new(supergroup),
                 source: SourceId::new(source),

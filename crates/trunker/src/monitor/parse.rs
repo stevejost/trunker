@@ -54,8 +54,8 @@ pub enum ParsedMessage {
         base_frequency: u64,
         /// Channel spacing in hertz.
         channel_spacing: u32,
-        /// Transmit offset in hertz.
-        transmit_offset: i64,
+        /// Transmit offset in hertz, or None when the identifier has none.
+        transmit_offset: Option<i64>,
     },
     /// Identifier update TDMA (opcode 0x33).
     IdentifierUpdateTdma {
@@ -65,8 +65,8 @@ pub enum ParsedMessage {
         base_frequency: u64,
         /// Channel spacing in hertz.
         channel_spacing: u32,
-        /// Transmit offset in hertz.
-        transmit_offset: i64,
+        /// Transmit offset in hertz, or None when the identifier has none.
+        transmit_offset: Option<i64>,
         /// Slots per carrier from the Channel Type, or None when reserved
         /// or absent.
         slots_per_carrier: Option<u8>,
@@ -262,7 +262,7 @@ fn parse_identifier_update(value: &Value) -> ParsedMessage {
         identifier: get_u8(value, "identifier"),
         base_frequency: value["base_frequency"].as_u64().unwrap_or(0),
         channel_spacing: get_u32(value, "channel_spacing"),
-        transmit_offset: value["transmit_offset"].as_i64().unwrap_or(0),
+        transmit_offset: value["transmit_offset"].as_i64(),
     }
 }
 
@@ -271,7 +271,7 @@ fn parse_identifier_update_tdma(value: &Value) -> ParsedMessage {
         identifier: get_u8(value, "identifier"),
         base_frequency: value["base_frequency"].as_u64().unwrap_or(0),
         channel_spacing: get_u32(value, "channel_spacing"),
-        transmit_offset: value["transmit_offset"].as_i64().unwrap_or(0),
+        transmit_offset: value["transmit_offset"].as_i64(),
         slots_per_carrier: value["slots_per_carrier"]
             .as_u64()
             .and_then(|slots| u8::try_from(slots).ok()),
@@ -407,9 +407,23 @@ mod tests {
                 identifier: 6,
                 base_frequency: 851006250,
                 channel_spacing: 6250,
-                transmit_offset: -45000000,
+                transmit_offset: Some(-45000000),
             }
         );
+    }
+
+    #[test]
+    fn parse_identifier_update_without_transmit_offset() {
+        // A null offset means "no offset", which is not an offset of 0.
+        let json = r#"{"nac":"0x5FC","opcode":"0x3D","name":"IDEN_UP","identifier":6,"bandwidth":12500,"transmit_offset":null,"channel_spacing":6250,"base_frequency":851006250}"#;
+        let msg = parse_json_line(json).unwrap();
+        assert!(matches!(
+            msg,
+            ParsedMessage::IdentifierUpdate {
+                transmit_offset: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -497,7 +511,7 @@ mod tests {
                 identifier: 4,
                 base_frequency: 935012500,
                 channel_spacing: 12500,
-                transmit_offset: -39000000,
+                transmit_offset: Some(-39000000),
                 slots_per_carrier: Some(2),
             }
         );

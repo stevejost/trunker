@@ -56,12 +56,12 @@ pub enum TsbkOpcode {
     UnitDeregistrationAck,
     /// Synchronization broadcast (system time), SYNC_BCST (0x30).
     SynchronizationBroadcast,
-    /// Time and date announcement (UTC), TIME_DATE_ANN (0x35).
-    TimeDateAnnouncement,
     /// Identifier update for TDMA, IDEN_UP_TDMA (0x33).
     IdentifierUpdateTdma,
     /// Identifier update for VHF/UHF bands, IDEN_UP_VU (0x34).
     IdentifierUpdateVu,
+    /// Time and date announcement (UTC), TIME_DATE_ANN (0x35).
+    TimeDateAnnouncement,
     /// Secondary control channel broadcast, SCCB (0x39): the site's
     /// alternate control channels.
     SecondaryControlChannelBroadcast,
@@ -96,9 +96,9 @@ impl TsbkOpcode {
             0x2C => Self::UnitRegistrationResponse,
             0x2F => Self::UnitDeregistrationAck,
             0x30 => Self::SynchronizationBroadcast,
-            0x35 => Self::TimeDateAnnouncement,
             0x33 => Self::IdentifierUpdateTdma,
             0x34 => Self::IdentifierUpdateVu,
+            0x35 => Self::TimeDateAnnouncement,
             0x39 => Self::SecondaryControlChannelBroadcast,
             0x3A => Self::RfssStatusBroadcast,
             0x3B => Self::NetworkStatusBroadcast,
@@ -124,9 +124,9 @@ impl TsbkOpcode {
             Self::UnitRegistrationResponse => "U_REG_RSP",
             Self::UnitDeregistrationAck => "U_DE_REG_ACK",
             Self::SynchronizationBroadcast => "SYNC_BCST",
-            Self::TimeDateAnnouncement => "TIME_DATE_ANN",
             Self::IdentifierUpdateTdma => "IDEN_UP_TDMA",
             Self::IdentifierUpdateVu => "IDEN_UP_VU",
+            Self::TimeDateAnnouncement => "TIME_DATE_ANN",
             Self::SecondaryControlChannelBroadcast => "SCCB",
             Self::RfssStatusBroadcast => "RFSS_STS_BCST",
             Self::NetworkStatusBroadcast => "NET_STS_BCST",
@@ -152,9 +152,9 @@ impl TsbkOpcode {
             Self::UnitRegistrationResponse => 0x2C,
             Self::UnitDeregistrationAck => 0x2F,
             Self::SynchronizationBroadcast => 0x30,
-            Self::TimeDateAnnouncement => 0x35,
             Self::IdentifierUpdateTdma => 0x33,
             Self::IdentifierUpdateVu => 0x34,
+            Self::TimeDateAnnouncement => 0x35,
             Self::SecondaryControlChannelBroadcast => 0x39,
             Self::RfssStatusBroadcast => 0x3A,
             Self::NetworkStatusBroadcast => 0x3B,
@@ -348,7 +348,10 @@ pub enum TsbkPayload {
     /// SNDCP data channel announcement - explicit (SN-DATA_CHN_ANN_EXP,
     /// 0x16): the site's packet data channel.
     SndcpDataChannelAnnouncementExplicit {
+        /// Data service options (AABC-E §2.3.12).
+        service_options: DataServiceOptions,
         /// Autonomous access (AA): units may send data without a grant.
+        /// The channel fields are valid only when this is set (§5.2.7).
         autonomous_access: bool,
         /// Requested access (RA): units may request access to the channel.
         requested_access: bool,
@@ -499,8 +502,9 @@ pub enum TsbkPayload {
     /// Motorola group regroup channel grant (MOT_GRG_CN_GRANT, 0x02/$90):
     /// a supergroup call keyed up on a channel.
     MotorolaGroupRegroupChannelGrant {
-        /// Service options, in the standard octet's place and layout
-        /// (AABC-E §2.3.24).
+        /// Service options, assumed to be in the standard octet's place
+        /// and layout (AABC-E §2.3.24); no public text defines this
+        /// vendor message.
         service_options: ServiceOptions,
         /// Channel to tune to.
         channel: ChannelNumber,
@@ -677,11 +681,11 @@ fn parse_standard_payload(opcode: TsbkOpcode, data: &[u8; 12]) -> TsbkPayload {
         TsbkOpcode::SynchronizationBroadcast => {
             TsbkPayload::SynchronizationBroadcast(SyncBroadcast::parse(data))
         }
+        TsbkOpcode::IdentifierUpdateTdma => parse_identifier_update_tdma(data),
+        TsbkOpcode::IdentifierUpdateVu => parse_identifier_update_vu(data),
         TsbkOpcode::TimeDateAnnouncement => {
             TsbkPayload::TimeDateAnnouncement(TimeDateAnnouncement::parse(data))
         }
-        TsbkOpcode::IdentifierUpdateTdma => parse_identifier_update_tdma(data),
-        TsbkOpcode::IdentifierUpdateVu => parse_identifier_update_vu(data),
         TsbkOpcode::SecondaryControlChannelBroadcast => {
             parse_secondary_control_channel_broadcast(data)
         }
@@ -911,18 +915,22 @@ fn parse_sndcp_data_channel_grant(data: &[u8; 12]) -> TsbkPayload {
     }
 }
 
-/// Autonomous access (AA) flag in byte 3 of SN-DATA_CHN_ANN_EXP.
+/// Autonomous access (AA) flag in octet 3 of SN-DATA_CHN_ANN_EXP
+/// (AABC-E Figure 5.2.7-1).
 const AUTONOMOUS_ACCESS_FLAG: u8 = 0x80;
 
-/// Requested access (RA) flag in byte 3 of SN-DATA_CHN_ANN_EXP.
+/// Requested access (RA) flag in octet 3 of SN-DATA_CHN_ANN_EXP
+/// (AABC-E Figure 5.2.7-1).
 const REQUESTED_ACCESS_FLAG: u8 = 0x40;
 
 /// Parse SNDCP data channel announcement - explicit, SN-DATA_CHN_ANN_EXP
-/// (opcode 0x16).
+/// (opcode 0x16, AABC-E §5.2.7).
 ///
-/// Layout: [reserved(1), flags(1): AA bit 7 + RA bit 6, ch_t(2), ch_r(2), dac(2)]
+/// Layout: [data_opts(1), AA bit 7 + RA bit 6 + reserved(1), ch_t(2),
+/// ch_r(2), dac(2)]
 fn parse_sndcp_data_channel_announcement(data: &[u8; 12]) -> TsbkPayload {
     TsbkPayload::SndcpDataChannelAnnouncementExplicit {
+        service_options: DataServiceOptions::new(data[2]),
         autonomous_access: data[3] & AUTONOMOUS_ACCESS_FLAG != 0,
         requested_access: data[3] & REQUESTED_ACCESS_FLAG != 0,
         transmit_channel: ChannelNumber::new(u16::from_be_bytes([data[4], data[5]])),
@@ -1240,9 +1248,9 @@ mod tests {
             (0x2C, TsbkOpcode::UnitRegistrationResponse, "U_REG_RSP"),
             (0x2F, TsbkOpcode::UnitDeregistrationAck, "U_DE_REG_ACK"),
             (0x30, TsbkOpcode::SynchronizationBroadcast, "SYNC_BCST"),
-            (0x35, TsbkOpcode::TimeDateAnnouncement, "TIME_DATE_ANN"),
             (0x33, TsbkOpcode::IdentifierUpdateTdma, "IDEN_UP_TDMA"),
             (0x34, TsbkOpcode::IdentifierUpdateVu, "IDEN_UP_VU"),
+            (0x35, TsbkOpcode::TimeDateAnnouncement, "TIME_DATE_ANN"),
             (0x39, TsbkOpcode::SecondaryControlChannelBroadcast, "SCCB"),
             (0x3A, TsbkOpcode::RfssStatusBroadcast, "RFSS_STS_BCST"),
             (0x3B, TsbkOpcode::NetworkStatusBroadcast, "NET_STS_BCST"),
@@ -2072,6 +2080,27 @@ mod tests {
     }
 
     #[test]
+    fn iden_up_tdma_annex_f_worked_example() {
+        // AABC-E Annex F.2: identifier 1, Channel Type %0011, Transmit
+        // Offset TDMA %00111000010000 (sign 0: 45 MHz below), spacing $64,
+        // base $0A251584 (851.0125 MHz).
+        let body = vu_tdma_body(1, 0b0011, 0b00_1110_0001_0000, 0x64, 0x0A25_1584);
+        let mut table = IdentTable::new();
+        assert!(table.update(&parse(&make_tsbk(0xB3, MFID_STANDARD, body)).unwrap()));
+        // F.3: channel numbers 52 and 53 are 851.3375 MHz, LCH 0 and 1.
+        for (number, slot) in [(52, 0), (53, 1)] {
+            let channel = ChannelNumber::new(0x1000 | number);
+            let receive = table.resolve_frequency(channel).unwrap();
+            assert_eq!(receive.hz(), 851_337_500, "channel {number}");
+            assert_eq!(table.resolve_slot(channel), Some(slot), "channel {number}");
+            // F.4: the implicit SU transmit is 45 MHz below.
+            let entry = table.get(1).unwrap();
+            let transmit = entry.transmit_frequency(number).unwrap();
+            assert_eq!(transmit.hz(), 806_337_500, "channel {number}");
+        }
+    }
+
+    #[test]
     fn iden_up_tdma_bandwidth_follows_the_channel_type() {
         // (Channel Type, bandwidth)
         let table = [
@@ -2273,17 +2302,47 @@ mod tests {
         assert_eq!(parsed.header.message_name(), "SNDCP_DATA_CH_ANN_EXP");
         match parsed.payload {
             TsbkPayload::SndcpDataChannelAnnouncementExplicit {
+                service_options,
                 autonomous_access,
                 requested_access,
                 transmit_channel,
                 receive_channel,
                 data_access_control,
             } => {
+                assert_eq!(service_options.raw(), 0);
                 assert!(autonomous_access);
                 assert!(requested_access);
                 assert_eq!(transmit_channel.value(), 0x0007);
                 assert_eq!(receive_channel.value(), 0xFFFF);
                 assert_eq!(data_access_control, 1);
+            }
+            other => panic!("expected SndcpDataChannelAnnouncementExplicit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sndcp_announcement_octet_2_is_data_service_options() {
+        // AABC-E Figure 5.2.7-1: octet 2 is the Data Service Options
+        // (protected, packet mode, NSAPI 5); AA and RA are the top bits of
+        // octet 3, whose low six bits are reserved.
+        let body = [0x55, 0x80, 0x00, 0x07, 0xFF, 0xFF, 0x00, 0x01];
+        let parsed = parse(&make_tsbk(0x96, MFID_STANDARD, body)).unwrap();
+        match parsed.payload {
+            TsbkPayload::SndcpDataChannelAnnouncementExplicit {
+                service_options,
+                autonomous_access,
+                requested_access,
+                ..
+            } => {
+                assert_eq!(service_options.raw(), 0x55);
+                let flags = service_options.flags();
+                assert!(!flags.emergency());
+                assert!(flags.protected());
+                assert!(!flags.full_duplex());
+                assert!(flags.packet_switched());
+                assert_eq!(service_options.nsapi(), 5);
+                assert!(autonomous_access);
+                assert!(!requested_access);
             }
             other => panic!("expected SndcpDataChannelAnnouncementExplicit, got {other:?}"),
         }

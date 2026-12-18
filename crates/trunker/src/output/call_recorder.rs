@@ -203,7 +203,6 @@ mod tests {
             talkgroup: TalkgroupId::new(talkgroup),
             source: source.map(SourceId::new),
             frequency: Frequency::from_hz(851_062_500),
-            service_options: None,
             timestamp: SystemTime::UNIX_EPOCH,
         })
     }

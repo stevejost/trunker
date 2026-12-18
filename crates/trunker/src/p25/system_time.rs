@@ -202,7 +202,11 @@ fn sync_local_time_offset(octet: u8) -> Option<LocalTimeOffset> {
     }
     let minutes = i16::from(octet & SYNC_OFFSET_STEPS_MASK) * SYNC_OFFSET_STEP_MINUTES;
     let subtract = octet & SYNC_OFFSET_SUBTRACT_FLAG != 0;
-    Some(LocalTimeOffset(if subtract { -minutes } else { minutes }))
+    Some(LocalTimeOffset::from_minutes(if subtract {
+        -minutes
+    } else {
+        minutes
+    }))
 }
 
 /// A UTC calendar date from a TIME_DATE_ANN.
@@ -296,7 +300,7 @@ impl TimeDateAnnouncement {
             date: date.filter(|_| flags & ANN_DATE_VALID_FLAG != 0),
             time: time.filter(|_| flags & ANN_TIME_VALID_FLAG != 0),
             local_time_offset: (flags & ANN_OFFSET_VALID_FLAG != 0)
-                .then_some(LocalTimeOffset(offset)),
+                .then_some(LocalTimeOffset::from_minutes(offset)),
         }
     }
 }

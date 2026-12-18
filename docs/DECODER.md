@@ -684,7 +684,7 @@ and SRRCS traffic (#118):
 | 0x05 | UNT_TO_UNT_ANS_REQ | service options, target, source |
 | 0x09 | TELE_INT_CH_GRANT_UPDT | service options, channel, call_timer_ms, target |
 | 0x14 | SNDCP_DATA_CH_GRANT | data service options (with NSAPI), transmit_channel, receive_channel, target |
-| 0x16 | SNDCP_DATA_CH_ANN_EXP | autonomous_access, requested_access, transmit_channel, receive_channel, data_access_control |
+| 0x16 | SNDCP_DATA_CH_ANN_EXP | data service options (with NSAPI), autonomous_access, requested_access, transmit_channel, receive_channel, data_access_control |
 | 0x20 | ACK_RSP_FNE | service_type (emergency_alarm when $27), source or wacn/system_id, target |
 | 0x27 | DENY_RSP | service_type, reason, additional, target |
 | 0x28 | GRP_AFF_RSP | local_global, group_affiliation_value, group, target |
@@ -711,8 +711,13 @@ never field-decoded, whatever the MFID.
 
 **Service options** (AABC-E §2.3.24) are decoded on every grant that
 carries them: emergency (b7), protected, i.e. encrypted (b6), duplex (b5),
-packet mode (b4) and priority (b2-0). The SNDCP grant's data service
-options (§2.3.12) carry the NSAPI in b3-0 instead of a priority.
+packet mode (b4) and priority (b2-0: 1 lowest, 4 default, 7 highest; 0 is
+reserved but emitted as sent). The SNDCP grant's and announcement's data
+service options (§2.3.12) carry the NSAPI in b3-0 instead of a priority.
+MOT_GRG_CN_GRANT is a Motorola message with no public layout; reading its
+octet 2 as standard service options is an assumption (on RUSH every one
+reads $00, priority 0). SN-DATA_CHN_ANN_EXP's channel fields are valid only
+when AA = 1 (§5.2.7), so its frequencies are null without AA.
 
 **Time.** SYNC_BCST (§6.2.33) carries the system time to the 7.5 ms
 microslot, but the standard does not make it UTC, and IST = 1 says the
@@ -1019,16 +1024,23 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   pairs: main 44.6 s, this round 32.9 s (−26%), system 12 s → 3 s.
 - **#180, #181 (AABC-E protocol fields):** the decode is unchanged
   (voice frames, calls, TSBK lines and lines are the same, and every TSBK
-  is in its old place); 3,624 TSBK lines gain or correct fields. IDEN_UP_TDMA
+  is in its old place); 3,637 TSBK lines gain or correct fields. IDEN_UP_TDMA
   gains its Channel Type (all %0011, 2-slot); SNDCP grants and
-  announcements resolve Channel (R) = $FFFF to the implicit uplink
-  instead of null; grants gain the named service options (22
+  announcements gain their data service options (all 662 announcements
+  raw 0) and, with AA = 1, resolve Channel (R) = $FFFF to the implicit
+  uplink instead of null; grants gain the named service options (22
   GRP_V_CH_GRANT encrypted, all TG 947, none emergency); SYNC_BCST drops
   the "Z" and gains its flags (all IST = 1); ACK_RSP_FNE gains
   emergency_alarm (none). No TSBK is protected. The grant's encrypted
   bit matches the frames' encryption vote on every call (11 of 11).
   RUSH1M, OLD and the control channel recording (CQPSK and C4FM) change
-  the same way, with no voice frame or TSBK gained or lost.
+  the same way, with no voice frame or TSBK gained or lost. tools/score.py
+  says "TSBKs of A in B, in order: NO" against main, with as many
+  missing as extra lines (RUSH 3,637, RUSH1M 750, OLD 2,627): its match
+  key is every non-frequency field, so a line that gains fields stops
+  matching. A line-by-line diff shows no key removed, no line moved, and
+  no value changed other than system_time's "Z" and receive_frequency
+  going from null to set.
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 

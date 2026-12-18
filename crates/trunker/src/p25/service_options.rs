@@ -106,24 +106,11 @@ impl DataServiceOptions {
         self.0
     }
 
-    /// Whether the service is an emergency.
-    pub const fn emergency(self) -> bool {
-        self.0 & EMERGENCY_FLAG != 0
-    }
-
-    /// Whether the data channel is protected (encrypted).
-    pub const fn protected(self) -> bool {
-        self.0 & PROTECTED_FLAG != 0
-    }
-
-    /// Whether the channel is used full duplex.
-    pub const fn full_duplex(self) -> bool {
-        self.0 & DUPLEX_FLAG != 0
-    }
-
-    /// Whether the service runs in packet mode (circuit mode otherwise).
-    pub const fn packet_switched(self) -> bool {
-        self.0 & PACKET_FLAG != 0
+    /// The emergency, protected, duplex and mode flags, which share the
+    /// [`ServiceOptions`] bit positions (AABC-E §2.3.12). The NSAPI bits
+    /// are cleared, so the result's priority reads 0.
+    pub const fn flags(self) -> ServiceOptions {
+        ServiceOptions::new(self.0 & !NSAPI_MASK)
     }
 
     /// SNDCP Network Service Access Point ID, 0-15.
@@ -191,10 +178,12 @@ mod tests {
     #[test]
     fn data_service_options_low_nibble_is_nsapi() {
         let options = DataServiceOptions::new(0xCB);
-        assert!(options.emergency());
-        assert!(options.protected());
-        assert!(!options.full_duplex());
-        assert!(!options.packet_switched());
+        let flags = options.flags();
+        assert!(flags.emergency());
+        assert!(flags.protected());
+        assert!(!flags.full_duplex());
+        assert!(!flags.packet_switched());
+        assert_eq!(flags.priority(), 0, "NSAPI bits are not a priority");
         assert_eq!(options.nsapi(), 0x0B);
         assert_eq!(options.raw(), 0xCB);
     }
@@ -202,10 +191,11 @@ mod tests {
     #[test]
     fn data_service_options_duplex_and_packet() {
         let options = DataServiceOptions::new(0x30);
-        assert!(!options.emergency());
-        assert!(!options.protected());
-        assert!(options.full_duplex());
-        assert!(options.packet_switched());
+        let flags = options.flags();
+        assert!(!flags.emergency());
+        assert!(!flags.protected());
+        assert!(flags.full_duplex());
+        assert!(flags.packet_switched());
         assert_eq!(options.nsapi(), 0);
     }
 }
