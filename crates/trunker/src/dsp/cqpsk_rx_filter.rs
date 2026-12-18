@@ -375,35 +375,31 @@ mod tests {
     }
 
     /// Symbol SIR, in dB, of the transmit pulse `pulse` (amplitude
-    /// response in hertz) through the production decimator for
+    /// response in hertz) through the production front end for
     /// `sample_rate` and the receive filter `rx`, with the carrier
     /// `offset_hz` off the channel centre, at the best timing phase.
     ///
-    /// The decimator and receive filter run before the Costas loop
-    /// removes the offset, so in the signal's own frame they act at
-    /// f + offset. Every filter is linear phase, so the cascade is
-    /// computed from zero-phase responses on a 10 Hz grid; no aliasing
-    /// enters, since the pulse is zero beyond 7 kHz.
+    /// The front end is the channelizer's channel filter (#145), the
+    /// decimation cascade as one filter at the input rate. It and the
+    /// receive filter run before the Costas loop removes the offset, so
+    /// in the signal's own frame they act at f + offset. Every filter is
+    /// linear phase, so the cascade is computed from zero-phase responses
+    /// on a 10 Hz grid; no aliasing enters, since the pulse is zero
+    /// beyond 7 kHz.
     fn full_chain_sir_db(
         pulse: fn(f64) -> f64,
         sample_rate: u32,
         rx: &[f32],
         offset_hz: f64,
     ) -> f64 {
-        let decimation = crate::pipeline::DecimationConfig::compute(sample_rate).unwrap();
-        let stages: Vec<(Vec<f32>, f64)> = decimation
-            .filters()
-            .iter()
-            .zip(&decimation.stages)
-            .map(|(filter, stage)| (filter.coefficients().to_vec(), f64::from(stage.input_rate)))
-            .collect();
+        let params = crate::params::ReceiverParams::production().decimation;
+        let channelizer = crate::dsp::channelizer::Channelizer::new(sample_rate, &params).unwrap();
+        let front_end = channelizer.prototype();
         let cascade = |hz: f64| -> f64 {
             let at = hz + offset_hz;
-            let decimator: f64 = stages
-                .iter()
-                .map(|(taps, rate)| zero_phase_response(taps, *rate, at))
-                .product();
-            pulse(hz) * decimator * zero_phase_response(rx, f64::from(IF_SAMPLE_RATE_HZ), at)
+            pulse(hz)
+                * zero_phase_response(front_end, f64::from(sample_rate), at)
+                * zero_phase_response(rx, f64::from(IF_SAMPLE_RATE_HZ), at)
         };
         let points = (2.0 * GRID_EDGE_HZ / GRID_STEP_HZ) as usize + 1;
         let spectrum: Vec<(f64, f64)> = (0..points)

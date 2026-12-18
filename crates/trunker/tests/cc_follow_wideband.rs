@@ -28,6 +28,7 @@ use std::sync::atomic::AtomicBool;
 use trunker::call_stream::CallEvent;
 use trunker::decode::trunked::{self, TrunkedDecoderConfig};
 use trunker::decode::{DecoderEvent, EventSink};
+use trunker::dsp::channelizer::FrontEnd;
 use trunker::output::call_writer::AudioFormat;
 use trunker::p25::nid::NidIntegrityPolicy;
 use trunker::pipeline::Modulation;
@@ -98,6 +99,8 @@ const MAX_TSBKS_LOST: usize = 60;
 /// channel changes, and the single-frequency run keeps all 9,903 TSBKs,
 /// in order and unchanged. The receiver round (#162, #163, #108) leaves
 /// the count unchanged and lowers 851.85 MHz's impaired share to 7.43%.
+/// The channelizer (#145) leaves this count and [`BASELINE_TSBKS`]
+/// unchanged; with the probes this run decodes 9,864 TSBKs.
 /// docs/DECODER.md ("Gold Baseline History") has the earlier changes.
 const BASELINE_VOICE_FRAMES: usize = 11_628;
 
@@ -176,6 +179,7 @@ fn decoder_config() -> TrunkedDecoderConfig {
         heartbeat_seconds: HEARTBEAT_SECONDS,
         control_channels: vec![OUT_OF_WINDOW_CC_HZ, SILENT_CC_HZ, CENTER_FREQUENCY_HZ],
         realtime: false,
+        front_end: FrontEnd::default(),
     }
 }
 

@@ -32,6 +32,7 @@ use trunker::call_stream::{CallEvent, CallInput, voice_grants};
 use trunker::channel_manager::{ChannelManager, ChannelManagerConfig, IqDelivery};
 use trunker::decode::trunked::{self, TrunkedDecoderConfig};
 use trunker::decode::{DecoderEvent, EventSink};
+use trunker::dsp::channelizer::FrontEnd;
 use trunker::dsp::cqpsk_mod::cqpsk_modulate;
 use trunker::output::call_writer::AudioFormat;
 use trunker::p25::ident::IdentTable;
@@ -196,9 +197,10 @@ fn grant(channel: u16, talkgroup: u16) -> Tsbk {
     )
 }
 
-/// Decode the signal through a fresh manager; describe each event.
-fn decode_synthetic(signal: &[Complex<f32>]) -> Vec<String> {
-    let mut manager = ChannelManager::new(ChannelManagerConfig {
+/// Decode the signal through a fresh manager with `front_end`; describe
+/// each event.
+fn decode_synthetic(signal: &[Complex<f32>], front_end: FrontEnd) -> Vec<String> {
+    let config = ChannelManagerConfig {
         center_frequency: Frequency::from_hz(CENTER_HZ),
         sample_rate: SYNTHETIC_RATE,
         call_timeout_seconds: 3.0,
@@ -207,7 +209,8 @@ fn decode_synthetic(signal: &[Complex<f32>]) -> Vec<String> {
         decode_audio: false,
         max_channels: None,
         iq_delivery: IqDelivery::Lossless,
-    });
+    };
+    let mut manager = ChannelManager::with_front_end(config, front_end).unwrap();
     let table = ident_table();
     for (talkgroup, channel) in (100..).zip(CHANNELS) {
         manager.handle_grants(&voice_grants(&grant(channel, talkgroup), &table));
@@ -230,8 +233,8 @@ fn decode_synthetic(signal: &[Complex<f32>]) -> Vec<String> {
 fn synthetic_two_channel_run_is_deterministic() {
     let signal = two_channel_signal();
 
-    let first = decode_synthetic(&signal);
-    let second = decode_synthetic(&signal);
+    let first = decode_synthetic(&signal, FrontEnd::Channelizer);
+    let second = decode_synthetic(&signal, FrontEnd::Channelizer);
 
     for frequency_hz in [BASE_FREQUENCY_HZ, BASE_FREQUENCY_HZ + 25_000] {
         let prefix = format!("{} Nid", Frequency::from_hz(frequency_hz));
@@ -245,6 +248,23 @@ fn synthetic_two_channel_run_is_deterministic() {
         );
     }
     assert_eq!(first, second, "two runs over the same IQ must match");
+}
+
+#[test]
+fn the_channelizer_decodes_the_synthetic_run_as_the_ddc_does() {
+    // #145: the channelizer is the decimation cascade computed by FFT, so
+    // a clean signal decodes to the same events, in the same order.
+    let signal = two_channel_signal();
+
+    let channelizer = decode_synthetic(&signal, FrontEnd::Channelizer);
+    let ddc = decode_synthetic(&signal, FrontEnd::Ddc);
+
+    assert_eq!(channelizer, ddc);
+    assert_eq!(
+        ddc,
+        decode_synthetic(&signal, FrontEnd::Ddc),
+        "the DDC too is deterministic"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -363,6 +383,7 @@ fn decode_first_minute(path: &Path) -> VoiceFrameSink {
         heartbeat_seconds: HEARTBEAT_SECONDS,
         control_channels: Vec::new(),
         realtime: false,
+        front_end: FrontEnd::default(),
     };
     let reader = Cf32Reader::open(path, WIDEBAND_RATE).expect("open wideband capture");
     let mut source = SampleSource::Cf32(reader);

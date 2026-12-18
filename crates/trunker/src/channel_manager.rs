@@ -1,10 +1,20 @@
 //! Voice channel lifecycle management for wideband trunking.
 //!
 //! Watches control channel grant events, spawns per-channel decode
-//! pipelines (NCO + decimation + demod), and tears them down after
-//! grant updates stop. Each active voice channel gets its own
-//! [`ChannelPipeline`] running on a dedicated thread, fed IQ samples
-//! via a bounded crossbeam channel.
+//! pipelines, and tears them down after grant updates stop. Each active
+//! voice channel gets its own [`ChannelPipeline`] running on a dedicated
+//! thread, fed IQ samples via a bounded crossbeam channel.
+//!
+//! # Front end
+//!
+//! With the FFT channelizer ([`ChannelManager::with_front_end`], #145)
+//! the manager owns the [`Channelizer`]: every voice channel's tap turns
+//! each block into the channel's 24 kHz IF on this thread, and the thread
+//! gets that IF, one batch per block, to demodulate. The control channel
+//! takes its IF from the same channelizer
+//! ([`ChannelManager::completed_block`]). With the per-channel DDC
+//! ([`ChannelManager::new`], kept for A/B comparison) every thread gets
+//! the wideband samples and runs its own NCO and decimation cascade.
 //!
 //! # Ordering
 //!
@@ -39,11 +49,13 @@ use num_complex::Complex;
 use crate::call_stream::{CallInput, VoiceGrant};
 use crate::decode::quality::{EventQuality, VoiceQualityTap};
 use crate::dsp::afc::LoError;
+use crate::dsp::channelizer::{ChannelTap, Channelizer, FrontEnd};
 use crate::dsp::nco::Nco;
 use crate::dsp::quality::PowerMeter;
 use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::types::{Frequency, Nac, SourceId, TalkgroupId};
+use crate::params::ReceiverParams;
 use crate::pipeline::{
     ChannelPipeline, DecimationError, Modulation, PipelineConfig, VOICE_SYNC_TIMEOUT_SAMPLES,
 };
@@ -100,8 +112,9 @@ struct VoiceChannel {
     talkgroup: TalkgroupId,
     /// Source unit that initiated the call.
     source: SourceId,
-    /// NCO for shifting this channel to baseband.
-    nco: Nco,
+    /// NCO for shifting this channel to baseband (per-channel DDC only;
+    /// `None` when the channelizer delivers the channel's IF).
+    nco: Option<Nco>,
     /// Per-channel decode pipeline.
     pipeline: ChannelPipeline,
     /// IMBE vocoder decoder (present when `--decode-audio` is enabled).
@@ -121,6 +134,9 @@ struct VoiceChannel {
 struct VoiceThreadHandle {
     /// Send sequenced IQ batches to this thread. Drop to signal shutdown.
     iq_sender: crossbeam_channel::Sender<IqBatch>,
+    /// The channel's tap of the manager's channelizer, which makes its IF
+    /// batches; `None` with the per-channel DDC.
+    tap: Option<ChannelTap>,
     /// Thread join handle for cleanup.
     join_handle: Option<thread::JoinHandle<()>>,
     /// NAC of the channel's first integrity-OK NID; `None` until carrier is
@@ -291,7 +307,9 @@ pub const SYNC_INTERVAL_SAMPLES: u64 = 51_200;
 /// thread has died.
 const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// A sequenced batch of IQ samples sent to voice threads.
+/// A sequenced batch of IQ samples sent to voice threads: wideband
+/// samples (per-channel DDC), or one channelizer block of the channel's
+/// 24 kHz IF.
 ///
 /// The first sample index lets voice threads tag events with the wideband
 /// sample that produced them and detect dropped batches.
@@ -300,15 +318,29 @@ struct IqBatch {
     sequence: u64,
     /// Wideband sample index (manager `sample_count`) of the first sample.
     first_sample: u64,
+    /// Wideband samples per sample of the batch: 1 for wideband samples,
+    /// the decimation for IF samples.
+    stride: u64,
     /// The IQ samples in this batch.
     samples: Arc<[Complex<f32>]>,
 }
 
 impl IqBatch {
-    /// Wideband sample index of the batch's last sample (the first for an
-    /// empty batch, which the manager never sends).
+    /// Wideband sample index of the sample at `offset` in the batch.
+    fn sample_index(&self, offset: usize) -> u64 {
+        self.first_sample + offset as u64 * self.stride
+    }
+
+    /// Wideband sample index just after the batch: the first sample of
+    /// the next batch, unless batches were dropped in between.
+    fn end_sample(&self) -> u64 {
+        self.sample_index(self.samples.len())
+    }
+
+    /// Wideband sample index of the last wideband sample the batch covers
+    /// (the first for an empty batch, which the manager never sends).
     fn last_sample(&self) -> u64 {
-        self.first_sample + (self.samples.len() as u64).saturating_sub(1)
+        self.end_sample().saturating_sub(1).max(self.first_sample)
     }
 }
 
@@ -379,11 +411,14 @@ impl PendingInput {
 }
 
 impl VoiceChannel {
-    /// Skip `count` samples lost to dropped batches: advance the NCO to
-    /// keep its phase coherent and clear the decimation filters so stale
-    /// samples don't convolve with post-gap samples.
+    /// Skip `count` wideband samples lost to dropped batches: advance the
+    /// NCO to keep its phase coherent and clear the decimation filters so
+    /// stale samples don't convolve with post-gap samples. With the
+    /// channelizer there is neither: its taps run on regardless.
     fn skip_samples(&mut self, count: u64) {
-        self.nco.advance(count);
+        if let Some(nco) = &mut self.nco {
+            nco.advance(count);
+        }
         self.pipeline.reset_filters();
     }
 
@@ -395,9 +430,12 @@ impl VoiceChannel {
         sender: &crossbeam_channel::Sender<VoiceThreadMessage>,
     ) {
         for (offset, &sample) in batch.samples.iter().enumerate() {
-            let shifted = self.nco.shift(sample);
+            let shifted = match &mut self.nco {
+                Some(nco) => nco.shift(sample),
+                None => sample,
+            };
             if let Some(event) = self.pipeline.process_sample(shifted) {
-                let sample_index = batch.first_sample + offset as u64;
+                let sample_index = batch.sample_index(offset);
                 let event = self.with_context(event, sample_index);
                 let _ = sender.send(VoiceThreadMessage::Event {
                     sample_index,
@@ -456,10 +494,42 @@ impl VoiceChannel {
     }
 }
 
+/// Send `handle`'s thread its IF of `channelizer`'s latest block as batch
+/// `sequence`. Does nothing for a thread without a tap (per-channel DDC).
+fn send_block(
+    channelizer: &Channelizer,
+    handle: &mut VoiceThreadHandle,
+    sequence: u64,
+    delivery: IqDelivery,
+) {
+    let Some(tap) = &mut handle.tap else {
+        return;
+    };
+    let mut samples = Vec::with_capacity(channelizer.if_samples_per_block());
+    tap.extract(channelizer, &mut samples);
+    // IF sample m is the filter output at input sample (from 0)
+    // block_start + m·D, which is sample count block_start + m·D + 1.
+    let batch = IqBatch {
+        sequence,
+        first_sample: channelizer.block_start() + 1,
+        stride: channelizer.decimation() as u64,
+        samples: samples.into(),
+    };
+    handle.send(batch, delivery);
+}
+
+/// Wideband samples lost to dropped batches just before `batch`, given
+/// the sample the previous batch ended at (`expected`, its
+/// [`IqBatch::end_sample`]; `None` before the first batch).
+fn skipped_before(expected: Option<u64>, batch: &IqBatch) -> u64 {
+    expected.map_or(0, |expected| batch.first_sample.saturating_sub(expected))
+}
+
 /// Voice thread entry point.
 ///
-/// Receives IQ batches from the manager thread, runs the full DSP
-/// pipeline (NCO shift, demod, decode), and sends decoded events back to
+/// Receives IQ batches from the manager thread, runs the DSP pipeline
+/// (NCO shift and decimation with the DDC, then demod and decode), and
+/// sends decoded events back to
 /// the manager, followed by a [`VoiceThreadMessage::BatchDone`] per batch.
 ///
 /// Every queued batch is processed, starting with the first: the batches
@@ -475,10 +545,8 @@ fn voice_thread_main(
 
     while let Ok(batch) = iq_receiver.recv() {
         // A gap means the manager dropped batches for this thread.
-        if let Some(expected) = next_sample
-            && batch.first_sample > expected
-        {
-            let skipped = batch.first_sample - expected;
+        let skipped = skipped_before(next_sample, &batch);
+        if skipped > 0 {
             channel.skip_samples(skipped);
             total_skipped += skipped;
             tracing::debug!(
@@ -488,7 +556,7 @@ fn voice_thread_main(
                 "dropped IQ batches, advanced NCO phase and reset filters"
             );
         }
-        next_sample = Some(batch.first_sample + batch.samples.len() as u64);
+        next_sample = Some(batch.end_sample());
 
         channel.process_batch(&batch, &message_sender);
         let _ = message_sender.send(VoiceThreadMessage::BatchDone {
@@ -581,10 +649,8 @@ pub struct ChannelManager {
     late_voice_events: u64,
     /// Wideband sample index of the last sample flushed to voice threads.
     flushed_through: u64,
-    /// Accumulates IQ samples before flushing as a batch to voice threads.
-    iq_batch: Vec<Complex<f32>>,
-    /// Wideband sample index of the first sample in `iq_batch`.
-    iq_batch_first_sample: u64,
+    /// How the wideband samples reach the voice threads.
+    feed: Feed,
     /// Monotonic batch sequence number.
     batch_sequence: u64,
     /// Whether to wait for or drop batches for lagging voice threads.
@@ -596,6 +662,25 @@ pub struct ChannelManager {
     stopping_threads: Vec<(Frequency, thread::JoinHandle<()>)>,
     /// Idle power reported by exited voice threads, per frequency.
     idle_power: BTreeMap<Frequency, PowerMeter>,
+}
+
+/// How the manager gets the wideband samples to its voice threads.
+enum Feed {
+    /// The FFT channelizer every channel takes its IF from (#145): each
+    /// thread is sent its IF of every block.
+    Channelizer {
+        channelizer: Channelizer,
+        /// Whether the last sample fed completed a block.
+        block_completed: bool,
+    },
+    /// The per-channel DDC: every thread is sent the wideband samples, in
+    /// batches of [`IQ_BATCH_SIZE`].
+    Ddc {
+        /// Samples not yet sent.
+        batch: Vec<Complex<f32>>,
+        /// Wideband sample index of the first sample in `batch`.
+        first_sample: u64,
+    },
 }
 
 /// Seconds of signal between warnings about calls dropped at the voice
@@ -762,7 +847,9 @@ const ACQUISITION_TIMEOUT_SECONDS: f64 = 1.0;
 const USABLE_BANDWIDTH_FRACTION: f64 = 0.8;
 
 impl ChannelManager {
-    /// Create a new channel manager with the given configuration.
+    /// A channel manager whose voice channels each run their own NCO and
+    /// decimation cascade on the wideband samples: the per-channel DDC
+    /// used before #145, kept for A/B comparison.
     pub fn new(config: ChannelManagerConfig) -> Self {
         let sample_rate = config.sample_rate as f64;
         let timeout_samples = (config.call_timeout_seconds * sample_rate) as u64;
@@ -800,13 +887,67 @@ impl ChannelManager {
             released_through: 0,
             late_voice_events: 0,
             flushed_through: 0,
-            iq_batch: Vec::with_capacity(IQ_BATCH_SIZE),
-            iq_batch_first_sample: 0,
+            feed: Feed::Ddc {
+                batch: Vec::with_capacity(IQ_BATCH_SIZE),
+                first_sample: 0,
+            },
             batch_sequence: 0,
             iq_delivery: config.iq_delivery,
             dropped_iq_batches: 0,
             stopping_threads: Vec::new(),
             idle_power: BTreeMap::new(),
+        }
+    }
+
+    /// A channel manager whose voice channels reach their IF through
+    /// `front_end`: with the channelizer (#145), built here for the
+    /// configured sample rate with the production decimation filter, or
+    /// with the per-channel DDC ([`ChannelManager::new`]). With the
+    /// channelizer the control channel takes its IF from it too (see
+    /// [`completed_block`](Self::completed_block)). Fails when the sample
+    /// rate is not a multiple of the 24 kHz IF.
+    pub fn with_front_end(
+        config: ChannelManagerConfig,
+        front_end: FrontEnd,
+    ) -> Result<Self, DecimationError> {
+        let sample_rate = config.sample_rate;
+        let mut manager = Self::new(config);
+        if front_end == FrontEnd::Channelizer {
+            let decimation = ReceiverParams::production().decimation;
+            manager.feed = Feed::Channelizer {
+                channelizer: Channelizer::new(sample_rate, &decimation)?,
+                block_completed: false,
+            };
+        }
+        Ok(manager)
+    }
+
+    /// The channelizer, when the sample just fed completed a block: the
+    /// control channel's tap extracts its IF from it.
+    pub fn completed_block(&self) -> Option<&Channelizer> {
+        match &self.feed {
+            Feed::Channelizer {
+                channelizer,
+                block_completed: true,
+            } => Some(channelizer),
+            _ => None,
+        }
+    }
+
+    /// The channelizer channels take their IF from; `None` with the
+    /// per-channel DDC.
+    pub fn channelizer(&self) -> Option<&Channelizer> {
+        match &self.feed {
+            Feed::Channelizer { channelizer, .. } => Some(channelizer),
+            Feed::Ddc { .. } => None,
+        }
+    }
+
+    /// How the voice channels reach their IF.
+    fn front_end(&self) -> FrontEnd {
+        match self.feed {
+            Feed::Channelizer { .. } => FrontEnd::Channelizer,
+            Feed::Ddc { .. } => FrontEnd::Ddc,
         }
     }
 
@@ -845,7 +986,10 @@ impl ChannelManager {
 
     /// Feed one wideband IQ sample to all active voice channel threads.
     ///
-    /// Samples are batched and fanned out to each voice thread. Every
+    /// With the channelizer the sample goes into its block, and when the
+    /// block is complete each voice thread is sent its IF of it. With the
+    /// per-channel DDC samples are batched and fanned out to each voice
+    /// thread. Every
     /// [`SYNC_INTERVAL_SAMPLES`] samples the manager syncs (see
     /// [`ChannelManager::sync`]) and expires timed-out channels. Call
     /// stream inputs are appended to `inputs` in sample order: only at
@@ -861,11 +1005,7 @@ impl ChannelManager {
     /// the frequency meanwhile.
     pub fn process_sample(&mut self, sample: Complex<f32>, inputs: &mut Vec<CallInput>) {
         self.sample_count += 1;
-
-        if self.iq_batch.is_empty() {
-            self.iq_batch_first_sample = self.sample_count;
-        }
-        self.iq_batch.push(sample);
+        let batch_sent = self.feed_sample(sample);
 
         if self.sample_count.is_multiple_of(SYNC_INTERVAL_SAMPLES) {
             self.catch_up();
@@ -873,13 +1013,42 @@ impl ChannelManager {
             // A stopped thread may have sent events after catching up.
             self.receive_available();
             self.release_ready(inputs);
-        } else if self.iq_batch.len() >= IQ_BATCH_SIZE {
-            self.flush_iq_batch();
-            if self.iq_delivery == IqDelivery::DropWhenLagging {
-                self.receive_available();
-                self.release_ready(inputs);
+        } else if batch_sent && self.iq_delivery == IqDelivery::DropWhenLagging {
+            self.receive_available();
+            self.release_ready(inputs);
+        }
+    }
+
+    /// Add the sample just counted to the feed, and send the voice
+    /// threads a batch if that completes one: a channelizer block, or a
+    /// full batch of wideband samples. Returns whether it did.
+    fn feed_sample(&mut self, sample: Complex<f32>) -> bool {
+        match &mut self.feed {
+            Feed::Channelizer {
+                channelizer,
+                block_completed,
+            } => {
+                *block_completed = channelizer.push(sample);
+                if !*block_completed {
+                    return false;
+                }
+                self.deliver_block();
+            }
+            Feed::Ddc {
+                batch,
+                first_sample,
+            } => {
+                if batch.is_empty() {
+                    *first_sample = self.sample_count;
+                }
+                batch.push(sample);
+                if batch.len() < IQ_BATCH_SIZE {
+                    return false;
+                }
+                self.flush_iq_batch();
             }
         }
+        true
     }
 
     /// Bring voice threads up to the current sample and release call
@@ -942,30 +1111,67 @@ impl ChannelManager {
         self.active_channels.contains_key(&frequency)
     }
 
-    /// Flush the accumulated IQ batch to all voice threads.
+    /// Flush the accumulated IQ batch to all voice threads (per-channel
+    /// DDC; the channelizer sends each block as it completes).
     ///
     /// Converts the batch buffer to an `Arc` slice and sends a clone to
     /// each voice thread. This amortizes crossbeam channel overhead across
     /// up to `IQ_BATCH_SIZE` samples per send.
     fn flush_iq_batch(&mut self) {
-        if self.iq_batch.is_empty() {
+        let Feed::Ddc {
+            batch,
+            first_sample,
+        } = &mut self.feed
+        else {
+            return;
+        };
+        if batch.is_empty() {
             return;
         }
 
-        let samples: Arc<[Complex<f32>]> = Arc::from(self.iq_batch.as_slice());
+        let samples: Arc<[Complex<f32>]> = Arc::from(batch.as_slice());
+        batch.clear();
+        let first_sample = *first_sample;
         let sequence = self.batch_sequence;
         self.batch_sequence += 1;
-        self.iq_batch.clear();
         // The batch always ends at the latest sample fed.
         self.flushed_through = self.sample_count;
 
         for handle in self.active_channels.values_mut() {
             let batch = IqBatch {
                 sequence,
-                first_sample: self.iq_batch_first_sample,
+                first_sample,
+                stride: 1,
                 samples: Arc::clone(&samples),
             };
             handle.send(batch, self.iq_delivery);
+        }
+    }
+
+    /// Send every voice thread its IF of the channelizer block just
+    /// completed, which ends at the current sample.
+    fn deliver_block(&mut self) {
+        let Feed::Channelizer { channelizer, .. } = &self.feed else {
+            return;
+        };
+        let sequence = self.batch_sequence;
+        self.batch_sequence += 1;
+        self.flushed_through = self.sample_count;
+        for handle in self.active_channels.values_mut() {
+            send_block(channelizer, handle, sequence, self.iq_delivery);
+        }
+    }
+
+    /// Batches a voice thread's queue holds: with the channelizer, as many
+    /// blocks as cover [`REORDER_WINDOW_SAMPLES`], so a delivered batch
+    /// waits at most that long either way.
+    fn iq_channel_capacity(&self) -> usize {
+        match self.channelizer() {
+            Some(channelizer) => {
+                let block = channelizer.samples_per_block() as u64;
+                REORDER_WINDOW_SAMPLES.div_ceil(block) as usize
+            }
+            None => IQ_CHANNEL_CAPACITY,
         }
     }
 
@@ -1054,7 +1260,12 @@ impl ChannelManager {
     /// frequency that has not exited yet ([`IqDelivery::DropWhenLagging`]),
     /// and would otherwise be counted against the new channel's call,
     /// after events already released. The new thread cannot produce such
-    /// an event, as a frame takes far more samples than one IQ batch.
+    /// an event as long as its first batch starts less than one event's
+    /// worth of signal before the spawn sample: a DDC batch starts at it,
+    /// and a channelizer channel's first block (the one its grant was
+    /// decoded in) ends at it, and a block (5 ms at most) is shorter than
+    /// the frame sync and NID before a pipeline's first event (11.7 ms;
+    /// `a_block_is_shorter_than_a_channels_first_event`).
     ///
     /// An event at or before the last release watermark is late: inputs
     /// after it have already been released. It still counts as channel
@@ -1283,10 +1494,11 @@ impl ChannelManager {
             return;
         }
 
-        // New channel: compute NCO offset and create pipeline.
+        // New channel: tune it and create its pipeline.
         let source = source.unwrap_or(SourceId::UNKNOWN);
         let offset_hz = self.channel_offset_hz(frequency);
-        let nco = Nco::new(offset_hz, self.sample_rate);
+        let tap = self.channelizer().map(|c| c.tap(offset_hz));
+        let nco = tap.is_none().then(|| Nco::new(offset_hz, self.sample_rate));
         let pipeline = match self.new_voice_pipeline(frequency) {
             Ok(p) => p,
             Err(e) => {
@@ -1316,7 +1528,7 @@ impl ChannelManager {
             quality: VoiceQualityTap::new(self.pipeline_config.sample_rate),
         };
 
-        let (iq_sender, iq_receiver) = crossbeam_channel::bounded(IQ_CHANNEL_CAPACITY);
+        let (iq_sender, iq_receiver) = crossbeam_channel::bounded(self.iq_channel_capacity());
         let message_sender = self.message_sender.clone();
 
         let join_handle = thread::Builder::new()
@@ -1335,25 +1547,31 @@ impl ChannelManager {
             "activated voice channel (thread)"
         );
 
-        self.active_channels.insert(
+        let mut handle = VoiceThreadHandle {
+            iq_sender,
+            tap,
+            join_handle: Some(join_handle),
+            locked_nac: None,
             frequency,
-            VoiceThreadHandle {
-                iq_sender,
-                join_handle: Some(join_handle),
-                locked_nac: None,
-                frequency,
-                talkgroup,
-                source,
-                spawn_sample: self.sample_count,
-                last_grant_sample: self.sample_count,
-                last_activity_sample: self.sample_count,
-                last_sent_sequence: None,
-                last_processed_sequence: None,
-                processed_through: self.sample_count,
-                dropped_batches: 0,
-                max_queue_depth: 0,
-            },
-        );
+            talkgroup,
+            source,
+            spawn_sample: self.sample_count,
+            last_grant_sample: self.sample_count,
+            last_activity_sample: self.sample_count,
+            last_sent_sequence: None,
+            last_processed_sequence: None,
+            processed_through: self.sample_count,
+            dropped_batches: 0,
+            max_queue_depth: 0,
+        };
+        // The grant was decoded from the channelizer block just completed:
+        // start the channel with that block, as the per-channel DDC started
+        // at the grant, rather than a block (up to 5 ms) later.
+        if let Some(channelizer) = self.channelizer().filter(|c| c.has_block()) {
+            let sequence = self.batch_sequence.saturating_sub(1);
+            send_block(channelizer, &mut handle, sequence, self.iq_delivery);
+        }
+        self.active_channels.insert(frequency, handle);
         self.capacity.admit(frequency, self.active_channels.len());
     }
 
@@ -1367,7 +1585,7 @@ impl ChannelManager {
     /// timing loop is centred on the sample clock error the same reference
     /// implies (#163).
     fn new_voice_pipeline(&self, frequency: Frequency) -> Result<ChannelPipeline, DecimationError> {
-        let mut pipeline = ChannelPipeline::new(self.pipeline_config)?;
+        let mut pipeline = ChannelPipeline::for_front_end(self.pipeline_config, self.front_end())?;
         pipeline.set_voice_frequency(frequency);
         if let Some(lo_error) = self.lo_error {
             pipeline.seed_lo_error(lo_error);
@@ -1636,6 +1854,190 @@ mod tests {
         manager.handle_grants(&voice_grants(&grant, &ident_table));
 
         assert_eq!(manager.active_channel_count(), 1);
+    }
+
+    /// A manager taking its channels' IF from a channelizer, at the
+    /// [`make_config`] rate.
+    fn channelizer_manager() -> ChannelManager {
+        ChannelManager::with_front_end(make_config(), FrontEnd::Channelizer).unwrap()
+    }
+
+    /// Samples per channelizer block at the [`make_config`] rate.
+    fn block_samples(manager: &ChannelManager) -> usize {
+        manager.channelizer().unwrap().samples_per_block()
+    }
+
+    #[test]
+    fn a_channelizer_manager_sends_its_channels_a_block_at_a_time() {
+        let mut manager = channelizer_manager();
+        let grant = make_grant_tsbk(0x6009, 100, 12345);
+        manager.handle_grants(&voice_grants(&grant, &make_ident_table()));
+        let frequency = Frequency::from_hz(851_062_500);
+        let block = block_samples(&manager);
+
+        run_samples(&mut manager, block - 1);
+        assert!(manager.completed_block().is_none());
+        assert_eq!(manager.active_channels[&frequency].last_sent_sequence, None);
+
+        run_samples(&mut manager, 1);
+        assert!(manager.completed_block().is_some());
+        assert_eq!(manager.flushed_through, block as u64);
+        let handle = &manager.active_channels[&frequency];
+        assert_eq!(handle.last_sent_sequence, Some(0));
+        assert_eq!(handle.tap.as_ref().unwrap().offset_hz(), -937_500.0);
+
+        run_samples(&mut manager, 1);
+        assert!(
+            manager.completed_block().is_none(),
+            "only on the block's last sample"
+        );
+        let mut inputs = Vec::new();
+        manager.sync(&mut inputs);
+        assert_eq!(
+            manager.active_channels[&frequency].last_processed_sequence,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_channel_granted_in_a_block_starts_with_that_block() {
+        let mut manager = channelizer_manager();
+        let block = block_samples(&manager);
+        run_samples(&mut manager, block);
+
+        let grant = make_grant_tsbk(0x6009, 100, 12345);
+        manager.handle_grants(&voice_grants(&grant, &make_ident_table()));
+
+        let handle = &manager.active_channels[&Frequency::from_hz(851_062_500)];
+        assert_eq!(handle.last_sent_sequence, Some(0), "sent the block at once");
+        assert_eq!(handle.spawn_sample, block as u64);
+    }
+
+    #[test]
+    fn a_channelizer_batch_steps_by_the_decimation() {
+        let batch = IqBatch {
+            sequence: 0,
+            first_sample: 12_101,
+            stride: 100,
+            samples: vec![Complex::new(0.0, 0.0); 121].into(),
+        };
+        assert_eq!(batch.sample_index(1), 12_201);
+        assert_eq!(batch.end_sample(), 24_201, "the next block's first sample");
+        assert_eq!(batch.last_sample(), 24_200);
+    }
+
+    /// Channelizer block `sequence` at 2.4 MS/s: 121 IF samples, one per
+    /// 100 wideband samples, starting at wideband sample 1 + 12,100 per
+    /// block.
+    fn if_block(sequence: u64) -> IqBatch {
+        let mut batch = test_batch(sequence, 1 + sequence * 12_100, 121);
+        batch.stride = 100;
+        batch
+    }
+
+    #[test]
+    fn a_dropped_channelizer_block_is_one_blocks_gap() {
+        let first = if_block(0);
+        assert_eq!(skipped_before(None, &first), 0, "nothing before the first");
+        let expected = Some(first.end_sample());
+        assert_eq!(skipped_before(expected, &if_block(1)), 0, "contiguous");
+        assert_eq!(
+            skipped_before(expected, &if_block(2)),
+            12_100,
+            "block 1 lost"
+        );
+    }
+
+    #[test]
+    fn drop_when_lagging_drops_whole_channelizer_blocks() {
+        let mut config = make_config();
+        config.iq_delivery = IqDelivery::DropWhenLagging;
+        let mut manager = ChannelManager::with_front_end(config, FrontEnd::Channelizer).unwrap();
+        let frequency = Frequency::from_hz(852_000_000);
+        let (gate_sender, gate) = crossbeam_channel::bounded::<()>(0);
+        insert_gated_channel(&mut manager, frequency, gate);
+        let tap = manager.channelizer().unwrap().tap(0.0);
+        manager.active_channels.get_mut(&frequency).unwrap().tap = Some(tap);
+
+        let blocks = 5;
+        let samples = blocks * block_samples(&manager);
+        run_samples(&mut manager, samples);
+
+        // The one-slot queue holds the first block; the rest are dropped.
+        assert_eq!(manager.dropped_iq_batches(), blocks as u64 - 1);
+        let handle = &manager.active_channels[&frequency];
+        assert_eq!(handle.last_sent_sequence, Some(0));
+        drop(gate_sender);
+        manager.finish(&mut Vec::new());
+    }
+
+    /// [`ChannelManager::accept_event`] drops a channel's events from
+    /// before its spawn sample, and a channelizer channel starts with the
+    /// block that ends there. So at every supported rate a block must be
+    /// shorter than the signal before a pipeline's first event: the frame
+    /// sync and NID of its first frame (24 + 32 symbols, TIA-102.BAAA-B).
+    /// Half of it leaves room for the filter delay a longer developer
+    /// filter adds.
+    #[test]
+    fn a_block_is_shorter_than_a_channels_first_event() {
+        use crate::p25::consts::{NID_DIBITS, SYMBOL_RATE, SYNC_SYMBOLS};
+        let first_event_seconds = (SYNC_SYMBOLS + NID_DIBITS) as f64 / f64::from(SYMBOL_RATE);
+        for sample_rate in [
+            1_200_000, 2_400_000, 2_880_000, 3_000_000, 4_800_000, 6_000_000, 7_200_000, 9_600_000,
+        ] {
+            let config = ChannelManagerConfig {
+                sample_rate,
+                ..make_config()
+            };
+            let manager = ChannelManager::with_front_end(config, FrontEnd::Channelizer).unwrap();
+            let block = manager.channelizer().unwrap().samples_per_block();
+            let block_seconds = block as f64 / f64::from(sample_rate);
+            assert!(
+                block_seconds < first_event_seconds / 2.0,
+                "{sample_rate} S/s: a block is {:.2} ms",
+                block_seconds * 1e3
+            );
+        }
+    }
+
+    #[test]
+    fn a_channelizer_queue_holds_the_reorder_window() {
+        let manager = channelizer_manager();
+        let block = block_samples(&manager) as u64;
+        let capacity = manager.iq_channel_capacity() as u64;
+        assert!(capacity * block >= REORDER_WINDOW_SAMPLES);
+        assert!((capacity - 1) * block < REORDER_WINDOW_SAMPLES);
+        assert_eq!(
+            ChannelManager::new(make_config()).iq_channel_capacity(),
+            IQ_CHANNEL_CAPACITY
+        );
+    }
+
+    #[test]
+    fn voice_thread_decodes_if_batches_without_an_nco() {
+        let mut channel = test_voice_channel();
+        channel.nco = None;
+        let config = make_config();
+        let pipeline_config = PipelineConfig {
+            sample_rate: config.sample_rate,
+            modulation: config.modulation,
+            nid_integrity: config.nid_integrity,
+            sync_timeout_samples: Some(VOICE_SYNC_TIMEOUT_SAMPLES),
+        };
+        channel.pipeline =
+            ChannelPipeline::for_front_end(pipeline_config, FrontEnd::Channelizer).unwrap();
+        let (iq_sender, iq_receiver) = crossbeam_channel::bounded(IQ_CHANNEL_CAPACITY);
+        for sequence in 0..3 {
+            let mut batch = test_batch(sequence, 1 + sequence * 12_100, 121);
+            batch.stride = 100;
+            iq_sender.send(batch).unwrap();
+        }
+        drop(iq_sender);
+        let (message_sender, message_receiver) = crossbeam_channel::unbounded();
+
+        voice_thread_main(channel, iq_receiver, message_sender);
+
+        assert_eq!(finished_sequences(&message_receiver), [0, 1, 2]);
     }
 
     #[test]
@@ -2315,6 +2717,7 @@ mod tests {
             frequency,
             VoiceThreadHandle {
                 iq_sender,
+                tap: None,
                 join_handle: Some(join_handle),
                 locked_nac: carrier_acquired.then(|| Nac::new(TEST_NAC_VALUE)),
                 frequency,
@@ -2466,6 +2869,7 @@ mod tests {
         IqBatch {
             sequence,
             first_sample,
+            stride: 1,
             samples: vec![Complex::new(0.0, 0.0); len].into(),
         }
     }
@@ -2476,7 +2880,7 @@ mod tests {
             frequency: Frequency::from_hz(851_062_500),
             talkgroup: TalkgroupId::new(100),
             source: SourceId::new(0),
-            nco: Nco::new(-937_500.0, f64::from(config.sample_rate)),
+            nco: Some(Nco::new(-937_500.0, f64::from(config.sample_rate))),
             pipeline: ChannelPipeline::new(PipelineConfig {
                 sample_rate: config.sample_rate,
                 modulation: config.modulation,
@@ -2551,7 +2955,8 @@ mod tests {
             reference.shift(probe);
         }
 
-        let (after_gap, expected) = (channel.nco.shift(probe), reference.shift(probe));
+        let nco = channel.nco.as_mut().unwrap();
+        let (after_gap, expected) = (nco.shift(probe), reference.shift(probe));
         assert!(
             (after_gap - expected).norm() < 1e-3,
             "phase after gap {after_gap} differs from continuous {expected}"
@@ -2563,6 +2968,7 @@ mod tests {
         let (iq_sender, iq_receiver) = crossbeam_channel::bounded(1);
         let handle = VoiceThreadHandle {
             iq_sender,
+            tap: None,
             join_handle: None,
             locked_nac: None,
             frequency: Frequency::from_hz(851_062_500),
