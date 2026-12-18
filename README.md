@@ -662,8 +662,9 @@ trunker/
 │   ├── op25_reference/          # OP25 reference data
 │   └── iq/                      # Raw IQ recordings (git-ignored)
 │
-└── docs/                        # Documentation and TIA-102 spec PDFs
-    └── DECODER.md               # Detailed decoder pipeline reference
+└── docs/                        # Documentation
+    ├── DECODER.md               # Detailed decoder pipeline reference
+    └── external-refs/           # Private submodule: licensed TIA-102 PDFs (maintainers only)
 ```
 
 ### Directory Conventions
@@ -671,7 +672,7 @@ trunker/
 - **`src/`** — All application source code. Standard Rust layout with `main.rs` as entry point and `lib.rs` as library root. Unit tests live in `#[cfg(test)] mod tests` blocks within each source file.
 - **`tests/`** — Integration tests that exercise the pipeline end-to-end. Rust runs these with `cargo test` automatically.
 - **`samples/`** — Radio captures and OP25 gold-standard comparison data for development and regression testing. IQ recordings in `samples/iq/` are git-ignored due to size.
-- **`docs/`** — Detailed decoder pipeline documentation (`DECODER.md`) and TIA-102 specification PDFs for protocol reference.
+- **`docs/`** — Detailed decoder pipeline documentation (`DECODER.md`). The TIA-102 standards are licensed and are **not** distributed with trunker. Maintainers get them through the private submodule `docs/external-refs`; anyone else can buy them from TIA.
 
 ---
 
@@ -754,7 +755,7 @@ enum TsbkError {
 /// Returns the parsed message or an error if the CRC check fails
 /// or the opcode is malformed.
 ///
-/// Reference: TIA-102.AABF-A §7.1 (TSBK Format)
+/// Reference: TIA-102.AABB-B (TSBK format), TIA-102.AABC-E (messages)
 pub fn decode_tsbk(bits: &BitSlice) -> Result<TsbkMessage, TsbkError> {
     // ...
 }
@@ -866,7 +867,9 @@ use_try_shorthand = true
 
 ## References
 
-- [TIA-102.AABF-A](https://www.tiaonline.org/) — P25 Trunking Control Channel Messages
+- [TIA-102.AABC-E](https://www.tiaonline.org/) — P25 Trunking Control Channel Messages
+- [TIA-102.AABB-B](https://www.tiaonline.org/) — P25 Trunking Control Channel Formats
+- [TIA-102.AABF-D](https://www.tiaonline.org/) — P25 Link Control Word Formats and Messages
 - [TIA-102.BAAA](https://www.tiaonline.org/) — P25 Common Air Interface (C4FM)
 - [RadioReference SRRCS Wiki](https://wiki.radioreference.com/index.php/Sacramento_Regional_Radio_Communications_System_(SRRCS)_P25)
 - [OP25](https://github.com/boatbod/op25) — Open source P25 decoder (reference implementation)

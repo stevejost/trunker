@@ -157,8 +157,10 @@ frequency = base_freq + (channel_spacing * channel_number) + transmit_offset
 
 ## External References
 
-- **TIA-102.AABF-A** — TSBK message formats and opcodes
-- **TIA-102.BAAA** — C4FM common air interface specification
+- **TIA-102.AABC-E** (+ E-1, E-3) — Trunking Control Channel Messages (TSBK opcodes and fields)
+- **TIA-102.AABB-B** — Trunking Control Channel Formats; **AABF-D** — Link Control Word Formats
+- **TIA-102.BAAA-B** — FDMA Common Air Interface (C4FM/CQPSK, framing, FEC)
+- The PDFs live in the **private** submodule `docs/external-refs` (stevejost/trunker-refs). Never copy a TIA PDF into the public repo; `.gitignore` blocks `docs/*.pdf`. Quote section and table numbers, not long passages.
 - **OP25 source** (github.com/boatbod/op25) — Reference implementation
 - **kchmck/p25.rs** — Rust reference implementation (local at `~/source/p25.rs`)
 

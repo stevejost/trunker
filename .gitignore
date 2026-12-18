@@ -34,3 +34,12 @@ profile.json
 .claude/settings.local.json
 .claude/CLAUDE.local.md
 .claude/worktrees/
+
+# Licensed standards (TIA-102) must never be committed to this public repo.
+# They live in the private submodule docs/external-refs (stevejost/trunker-refs).
+docs/*.pdf
+!docs/SDRplay_API_Specification_v3.15.pdf
+!docs/P25_TDMA_Trunking_Standard_White_Paper.pdf
+
+# Windows download metadata (alternate data streams copied through WSL)
+*:Zone.Identifier
