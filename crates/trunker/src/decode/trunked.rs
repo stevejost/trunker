@@ -18,6 +18,7 @@ use crate::decode::event::{DecoderEvent, EventSink};
 use crate::decode::heartbeat::HeartbeatState;
 use crate::decode::quality::QualityTally;
 use crate::dsp::afc::LoError;
+use crate::dsp::channelizer::{ChannelTap, Channelizer, FrontEnd};
 use crate::dsp::nco::Nco;
 use crate::output::call_recorder::{CallRecorder, CompletedRecording};
 use crate::output::call_writer::AudioFormat;
@@ -70,6 +71,9 @@ pub struct TrunkedDecoderConfig {
     /// For streaming a recorded file to live listeners. Live SDR input is
     /// already real time and should leave this off.
     pub realtime: bool,
+    /// How channels get their IF: the FFT channelizer (the default), or
+    /// the per-channel DDC for A/B comparison (#145).
+    pub front_end: FrontEnd,
 }
 
 /// Seconds of signal between stats lines in stats mode.
@@ -142,57 +146,98 @@ fn control_channel_candidates(config: &TrunkedDecoderConfig) -> Vec<Frequency> {
         .collect()
 }
 
+/// How the control channel reaches its pipeline's IF.
+enum Tuner {
+    /// Its tap of the channel manager's channelizer (#145).
+    Tap(ChannelTap),
+    /// The per-channel DDC (A/B only): an NCO when the channel is off
+    /// centre (more than 0.1 Hz), then the pipeline's own decimation.
+    Nco(Option<Nco>),
+}
+
 /// A control channel receiver: its pipeline, the frequency it is tuned
-/// to, and the NCO that shifts it to baseband when it is off center (more
-/// than 0.1 Hz).
+/// to, and how it gets there.
 struct ControlReceiver {
     pipeline: ChannelPipeline,
     /// Frequency `pipeline` is tuned to.
     frequency: Frequency,
-    nco: Option<Nco>,
-    /// Hertz the NCO adds to the nominal offset to correct the LO error
+    tuner: Tuner,
+    /// Hertz the tuner adds to the nominal offset to correct the LO error
     /// known when it was tuned; the pipeline's AFC removes the rest.
     lo_correction_hz: f64,
 }
 
 impl ControlReceiver {
-    /// A fresh control channel receiver for `frequency`. With the LO error
-    /// known (`lo_error`, measured on an earlier control channel), its NCO
-    /// corrects it and the pipeline starts on frequency (#162); otherwise
-    /// the pipeline acquires the carrier on its own.
+    /// A fresh control channel receiver for `frequency`, tapping
+    /// `channelizer`, or with its own NCO and decimation when there is
+    /// none. With the LO error known (`lo_error`, measured on an earlier
+    /// control channel), the tuning corrects it and the pipeline starts
+    /// on frequency (#162); otherwise the pipeline acquires the carrier
+    /// on its own.
     fn new(
         config: &TrunkedDecoderConfig,
         frequency: Frequency,
         lo_error: Option<LoError>,
+        channelizer: Option<&Channelizer>,
     ) -> anyhow::Result<Self> {
-        let mut pipeline = ChannelPipeline::new(PipelineConfig {
+        let pipeline_config = PipelineConfig {
             sample_rate: config.sample_rate,
             modulation: config.modulation,
             nid_integrity: config.nid_integrity,
             sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
-        })?;
+        };
+        let front_end = match channelizer {
+            Some(_) => FrontEnd::Channelizer,
+            None => FrontEnd::Ddc,
+        };
+        let mut pipeline = ChannelPipeline::for_front_end(pipeline_config, front_end)?;
         let lo_correction_hz = lo_error.map_or(0.0, |lo| lo.offset_hz(frequency));
         if let Some(lo_error) = lo_error {
             pipeline.seed_lo_error(lo_error);
         }
         let offset_hz = frequency.hz() as f64 - config.center_frequency as f64 + lo_correction_hz;
-        let nco =
-            (offset_hz.abs() > 0.1).then(|| Nco::new(offset_hz, f64::from(config.sample_rate)));
+        let tuner = match channelizer {
+            Some(channelizer) => Tuner::Tap(channelizer.tap(offset_hz)),
+            None => Tuner::Nco(
+                (offset_hz.abs() > 0.1).then(|| Nco::new(offset_hz, f64::from(config.sample_rate))),
+            ),
+        };
         Ok(Self {
             pipeline,
             frequency,
-            nco,
+            tuner,
             lo_correction_hz,
         })
     }
 
-    /// Shift one wideband sample to baseband and feed it to the pipeline.
+    /// With the per-channel DDC, shift one wideband sample to baseband
+    /// and feed it to the pipeline. A channelizer tap takes its IF from
+    /// the channelizer instead (see [`Self::extract`]).
     fn process_sample(&mut self, iq_sample: Complex<f32>) -> Option<ReceiverEvent> {
-        let sample = match &mut self.nco {
-            Some(nco) => nco.shift(iq_sample),
-            None => iq_sample,
+        let sample = match &mut self.tuner {
+            Tuner::Nco(Some(nco)) => nco.shift(iq_sample),
+            Tuner::Nco(None) => iq_sample,
+            Tuner::Tap(_) => return None,
         };
         self.pipeline.process_sample(sample)
+    }
+
+    /// The offset from the centre the channelizer tap is tuned to, in
+    /// hertz; `None` with the per-channel DDC.
+    #[cfg(test)]
+    fn tap_offset_hz(&self) -> Option<f64> {
+        match &self.tuner {
+            Tuner::Tap(tap) => Some(tap.offset_hz()),
+            Tuner::Nco(_) => None,
+        }
+    }
+
+    /// With a channelizer tap, append the channel's IF of the block
+    /// `channelizer` just completed to `out`.
+    fn extract(&mut self, channelizer: &Channelizer, out: &mut Vec<Complex<f32>>) {
+        if let Tuner::Tap(tap) = &mut self.tuner {
+            tap.extract(channelizer, out);
+        }
     }
 
     /// The carrier's offset from its nominal frequency in hertz (NCO
@@ -213,6 +258,12 @@ struct TrunkedDecoder<'a, W: Write> {
     config: &'a TrunkedDecoderConfig,
     /// Control channel receiver, on the follower's frequency.
     cc: ControlReceiver,
+    /// Control channel retunes so far: a retune in the middle of a
+    /// channelizer block ends that block for the old channel.
+    cc_tunes: u64,
+    /// The control channel's IF of the current channelizer block (reused
+    /// buffer).
+    cc_if: Vec<Complex<f32>>,
     /// Chooses and watches the control channel frequency.
     cc_follower: CcFollower,
     /// Follower events of the current step (reused buffer).
@@ -261,16 +312,24 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             &control_channel_candidates(config),
             FollowTimings::at_sample_rate(config.sample_rate),
         )?;
-        let cc = ControlReceiver::new(config, cc_follower.frequency(), None)?;
+        let voice = VoiceCalls::new(config, iq_delivery)?;
+        let cc = ControlReceiver::new(
+            config,
+            cc_follower.frequency(),
+            None,
+            voice.channel_manager.channelizer(),
+        )?;
         let sample_rate = u64::from(config.sample_rate);
         Ok(Self {
             config,
             cc,
+            cc_tunes: 0,
+            cc_if: Vec::new(),
             cc_follower,
             follow_events: Vec::new(),
             ident_table: IdentTable::new(),
             tsbk_count: 0,
-            voice: VoiceCalls::new(config, iq_delivery),
+            voice,
             voice_events: Vec::new(),
             pacer: config
                 .realtime
@@ -328,6 +387,11 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
     /// channel, emit any heartbeat or stats line that is due, then let the
     /// control channel follower act on its timeouts.
     ///
+    /// With the channelizer, the channel manager runs it: the voice
+    /// channels get their IF of each block as it completes, then the
+    /// control channel. With the per-channel DDC the control channel takes
+    /// the sample first, as before #145.
+    ///
     /// Returns `Ok(false)` if the sink requested shutdown, and an error if
     /// a control channel pipeline could not be built.
     fn process_sample<S: EventSink + ?Sized>(
@@ -345,7 +409,9 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             self.stats.iq_power_count += 1;
         }
 
-        if !self.process_cc_sample(iq_sample, sink.as_deref_mut())? {
+        if let Some(event) = self.cc.process_sample(iq_sample)
+            && !self.process_cc_event(event, sink.as_deref_mut())?
+        {
             return Ok(false);
         }
         self.voice_events.clear();
@@ -353,6 +419,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             .channel_manager
             .process_sample(iq_sample, &mut self.voice_events);
         if !self.dispatch_voice_events(sink.as_deref_mut())
+            || !self.process_cc_block(sink.as_deref_mut())?
             || !self.emit_heartbeat(sink.as_deref_mut())
         {
             return Ok(false);
@@ -362,17 +429,50 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         self.handle_follow_events(sink)
     }
 
-    /// Feed a sample to the control channel and handle the event it
-    /// completes, if any. Returns `Ok(false)` if the sink requested
-    /// shutdown.
-    fn process_cc_sample<S: EventSink + ?Sized>(
+    /// When the sample just fed completed a channelizer block, run the
+    /// control channel's IF of it through its pipeline and handle each
+    /// event. A retune in mid block, asked for or done, ends the block for
+    /// the old channel; the new one starts with the next. Returns `Ok(false)` if the sink
+    /// requested shutdown.
+    fn process_cc_block<S: EventSink + ?Sized>(
         &mut self,
-        iq_sample: Complex<f32>,
         mut sink: Option<&mut S>,
     ) -> anyhow::Result<bool> {
-        let Some(event) = self.cc.process_sample(iq_sample) else {
+        let Some(channelizer) = self.voice.channel_manager.completed_block() else {
             return Ok(true);
         };
+        let mut if_samples = std::mem::take(&mut self.cc_if);
+        if_samples.clear();
+        self.cc.extract(channelizer, &mut if_samples);
+        let tunes = self.cc_tunes;
+        let mut accepting = true;
+        for &sample in &if_samples {
+            // The rest of the block is the old channel's once the
+            // follower has moved on: a TSBK that rejects the channel asks
+            // for a retune, which happens after the block, or at the next
+            // used TSBK.
+            let retuning = self.cc_follower.frequency() != self.cc.frequency;
+            if retuning || self.cc_tunes != tunes {
+                break;
+            }
+            if let Some(event) = self.cc.pipeline.process_sample(sample)
+                && !self.process_cc_event(event, sink.as_deref_mut())?
+            {
+                accepting = false;
+                break;
+            }
+        }
+        self.cc_if = if_samples;
+        Ok(accepting)
+    }
+
+    /// Handle an event of the control channel pipeline. Returns
+    /// `Ok(false)` if the sink requested shutdown.
+    fn process_cc_event<S: EventSink + ?Sized>(
+        &mut self,
+        event: ReceiverEvent,
+        mut sink: Option<&mut S>,
+    ) -> anyhow::Result<bool> {
         let nac = self.cc.pipeline.current_nac();
         if let ReceiverEvent::Tsbk(ref tsbk) = event {
             if !self.follow_tsbk(nac, tsbk) {
@@ -473,8 +573,14 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             match event {
                 FollowEvent::Tune(frequency) => {
                     self.note_control_quality();
-                    let lo_error = self.voice.channel_manager.lo_error();
-                    self.cc = ControlReceiver::new(self.config, frequency, lo_error)?;
+                    let manager = &self.voice.channel_manager;
+                    self.cc = ControlReceiver::new(
+                        self.config,
+                        frequency,
+                        manager.lo_error(),
+                        manager.channelizer(),
+                    )?;
+                    self.cc_tunes += 1;
                 }
                 FollowEvent::Acquired(acquired) => {
                     if self.config.json_output {
@@ -827,9 +933,11 @@ struct VoiceCalls {
 }
 
 impl VoiceCalls {
-    /// Build the channel manager and recorder from the decoder config.
-    fn new(config: &TrunkedDecoderConfig, iq_delivery: IqDelivery) -> Self {
-        let channel_manager = ChannelManager::new(ChannelManagerConfig {
+    /// Build the channel manager, with the channelizer unless the config
+    /// asks for the per-channel DDC, and the recorder from the decoder
+    /// config. Fails when the sample rate is not a multiple of the IF.
+    fn new(config: &TrunkedDecoderConfig, iq_delivery: IqDelivery) -> anyhow::Result<Self> {
+        let manager_config = ChannelManagerConfig {
             center_frequency: Frequency::from_hz(config.center_frequency),
             sample_rate: config.sample_rate,
             call_timeout_seconds: config.call_timeout,
@@ -838,12 +946,13 @@ impl VoiceCalls {
             decode_audio: config.decode_audio,
             max_channels: config.max_voices,
             iq_delivery,
-        });
+        };
+        let channel_manager = ChannelManager::with_front_end(manager_config, config.front_end)?;
         let recorder = config
             .output_dir
             .as_deref()
             .map(|dir| CallRecorder::new(dir, config.audio_format));
-        Self::with_parts(channel_manager, recorder)
+        Ok(Self::with_parts(channel_manager, recorder))
     }
 
     /// Assemble from an existing channel manager and recorder.
@@ -1163,6 +1272,7 @@ mod tests {
     use crate::p25::types::{ChannelNumber, Nac, SourceId, TalkgroupId};
     use crate::p25::voice::control::LinkControlFields;
     use crate::p25::voice::frame::VoiceFrame;
+    use crate::params::ReceiverParams;
     use crate::vocoder::FrameClass;
     use num_complex::Complex;
 
@@ -1580,6 +1690,7 @@ mod tests {
             heartbeat_seconds: 0,
             control_channels: Vec::new(),
             realtime: false,
+            front_end: FrontEnd::default(),
         }
     }
 
@@ -1655,7 +1766,7 @@ mod tests {
             ["acquired 852000000", "lost 852000000"]
         );
         assert_eq!(decoder.cc_follower.frequency().hz(), ALTERNATE_CC_HZ);
-        assert!(decoder.cc.nco.is_some(), "retuned off center");
+        assert_eq!(decoder.cc.tap_offset_hz(), Some(100_000.0), "retuned");
         let out = String::from_utf8(decoder.out.clone()).unwrap();
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 2, "{out}");
@@ -1678,34 +1789,113 @@ mod tests {
         assert!(decoder.follow_tsbk(Nac::new(0x5FC), &grant(0x6009, 100, 1)));
     }
 
+    /// Retune `decoder`'s control channel to `frequency`.
+    fn retune(decoder: &mut TrunkedDecoder<'_, Vec<u8>>, frequency: u64) {
+        decoder
+            .follow_events
+            .push(FollowEvent::Tune(Frequency::from_hz(frequency)));
+        assert!(
+            decoder
+                .handle_follow_events::<CollectingSink>(None)
+                .unwrap()
+        );
+        assert!(decoder.follow_events.is_empty());
+    }
+
     #[test]
-    fn tune_event_moves_the_control_channel_pipeline() {
+    fn tune_event_moves_the_control_channel_tap() {
         let config = decoder_config(None);
         let mut decoder = decoder_with_call(&config);
-        assert!(decoder.cc.nco.is_none(), "the center needs no NCO");
+        assert_eq!(decoder.cc.tap_offset_hz(), Some(0.0));
+        assert_eq!(decoder.cc.pipeline.total_decimation(), 1, "fed at the IF");
+
+        retune(&mut decoder, ALTERNATE_CC_HZ);
+        assert_eq!(decoder.cc.tap_offset_hz(), Some(100_000.0));
+        assert_eq!(decoder.cc_tunes, 1);
+
+        retune(&mut decoder, config.center_frequency);
+        assert_eq!(decoder.cc.tap_offset_hz(), Some(0.0));
+        assert_eq!(decoder.cc_tunes, 2);
+    }
+
+    #[test]
+    fn tune_event_moves_the_control_channel_nco_with_the_ddc() {
+        let config = TrunkedDecoderConfig {
+            front_end: FrontEnd::Ddc,
+            ..decoder_config(None)
+        };
+        let mut decoder = decoder_with_call(&config);
+        assert!(
+            matches!(decoder.cc.tuner, Tuner::Nco(None)),
+            "the center needs no NCO"
+        );
+        assert_eq!(decoder.cc.pipeline.total_decimation(), 100);
+
+        retune(&mut decoder, ALTERNATE_CC_HZ);
+        assert!(matches!(decoder.cc.tuner, Tuner::Nco(Some(_))));
+
+        retune(&mut decoder, config.center_frequency);
+        assert!(matches!(decoder.cc.tuner, Tuner::Nco(None)));
+    }
+
+    #[test]
+    fn the_control_channel_takes_its_if_a_block_at_a_time() {
+        let config = decoder_config(None);
+        let mut decoder = decoder_with_call(&config);
+        let block = decoder
+            .voice
+            .channel_manager
+            .channelizer()
+            .unwrap()
+            .samples_per_block();
+        let mut sink = CollectingSink::new();
+        let running = AtomicBool::new(true);
+        decoder
+            .decode_samples(silence(block - 1), &running, Some(&mut sink))
+            .unwrap();
+        assert_eq!(decoder.cc.pipeline.sample_count(), 0);
 
         decoder
-            .follow_events
-            .push(FollowEvent::Tune(Frequency::from_hz(ALTERNATE_CC_HZ)));
-        assert!(
-            decoder
-                .handle_follow_events::<CollectingSink>(None)
-                .unwrap()
-        );
-        assert!(decoder.cc.nco.is_some());
+            .decode_samples(silence(1), &running, Some(&mut sink))
+            .unwrap();
+        let per_block = block as u64 / 100;
+        assert_eq!(decoder.cc.pipeline.sample_count(), per_block);
+    }
 
+    /// Once the follower has asked for another control channel, the old
+    /// channel's pipeline gets no more of the block; the new channel's
+    /// starts with the next block, whole.
+    #[test]
+    fn a_retune_asked_for_ends_the_block_for_the_old_channel() {
+        let config = decoder_config(None);
+        let mut decoder = decoder_with_call(&config);
+        let block = decoder
+            .voice
+            .channel_manager
+            .channelizer()
+            .unwrap()
+            .samples_per_block();
+        // The follower has moved to the alternate; the Tune is pending.
+        decoder.cc_follower = CcFollower::new(
+            Frequency::from_hz(config.center_frequency),
+            config.sample_rate,
+            &[Frequency::from_hz(ALTERNATE_CC_HZ)],
+            FollowTimings::at_sample_rate(config.sample_rate),
+        )
+        .unwrap();
+        let mut sink = CollectingSink::new();
+        let running = AtomicBool::new(true);
         decoder
-            .follow_events
-            .push(FollowEvent::Tune(Frequency::from_hz(
-                config.center_frequency,
-            )));
-        assert!(
-            decoder
-                .handle_follow_events::<CollectingSink>(None)
-                .unwrap()
-        );
-        assert!(decoder.cc.nco.is_none());
-        assert!(decoder.follow_events.is_empty());
+            .decode_samples(silence(block), &running, Some(&mut sink))
+            .unwrap();
+        assert_eq!(decoder.cc.pipeline.sample_count(), 0, "old channel");
+
+        retune(&mut decoder, ALTERNATE_CC_HZ);
+        decoder
+            .decode_samples(silence(block), &running, Some(&mut sink))
+            .unwrap();
+        assert_eq!(decoder.cc.frequency.hz(), ALTERNATE_CC_HZ);
+        assert_eq!(decoder.cc.pipeline.sample_count(), block as u64 / 100);
     }
 
     #[test]
@@ -1716,9 +1906,17 @@ mod tests {
         let config = decoder_config(None);
         let frequency = Frequency::from_hz(ALTERNATE_CC_HZ);
         let lo_error = LoError::from_offset(446.0, Frequency::from_hz(853_450_000)).unwrap();
-        let receiver = ControlReceiver::new(&config, frequency, Some(lo_error)).unwrap();
+        let channelizer =
+            Channelizer::new(config.sample_rate, &ReceiverParams::production().decimation).unwrap();
+        let receiver =
+            ControlReceiver::new(&config, frequency, Some(lo_error), Some(&channelizer)).unwrap();
 
         let offset_hz = lo_error.offset_hz(frequency);
+        assert_eq!(
+            receiver.tap_offset_hz(),
+            Some(100_000.0 + offset_hz),
+            "the tap corrects it"
+        );
         assert_eq!(receiver.offset_hz(), Some(offset_hz));
         let heartbeat = control_channel::carrier_estimate(receiver.offset_hz(), frequency).unwrap();
         assert_eq!(heartbeat.offset_hz, offset_hz);
@@ -1730,7 +1928,7 @@ mod tests {
     fn an_unknown_lo_error_leaves_the_offset_to_the_pipeline() {
         let config = decoder_config(None);
         let receiver =
-            ControlReceiver::new(&config, Frequency::from_hz(ALTERNATE_CC_HZ), None).unwrap();
+            ControlReceiver::new(&config, Frequency::from_hz(ALTERNATE_CC_HZ), None, None).unwrap();
 
         assert_eq!(receiver.lo_correction_hz, 0.0);
         assert_eq!(
@@ -1873,6 +2071,7 @@ mod tests {
             heartbeat_seconds: 10,
             control_channels: vec![],
             realtime: false,
+            front_end: FrontEnd::default(),
         };
         assert_eq!(config.sample_rate, 2_400_000);
         assert_eq!(config.center_frequency, 852_350_000);

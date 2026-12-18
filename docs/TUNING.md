@@ -124,6 +124,40 @@ checks them.
 python3 -m unittest discover -s tools
 ```
 
+## Front-end A/B (`--front-end`, #145)
+
+Production takes every channel's IF from the FFT channelizer
+(`dsp/channelizer.rs`, see DECODER.md). The per-channel DDC it replaced
+(an NCO and the decimation cascade per channel) stays behind a hidden
+option until the channelizer has been validated live:
+
+```text
+p25 trunk ... --front-end ddc
+p25 cc ... --front-end ddc
+```
+
+`--front-end channelizer` is the default. The option is hidden from
+`--help` and logs a warning when it is not the default. On files, compare
+the two through the decode cache and `tools/score.py`; `ddc` reproduces
+the pre-#145 decoder byte for byte (checked on RUSH1M and the control
+channel recording). Live, alternate the two in ABBA slices, as for any
+live A/B. Expect the voice frames of weak channels to differ in a few
+bits (each channel's IF is sampled at other instants), a few more link
+control words at the start of calls under the channelizer (a channel
+starts with the block its grant came in), and the DDC to cost about 0.17
+of a core per voice channel at 6 MS/s.
+
+The bench below (`p25 debug probe`, `p25 debug filter`) still cuts and
+reads channels with the DDC. Its IF is the channelizer's to within 1e-4 of
+the RMS, sampled at other instants, so a clip decodes as the channel did
+in production up to that difference, not bit for bit.
+
+Exit plan: once the live ABBA comparison has validated the channelizer,
+`FrontEnd::Ddc`, this option, the NCO paths of the channel manager and
+the trunked and control channel decoders, and the manager's wideband
+batching are deleted, and the bench moves onto the channelizer
+(`SingleChannel`) so its clips are bit-exact with production again.
+
 ## Receiver parameters
 
 Every number the receive chain is tuned by lives in one plain struct,
@@ -481,13 +515,15 @@ taps do not show. So a clip cut by another decimator, whether from other
 `decimation.*` keys or from changed code, is stale. Probing a clip with
 other `decimation.*` keys warns, because the decimator does not run on a
 clip. A clip runs
-straight into the demodulator, so it decodes exactly as the channel did
-inside the wideband decode, in a fraction of the time. TP1 writes a clip.
+straight into the demodulator, so it decodes as the channel did inside
+the wideband decode (exactly under `--front-end ddc`; to the
+channelizer's small difference from the DDC by default, see above), in a
+fraction of the time. TP1 writes a clip.
 
 ### Cutting clips
 
 `p25 debug filter` cuts clips: every channel asked for is shifted to 0 Hz
-by the NCO and decimated exactly as `p25 trunk` does, all of them in one
+by the NCO and decimated as `p25 trunk --front-end ddc` does, all of them in one
 pass over the recording (one thread per channel), and written raw (no
 normalisation).
 

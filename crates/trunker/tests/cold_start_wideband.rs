@@ -11,10 +11,12 @@
 //! runs the AFC's coarse acquisition before it retries, so every start
 //! must acquire.
 //!
-//! Each start is a fresh CQPSK control channel pipeline, as `p25 trunk`
-//! builds one, fed from a different point of the capture. Acquisition is
-//! its first CRC-valid TSBK. Since #165's receive filter the capture's own
-//! offset rarely defeats a cold Costas loop, so the starts are repeated
+//! Each start is a fresh CQPSK control channel, as `p25 trunk` builds
+//! one (a channelizer tap and a pipeline at the IF, #145), fed from a
+//! different point of the capture. Acquisition is its first CRC-valid
+//! TSBK, counted at the end of the channelizer block it came from. Since
+//! #165's receive filter the capture's own offset rarely defeats a cold
+//! Costas loop, so the starts are repeated
 //! with the capture shifted further, as a worse oscillator would put it:
 //! to about 1.2 kHz (a whole quadrant), 2.1 kHz and -1.2 kHz.
 //!
@@ -23,7 +25,9 @@
 //! all 640 still acquire, through the rotated frame syncs, in about the
 //! same time. With the receiver round's loops (#163: the AGC cold start
 //! and the timing gear-shift) and coarse acquisition deferred to a start
-//! that timed out, all 640 acquire, median 0.08 s, slowest 0.12 s.
+//! that timed out, all 640 acquire, median 0.08 s, slowest 0.12 s. Behind
+//! the channelizer (#145) all 640 acquire, median 0.076 to 0.086 s per
+//! offset, slowest 0.121 s (counted at the end of each 5 ms block).
 //!
 //! The capture is git-ignored (4.5 GB), so the test is `#[ignore]`. A
 //! missing capture fails the test unless `TRUNKER_ALLOW_MISSING_SAMPLES=1`
@@ -40,8 +44,10 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use num_complex::Complex;
+use trunker::dsp::channelizer::{FrontEnd, SingleChannel};
 use trunker::p25::nid::NidIntegrityPolicy;
 use trunker::p25::receiver::ReceiverEvent;
+use trunker::params::ReceiverParams;
 use trunker::pipeline::{self, ChannelPipeline, Modulation, PipelineConfig};
 
 use common::{Sample, require_sample};
@@ -76,13 +82,17 @@ const CHUNK_SAMPLES: usize = 65_536;
 /// first CRC-valid TSBK, or `None` if it decodes none within `limit`
 /// samples.
 fn acquisition_samples(path: &Path, start: u64, limit: u64, added_hz: f64) -> Option<u64> {
-    let mut pipeline = ChannelPipeline::new(PipelineConfig {
+    let decimation = ReceiverParams::production().decimation;
+    let mut channel =
+        SingleChannel::new(SAMPLE_RATE, 0.0, &decimation).expect("2.4 MS/s is a valid rate");
+    let config = PipelineConfig {
         sample_rate: SAMPLE_RATE,
         modulation: Modulation::Cqpsk,
         nid_integrity: NidIntegrityPolicy::Strict,
         sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
-    })
-    .expect("2.4 MS/s is a valid rate");
+    };
+    let mut pipeline = ChannelPipeline::for_front_end(config, FrontEnd::Channelizer)
+        .expect("the IF rate is valid");
     let mut file = File::open(path).expect("open the capture");
     file.seek(SeekFrom::Start(start * BYTES_PER_SAMPLE))
         .expect("seek in the capture");
@@ -97,8 +107,10 @@ fn acquisition_samples(path: &Path, start: u64, limit: u64, added_hz: f64) -> Op
             let phase = std::f64::consts::TAU * added_hz * fed as f64 / f64::from(SAMPLE_RATE);
             let shifted = Complex::new(re, im) * Complex::from_polar(1.0, phase as f32);
             fed += 1;
-            if let Some(ReceiverEvent::Tsbk(_)) = pipeline.process_sample(shifted) {
-                return Some(fed);
+            for &sample in channel.push(shifted) {
+                if let Some(ReceiverEvent::Tsbk(_)) = pipeline.process_sample(sample) {
+                    return Some(fed);
+                }
             }
             if fed >= limit {
                 break;

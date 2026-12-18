@@ -16,26 +16,21 @@ IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
     │  Complex<f32> samples @ input sample rate
     ▼
 ┌──────────────────────────────────────────────────────────────────────────┐
-│  NCO Frequency Shift (dsp/nco.rs)                                        │
+│  Channelizer (dsp/channelizer.rs, #145)                                  │
 │                                                                          │
-│  Moves the channel to 0 Hz: offset = channel frequency − capture centre. │
-│  Skipped when the offset is under 0.1 Hz.                                │
-└───────────────────────────────────┬──────────────────────────────────────┘
-                                    │
-                                    │  Complex<f32> @ input sample rate
-                                    ▼
-┌──────────────────────────────────────────────────────────────────────────┐
-│  Multi-Stage Decimation                                                  │
-│  (pipeline.rs)                                                           │
+│  One FFT per block of the wideband stream, shared by every channel.      │
+│  Each channel takes its bins (offset = channel frequency − capture       │
+│  centre + LO correction), weights them with the channel filter, folds    │
+│  them onto 128 slots and inverse-transforms them to its 24 kHz IF.       │
+│  The channel filter is the decimation cascade below, as one filter.      │
 │                                                                          │
 │  ┌───────────┐     ┌───────────┐           ┌───────────┐                 │
-│  │ Stage 1   │────►│ Stage 2   │──── ···──►│ Stage N   │                 │
-│  │ LPF+Dec   │     │ LPF+Dec   │           │ LPF+Dec   │                 │
-│  │ (primary) │     │(intermed.)│           │ (primary) │                 │
-│  └───────────┘     └───────────┘           └───────────┘                 │
+│  │ Stage 1   │────►│ Stage 2   │──── ···──►│ Stage N   │  (pipeline.rs:  │
+│  │ LPF+Dec   │     │ LPF+Dec   │           │ LPF+Dec   │   the cascade,  │
+│  └───────────┘     └───────────┘           └───────────┘   as designed)  │
 │                                                                          │
-│  Each stage: FIR low-pass at 6250 Hz cutoff, then decimate by factor     │
-│  Total: input_rate / 24000                                               │
+│  The A/B alternative (hidden --front-end ddc) runs the cascade as it is  │
+│  drawn, after an NCO (dsp/nco.rs), separately for every channel.         │
 └───────────────────────────────────┬──────────────────────────────────────┘
                                     │
                                     │  Complex<f32> @ 24 kHz
@@ -169,9 +164,56 @@ SDRplay RSPdx native format is CS16; RTL-SDR native is CS8. SoapySDR auto-conver
 
 A 200ms settling discard is applied after stream activation to allow the hardware PLL and AGC to converge.
 
-### 2. Multi-Stage Decimation
+### 2. Channel Filter and Decimation
 
-**File:** `pipeline.rs` — `DecimationConfig::compute()`
+**Files:** `dsp/channelizer.rs` (the front end, #145); `pipeline.rs` — `DecimationConfig::compute()` (the filter's design)
+
+Every channel, control and voice, gets to the 24 kHz IF through the
+channelizer: an overlap-save fast-convolution filter bank. The wideband
+stream is cut into blocks of N = D × 128 samples (D = input rate / 24 kHz),
+each overlapping the last by at least the filter's length, and each block
+is transformed once. A channel takes the bins around its offset, multiplies
+them by its filter's spectrum, folds them onto 128 slots (which is
+decimation by D) and inverse-transforms them; a rotation per IF sample
+restores the phase of the shift. The module documentation has the
+derivation.
+
+| Input rate | D | Block (new samples) | Filter taps | Bins folded per channel |
+|---|---|---|---|---|
+| 2.4 MS/s | 100 | 12,800 (12,100, 5.0 ms) | 701 | 2,688 (±252 kHz) |
+| 6 MS/s | 250 | 32,000 (27,250, 4.5 ms) | 4,523 | 384 (±36 kHz) |
+
+The channel filter is the multi-stage cascade below, unchanged: by the
+noble identity a cascade of decimating filters is one filter at the input
+rate followed by decimation, and that filter is what the channelizer uses.
+So the IF is the old per-channel DDC's to within 1e-4 of the signal's RMS
+(−80 dB; f32 rounding and a −120 dB fold floor), and the receive response,
+the droop the CQPSK receive filter is matched with (#164, #165) and the
+SIR guard below hold as before. Two things differ. The IF is sampled at
+input sample m·D rather than m·D − 1 of the DDC, and at fixed instants
+rather than from the moment a channel was tuned. And a block's IF arrives
+when the block is complete, L / Fs after its first sample (4.5 ms at
+6 MS/s, 5.0 ms at 2.4 MS/s), on top of the filter's delay. For live input
+that latency is the block, a few milliseconds; the voice threads still
+drop whole batches (one block each) when they lag (`DropWhenLagging`), and
+their queues hold as many blocks as the 1M-sample reorder window.
+
+The cost no longer grows with the channels at the input rate. Before, each
+channel ran an NCO and the cascade at the full rate on its own thread
+(about 28 ns per input sample per channel at 6 MS/s, measured on main
+25777fd: 6 ns NCO, 21 ns first stage, 1.5 ns the rest). Now the main thread
+runs one FFT per block, and a channel's work is a few hundred complex
+multiplies and a 128-point inverse FFT per block, then its demodulator at
+24 kHz. The global LO correction (#162) is part of each channel's offset,
+as it was of the NCO's.
+
+The per-channel DDC stays for A/B comparison until the channelizer is
+validated live: the hidden option `--front-end ddc` on `p25 cc` and
+`p25 trunk` (docs/TUNING.md). Its output is byte-identical to main before
+#145. The developer bench (`p25 debug probe`, clip cutting) still uses the
+DDC; its IF differs from production's only as above.
+
+#### The cascade (the channel filter's design)
 
 Reduces the input sample rate to the 24 kHz IF rate used by both demodulators. The total decimation factor (`input_rate / 24000`) is split into stages of at most 10x each.
 
@@ -200,7 +242,7 @@ All stages use a uniform 6250 Hz cutoff — half the 12.5 kHz P25 channel bandwi
 | 6 MHz | 250x | [5, 5, 10] | [503, 305, 51] |
 | 9 MHz | 375x | [3, 5, 5, 5] | [755, 305, 61, 51] |
 
-**File:** `dsp/filter.rs` — `DecimatingFilter`
+**File:** `dsp/filter.rs` — `DecimatingFilter` (the DDC, and the stages the channelizer's filter is made of)
 
 Each stage is a polyphase FIR low-pass filter. The filter is designed with a Hamming window and processes one input sample per call, producing output only every N-th sample (where N is the decimation factor).
 
@@ -433,7 +475,7 @@ narrower than the pulse. Behind the decimators the #155 filter left only
 the filter keeps the raised cosine shape and 51 taps but is flat to
 4000 Hz and zero at 6000 Hz, edges taken from the measurement:
 
-| Symbol SIR against the measured pulse (decimator + receive filter) | 0 Hz offset | 600 Hz offset |
+| Symbol SIR against the measured pulse (channel filter + receive filter) | 0 Hz offset | 600 Hz offset |
 |---|---|---|
 | #155 filter (2880/3840), 2.4 MS/s | 26.5 dB | 22.6 dB |
 | #155 filter (2880/3840), 6 MS/s | 28.8 dB | 23.4 dB |
@@ -443,8 +485,11 @@ the filter keeps the raised cosine shape and 51 taps but is flat to
 At every supported rate (2.4 to 9.6 MS/s) it is 37.6 dB or more up to
 600 Hz off. `dsp/cqpsk_rx_filter.rs` guards this (≥ 35 dB at 2.4 and
 6 MS/s, 0 and 600 Hz) with the pulse modelled in `dsp/cqpsk_mod.rs`
-(`TransmitPulse::MeasuredSrrcs`). The decimators' in-band droop needs no
-compensation: with the wider filter it acts as part of a near-matched
+(`TransmitPulse::MeasuredSrrcs`). Since #145 the guard computes it through
+the channelizer's channel filter, and the figures are unchanged: 46.8 and
+42.2 dB at 2.4 MS/s, 43.1 and 38.1 dB at 6 MS/s. The decimators' in-band
+droop needs no compensation: with the wider filter it acts as part of a
+near-matched
 response, and the loss against a matched filter is only 0.41 dB at
 2.4 MS/s and 0.24 dB at 6 MS/s. Against the BAAA-B pulse, which is not
 on the air, the same chain gives 25 to 31 dB, because that droop now
@@ -792,10 +837,14 @@ The `p25 trunk` command uses a single wideband IQ stream to decode both the cont
 ```
 Wideband IQ @ input sample rate (e.g. 6 MS/s, covering 851.05–853.90 MHz)
     │
-    ├──► Control channel: NCO(cc offset) ──► ChannelPipeline ──► TSBKs
+    ▼
+    Channelizer: one FFT per block (4.5 ms at 6 MS/s), on the main thread;
+    each channel's tap turns the block into that channel's 24 kHz IF
+    │
+    ├──► Control channel: tap(cc offset) ──► ChannelPipeline ──► TSBKs
     │        ▲                                                     │
     │        │ CcFollower: on loss, probe each candidate for 1 s;  │
-    │        │ confirm NAC / SysID / site; rebuild pipeline + NCO. │
+    │        │ confirm NAC / SysID / site; rebuild pipeline + tap. │
     │        │ Candidates: --frequency (repeatable), RFSS_STS,     │
     │        └─ SCCB alternates. No hardware retune.               │
     │                                                              ▼
@@ -804,15 +853,16 @@ Wideband IQ @ input sample rate (e.g. 6 MS/s, covering 851.05–853.90 MHz)
     │        ChannelManager: spawn a thread per granted frequency ◄┘
     │        (--max-voices caps them; drops are counted and reported)
     │
-    ├──► Voice thread 1: NCO(offset) ──► ChannelPipeline ──► IMBE ──┐
-    ├──► Voice thread 2: NCO(offset) ──► ChannelPipeline ──► IMBE ──┤
-    └──► Voice thread N: NCO(offset) ──► ChannelPipeline ──► IMBE ──┤
-                                                                    │
-         IQ goes to the threads in batches of 4096 samples (1.7 ms  │
-         at 2.4 MS/s; 512-sample batches spent a sixth of all CPU   │
-         waking the threads). File input is lossless                │
-         (the reader waits); live input drops batches when a thread │
-         lags, and counts them.                                     │
+    ├──► Voice thread 1: IF of tap(offset) ──► ChannelPipeline ──► IMBE ──┐
+    ├──► Voice thread 2: IF of tap(offset) ──► ChannelPipeline ──► IMBE ──┤
+    └──► Voice thread N: IF of tap(offset) ──► ChannelPipeline ──► IMBE ──┤
+                                                                          │
+         Each thread gets its IF one block at a time (109 IF samples at   │
+         6 MS/s, 121 at 2.4 MS/s); a new channel starts with the block    │
+         its grant was decoded in. File input is lossless (the reader     │
+         waits); live input drops blocks when a thread lags, and counts   │
+         them. (With --front-end ddc the threads get wideband IQ in       │
+         batches of 4096 samples and run their own NCO and cascade.)      │
                                                                     ▼
     Events released in sample order (sync watermarks; a bounded reorder
     buffer in live mode), so output is deterministic for file input
@@ -827,10 +877,11 @@ Wideband IQ @ input sample rate (e.g. 6 MS/s, covering 851.05–853.90 MHz)
     → p25 monitor, jq        → p25 listen clients       (--output-dir)
 
 Each voice channel:
-  - NCO shifts the wideband signal to baseband for that channel
-  - Independent ChannelPipeline (decimation + demod + protocol); once the
-    LO error is known the NCO includes ppm × f and the AFC starts settled
-    at 0 Hz, otherwise the pipeline acquires its carrier cold (#162)
+  - A channelizer tap at the channel's offset makes its IF on the main
+    thread; once the LO error is known the offset includes ppm × f and
+    the AFC starts settled at 0 Hz, otherwise the pipeline acquires its
+    carrier cold (#162)
+  - Independent ChannelPipeline (demod + protocol) on its own thread
   - IMBE vocoder decodes voice frames
   - Expires once both the last grant and the last voice are older than
     call_timeout, or soon after the grant if no carrier ever appears.
@@ -981,6 +1032,36 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   decodes that LDU (16,036 frames), so the loss is the AFC's tracking on
   this weak simulcast channel, as the AFC track alone already showed
   there (two LDUs lost to NID-failed coasts).
+- **#145 (FFT channelizer):** voice frames (59,296), calls (331),
+  talkgroups, voice frequencies and every TSBK (12,151, in order and
+  unchanged) are the same. 40 link control lines are new, all at the start
+  of calls (35 GRP_V_CH_USR naming the call's own talkgroup, 5
+  UNT_ANS_REQ), on 19 channels: a channel now starts with the block its
+  grant was decoded in, up to 4.5 ms before the grant, where the DDC
+  started at the grant. 25 voice frames on weak channels change in place
+  (851.625 7, 851.825 11, 851.85 1, 852.7375 3, 853.1625 3; 157 → 154 bit
+  errors in all), because each channel's IF is now sampled at fixed
+  instants; 851.825's impaired share moves 2.64% → 2.68%. Lines 94,357 →
+  94,397. On RUSH1M: the same frames, calls and TSBKs, 5 new GRP_V_CH_USR
+  lines and 5 frames changed in place. On OLD: the same frames, calls and
+  TSBKs, 4 new link control lines and 4 frames changed in place (851.85).
+  The control channel recording decodes the same 1,226 TSBKs (CQPSK); its
+  quality line counts 14 fewer symbols (136,983 → 136,969), as the
+  input's last partial block (up to 5 ms) is not filtered. Under C4FM it
+  gives 785 TSBK lines instead of 741, 38 of the old ones missing: a C4FM
+  decode of this CQPSK recording depends on where its first IF sample
+  falls. Main's DDC with 99 zero samples put before the recording (so
+  its IF falls on the channelizer's instants) decodes the identical
+  sequence, 785 TSBK lines in order (`tools/score.py`: none missing,
+  moved, extra or changed), where 1 or 2 zero samples change almost
+  nothing and a 1 Hz NCO offset changes nothing: the C4FM chain is
+  sensitive to its timing phase, about 5% of its TSBKs flipping for
+  1/500 of a symbol, which is a C4FM issue, not the channelizer's.
+  The FFTs pick SIMD kernels for the CPU at run time, so the gold digest
+  is that of an x86_64 host with AVX and FMA; another CPU may differ in
+  a few marginal frames.
+  Wall time on RUSH (idle machine, `--max-voices 0`): 104.3 s → 26.2 s
+  (11.6× real time), user CPU 579 s → 29 s; RUSH1M 21.3 s → 5.5 s.
 - **Receiver round, review fixes (4800 Hz alias resolution, 4096-sample
   IQ batches, per-sample trims in the trunked decoder):** the output is
   byte-identical on RUSH, RUSH1M, OLD and the control channel recording
