@@ -40,7 +40,7 @@ use crate::call_stream::{CallInput, VoiceGrant};
 use crate::decode::quality::{EventQuality, VoiceQualityTap};
 use crate::dsp::nco::Nco;
 use crate::dsp::quality::PowerMeter;
-use crate::p25::nid::{DataUnit, NidIntegrityPolicy};
+use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::types::{Frequency, Nac, SourceId, TalkgroupId};
 use crate::pipeline::{ChannelPipeline, DecimationError, Modulation, PipelineConfig};
@@ -159,25 +159,13 @@ enum Expiry {
     Timeout,
 }
 
-/// Whether a data unit belongs to a voice transmission (HDU, LDU1, LDU2,
-/// TDU or TDULC), as opposed to signaling or packet data.
-fn is_voice_data_unit(data_unit: DataUnit) -> bool {
-    matches!(
-        data_unit,
-        DataUnit::VoiceHeader
-            | DataUnit::VoiceLcFrameGroup
-            | DataUnit::VoiceCcFrameGroup
-            | DataUnit::VoiceSimpleTerminator
-            | DataUnit::VoiceLcTerminator
-    )
-}
-
 impl VoiceThreadHandle {
     /// Update carrier and activity state from an event the thread
     /// produced at wideband sample `sample_index`.
     ///
     /// The first integrity-OK NID acquires carrier and locks the channel's
-    /// NAC. Activity is an integrity-OK voice NID (see [`is_voice_data_unit`])
+    /// NAC. Activity is an integrity-OK voice NID (see
+    /// [`DataUnit::is_voice`](crate::p25::nid::DataUnit::is_voice))
     /// carrying the locked NAC; voice frames are covered by their LDU's
     /// NID every 180 ms.
     ///
@@ -191,7 +179,7 @@ impl VoiceThreadHandle {
             return;
         }
         let locked_nac = *self.locked_nac.get_or_insert(nid.access_code);
-        if nid.access_code == locked_nac && is_voice_data_unit(nid.data_unit) {
+        if nid.access_code == locked_nac && nid.data_unit.is_voice() {
             self.last_activity_sample = self.last_activity_sample.max(sample_index);
         }
     }
@@ -1518,6 +1506,7 @@ mod tests {
     use super::*;
     use crate::call_stream::{CallEvent, CallStream, GrantKind, VoiceGrant, voice_grants};
     use crate::p25::ident::IdentTable;
+    use crate::p25::nid::DataUnit;
     use crate::p25::tsbk::{Tsbk, TsbkHeader, TsbkOpcode, TsbkPayload};
     use crate::vocoder::FrameClass;
     use std::sync::atomic::Ordering as AtomicOrdering;

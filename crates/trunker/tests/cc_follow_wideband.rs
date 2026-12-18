@@ -74,17 +74,9 @@ const MAX_ACQUISITION_SECONDS: u32 = 4;
 
 /// TSBKs in a single-frequency run of the whole capture.
 ///
-/// Re-measured for #155 (the CQPSK receive filter flat over the BAAA-B
-/// spectrum): 9,897 -> 9,900. Two whole TSDUs are gained (one at the
-/// start, where it acquires earlier, and one mid-run) and one is lost at
-/// about 151 s (SYNC_BCST 04:16:17.100Z with its 0x05 and RFSS_STS_BCST
-/// blocks). That TSDU is never framed (no CRC fails in either run, and a
-/// permissive NID does not bring it back), so its frame sync or NID was
-/// marginal; the prototype's identical filter lost it too.
-///
-/// Re-measured for #156: 9,900 -> 9,903. The frame sync now tolerates 6
-/// of 48 bit errors, and that TSDU at about 151 s (3 TSBKs) is back. No
-/// other TSBK changes.
+/// Last changed by #156 (9,900 -> 9,903): the frame sync's tolerance
+/// brings back a TSDU at about 151 s. docs/DECODER.md ("Gold Baseline
+/// History") has the earlier changes.
 const BASELINE_TSBKS: usize = 9_903;
 
 /// TSBKs the probes may cost (about 40 per second).
@@ -93,27 +85,12 @@ const BASELINE_TSBKS: usize = 9_903;
 /// at 3 s costs 120 (9,780 against 9,900).
 const MAX_TSBKS_LOST: usize = 140;
 
-/// Voice frames in a single-frequency run of the whole capture.
+/// Voice frames in a single-frequency run of the whole capture, which
+/// agrees with `p25 trunk --json-output`.
 ///
-/// Re-measured for #146 with this test's config and only 852.350 MHz
-/// listed: the complete Golay (23,12) decoder keeps 103 frames the old
-/// one dropped (11,102 -> 11,205 in `p25 trunk --json-output`, which
-/// agrees with this run). This constant was 11,064 before.
-///
-/// Re-measured for #155: the spec CQPSK receive filter decodes 270 more
-/// (11,205 -> 11,475 in `p25 trunk --json-output`): 851.85 MHz +252
-/// (234 lost frames recovered, 18 more at a call edge) and 853.1625 MHz
-/// +18 (lost frames recovered). Every other channel and call is unchanged.
-///
-/// Re-measured for #156 (frame sync tolerance and the LDU flywheel):
-/// 11,475 -> 11,592, all on 851.85 MHz (+117: 99 lost frames recovered,
-/// 18 more at a call edge; LDUs missed 16 -> 5). Every other channel and
-/// call is unchanged.
-///
-/// Re-measured for #157 (NID candidates on a voice channel locked to a
-/// NAC): 11,592 -> 11,601, one LDU2 on 851.85 MHz whose NID BCH could not
-/// correct (LDUs missed 5 -> 4). The LSD fix changes 21 voice frame 9s in
-/// place (4 now decode with fewer than 10 errors) and adds none.
+/// Last changed by #157 (11,592 -> 11,601): one LDU2 on 851.85 MHz whose
+/// NID BCH could not correct. docs/DECODER.md ("Gold Baseline History")
+/// has the earlier changes.
 const BASELINE_VOICE_FRAMES: usize = 11_601;
 
 /// Largest fraction of voice frames the probe may cost (one call is

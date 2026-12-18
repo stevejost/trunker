@@ -22,6 +22,18 @@ const P_BIT_MASK: u64 = 1;
 /// Number of distinct 4-bit DUID values.
 const DUID_VALUES: usize = 16;
 
+/// Data bits of a NID codeword: the 12-bit NAC and the 4-bit DUID.
+const NID_DATA_BITS: usize = 16;
+
+/// The data units a call continues with after an LDU: the only NIDs
+/// [`NidCandidates`] returns.
+const CALL_UNITS: [DataUnit; 4] = [
+    DataUnit::VoiceLcFrameGroup,
+    DataUnit::VoiceCcFrameGroup,
+    DataUnit::VoiceSimpleTerminator,
+    DataUnit::VoiceLcTerminator,
+];
+
 /// Reserved NAC on which a receiver opens for any NAC (TIA-102.BAAD-B
 /// §2.5). Subscribers never transmit it.
 pub const NAC_RECEIVE_ANY: u16 = 0xF7E;
@@ -268,37 +280,54 @@ pub fn decode_nid(dibits: &[Dibit]) -> Result<NetworkId, P25Error> {
 /// After an LDU, the next data unit is an LDU1, LDU2, TDU or TDULC with
 /// the channel's NAC. [`decode`](Self::decode) takes the nearest of those
 /// four (the P bit included) if it is within [`MAX_CANDIDATE_DISTANCE`]
-/// bits and every other codeword with the NAC, for all 16 DUIDs, is at
-/// least [`CANDIDATE_MARGIN`] bits further away.
+/// bits, every other codeword with the NAC, for all 16 DUIDs, is at
+/// least [`CANDIDATE_MARGIN`] bits further away, and no codeword with
+/// another NAC is nearer. A tie with another NAC goes to the locked one:
+/// on a locked channel another system's NID is far less likely.
+///
+/// Requiring the [`CANDIDATE_MARGIN`] against every NAC as well would
+/// make the decoder all but useless: some one of the 65,536 codewords is
+/// nearly always within 17 bits of a word with 14 errors. Recovery at 12
+/// errors would fall to 47%, and from 14 errors to none.
+///
+/// Recovery of call NIDs that BCH cannot correct, in a Monte Carlo of
+/// 4,000 per error count: 100% with 12 errors, 98.9% with 13, 93.6% with
+/// 14, 73.7% with 15 and 33.2% with 16.
 ///
 /// False accepts:
 /// - A random word (noise after a false or coasted sync) is accepted
-///   with probability about 1.4e-4 (4 x 3.9e-5, measured 1.38e-4 in a
-///   Monte Carlo of 400,000 words). On a locked channel BCH alone, which
-///   corrects up to 11 bits towards any of the 65,536 codewords, accepted
-///   5.5e-3 of random words; the NAC gate takes that to 1.3e-6.
+///   with probability about 8e-5 (8 of 100,000). On a locked channel BCH
+///   alone, which corrects up to 11 bits towards any of the 65,536
+///   codewords, accepted 5.5e-3 of random words; the NAC gate takes that
+///   to 1.3e-6.
 /// - A transmitted NID is taken for the wrong DUID only if at least 14
-///   of its errors fall among the bits where two codewords differ. In a
-///   Monte Carlo of 20,000 words per error count, none was wrong with 12
-///   to 17 errors, and 94% were recovered with 16 errors; with 18 to 24
-///   errors (noise, in effect) about 1e-4 were wrong.
+///   of its errors fall among the bits where two codewords differ: none
+///   of 4,000 per error count from 12 to 20.
+/// - A word strictly nearer another NAC's codeword is never accepted. The
+///   4,004 other-NAC call NIDs within 24 bits of one of ours, sent with 12
+///   to 16 errors that BCH cannot correct, were accepted 15 times in
+///   192,000 (8e-5), against 6e-4 without the other-NAC check; with 17 to
+///   20 errors about 2e-4, words by then as near our call NID as their
+///   own. A call NID read one dibit early or late (its own bits shifted,
+///   which the cyclic code makes another NAC's codeword) was accepted at
+///   most 1e-4 of the time, with 14 to 16 errors.
 ///
 /// Use it only on a voice channel, once a NAC is locked: on a control
 /// channel any data unit can follow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NidCandidates {
     access_code: Nac,
-    /// The word transmitted for each DUID value, indexed by DUID.
-    words: [NidWord; DUID_VALUES],
+    /// The BCH codeword of each data bit alone, bit 0 (the DUID's least
+    /// significant) first. The code is linear: any codeword is the XOR
+    /// of those of its set data bits.
+    basis: [u64; NID_DATA_BITS],
 }
 
 impl NidCandidates {
     /// The candidate words for `access_code`.
     pub fn new(access_code: Nac) -> Self {
-        let words = std::array::from_fn(|duid| {
-            NidWord::encode(access_code, DataUnit::from_bits(duid as u8))
-        });
-        Self { access_code, words }
+        let basis = std::array::from_fn(|bit| bch::encode(1 << bit));
+        Self { access_code, basis }
     }
 
     /// The NAC the candidates carry.
@@ -307,23 +336,16 @@ impl NidCandidates {
     }
 
     /// The NID that `received` most likely is, if it is close enough to
-    /// one call NID and far enough from every other codeword with the NAC.
+    /// one call NID and far enough from every other codeword.
     pub fn decode(&self, received: NidWord) -> Option<NetworkId> {
-        let distances: [(DataUnit, u32); DUID_VALUES] = std::array::from_fn(|duid| {
-            let data_unit = DataUnit::from_bits(duid as u8);
-            (data_unit, received.distance_to(self.words[duid], data_unit))
-        });
-        let (best_unit, best) = distances
+        let (best_unit, best) = CALL_UNITS
             .iter()
-            .copied()
-            .filter(|(data_unit, _)| data_unit.continues_call())
+            .map(|&data_unit| (data_unit, self.distance(received, data_unit)))
             .min_by_key(|&(_, distance)| distance)?;
-        let runner_up = distances
-            .iter()
-            .filter(|(data_unit, _)| *data_unit != best_unit)
-            .map(|&(_, distance)| distance)
-            .min()?;
-        let accepted = best <= MAX_CANDIDATE_DISTANCE && runner_up >= best + CANDIDATE_MARGIN;
+        let runner_up = self.nearest_other_unit(received, best_unit);
+        let accepted = best <= MAX_CANDIDATE_DISTANCE
+            && runner_up >= best + CANDIDATE_MARGIN
+            && self.nearest_other_nac(received) >= best;
         tracing::debug!(
             word = format_args!("{:016X}", received.0),
             nac = %self.access_code,
@@ -339,10 +361,136 @@ impl NidCandidates {
             integrity_ok: true,
         })
     }
+
+    /// Distance from `received` to the `data_unit` word with the NAC.
+    fn distance(&self, received: NidWord, data_unit: DataUnit) -> u32 {
+        received.distance_to(self.word(data_unit), data_unit)
+    }
+
+    /// The word transmitted for `data_unit` with the NAC, as
+    /// [`NidWord::encode`] gives it.
+    fn word(&self, data_unit: DataUnit) -> NidWord {
+        let data = (self.access_code.value() << 4) | u16::from(data_unit.to_bits() & 0x0F);
+        let p_bit = u64::from(data_unit.p_bit().unwrap_or(false));
+        NidWord((self.codeword(data) << 1) | p_bit)
+    }
+
+    /// The 63-bit BCH codeword of 16 data bits: the XOR of the basis
+    /// codewords of its set bits.
+    fn codeword(&self, data: u16) -> u64 {
+        (0..NID_DATA_BITS)
+            .filter(|bit| data >> bit & 1 == 1)
+            .fold(0, |codeword, bit| codeword ^ self.basis[bit])
+    }
+
+    /// Distance from `received` to the nearest codeword with the NAC
+    /// other than the `data_unit` one.
+    fn nearest_other_unit(&self, received: NidWord, data_unit: DataUnit) -> u32 {
+        (0..DUID_VALUES as u8)
+            .map(DataUnit::from_bits)
+            .filter(|&other| other != data_unit)
+            .map(|other| self.distance(received, other))
+            .min()
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Distance from `received` to the nearest codeword with any NAC but
+    /// this one, the P bit counted as in [`NidWord::distance`].
+    ///
+    /// Walks all 65,536 codewords in Gray code order, so each step flips
+    /// one data bit and costs one XOR with its basis codeword: tens of
+    /// microseconds, only for NIDs that BCH could not correct.
+    fn nearest_other_nac(&self, received: NidWord) -> u32 {
+        let received_p_bit = received.0 & P_BIT_MASK == 1;
+        let p_bit_errors: [u32; DUID_VALUES] = std::array::from_fn(|duid| {
+            let p_bit = DataUnit::from_bits(duid as u8).p_bit();
+            u32::from(p_bit.is_some_and(|p_bit| p_bit != received_p_bit))
+        });
+        let own_nac = self.access_code.value();
+        let mut data = 0u16;
+        let mut codeword = 0u64;
+        let mut nearest = u32::MAX;
+        for step in 0..=u16::MAX {
+            if step > 0 {
+                let bit = step.trailing_zeros() as usize;
+                data ^= 1 << bit;
+                codeword ^= self.basis[bit];
+            }
+            if data >> 4 != own_nac {
+                let distance = ((received.0 >> 1) ^ codeword).count_ones()
+                    + p_bit_errors[usize::from(data & 0x0F)];
+                nearest = nearest.min(distance);
+            }
+        }
+        nearest
+    }
+}
+
+/// Helpers for tests of NID decoding, here and in the receiver.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use rand::SeedableRng;
+    use rand::rngs::SmallRng;
+
+    /// A random pattern of exactly `weight` set bits among the 64.
+    pub(crate) fn random_errors(rng: &mut SmallRng, weight: usize) -> u64 {
+        rand::seq::index::sample(rng, 64, weight)
+            .iter()
+            .fold(0u64, |pattern, bit| pattern | 1u64 << bit)
+    }
+
+    /// The first random word, from a generator seeded with `errors`, with
+    /// exactly `errors` bit errors from the `access_code`/`data_unit`
+    /// word, that BCH cannot correct and that `wanted` accepts.
+    fn find_word(
+        access_code: Nac,
+        data_unit: DataUnit,
+        errors: usize,
+        wanted: impl Fn(NidWord) -> bool,
+    ) -> NidWord {
+        let transmitted = NidWord::encode(access_code, data_unit).value();
+        let mut rng = SmallRng::seed_from_u64(errors as u64);
+        std::iter::repeat_with(|| NidWord(transmitted ^ random_errors(&mut rng, errors)))
+            .find(|&received| !received.decode().integrity_ok && wanted(received))
+            .expect("repeat_with never ends")
+    }
+
+    /// A word with exactly `errors` bit errors from the `access_code`/
+    /// `data_unit` word, that BCH cannot correct, and whose nearest other
+    /// codeword with the NAC is at least `min_other` bits away.
+    pub(crate) fn uncorrectable_word(
+        access_code: Nac,
+        data_unit: DataUnit,
+        errors: usize,
+        min_other: u32,
+    ) -> NidWord {
+        let candidates = NidCandidates::new(access_code);
+        find_word(access_code, data_unit, errors, |received| {
+            candidates.nearest_other_unit(received, data_unit) >= min_other
+        })
+    }
+
+    /// A word with exactly `errors` bit errors from the `access_code`/
+    /// `data_unit` word, that BCH cannot correct but whose every other
+    /// codeword is far enough away for the candidates to recover it.
+    pub(crate) fn recoverable_word(
+        access_code: Nac,
+        data_unit: DataUnit,
+        errors: usize,
+    ) -> NidWord {
+        let candidates = NidCandidates::new(access_code);
+        let errors_u32 = errors as u32;
+        find_word(access_code, data_unit, errors, |received| {
+            candidates.nearest_other_unit(received, data_unit) >= errors_u32 + CANDIDATE_MARGIN
+                && candidates.nearest_other_nac(received) >= errors_u32
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{random_errors, recoverable_word, uncorrectable_word};
     use super::*;
     use rand::rngs::SmallRng;
     use rand::{Rng, SeedableRng};
@@ -351,14 +499,6 @@ mod tests {
     fn test_nac() -> Nac {
         Nac::new(0x5FC)
     }
-
-    /// The four data units a call can continue with.
-    const CALL_UNITS: [DataUnit; 4] = [
-        DataUnit::VoiceLcFrameGroup,
-        DataUnit::VoiceCcFrameGroup,
-        DataUnit::VoiceSimpleTerminator,
-        DataUnit::VoiceLcTerminator,
-    ];
 
     /// Build 32 dibits from a 64-bit word.
     fn u64_to_dibits(word: u64) -> Vec<Dibit> {
@@ -373,38 +513,6 @@ mod tests {
     /// Build NID dibits with the given NAC and DUID, as transmitted.
     fn nid_dibits(nac: u16, duid: u8) -> Vec<Dibit> {
         u64_to_dibits(NidWord::encode(Nac::new(nac), DataUnit::from_bits(duid)).value())
-    }
-
-    /// A random pattern of exactly `weight` set bits among the 64.
-    fn random_errors(rng: &mut SmallRng, weight: usize) -> u64 {
-        rand::seq::index::sample(rng, 64, weight)
-            .iter()
-            .fold(0u64, |pattern, bit| pattern | 1u64 << bit)
-    }
-
-    /// Distance from `received` to the nearest codeword with `test_nac()`
-    /// other than the one for `data_unit`.
-    fn nearest_other(received: NidWord, data_unit: DataUnit) -> u32 {
-        (0..16)
-            .map(DataUnit::from_bits)
-            .filter(|&other| other != data_unit)
-            .map(|other| received.distance(test_nac(), other))
-            .min()
-            .unwrap()
-    }
-
-    /// The first random word with exactly `errors` bit errors from the
-    /// `data_unit` word that BCH cannot correct and whose nearest other
-    /// codeword (with `test_nac()`) is at least `min_other` bits away.
-    fn uncorrectable_word(data_unit: DataUnit, errors: usize, min_other: u32) -> NidWord {
-        let transmitted = NidWord::encode(test_nac(), data_unit).value();
-        let mut rng = SmallRng::seed_from_u64(errors as u64);
-        loop {
-            let received = NidWord(transmitted ^ random_errors(&mut rng, errors));
-            if !received.decode().integrity_ok && nearest_other(received, data_unit) >= min_other {
-                return received;
-            }
-        }
     }
 
     /// The `data_unit` word moved `steps` bits towards the `towards` word,
@@ -609,8 +717,7 @@ mod tests {
         let candidates = NidCandidates::new(test_nac());
         for data_unit in CALL_UNITS {
             for errors in 12..=MAX_CANDIDATE_DISTANCE as usize {
-                let min_other = errors as u32 + CANDIDATE_MARGIN;
-                let received = uncorrectable_word(data_unit, errors, min_other);
+                let received = recoverable_word(test_nac(), data_unit, errors);
 
                 let nid = candidates.decode(received);
 
@@ -627,7 +734,8 @@ mod tests {
     fn candidates_reject_words_beyond_the_maximum_distance() {
         let candidates = NidCandidates::new(test_nac());
         for errors in [MAX_CANDIDATE_DISTANCE as usize + 1, 20, 24] {
-            let received = uncorrectable_word(DataUnit::VoiceLcFrameGroup, errors, errors as u32);
+            let ldu1 = DataUnit::VoiceLcFrameGroup;
+            let received = uncorrectable_word(test_nac(), ldu1, errors, errors as u32);
             assert_eq!(candidates.decode(received), None, "{errors} errors");
         }
     }
@@ -640,7 +748,8 @@ mod tests {
         // LDU1 and LDU2 differ in 32 bits: 14 steps leave 14 and 18.
         let margin_met = word_between(ldu1, ldu2, 14);
         assert_eq!(margin_met.distance(test_nac(), ldu2), 18);
-        assert!(nearest_other(margin_met, ldu1) >= 18);
+        assert!(candidates.nearest_other_unit(margin_met, ldu1) >= 18);
+        assert!(candidates.nearest_other_nac(margin_met) >= 14);
 
         assert_eq!(
             candidates.decode(margin_met).map(|nid| nid.data_unit),
@@ -662,6 +771,96 @@ mod tests {
 
         // About 1.4e-4 of random words, so about 3 expected.
         assert!(accepted <= 10, "{accepted} of 20000 random words accepted");
+    }
+
+    #[test]
+    fn candidates_reject_a_word_nearer_another_nacs_codeword() {
+        // 12 bits from NAC 0x177's LDU1, 13 from 0x5FC's, and more than 11
+        // from every codeword, so BCH fails (#157 review).
+        let candidates = NidCandidates::new(test_nac());
+        let received = NidWord(0x5F75_4835_83F6_2595);
+        let ldu1 = DataUnit::VoiceLcFrameGroup;
+        assert!(!received.decode().integrity_ok);
+        assert_eq!(received.distance(Nac::new(0x177), ldu1), 12);
+        assert_eq!(received.distance(test_nac(), ldu1), 13);
+        assert!(candidates.nearest_other_unit(received, ldu1) >= 13 + CANDIDATE_MARGIN);
+
+        assert_eq!(candidates.nearest_other_nac(received), 12);
+        assert_eq!(candidates.decode(received), None);
+    }
+
+    #[test]
+    fn candidates_accept_the_same_word_one_bit_nearer_the_call_nid() {
+        // The word above with one of its errors towards 0x177 undone: now
+        // 12 bits from 0x5FC's LDU1 and 13 from 0x177's.
+        let candidates = NidCandidates::new(test_nac());
+        let ldu1 = DataUnit::VoiceLcFrameGroup;
+        let received = 0x5F75_4835_83F6_2595u64;
+        let own = NidWord::encode(test_nac(), ldu1).value();
+        let other = NidWord::encode(Nac::new(0x177), ldu1).value();
+        let towards_other = (received ^ own) & !(received ^ other);
+        let nearer = NidWord(received ^ (towards_other & towards_other.wrapping_neg()));
+        assert_eq!(nearer.distance(test_nac(), ldu1), 12);
+        assert_eq!(nearer.distance(Nac::new(0x177), ldu1), 13);
+        assert!(!nearer.decode().integrity_ok);
+
+        let nid = candidates.decode(nearer);
+
+        assert_eq!(nid.map(|nid| nid.data_unit), Some(ldu1));
+    }
+
+    #[test]
+    fn candidates_give_a_tie_with_another_nac_to_the_locked_nac() {
+        let candidates = NidCandidates::new(test_nac());
+        let ldu1 = DataUnit::VoiceLcFrameGroup;
+        let own = NidWord::encode(test_nac(), ldu1).value();
+        let mut rng = SmallRng::seed_from_u64(177);
+        let tie = std::iter::repeat_with(|| NidWord(own ^ random_errors(&mut rng, 14)))
+            .find(|&word| {
+                !word.decode().integrity_ok
+                    && candidates.nearest_other_unit(word, ldu1) >= 14 + CANDIDATE_MARGIN
+                    && candidates.nearest_other_nac(word) == 14
+            })
+            .unwrap();
+
+        let nid = candidates.decode(tie);
+
+        assert_eq!(nid.map(|nid| nid.data_unit), Some(ldu1));
+    }
+
+    #[test]
+    fn basis_codewords_sum_to_the_bch_encoding() {
+        let candidates = NidCandidates::new(test_nac());
+        let mut rng = SmallRng::seed_from_u64(16);
+        for _ in 0..200 {
+            let data: u16 = rng.random();
+            assert_eq!(
+                candidates.codeword(data),
+                bch::encode(data),
+                "data 0x{data:04X}"
+            );
+        }
+        for duid in 0..16 {
+            let data_unit = DataUnit::from_bits(duid);
+            assert_eq!(
+                candidates.word(data_unit),
+                NidWord::encode(test_nac(), data_unit)
+            );
+        }
+    }
+
+    #[test]
+    fn nearest_other_nac_finds_an_exact_codeword_and_skips_its_own() {
+        let candidates = NidCandidates::new(test_nac());
+        for (nac, duid) in [(0x293, 0x5), (0x000, 0x0), (0xFFF, 0xF), (0x5FB, 0x7)] {
+            let word = NidWord::encode(Nac::new(nac), DataUnit::from_bits(duid));
+            assert_eq!(candidates.nearest_other_nac(word), 0, "0x{nac:03X}/{duid}");
+        }
+        let own = NidWord::encode(test_nac(), DataUnit::VoiceLcFrameGroup);
+        assert!(
+            candidates.nearest_other_nac(own) >= 23,
+            "BCH minimum distance"
+        );
     }
 
     #[test]
