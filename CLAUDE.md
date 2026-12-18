@@ -104,6 +104,7 @@ Merges of epic or round branches into `main` need the maintainer's OK.
 
 - **TSBK** (TIA-102.AABB-B / AABC-E §2.1): 12 octets after trellis decoding.
   - Octet 0: last block (b7), protected (b6), opcode (b5–0, **6 bits**).
+  - Protected (P = 1): the opcode and arguments are encrypted (AABB-B §5.2). Never field-decode it; it is emitted as PROTECTED.
   - Octet 1: MFID (0x00 standard; 0x90 Motorola, dispatched separately).
   - Octets 2–9: arguments.
   - Octets 10–11: CRC-16 (polynomial 0x1021, init 0, final XOR 0xFFFF).
@@ -111,7 +112,8 @@ Merges of epic or round branches into `main` need the maintainer's OK.
   - 0x20 is ACK_RSP_FNE, not an identifier update.
   - 0x39 is SCCB.
   - Identifier updates are 0x3D IDEN_UP, 0x34 IDEN_UP_VU and 0x33 IDEN_UP_TDMA.
-- **Channel to frequency:** downlink = base + spacing × channel number. For TDMA identifiers the channel number is first divided by the slots per carrier. The transmit offset gives only the subscriber's *uplink*; we never tune it. In explicit grants, Channel (T) is the FNE transmit, i.e. the frequency we listen to (#180).
+- **Channel to frequency:** downlink = base + spacing × channel number. For TDMA identifiers the channel number is first divided by the slots per carrier. The transmit offset gives only the subscriber's *uplink*; we never tune it. In explicit grants, Channel (T) is the FNE transmit, i.e. the frequency we listen to; Channel (R) = $FFFF means implicit pairing, not invalid (#180).
+- **SYNC_BCST time is not guaranteed to be UTC** (AABC-E §6.2.33: the system picks the time base); SRRCS sets IST = 1 (time may be unreliable). TIME_DATE_ANN (0x35) is the UTC message (#181).
 - **CQPSK** is π/4-DQPSK, compatible with C4FM: ±45°/±135° map to ±1/±3. BAAA-B specifies a full raised cosine (α = 0.2), so the receive filter must not be an RRC (#155). But SRRCS's measured on-air pulse is a wider Gaussian (B·T ≈ 0.42, #164), and the receive filter is matched to that: flat to 4 kHz, zero at 6 kHz.
 - **IF rate** is fixed at 24 kHz (5 samples per symbol). Input sample rates must be multiples of 24 kHz.
 - **RTL-SDR U8** samples are centred on the byte midpoint (`sdr/u8_reader.rs`), not on 128. Even a small DC offset breaks CQPSK.

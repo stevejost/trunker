@@ -1736,6 +1736,7 @@ mod tests {
     use crate::call_stream::{CallEvent, CallStream, GrantKind, VoiceGrant, voice_grants};
     use crate::p25::ident::IdentTable;
     use crate::p25::nid::DataUnit;
+    use crate::p25::service_options::ServiceOptions;
     use crate::p25::tsbk::{Tsbk, TsbkHeader, TsbkOpcode, TsbkPayload};
     use crate::vocoder::FrameClass;
     use std::sync::atomic::Ordering as AtomicOrdering;
@@ -1785,10 +1786,11 @@ mod tests {
             },
             payload: TsbkPayload::IdentifierUpdate {
                 identifier: 6,
-                bandwidth: 12_500,
-                transmit_offset: -45_000_000,
+                bandwidth: Some(12_500),
+                transmit_offset: Some(-45_000_000),
                 channel_spacing: 6_250,
                 base_frequency: 851_006_250,
+                channel_type: None,
             },
         };
         table.update(&tsbk);
@@ -1804,6 +1806,7 @@ mod tests {
                 manufacturer_id: 0,
             },
             payload: TsbkPayload::GroupVoiceChannelGrant {
+                service_options: ServiceOptions::new(0x04),
                 channel: ChannelNumber::new(channel),
                 talkgroup: TalkgroupId::new(talkgroup),
                 source: SourceId::new(source),
@@ -3731,6 +3734,7 @@ mod tests {
             talkgroup: TalkgroupId::new(NEW_TALKGROUP),
             source: Some(SourceId::new(1234)),
             kind: GrantKind::Explicit,
+            service_options: None,
         };
         calls.handle_grant(grant, &mut out);
         for input in inputs {
@@ -3807,6 +3811,7 @@ mod tests {
             talkgroup: TalkgroupId::new(talkgroup),
             source: Some(SourceId::new(u32::from(talkgroup) + 1_000)),
             kind: GrantKind::Explicit,
+            service_options: None,
         }
     }
 

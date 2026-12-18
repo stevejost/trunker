@@ -376,10 +376,16 @@ fn e2e_cqpsk_decode_with_impairments() {
             transmit_offset,
             channel_spacing,
             base_frequency,
+            channel_type,
         } => {
+            assert_eq!(*channel_type, None, "IDEN_UP has no channel type");
             assert_eq!(*identifier, 6, "identifier mismatch");
-            assert_eq!(*bandwidth, 12_500, "bandwidth mismatch");
-            assert_eq!(*transmit_offset, -45_000_000, "transmit_offset mismatch");
+            assert_eq!(*bandwidth, Some(12_500), "bandwidth mismatch");
+            assert_eq!(
+                *transmit_offset,
+                Some(-45_000_000),
+                "transmit_offset mismatch"
+            );
             assert_eq!(*channel_spacing, 6_250, "channel_spacing mismatch");
             assert_eq!(*base_frequency, 851_006_250, "base_frequency mismatch");
         }
@@ -401,6 +407,7 @@ fn e2e_cqpsk_decode_with_impairments() {
             channel,
             talkgroup,
             source,
+            ..
         } => {
             assert_eq!(channel.value(), 0x6009, "channel mismatch");
             assert_eq!(talkgroup.value(), 100, "talkgroup mismatch");

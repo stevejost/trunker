@@ -39,10 +39,10 @@ pub enum ParsedMessage {
     },
     /// Group voice channel grant update - explicit (opcode 0x03).
     GroupVoiceGrantUpdateExplicit {
-        /// Receive channel number.
-        receive_channel: u16,
-        /// Receive frequency in MHz if resolved, or None.
-        receive_frequency: Option<f64>,
+        /// Channel (T) number: the FNE transmit, the channel in use.
+        transmit_channel: u16,
+        /// Channel (T) frequency in MHz if resolved, or None.
+        transmit_frequency: Option<f64>,
         /// Talkgroup ID.
         talkgroup: u16,
     },
@@ -54,8 +54,8 @@ pub enum ParsedMessage {
         base_frequency: u64,
         /// Channel spacing in hertz.
         channel_spacing: u32,
-        /// Transmit offset in hertz.
-        transmit_offset: i64,
+        /// Transmit offset in hertz, or None when the identifier has none.
+        transmit_offset: Option<i64>,
     },
     /// Identifier update TDMA (opcode 0x33).
     IdentifierUpdateTdma {
@@ -65,8 +65,11 @@ pub enum ParsedMessage {
         base_frequency: u64,
         /// Channel spacing in hertz.
         channel_spacing: u32,
-        /// Transmit offset in hertz.
-        transmit_offset: i64,
+        /// Transmit offset in hertz, or None when the identifier has none.
+        transmit_offset: Option<i64>,
+        /// Slots per carrier from the Channel Type, or None when reserved
+        /// or absent.
+        slots_per_carrier: Option<u8>,
     },
     /// Network status broadcast (opcode 0x3B).
     NetworkStatusBroadcast {
@@ -244,10 +247,12 @@ fn parse_supergroup_grant_update(value: &Value) -> ParsedMessage {
     }
 }
 
+/// An explicit grant update follows Channel (T), the FNE transmit
+/// (TIA-102.AABC-E §2.3.9); Channel (R) is the uplink.
 fn parse_group_voice_grant_update_explicit(value: &Value) -> ParsedMessage {
     ParsedMessage::GroupVoiceGrantUpdateExplicit {
-        receive_channel: get_u16(value, "receive_channel"),
-        receive_frequency: opt_f64(value, "receive_frequency"),
+        transmit_channel: get_u16(value, "transmit_channel"),
+        transmit_frequency: opt_f64(value, "transmit_frequency"),
         talkgroup: get_u16(value, "talkgroup"),
     }
 }
@@ -257,7 +262,7 @@ fn parse_identifier_update(value: &Value) -> ParsedMessage {
         identifier: get_u8(value, "identifier"),
         base_frequency: value["base_frequency"].as_u64().unwrap_or(0),
         channel_spacing: get_u32(value, "channel_spacing"),
-        transmit_offset: value["transmit_offset"].as_i64().unwrap_or(0),
+        transmit_offset: value["transmit_offset"].as_i64(),
     }
 }
 
@@ -266,7 +271,10 @@ fn parse_identifier_update_tdma(value: &Value) -> ParsedMessage {
         identifier: get_u8(value, "identifier"),
         base_frequency: value["base_frequency"].as_u64().unwrap_or(0),
         channel_spacing: get_u32(value, "channel_spacing"),
-        transmit_offset: value["transmit_offset"].as_i64().unwrap_or(0),
+        transmit_offset: value["transmit_offset"].as_i64(),
+        slots_per_carrier: value["slots_per_carrier"]
+            .as_u64()
+            .and_then(|slots| u8::try_from(slots).ok()),
     }
 }
 
@@ -377,13 +385,13 @@ mod tests {
 
     #[test]
     fn parse_grant_update_explicit() {
-        let json = r#"{"name":"GRP_V_CH_GRANT_UPDT_EXP","receive_channel":500,"receive_frequency":852.5,"talkgroup":100}"#;
+        let json = r#"{"name":"GRP_V_CH_GRANT_UPDT_EXP","transmit_channel":500,"transmit_frequency":852.5,"receive_channel":65535,"receive_frequency":807.5,"talkgroup":100}"#;
         let msg = parse_json_line(json).unwrap();
         assert_eq!(
             msg,
             ParsedMessage::GroupVoiceGrantUpdateExplicit {
-                receive_channel: 500,
-                receive_frequency: Some(852.5),
+                transmit_channel: 500,
+                transmit_frequency: Some(852.5),
                 talkgroup: 100,
             }
         );
@@ -399,9 +407,23 @@ mod tests {
                 identifier: 6,
                 base_frequency: 851006250,
                 channel_spacing: 6250,
-                transmit_offset: -45000000,
+                transmit_offset: Some(-45000000),
             }
         );
+    }
+
+    #[test]
+    fn parse_identifier_update_without_transmit_offset() {
+        // A null offset means "no offset", which is not an offset of 0.
+        let json = r#"{"nac":"0x5FC","opcode":"0x3D","name":"IDEN_UP","identifier":6,"bandwidth":12500,"transmit_offset":null,"channel_spacing":6250,"base_frequency":851006250}"#;
+        let msg = parse_json_line(json).unwrap();
+        assert!(matches!(
+            msg,
+            ParsedMessage::IdentifierUpdate {
+                transmit_offset: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -481,7 +503,7 @@ mod tests {
 
     #[test]
     fn parse_identifier_update_tdma() {
-        let json = r#"{"nac":"0x5FC","opcode":"0x33","name":"IDEN_UP_TDMA","last_block":false,"manufacturer_id":0,"identifier":4,"bandwidth":12500,"transmit_offset":-39000000,"channel_spacing":12500,"base_frequency":935012500}"#;
+        let json = r#"{"nac":"0x5FC","opcode":"0x33","name":"IDEN_UP_TDMA","last_block":false,"manufacturer_id":0,"identifier":4,"bandwidth":12500,"transmit_offset":-39000000,"channel_spacing":12500,"base_frequency":935012500,"channel_type":3,"slots_per_carrier":2}"#;
         let msg = parse_json_line(json).unwrap();
         assert_eq!(
             msg,
@@ -489,7 +511,8 @@ mod tests {
                 identifier: 4,
                 base_frequency: 935012500,
                 channel_spacing: 12500,
-                transmit_offset: -39000000,
+                transmit_offset: Some(-39000000),
+                slots_per_carrier: Some(2),
             }
         );
     }

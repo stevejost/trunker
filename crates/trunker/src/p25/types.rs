@@ -302,9 +302,19 @@ impl fmt::Display for SystemServiceClass {
 pub struct ChannelNumber(u16);
 
 impl ChannelNumber {
+    /// The Channel (R) value of an explicit channel pair meaning "use the
+    /// implicit channel": the FNE receive is Channel (T)'s paired uplink
+    /// (TIA-102.AABC-E §2.3.9).
+    pub const IMPLICIT: ChannelNumber = ChannelNumber(0xFFFF);
+
     /// Create a new channel number.
-    pub fn new(value: u16) -> Self {
+    pub const fn new(value: u16) -> Self {
         Self(value)
+    }
+
+    /// Whether this is the [`IMPLICIT`](Self::IMPLICIT) marker.
+    pub fn is_implicit(self) -> bool {
+        self == Self::IMPLICIT
     }
 
     /// Return the raw channel number value.

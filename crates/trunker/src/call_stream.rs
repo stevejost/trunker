@@ -44,6 +44,7 @@ use crate::decode::quality::CallQuality;
 use crate::p25::ident::IdentTable;
 use crate::p25::nid::DataUnit;
 use crate::p25::receiver::ReceiverEvent;
+use crate::p25::service_options::ServiceOptions;
 use crate::p25::tsbk::{Tsbk, TsbkPayload};
 use crate::p25::types::{ChannelNumber, Frequency, SourceId, TalkgroupId};
 use crate::p25::voice::control::GroupVoiceTraffic;
@@ -60,7 +61,8 @@ pub enum GrantKind {
     Update,
 }
 
-/// A voice grant resolved to a receive frequency.
+/// A voice grant resolved to the frequency to listen to: the FNE transmit
+/// (the SU receive) frequency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoiceGrant {
     /// Voice channel receive frequency.
@@ -72,6 +74,9 @@ pub struct VoiceGrant {
     pub source: Option<SourceId>,
     /// Whether this is an explicit grant or a grant update.
     pub kind: GrantKind,
+    /// The grant's service options (emergency, encrypted, priority...);
+    /// `None` for the grant updates that carry none.
+    pub service_options: Option<ServiceOptions>,
 }
 
 /// One input to the [`CallStream`], as released by the channel manager in
@@ -172,6 +177,8 @@ pub struct EndedCallQuality {
     pub talkgroup: TalkgroupId,
     /// Transmitting unit, if known.
     pub source: Option<SourceId>,
+    /// Service options of the call's latest grant, if one carried them.
+    pub service_options: Option<ServiceOptions>,
     /// Quality sums over the call's voice events.
     pub quality: CallQuality,
 }
@@ -226,6 +233,8 @@ impl CallStream {
     /// other talkgroup silently replaces it. An active call ignores grant
     /// updates and is displaced only by an explicit grant for another
     /// talkgroup, or for its own talkgroup with a different known source.
+    /// A grant that starts or refreshes a call gives it the grant's service
+    /// options, if the grant carries them.
     pub fn handle_grant(&mut self, grant: VoiceGrant, out: &mut Vec<CallEvent>) {
         let current = self
             .tracker
@@ -241,6 +250,7 @@ impl CallStream {
             },
             Some((_, talkgroup)) if talkgroup == grant.talkgroup => {
                 self.fill_in_source(grant);
+                self.set_service_options(grant);
             }
             _ => self.replace_call(grant, out),
         }
@@ -363,11 +373,12 @@ impl CallStream {
             None => {
                 self.set_source(grant.frequency, source, out);
                 self.set_granted_source(grant.frequency, source);
+                self.set_service_options(grant);
             }
             Some(current) if current != source && call.granted_source != Some(source) => {
                 self.replace_call(grant, out);
             }
-            Some(_) => {}
+            Some(_) => self.set_service_options(grant),
         }
     }
 
@@ -456,6 +467,16 @@ impl CallStream {
         }
     }
 
+    /// Give the call on the grant's channel the grant's service options, if
+    /// the grant carries them.
+    fn set_service_options(&mut self, grant: VoiceGrant) {
+        if let Some(options) = grant.service_options
+            && let Some(call) = self.tracker.get_call_mut(&grant.frequency)
+        {
+            call.service_options = Some(options);
+        }
+    }
+
     /// Give a pending call the grant's source if it has none yet.
     fn fill_in_source(&mut self, grant: VoiceGrant) {
         if let Some(source) = grant.source
@@ -475,6 +496,7 @@ impl CallStream {
         if let Some(source) = grant.source {
             self.set_granted_source(grant.frequency, source);
         }
+        self.set_service_options(grant);
     }
 
     /// Start a pending call and remember its talkgroup for the channel.
@@ -563,6 +585,7 @@ impl CallStream {
                 frequency,
                 talkgroup: call.talkgroup,
                 source: call.source.assignable(),
+                service_options: call.service_options,
                 quality,
             });
             out.push(CallEvent::Ended(CallEnd {
@@ -582,48 +605,92 @@ impl CallStream {
     }
 }
 
-/// Resolve every voice grant carried by a TSBK to a frequency.
+/// Resolve every voice grant carried by a TSBK to the frequency to
+/// listen to.
 ///
 /// Explicit grants carry the requesting unit; grant updates carry no
 /// source. A Motorola supergroup grant uses the supergroup as its
-/// talkgroup. Channels missing from the identifier table are skipped.
+/// talkgroup. An explicit channel pair (GRP_V_CH_GRANT_UPDT_EXP) is
+/// followed on Channel (T), the FNE transmit (TIA-102.AABC-E §2.3.9,
+/// §4.2.3). Channels missing from the identifier table are skipped, and
+/// so are TDMA channels: their Phase 2 voice is not decoded.
 pub fn voice_grants(tsbk: &Tsbk, ident_table: &IdentTable) -> Vec<VoiceGrant> {
     grant_assignments(&tsbk.payload)
         .into_iter()
-        .filter_map(|(channel, talkgroup, source, kind)| {
-            let frequency = ident_table.resolve_frequency(channel)?;
+        .filter_map(|assignment| {
+            let channel = assignment.channel;
+            let entry = ident_table.get(channel.identifier())?;
+            // TDMA channels have a slot; Phase 2 voice is not decoded.
+            if entry.slot(channel.index()).is_some() {
+                return None;
+            }
             Some(VoiceGrant {
-                frequency,
-                talkgroup,
-                source,
-                kind,
+                frequency: entry.receive_frequency(channel.index()),
+                talkgroup: assignment.talkgroup,
+                source: assignment.source,
+                kind: assignment.kind,
+                service_options: assignment.service_options,
             })
         })
         .collect()
 }
 
 /// A channel assignment carried by a grant, before frequency resolution.
-type GrantAssignment = (ChannelNumber, TalkgroupId, Option<SourceId>, GrantKind);
+struct GrantAssignment {
+    /// The channel to listen to.
+    channel: ChannelNumber,
+    /// Talkgroup (or supergroup) granted the channel.
+    talkgroup: TalkgroupId,
+    /// Requesting unit, if the grant names an assignable one.
+    source: Option<SourceId>,
+    /// Explicit grant or grant update.
+    kind: GrantKind,
+    /// Service options, if the grant carries them.
+    service_options: Option<ServiceOptions>,
+}
+
+impl GrantAssignment {
+    /// A grant update's assignment: no source and no service options.
+    fn update(channel: ChannelNumber, talkgroup: TalkgroupId) -> Self {
+        Self {
+            channel,
+            talkgroup,
+            source: None,
+            kind: GrantKind::Update,
+            service_options: None,
+        }
+    }
+}
 
 /// The channel assignments a TSBK payload carries; empty for non-grants.
 fn grant_assignments(payload: &TsbkPayload) -> Vec<GrantAssignment> {
     match payload {
         TsbkPayload::GroupVoiceChannelGrant {
+            service_options,
             channel,
             talkgroup,
             source,
-        }
-        | TsbkPayload::MotorolaGroupRegroupChannelGrant {
+        } => vec![GrantAssignment {
+            channel: *channel,
+            talkgroup: *talkgroup,
+            source: source.assignable(),
+            kind: GrantKind::Explicit,
+            service_options: Some(*service_options),
+        }],
+        // The vendor regroup grant's octet 2 has no public layout, so it
+        // gives the call no service options.
+        TsbkPayload::MotorolaGroupRegroupChannelGrant {
             channel,
-            supergroup: talkgroup,
+            supergroup,
             source,
             ..
-        } => vec![(
-            *channel,
-            *talkgroup,
-            source.assignable(),
-            GrantKind::Explicit,
-        )],
+        } => vec![GrantAssignment {
+            channel: *channel,
+            talkgroup: *supergroup,
+            source: source.assignable(),
+            kind: GrantKind::Explicit,
+            service_options: None,
+        }],
         TsbkPayload::GroupVoiceChannelGrantUpdate {
             channel_a,
             talkgroup_a,
@@ -636,14 +703,18 @@ fn grant_assignments(payload: &TsbkPayload) -> Vec<GrantAssignment> {
             channel_b,
             supergroup_b: talkgroup_b,
         } => vec![
-            (*channel_a, *talkgroup_a, None, GrantKind::Update),
-            (*channel_b, *talkgroup_b, None, GrantKind::Update),
+            GrantAssignment::update(*channel_a, *talkgroup_a),
+            GrantAssignment::update(*channel_b, *talkgroup_b),
         ],
         TsbkPayload::GroupVoiceChannelGrantUpdateExplicit {
-            receive_channel,
+            service_options,
+            transmit_channel,
             talkgroup,
             ..
-        } => vec![(*receive_channel, *talkgroup, None, GrantKind::Update)],
+        } => vec![GrantAssignment {
+            service_options: Some(*service_options),
+            ..GrantAssignment::update(*transmit_channel, *talkgroup)
+        }],
         _ => Vec::new(),
     }
 }
@@ -672,6 +743,7 @@ fn call_start(call: &Call) -> CallStart {
 mod tests {
     use super::*;
     use crate::decode::quality::{EventQuality, FrameQuality};
+    use crate::p25::ident::ChannelType;
     use crate::p25::nid::NetworkId;
     use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
     use crate::p25::types::Nac;
@@ -692,6 +764,7 @@ mod tests {
             talkgroup: TalkgroupId::new(talkgroup),
             source: SourceId::new(source).assignable(),
             kind: GrantKind::Explicit,
+            service_options: None,
         }
     }
 
@@ -1616,23 +1689,114 @@ mod tests {
         assert!(describe(&out).contains(&"update 3 src8".to_string()));
     }
 
+    // -- service options --
+
+    /// An explicit grant on the test frequency with service options.
+    fn grant_with_options(talkgroup: u16, source: u32, options: u8) -> VoiceGrant {
+        VoiceGrant {
+            service_options: Some(ServiceOptions::new(options)),
+            ..grant(talkgroup, source)
+        }
+    }
+
+    /// End the call on the test frequency and return the service options
+    /// of every call that has ended, in end order.
+    fn ended_options(stream: &mut CallStream) -> Vec<Option<u8>> {
+        stream.handle_voice_event(&terminator(), &mut Vec::new());
+        stream
+            .drain_call_quality()
+            .map(|ended| ended.service_options.map(ServiceOptions::raw))
+            .collect()
+    }
+
+    #[test]
+    fn ended_call_carries_the_grant_service_options() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant_with_options(100, 4242, 0xC4), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(ended_options(&mut stream), [Some(0xC4)]);
+    }
+
+    #[test]
+    fn call_from_a_grant_update_has_no_service_options() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(update(100), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(ended_options(&mut stream), [None]);
+    }
+
+    #[test]
+    fn options_less_update_keeps_a_pending_calls_options() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant_with_options(100, 4242, 0x84), &mut out);
+        stream.handle_grant(update(100), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(ended_options(&mut stream), [Some(0x84)]);
+    }
+
+    #[test]
+    fn repeated_grant_refreshes_an_active_calls_options() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant_with_options(100, 4242, 0x04), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        // A repeat of the grant now flags an emergency.
+        stream.handle_grant(grant_with_options(100, 4242, 0x84), &mut out);
+        assert_eq!(ended_options(&mut stream), [Some(0x84)]);
+    }
+
+    #[test]
+    fn displacing_grant_brings_its_own_options() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        stream.handle_grant(grant_with_options(200, 7, 0x44), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(ended_options(&mut stream), [None, Some(0x44)]);
+    }
+
     // -- voice_grants --
 
     /// Channel 9 on identifier 6 resolves to `FREQUENCY_HZ`.
     const KNOWN_CHANNEL: u16 = 0x6009;
     /// Identifier 7 is absent from the test table.
     const UNKNOWN_CHANNEL: u16 = 0x7009;
+    /// Channel 18 on identifier 2, a 2-slot TDMA identifier: slot 0 of
+    /// the carrier at `FREQUENCY_HZ`.
+    const TDMA_CHANNEL: u16 = 0x2012;
+
+    /// The default service options SRRCS grants carry (priority 4).
+    const DEFAULT_OPTIONS: ServiceOptions = ServiceOptions::new(0x04);
 
     fn ident_table() -> IdentTable {
         let mut table = IdentTable::new();
         table.update(&tsbk(TsbkPayload::IdentifierUpdate {
             identifier: 6,
-            bandwidth: 12_500,
-            transmit_offset: -45_000_000,
+            bandwidth: Some(12_500),
+            transmit_offset: Some(-45_000_000),
             channel_spacing: 6_250,
             base_frequency: 851_006_250,
+            channel_type: None,
+        }));
+        table.update(&tsbk(TsbkPayload::IdentifierUpdate {
+            identifier: 2,
+            bandwidth: Some(12_500),
+            transmit_offset: Some(-45_000_000),
+            channel_spacing: 6_250,
+            base_frequency: 851_006_250,
+            channel_type: Some(ChannelType::new(0b0011)),
         }));
         table
+    }
+
+    /// An explicit grant as `voice_grants` resolves it, with options.
+    fn resolved_grant(talkgroup: u16, source: u32, options: ServiceOptions) -> VoiceGrant {
+        VoiceGrant {
+            service_options: Some(options),
+            ..grant(talkgroup, source)
+        }
     }
 
     fn tsbk(payload: TsbkPayload) -> Tsbk {
@@ -1650,6 +1814,7 @@ mod tests {
 
     fn explicit_grant_payload(source: u32) -> TsbkPayload {
         TsbkPayload::GroupVoiceChannelGrant {
+            service_options: DEFAULT_OPTIONS,
             channel: ChannelNumber::new(KNOWN_CHANNEL),
             talkgroup: TalkgroupId::new(100),
             source: SourceId::new(source),
@@ -1659,7 +1824,39 @@ mod tests {
     #[test]
     fn voice_grants_keeps_grant_source() {
         let grants = voice_grants(&tsbk(explicit_grant_payload(4242)), &ident_table());
-        assert_eq!(grants, [grant(100, 4242)]);
+        assert_eq!(grants, [resolved_grant(100, 4242, DEFAULT_OPTIONS)]);
+    }
+
+    #[test]
+    fn voice_grants_keeps_emergency_and_encrypted_options() {
+        let payload = TsbkPayload::GroupVoiceChannelGrant {
+            service_options: ServiceOptions::new(0xC4),
+            channel: ChannelNumber::new(KNOWN_CHANNEL),
+            talkgroup: TalkgroupId::new(100),
+            source: SourceId::new(4242),
+        };
+        let grants = voice_grants(&tsbk(payload), &ident_table());
+        let options = grants[0].service_options.expect("grant options");
+        assert!(options.emergency());
+        assert!(options.protected());
+    }
+
+    #[test]
+    fn voice_grants_skips_tdma_channels() {
+        let payload = TsbkPayload::GroupVoiceChannelGrant {
+            service_options: DEFAULT_OPTIONS,
+            channel: ChannelNumber::new(TDMA_CHANNEL),
+            talkgroup: TalkgroupId::new(100),
+            source: SourceId::new(4242),
+        };
+        assert!(voice_grants(&tsbk(payload), &ident_table()).is_empty());
+        let both = TsbkPayload::GroupVoiceChannelGrantUpdate {
+            channel_a: ChannelNumber::new(TDMA_CHANNEL),
+            talkgroup_a: TalkgroupId::new(100),
+            channel_b: ChannelNumber::new(KNOWN_CHANNEL),
+            talkgroup_b: TalkgroupId::new(200),
+        };
+        assert_eq!(voice_grants(&tsbk(both), &ident_table()), [update(200)]);
     }
 
     #[test]
@@ -1685,18 +1882,52 @@ mod tests {
         assert_eq!(grants, [update(200)], "updates carry no source");
     }
 
+    fn explicit_update(transmit: u16, receive: u16) -> TsbkPayload {
+        TsbkPayload::GroupVoiceChannelGrantUpdateExplicit {
+            service_options: ServiceOptions::new(0x84),
+            transmit_channel: ChannelNumber::new(transmit),
+            receive_channel: ChannelNumber::new(receive),
+            talkgroup: TalkgroupId::new(300),
+        }
+    }
+
     #[test]
-    fn voice_grants_explicit_update_uses_receive_channel() {
+    fn voice_grants_explicit_update_follows_fne_transmit_channel() {
+        // Channel (T) is the FNE transmit, the channel to listen to;
+        // Channel (R) is the uplink (AABC-E §2.3.9, §4.2.3).
         let grants = voice_grants(
-            &tsbk(TsbkPayload::GroupVoiceChannelGrantUpdateExplicit {
-                service_options: 0,
-                transmit_channel: ChannelNumber::new(UNKNOWN_CHANNEL),
-                receive_channel: ChannelNumber::new(KNOWN_CHANNEL),
-                talkgroup: TalkgroupId::new(300),
-            }),
+            &tsbk(explicit_update(KNOWN_CHANNEL, UNKNOWN_CHANNEL)),
             &ident_table(),
         );
-        assert_eq!(grants, [update(300)]);
+        let expected = VoiceGrant {
+            service_options: Some(ServiceOptions::new(0x84)),
+            ..update(300)
+        };
+        assert_eq!(grants, [expected]);
+        assert!(grants[0].service_options.unwrap().emergency());
+    }
+
+    #[test]
+    fn voice_grants_explicit_update_never_tunes_channel_r() {
+        let grants = voice_grants(
+            &tsbk(explicit_update(UNKNOWN_CHANNEL, KNOWN_CHANNEL)),
+            &ident_table(),
+        );
+        assert!(grants.is_empty(), "Channel (T) is unresolvable");
+    }
+
+    #[test]
+    fn voice_grants_explicit_update_with_implicit_channel_r() {
+        // Channel (R) = $FFFF is implicit pairing, not an invalid grant.
+        let grants = voice_grants(
+            &tsbk(explicit_update(
+                KNOWN_CHANNEL,
+                ChannelNumber::IMPLICIT.value(),
+            )),
+            &ident_table(),
+        );
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].frequency, frequency());
     }
 
     #[test]
@@ -1716,6 +1947,7 @@ mod tests {
             }),
             &ident_table(),
         );
+        // The vendor octet has no public layout, so the call gets no options.
         assert_eq!(grants, [grant(100, 4242)]);
     }
 

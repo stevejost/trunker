@@ -548,7 +548,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             tracing::debug!(
                 frequency = %self.cc_follower.frequency(),
                 nac = %nac,
-                opcode = tsbk.header.opcode.name(),
+                message = tsbk.header.message_name(),
                 "TSBK held back: control channel not locked"
             );
         }
@@ -1268,6 +1268,7 @@ mod tests {
     use crate::call_tracker::EndReason;
     use crate::decode::quality::{EventQuality, FrameQuality};
     use crate::p25::nid::{DataUnit, NetworkId};
+    use crate::p25::service_options::ServiceOptions;
     use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
     use crate::p25::types::{ChannelNumber, Nac, SourceId, TalkgroupId};
     use crate::p25::voice::control::LinkControlFields;
@@ -1304,10 +1305,11 @@ mod tests {
             TsbkOpcode::IdentifierUpdate,
             TsbkPayload::IdentifierUpdate {
                 identifier: 6,
-                bandwidth: 12_500,
-                transmit_offset: -45_000_000,
+                bandwidth: Some(12_500),
+                transmit_offset: Some(-45_000_000),
                 channel_spacing: 6_250,
                 base_frequency: 851_006_250,
+                channel_type: None,
             },
         ));
         table
@@ -1329,6 +1331,7 @@ mod tests {
         tsbk(
             TsbkOpcode::GroupVoiceChannelGrant,
             TsbkPayload::GroupVoiceChannelGrant {
+                service_options: ServiceOptions::new(0x04),
                 channel: ChannelNumber::new(channel),
                 talkgroup: TalkgroupId::new(talkgroup),
                 source: SourceId::new(source),
@@ -1348,13 +1351,14 @@ mod tests {
         )
     }
 
-    fn grant_update_explicit(receive_channel: u16, talkgroup: u16) -> Tsbk {
+    /// An explicit grant update on `channel` with implicit Channel (R).
+    fn grant_update_explicit(channel: u16, talkgroup: u16) -> Tsbk {
         tsbk(
             TsbkOpcode::GroupVoiceChannelGrantUpdateExplicit,
             TsbkPayload::GroupVoiceChannelGrantUpdateExplicit {
-                service_options: 0,
-                transmit_channel: ChannelNumber::new(receive_channel),
-                receive_channel: ChannelNumber::new(receive_channel),
+                service_options: ServiceOptions::new(0x04),
+                transmit_channel: ChannelNumber::new(channel),
+                receive_channel: ChannelNumber::IMPLICIT,
                 talkgroup: TalkgroupId::new(talkgroup),
             },
         )

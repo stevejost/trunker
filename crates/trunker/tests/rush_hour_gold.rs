@@ -84,7 +84,38 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// Last change (#145: the FFT channelizer replaces the per-channel NCO and
+// Last change (#180, #181: AABC-E protocol fields), on top of #145 below. The decode is the
+// same; only TSBK fields change, so voice frames (59,296), calls (331),
+// talkgroups, voice frequencies, TSBK lines (12,151) and lines (94,397)
+// are unchanged, and every TSBK is in its old place. Of the 94,397
+// default lines, 3,557 change, all on TSBKs and each one of these:
+// - 785 IDEN_UP_TDMA gain channel_type 3 and slots_per_carrier 2
+//   (identifiers 2, 3 and 5; bandwidth stays 12,500 Hz, now from the
+//   Channel Type instead of the spacing);
+// - 735 SNDCP_DATA_CH_GRANT gain the data service options (raw 0 or 1:
+//   NSAPI 0 or 1, no flag set) and their Channel (R) = $FFFF
+//   receive_frequency, null before, is now the implicit uplink (806.x);
+// - 662 SNDCP_DATA_CH_ANN_EXP gain the data service options from octet 2
+//   (all raw 0); the 649 with AA = 1 likewise fill receive_frequency,
+//   and the 13 with AA = 0 (Channel (T) $FFFF) keep null frequencies;
+// - 568 GRP_V_CH_GRANT gain service_options and its named flags (546
+//   raw 0x04, 22 raw 0x44 = encrypted, all TG 947; no emergency);
+// - 524 SYNC_BCST lose the "Z" from system_time and gain the decoded
+//   flags (all 0x00042A: system_time_unreliable, as IST = 1);
+// - 283 ACK_RSP_FNE gain emergency_alarm (all false);
+// - 80 MOT_GRG_CN_GRANT are unchanged: their octet 2 has no public layout,
+//   so it stays the raw service_options byte and is not interpreted.
+// No TSBK is protected. tools/score.py reports "TSBKs of A in B: NO" with
+// 3,557 missing and 3,557 extra: its match key is every non-frequency
+// field, so a line that gains fields no longer matches. No key is removed
+// and no line moves; the only changed values are system_time's "Z" and
+// receive_frequency going from null to set. The call_quality lines (not in the digest) gain
+// grant_options: 11 encrypted, exactly the 11 calls whose frames are
+// encrypted; 51 null (11 calls set up by grant updates only, and the 40
+// supergroup calls set up by MOT_GRG_CN_GRANT, which carry no options).
+//
+
+// Change before (#145: the FFT channelizer replaces the per-channel NCO and
 // decimation cascade; same filter, computed per block). Voice frames
 // (59,296), calls (331), talkgroups, voice frequencies and every TSBK
 // (12,151, in order and unchanged) are the same. 40 lines are new: link
@@ -107,7 +138,7 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 /// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for
 /// the CPU at run time, and another CPU's rounding may change a few
 /// marginal frames.
-const EXPECTED_DECODE_DIGEST: u64 = 0x886a_5451_39a7_0b61;
+const EXPECTED_DECODE_DIGEST: u64 = 0xfe55_7d3d_272e_f2c3;
 /// JSON lines in the default output.
 const EXPECTED_LINES: usize = 94_397;
 

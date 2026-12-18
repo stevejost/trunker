@@ -37,6 +37,7 @@ use trunker::dsp::cqpsk_mod::cqpsk_modulate;
 use trunker::output::call_writer::AudioFormat;
 use trunker::p25::ident::IdentTable;
 use trunker::p25::nid::{DataUnit, NidIntegrityPolicy, NidWord};
+use trunker::p25::service_options::ServiceOptions;
 use trunker::p25::tsbk::{Tsbk, TsbkHeader, TsbkOpcode, TsbkPayload};
 use trunker::p25::types::{ChannelNumber, Dibit, Frequency, Nac, SourceId, TalkgroupId};
 use trunker::pipeline::Modulation;
@@ -174,10 +175,11 @@ fn ident_table() -> IdentTable {
         TsbkOpcode::IdentifierUpdate,
         TsbkPayload::IdentifierUpdate {
             identifier: 6,
-            bandwidth: 12_500,
-            transmit_offset: -45_000_000,
+            bandwidth: Some(12_500),
+            transmit_offset: Some(-45_000_000),
             channel_spacing: 6_250,
             base_frequency: BASE_FREQUENCY_HZ,
+            channel_type: None,
         },
     ));
     table
@@ -187,6 +189,7 @@ fn grant(channel: u16, talkgroup: u16) -> Tsbk {
     tsbk(
         TsbkOpcode::GroupVoiceChannelGrant,
         TsbkPayload::GroupVoiceChannelGrant {
+            service_options: ServiceOptions::new(0x04),
             channel: ChannelNumber::new(channel),
             talkgroup: TalkgroupId::new(talkgroup),
             source: SourceId::new(1),
