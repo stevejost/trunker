@@ -244,7 +244,7 @@ IQ @ 24 kHz
     │
     ▼
 AFC rotator ───────► Removes the carrier offset estimate (#162):
-    │                 coarse acquisition, then tracking (see below)
+    │                 alias resolution and tracking (see below)
     ▼
 AGC ───────────────► Automatic gain control (normalizes power)
     │                 Running mean from the first sample, then an EMA
@@ -295,7 +295,9 @@ matches. `dsp/afc.rs` puts an AFC ahead of it:
   SRRCS receiver is within that (+346 to +600 Hz), and
   `tests/cold_start_wideband.rs` acquires 640 of 640 cold starts this
   way (median 0.08 s). Acquiring first would hold the Costas loop for
-  75 ms; on OLD that lost the control channel's first TSDU.
+  75 ms; on OLD that lost the control channel's first TSDU. A start
+  further off than 2400 Hz is moved by whole multiples of 4800 Hz after
+  its first 20 ms (alias resolution below), which holds nothing.
 - **Coarse acquisition.** Only a cold start that found no frame sync
   within its sync timeout acquires, when the pipeline restarts its
   tracking. It holds the Costas loop and estimates the offset from the
@@ -310,10 +312,60 @@ matches. `dsp/afc.rs` puts an AFC ahead of it:
   on the symbol-rate products would alias at ±600 Hz, the problem itself;
   an eighth power on the IF samples at ±1.5 kHz.) Coarse acquisition
   never runs on the gold recordings, whose receivers are within
-  ±600 Hz. It is kept for receivers further off than the rotated syncs
-  are shown to reach (about 2.7 kHz in `tests/cold_start_wideband.rs`):
-  its unit test acquires offsets up to ±10 kHz (12 ppm at 850 MHz), at
-  the cost of one sync timeout.
+  ±600 Hz, nor on the shifted recordings below: alias resolution brings
+  a far-off start into the Costas basin first. It stays as the fallback
+  for a start that finds no sync for any other reason; its unit test
+  acquires offsets up to ±10 kHz (12 ppm at 850 MHz).
+- **Alias resolution.** The symbol-rate detector (differential
+  products, Costas loop, rotated syncs) sees the carrier only modulo
+  4800 Hz: Δf and Δf ± 4800 Hz turn every product by the same angle. On
+  its own a receiver 3 kHz off synced as if 1.8 kHz off the other way,
+  with the signal 4.8 kHz off the receive filter's centre (QA: 95
+  TSBKs lost, a weak channel 54% impaired, and an LO error of the wrong
+  sign committed to every voice channel). The AFC therefore keeps a
+  lag-one estimate of the raw IF, R(1) over 20 ms (480 samples,
+  exponentially weighted) taken before the rotator and the receive
+  filter, unambiguous to ±12 kHz. It is biased towards 0 (about a fifth
+  low at 3 kHz: the decimator's droop, the noise and the DC spur are
+  symmetric about the channel centre), so it does not set the offset; it
+  only picks the branch. At every frame sync until the estimate settles,
+  the AFC takes the symbol-rate estimate (rotator plus Costas phase) and
+  moves the rotator by the multiple of 4800 Hz that brings it nearest
+  the lag-one estimate; that is right while the lag-one error is under
+  ±2400 Hz, which a fifth low allows to about ±12 kHz (tested to
+  ±10 kHz). At a cold start the same rule runs once after the first
+  20 ms, so a carrier more than 2400 Hz from the rotator is inside the
+  receive filter for the first sync. Both moves are whole turns per symbol: the Costas loop and the
+  symbols do not see them, and nothing is held. An estimate counts as
+  settled (and may become the LO error) only once a sync has resolved
+  its branch.
+
+  Measured by shifting whole recordings, as an LO error would
+  (`afc_hz` is the control channel's `carrier_offset_hz`):
+
+  | Recording (rate) | True offset | Before: `afc_hz`, TSBKs lost | After: `afc_hz`, `lo_ppm`, TSBKs lost | Voice frames |
+  |---|---|---|---|---|
+  | OLD 60 s (2.4 MS/s) | +555 (none) | 555.3, 0 | 555.3, 0.65, 0 | 4008 |
+  | | +2.56 kHz | −2248.6, 127 | 2555.3, 3.00, 3 | 3900 → 4008 |
+  | | +3.06 kHz | −1748.8, 95 | 3055.3, 3.58, 3 | 3900 → 4008 |
+  | | +4.56 kHz | −247.0, 38 | 4555.3, 5.34, 0 | 3900 → 4008 |
+  | | −3.44 kHz | 1370.6, 135 | −3444.6, −4.04, 3 | 3900 → 4008 |
+  | | +6.0 / −6.0 kHz | 1198.4 / −1189.5, 250 / 253 | ±6000, ±7.04, 3 | 3900 → 4008 |
+  | | ±8, ±10 kHz | not run | ±8000, ±10000, 3 | 4008 |
+  | RUSH1M 30 s (6 MS/s) | +450 (none) | | 452.4, 0.53, 0 | 9176 |
+  | | ±3 kHz | | ±3000, ±3.52, 0 | 9176 |
+  | | ±6 kHz | | ±6000, ±7.03, 0 | 9176 |
+
+  After the fix every shift keeps every voice frame of its unshifted
+  decode; a few frames' error counts move (impaired share within
+  ±0.5 points per channel). The 3 TSBKs lost on OLD are the capture's
+  first TSDU, which 12 of the 15 shifted cold starts miss (−1.94 kHz,
+  inside the old range, loses it too, before and after). The control
+  channel's phase error grows with the offset, faster at 6 MS/s, whose
+  decimator is steeper (−11 dB at 6 kHz against −5 dB at 2.4 MS/s):
+  2.8° unshifted and 8° at ±6 kHz on RUSH1M; 3.6° unshifted and 7.3° at
+  ±10 kHz on OLD. The tested range is ±10 kHz at 2.4 MS/s and ±6 kHz at
+  6 MS/s.
 - **Tracking.** Inside a data unit, each symbol moves 1/2400 of the
   Costas phase into the rotator (time constant 0.5 s), so the rotator
   carries the carrier offset and the Costas loop only the jitter. The
@@ -343,9 +395,11 @@ C4FM has no AFC: its discriminator does not care which quadrant.
 channel at `f` arrives `ppm × f` off. In `p25 trunk` the control
 channel's settled offset (plus any correction its NCO already applies)
 gives one global estimate in ppm (`LoError`, updated while the control
-channel is locked). Every new voice channel's NCO is tuned to
-`f + ppm × f`, and its pipeline starts settled at 0 Hz: on frequency, no
-coarse acquisition. A retune to another control channel corrects its NCO
+channel is locked). The control channel's offset counts only once it
+has settled, which needs a sync that resolved its 4800 Hz branch, so an
+aliased estimate is never applied to the other channels. Every new
+voice channel's NCO is tuned to `f + ppm × f`, and its pipeline starts
+settled at 0 Hz: on frequency, no coarse acquisition. A retune to another control channel corrects its NCO
 the same way. Before the control channel has settled (its first 1.5 s),
 voice channels start cold and acquire on their own. The offset and ppm
 are reported in the control channel's `channel_quality` line
@@ -754,7 +808,9 @@ Wideband IQ @ input sample rate (e.g. 6 MS/s, covering 851.05–853.90 MHz)
     ├──► Voice thread 2: NCO(offset) ──► ChannelPipeline ──► IMBE ──┤
     └──► Voice thread N: NCO(offset) ──► ChannelPipeline ──► IMBE ──┤
                                                                     │
-         IQ goes to the threads in batches. File input is lossless  │
+         IQ goes to the threads in batches of 4096 samples (1.7 ms  │
+         at 2.4 MS/s; 512-sample batches spent a sixth of all CPU   │
+         waking the threads). File input is lossless                │
          (the reader waits); live input drops batches when a thread │
          lags, and counts them.                                     │
                                                                     ▼
@@ -925,6 +981,12 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   decodes that LDU (16,036 frames), so the loss is the AFC's tracking on
   this weak simulcast channel, as the AFC track alone already showed
   there (two LDUs lost to NID-failed coasts).
+- **Receiver round, review fixes (4800 Hz alias resolution, 4096-sample
+  IQ batches, per-sample trims in the trunked decoder):** the output is
+  byte-identical on RUSH, RUSH1M, OLD and the control channel recording
+  (CQPSK and C4FM); the change shows only on receivers more than 2.4 kHz
+  off (the table under carrier recovery). User CPU on OLD, four ABBA
+  pairs: main 44.6 s, this round 32.9 s (−26%), system 12 s → 3 s.
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 

@@ -384,7 +384,7 @@ impl CqpskDemodulator {
     fn on_sync(&mut self) {
         self.locked = true;
         self.gardner.on_lock();
-        self.afc.on_sync();
+        self.afc.on_sync(&self.costas);
         self.costas.mark_sync();
         self.symbols_since_sync = 0;
     }

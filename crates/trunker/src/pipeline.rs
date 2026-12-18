@@ -1602,39 +1602,101 @@ mod tests {
     }
 
     /// A cold pipeline 2.6 kHz off, beyond what the Costas loop and the
-    /// rotated syncs reach, finds no sync until its sync timeout; the
-    /// reset then acquires the offset (#162), and the next frames decode.
+    /// rotated syncs reach, whose start sees the carrier: the first
+    /// lag-one window moves the rotator to 4.8 kHz (#162), the Costas loop
+    /// and the rotated syncs find the rest, and the frames decode with no
+    /// sync timeout. Before, it found no sync until the timeout.
     #[test]
-    fn cold_pipeline_far_off_acquires_after_its_sync_timeout() {
+    fn cold_pipeline_far_off_acquires_in_its_first_window() {
         const OFFSET_HZ: f64 = 2_600.0;
         const TIMEOUT_SAMPLES: u32 = 12_000;
-        let timeout_symbols = TIMEOUT_SAMPLES as usize / 5;
+        let warmup_symbols = TIMEOUT_SAMPLES as usize / 10;
         let signal = with_lo_offset(
-            synthetic_frames_after(timeout_symbols / 2),
+            synthetic_frames_after(warmup_symbols),
             (std::f64::consts::TAU * OFFSET_HZ / SYMBOL_RATE as f64) as f32,
         );
         let mut pipeline = cqpsk_pipeline(Some(TIMEOUT_SAMPLES));
         let mut samples = signal.iter();
-        let first = samples
-            .position(|&sample| {
-                matches!(pipeline.process_sample(sample),
-                    Some(ReceiverEvent::Nid(nid)) if nid.access_code == Nac::new(TEST_NAC))
-            })
-            .map(|index| index / SAMPLES_PER_SYMBOL);
-        assert_eq!(pipeline.sync_timeout_resets(), 1);
-        let latest = timeout_symbols + MAX_COLD_NID_SYMBOL;
+        let first = first_nid_from(&mut pipeline, &mut samples);
+        let latest = warmup_symbols + FRAME_SYMBOLS;
         assert!(
-            first.is_some_and(|symbol| symbol > timeout_symbols && symbol <= latest),
-            "first NID at symbol {first:?}, want after {timeout_symbols} and by {latest}"
+            first.is_some_and(|symbol| symbol <= latest),
+            "first NID at symbol {first:?}, want by {latest}"
         );
         for &sample in samples {
             pipeline.process_sample(sample);
         }
+        assert_eq!(pipeline.sync_timeout_resets(), 0);
         let estimate = carrier_estimate_hz(&pipeline);
         assert!(
             (estimate - OFFSET_HZ).abs() < 20.0,
             "estimated as {estimate:.1} Hz"
         );
+    }
+
+    /// A cold pipeline 4.5 kHz off whose first lag-one window saw only
+    /// noise, so its rotator stays at 0: with the signal 4.5 kHz off the
+    /// receive filter it syncs on the alias (-300 Hz), and the lag-one
+    /// estimate at that sync must still bring it to the carrier (#162);
+    /// the frames after that decode.
+    #[test]
+    fn cold_pipeline_far_off_after_noise_still_finds_the_carrier() {
+        const OFFSET_HZ: f64 = 4_500.0;
+        const TIMEOUT_SAMPLES: u32 = 12_000;
+        let timeout_symbols = TIMEOUT_SAMPLES as usize / 5;
+        let mut signal = noise(TIMEOUT_SAMPLES / 4);
+        signal.extend(with_lo_offset(
+            synthetic_frames_after(timeout_symbols / 4),
+            (std::f64::consts::TAU * OFFSET_HZ / SYMBOL_RATE as f64) as f32,
+        ));
+        let mut pipeline = cqpsk_pipeline(Some(TIMEOUT_SAMPLES));
+        let mut samples = signal.iter();
+        let first = first_nid_from(&mut pipeline, &mut samples);
+        let decoded = count_nids(&mut pipeline, samples.copied().collect());
+        assert!(
+            first.is_some() && decoded > 0,
+            "first NID {first:?}, {decoded} more"
+        );
+        let estimate = carrier_estimate_hz(&pipeline);
+        assert!(
+            (estimate - OFFSET_HZ).abs() < 20.0,
+            "estimated as {estimate:.1} Hz"
+        );
+    }
+
+    /// Symbol index (counted from where `samples` started) of the first
+    /// NID with the test NAC that `pipeline` decodes from `samples`.
+    fn first_nid_from<'a>(
+        pipeline: &mut ChannelPipeline,
+        samples: &mut impl Iterator<Item = &'a Complex<f32>>,
+    ) -> Option<usize> {
+        samples
+            .position(|&sample| {
+                matches!(pipeline.process_sample(sample),
+                    Some(ReceiverEvent::Nid(nid)) if nid.access_code == Nac::new(TEST_NAC))
+            })
+            .map(|index| index / SAMPLES_PER_SYMBOL)
+    }
+
+    /// A cold pipeline whose carrier lies beyond ±2.4 kHz, where the
+    /// symbol-rate detector (differential products, Costas loop, rotated
+    /// syncs) aliases by 4800 Hz, with no sync timeout to rescue it: the
+    /// lag-one estimate must pick the right branch, at the first window or
+    /// at the sync, and the pipeline must go on decoding (#162). Before
+    /// that, 2.6 kHz synced on the alias (estimate -2.6 kHz, 7 of 20 NIDs)
+    /// and the others, 3 to 4 kHz off the receive filter, never synced.
+    #[test]
+    fn cold_pipeline_resolves_the_symbol_rate_alias() {
+        for offset_hz in [2_600.0, 3_000.0, 4_000.0, -3_000.0] {
+            let mut pipeline = cqpsk_pipeline(None);
+            let decoded = count_nids(&mut pipeline, frames_off_by(offset_hz));
+            let estimate = carrier_estimate_hz(&pipeline);
+            assert!(
+                (estimate - offset_hz).abs() < 20.0,
+                "{offset_hz:.0} Hz estimated as {estimate:.1} Hz"
+            );
+            assert!(decoded >= FRAMES - 2, "{offset_hz:.0} Hz: {decoded} NIDs");
+        }
     }
 
     /// The whole carrier estimate of a CQPSK pipeline, in hertz.

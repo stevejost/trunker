@@ -338,9 +338,12 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         if let Some(pacer) = &mut self.pacer {
             pacer.tick();
         }
-        // Accumulate raw IQ power for diagnostics.
-        self.stats.iq_power_sum += f64::from(iq_sample.norm_sqr());
-        self.stats.iq_power_count += 1;
+        // Accumulate raw IQ power for the stats line, which JSON output
+        // does not print.
+        if !self.config.json_output {
+            self.stats.iq_power_sum += f64::from(iq_sample.norm_sqr());
+            self.stats.iq_power_count += 1;
+        }
 
         if !self.process_cc_sample(iq_sample, sink.as_deref_mut())? {
             return Ok(false);
@@ -459,6 +462,11 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         &mut self,
         mut sink: Option<&mut S>,
     ) -> anyhow::Result<bool> {
+        // Called on every wideband sample: return before taking the
+        // buffer when there is nothing to do.
+        if self.follow_events.is_empty() {
+            return Ok(true);
+        }
         let mut accepting = true;
         let mut events = std::mem::take(&mut self.follow_events);
         for event in events.drain(..) {
@@ -532,7 +540,13 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
 
     /// Hand this step's voice events to every consumer. Returns `false` if
     /// the sink requested shutdown.
+    ///
+    /// This runs on every wideband sample, and almost every one has
+    /// nothing to hand on, so that case returns at once.
     fn dispatch_voice_events<S: EventSink + ?Sized>(&mut self, sink: Option<&mut S>) -> bool {
+        if self.voice_events.is_empty() && self.voice.is_idle() {
+            return true;
+        }
         dispatch_voice_events(
             &mut self.voice,
             &self.voice_events,
@@ -706,7 +720,6 @@ fn dispatch_voice_events<S: EventSink + ?Sized>(
         note_interval_quality(voice_events, tally);
     }
     voice.handle_call_inputs(voice_events);
-    // This runs on every wideband sample: check before draining.
     if voice.call_stream.has_ended_call_quality() {
         report_call_quality(&mut voice.call_stream, quality, json_output, out);
     }
@@ -860,6 +873,12 @@ impl VoiceCalls {
         for input in inputs {
             self.call_stream.handle_input(input, &mut self.call_events);
         }
+    }
+
+    /// Whether there is nothing to hand on: no call events pending and no
+    /// ended call's quality to report.
+    fn is_idle(&self) -> bool {
+        self.call_events.is_empty() && !self.call_stream.has_ended_call_quality()
     }
 
     /// End every open call (for shutdown).

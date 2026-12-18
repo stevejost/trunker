@@ -247,22 +247,27 @@ impl VoiceThreadHandle {
     }
 }
 
-/// Number of IQ samples per batch sent to voice threads.
+/// Number of IQ samples per batch sent to voice threads: 4096 (1.7 ms
+/// at 2.4 MS/s, 0.68 ms at 6 MS/s).
 ///
-/// 512 samples at 2.4 MS/s is ~0.21 ms per batch. Batching amortizes
-/// crossbeam channel overhead across many samples, reducing sends from
-/// millions/sec (per-sample) to ~23K/sec at 2.4 MSPS with 5 channels.
-const IQ_BATCH_SIZE: usize = 512;
+/// Batching amortizes the crossbeam channel's overhead across many
+/// samples. The larger cost is the voice threads' waiting: a voice thread
+/// outruns the manager thread, so it waits for nearly every batch, and
+/// crossbeam spins before it blocks. With 512-sample batches that spinning
+/// was 16% of a whole-file decode's user CPU (OLD, sampled); 4096 cuts it
+/// eightfold. Events are released in sample order at sync points, so the
+/// batch size does not change what is decoded.
+const IQ_BATCH_SIZE: usize = 4096;
 
 /// Capacity of the bounded IQ batch channel per voice thread.
 ///
-/// 2048 batches of 512 samples = 1048576 samples (~437 ms at 2.4 MSPS).
+/// 256 batches of 4096 samples = 1048576 samples (~437 ms at 2.4 MSPS).
 /// Large buffer absorbs thread startup latency, OS scheduling jitter and
 /// contention with other threads (such as the audio server) without
 /// dropping batches.
 /// Memory overhead is minimal: the sample data is `Arc`-shared across
-/// channels, so per-channel cost is ~32 KB for the channel's batch queue.
-const IQ_CHANNEL_CAPACITY: usize = 2048;
+/// channels, so per-channel cost is ~4 KB for the channel's batch queue.
+const IQ_CHANNEL_CAPACITY: usize = 256;
 
 /// Furthest the release watermark may trail the current sample with
 /// [`IqDelivery::DropWhenLagging`]: one full IQ queue, 1,048,576 samples
@@ -272,15 +277,15 @@ const IQ_CHANNEL_CAPACITY: usize = 2048;
 /// so only a stalled thread's events can arrive later than this.
 const REORDER_WINDOW_SAMPLES: u64 = (IQ_CHANNEL_CAPACITY * IQ_BATCH_SIZE) as u64;
 
-/// Wideband samples between periodic sync points: 100 batches (51,200
-/// samples, ~21 ms at 2.4 MS/s).
+/// Wideband samples between periodic sync points: 51,200 (~21 ms at
+/// 2.4 MS/s), 12.5 batches; each sync flushes the batch in progress.
 ///
 /// At each sync point the manager releases voice events in sample order
 /// and checks channel expiry, so this is also the expiry granularity.
 /// With [`IqDelivery::Lossless`] each sync waits for the voice threads to
-/// drain; at 20 batches that idle time cost ~15% of full-file wall time,
-/// at 100 batches it is lost in the noise.
-pub const SYNC_INTERVAL_SAMPLES: u64 = 100 * IQ_BATCH_SIZE as u64;
+/// drain; at 10,240 samples that idle time cost ~15% of full-file wall
+/// time, at 51,200 it is lost in the noise.
+pub const SYNC_INTERVAL_SAMPLES: u64 = 51_200;
 
 /// How long a sync waits for a voice thread before checking whether the
 /// thread has died.
