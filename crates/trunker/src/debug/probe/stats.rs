@@ -78,7 +78,8 @@ pub struct Interval {
     pub(super) gardner_clipped: u64,
     /// TP4: samples per symbol minus 5.
     pub(super) omega_deviation: Moments,
-    /// TP6: Costas phase, radians per symbol.
+    /// TP6: carrier rotation (AFC offset plus Costas phase), radians per
+    /// symbol.
     pub(super) costas_phase: Moments,
     /// TP6: Costas detector output.
     pub(super) costas_detector: Moments,

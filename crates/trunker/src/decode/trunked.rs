@@ -13,10 +13,11 @@ use num_complex::Complex;
 use crate::call_stream::{CallEvent, CallInput, CallStream, voice_grants};
 use crate::channel_manager::{ChannelManager, ChannelManagerConfig, IqDelivery, VoiceChannelEvent};
 use crate::decode::cc_follow::{CcFollower, FollowEvent, FollowTimings};
-use crate::decode::control_channel::emit_heartbeat_event;
+use crate::decode::control_channel::{self, emit_heartbeat_event};
 use crate::decode::event::{DecoderEvent, EventSink};
 use crate::decode::heartbeat::HeartbeatState;
 use crate::decode::quality::QualityTally;
+use crate::dsp::afc::LoError;
 use crate::dsp::nco::Nco;
 use crate::output::call_recorder::{CallRecorder, CompletedRecording};
 use crate::output::call_writer::AudioFormat;
@@ -141,21 +142,41 @@ fn control_channel_candidates(config: &TrunkedDecoderConfig) -> Vec<Frequency> {
         .collect()
 }
 
-/// A fresh control channel pipeline for `frequency`, with the NCO that
-/// shifts it to baseband when it is off center (more than 0.1 Hz).
+/// A control channel receiver: its pipeline, and the NCO that shifts it
+/// to baseband when it is off center (more than 0.1 Hz).
+struct ControlReceiver {
+    pipeline: ChannelPipeline,
+    nco: Option<Nco>,
+    /// Hertz the NCO adds to the nominal offset to correct the LO error.
+    lo_correction_hz: f64,
+}
+
+/// A fresh control channel receiver for `frequency`. With the LO error
+/// known (`lo_error`, measured on an earlier control channel), its NCO
+/// corrects it and the pipeline starts on frequency (#162); otherwise the
+/// pipeline acquires the carrier on its own.
 fn control_channel_receiver(
     config: &TrunkedDecoderConfig,
     frequency: Frequency,
-) -> anyhow::Result<(ChannelPipeline, Option<Nco>)> {
-    let pipeline = ChannelPipeline::new(PipelineConfig {
+    lo_error: Option<LoError>,
+) -> anyhow::Result<ControlReceiver> {
+    let mut pipeline = ChannelPipeline::new(PipelineConfig {
         sample_rate: config.sample_rate,
         modulation: config.modulation,
         nid_integrity: config.nid_integrity,
         sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
     })?;
-    let offset_hz = frequency.hz() as f64 - config.center_frequency as f64;
+    let lo_correction_hz = lo_error.map_or(0.0, |lo| lo.offset_hz(frequency));
+    if lo_error.is_some() {
+        pipeline.seed_carrier_offset(0.0);
+    }
+    let offset_hz = frequency.hz() as f64 - config.center_frequency as f64 + lo_correction_hz;
     let nco = (offset_hz.abs() > 0.1).then(|| Nco::new(offset_hz, f64::from(config.sample_rate)));
-    Ok((pipeline, nco))
+    Ok(ControlReceiver {
+        pipeline,
+        nco,
+        lo_correction_hz,
+    })
 }
 
 /// State of one trunked decode, from start-up to shutdown.
@@ -167,6 +188,9 @@ struct TrunkedDecoder<'a, W: Write> {
     cc_frequency: Frequency,
     /// Shifts the control channel to baseband, if it is off center.
     cc_nco: Option<Nco>,
+    /// Hertz `cc_nco` adds to correct the LO error known when it was
+    /// tuned; the pipeline's AFC removes the rest.
+    cc_lo_correction_hz: f64,
     /// Chooses and watches the control channel frequency.
     cc_follower: CcFollower,
     /// Follower events of the current step (reused buffer).
@@ -216,13 +240,14 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             FollowTimings::at_sample_rate(config.sample_rate),
         )?;
         let cc_frequency = cc_follower.frequency();
-        let (cc_pipeline, cc_nco) = control_channel_receiver(config, cc_frequency)?;
+        let receiver = control_channel_receiver(config, cc_frequency, None)?;
         let sample_rate = u64::from(config.sample_rate);
         Ok(Self {
             config,
-            cc_pipeline,
+            cc_pipeline: receiver.pipeline,
             cc_frequency,
-            cc_nco,
+            cc_nco: receiver.nco,
+            cc_lo_correction_hz: receiver.lo_correction_hz,
             cc_follower,
             follow_events: Vec::new(),
             ident_table: IdentTable::new(),
@@ -340,13 +365,16 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
                 return Ok(false);
             }
         }
-        // Keep voice channel Costas seed in sync with CC's locked state;
-        // a probing pipeline has no lock to seed from.
+        // Keep the LO error new voice channels correct up to date; a
+        // probing pipeline may be on another site's carrier.
         if self.cc_follower.is_locked() {
-            self.voice
-                .channel_manager
-                .update_costas_seed(&self.cc_pipeline);
+            self.update_lo_error();
         }
+        self.heartbeat
+            .record_carrier(control_channel::carrier_estimate(
+                &self.cc_pipeline,
+                self.cc_frequency,
+            ));
         if matches!(event, ReceiverEvent::Nid(_)) && !self.record_cc_sync(sink.as_deref_mut()) {
             return Ok(false);
         }
@@ -373,6 +401,28 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             return Ok(false);
         }
         self.handle_follow_events(sink)
+    }
+
+    /// Measure the LO error on the locked control channel (#162): the
+    /// GPS-disciplined carrier is a frequency reference, so the offset of
+    /// it (NCO correction plus AFC estimate) over its frequency is the
+    /// receiver's error in ppm, which voice channels then correct.
+    fn update_lo_error(&mut self) {
+        if let Some(lo_error) = self.cc_lo_error() {
+            self.voice.channel_manager.set_lo_error(lo_error);
+        }
+    }
+
+    /// The control channel's carrier offset in hertz (NCO correction
+    /// plus AFC estimate), once its pipeline knows it.
+    fn cc_offset_hz(&self) -> Option<f64> {
+        let estimate = self.cc_pipeline.carrier_offset_hz()?;
+        Some(self.cc_lo_correction_hz + estimate)
+    }
+
+    /// The LO error the control channel's offset implies, once known.
+    fn cc_lo_error(&self) -> Option<LoError> {
+        LoError::from_offset(self.cc_offset_hz()?, self.cc_frequency)
     }
 
     /// Count a control channel frame sync and report it to the sink.
@@ -408,16 +458,16 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         mut sink: Option<&mut S>,
     ) -> anyhow::Result<bool> {
         let mut accepting = true;
-        for event in self.follow_events.drain(..) {
+        let mut events = std::mem::take(&mut self.follow_events);
+        for event in events.drain(..) {
             match event {
                 FollowEvent::Tune(frequency) => {
-                    note_control_quality(
-                        &mut self.cc_pipeline,
-                        self.cc_frequency,
-                        self.quality.as_mut(),
-                    );
-                    (self.cc_pipeline, self.cc_nco) =
-                        control_channel_receiver(self.config, frequency)?;
+                    self.note_control_quality();
+                    let lo_error = self.voice.channel_manager.lo_error();
+                    let receiver = control_channel_receiver(self.config, frequency, lo_error)?;
+                    self.cc_pipeline = receiver.pipeline;
+                    self.cc_nco = receiver.nco;
+                    self.cc_lo_correction_hz = receiver.lo_correction_hz;
                     self.cc_frequency = frequency;
                 }
                 FollowEvent::Acquired(acquired) => {
@@ -435,6 +485,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
                 }
             }
         }
+        self.follow_events = events;
         Ok(accepting)
     }
 
@@ -575,11 +626,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
     /// run: `channel_quality` lines with `--json-output`, else a table on
     /// stderr.
     fn report_channel_quality(&mut self) {
-        note_control_quality(
-            &mut self.cc_pipeline,
-            self.cc_frequency,
-            self.quality.as_mut(),
-        );
+        self.note_control_quality();
         let Some(tally) = self.quality.as_ref() else {
             return;
         };
@@ -595,16 +642,16 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
     }
 }
 
-/// Take a control channel pipeline's symbol quality and, with
-/// `--quality`, add it to the tally for the channel at `frequency`.
-fn note_control_quality(
-    pipeline: &mut ChannelPipeline,
-    frequency: Frequency,
-    quality: Option<&mut QualityTally>,
-) {
-    let symbols = pipeline.take_symbol_quality();
-    if let Some(tally) = quality {
-        tally.note_control_symbols(frequency, &symbols);
+impl<W: Write> TrunkedDecoder<'_, W> {
+    /// Take the control channel pipeline's symbol quality and, with
+    /// `--quality`, add it to the tally for its frequency, with its
+    /// carrier offset.
+    fn note_control_quality(&mut self) {
+        let symbols = self.cc_pipeline.take_symbol_quality();
+        let offset_hz = self.cc_offset_hz();
+        if let Some(tally) = self.quality.as_mut() {
+            tally.note_control_symbols(self.cc_frequency, &symbols, offset_hz);
+        }
     }
 }
 

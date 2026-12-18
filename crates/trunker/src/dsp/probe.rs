@@ -52,10 +52,12 @@ pub trait Probe {
     #[inline]
     fn gardner(&mut self, _gardner: &GardnerTed, _if_delay: f32) {}
 
-    /// TP6: the differential product of the latest symbol, and the
-    /// Costas loop after it updated on that product.
+    /// TP6: the differential product of the latest symbol, the Costas
+    /// loop after it updated on that product, and the carrier offset the
+    /// AFC removed ahead of the AGC, in hertz (#162). The product's whole
+    /// rotation is the Costas phase plus 2π·`afc_offset_hz`/4800.
     #[inline]
-    fn carrier(&mut self, _product: Complex<f32>, _costas: &CostasLoop) {}
+    fn carrier(&mut self, _product: Complex<f32>, _costas: &CostasLoop, _afc_offset_hz: f64) {}
 
     /// C4FM: one discriminator sample (rad/sample) and the baseband after
     /// the DC blocker and receive filter.

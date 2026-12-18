@@ -1,5 +1,6 @@
 //! DSP pipeline: channel filtering, FM demodulation, and signal processing.
 
+pub mod afc;
 pub mod agc;
 pub mod costas;
 pub mod cqpsk_demod;

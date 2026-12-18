@@ -346,7 +346,7 @@ static REGISTRY: &[ParamSpec] = &[
         costas.max_phase,
         0.01,
         std::f64::consts::PI,
-        "Costas phase clamp, +/- rad"
+        "Costas phase limit around its reference (seed or last sync), +/- rad"
     ),
     real!(
         "costas.max_frequency",
@@ -366,6 +366,34 @@ static REGISTRY: &[ParamSpec] = &[
         "costas.normalize_detector",
         costas.normalize_detector,
         "Costas detector over abs(product), times the nominal abs(product) (gain-neutral)"
+    ),
+    integer!(
+        "afc.coarse_block_samples",
+        afc.coarse_block_samples,
+        24.0,
+        24_000.0,
+        "AFC coarse acquisition: IF samples per block"
+    ),
+    integer!(
+        "afc.coarse_blocks",
+        afc.coarse_blocks,
+        0.0,
+        100.0,
+        "AFC coarse acquisition blocks of a cold pipeline; 0 = none"
+    ),
+    real!(
+        "afc.tracking_gain",
+        afc.tracking_gain,
+        0.0,
+        1.0,
+        "AFC: share of the Costas phase moved into the rotator per symbol in a data unit; 0 = off"
+    ),
+    integer!(
+        "afc.costas_hold_symbols",
+        afc.costas_hold_symbols,
+        0.0,
+        1e6,
+        "Consecutive symbols outside a data unit before a confirmed Costas loop is held; 0 = never"
     ),
     integer!(
         "sync.cqpsk_max_bit_errors",

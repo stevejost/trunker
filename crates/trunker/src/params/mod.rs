@@ -13,7 +13,7 @@
 pub mod registry;
 
 use crate::dsp::cqpsk_rx_filter::{self, CqpskRxFilter};
-use crate::dsp::{agc, costas, cqpsk_demod, dc_block, gardner, sync, timing};
+use crate::dsp::{afc, agc, costas, cqpsk_demod, dc_block, gardner, sync, timing};
 use crate::pipeline;
 
 /// Every tunable of the receive chain, one struct per stage.
@@ -29,6 +29,8 @@ pub struct ReceiverParams {
     pub gardner: GardnerParams,
     /// CQPSK Costas carrier loop.
     pub costas: CostasParams,
+    /// CQPSK automatic frequency control (#162).
+    pub afc: AfcParams,
     /// Frame sync detection and slicer calibration.
     pub sync: SyncParams,
     /// Framing of data units after frame sync.
@@ -173,7 +175,8 @@ pub struct CostasParams {
     pub alpha: f32,
     /// Integral gain, radians per symbol per unit of detector output.
     pub beta: f32,
-    /// The phase is clamped to ± this, in radians.
+    /// The phase is limited to ± this around its reference (the seed,
+    /// or the phase at the last frame sync), in radians.
     pub max_phase: f32,
     /// The frequency is clamped to ± this, in radians per symbol.
     pub max_frequency: f32,
@@ -197,6 +200,34 @@ impl Default for CostasParams {
             max_frequency: costas::MAX_FREQUENCY,
             clamp_wall_symbols: costas::CLAMP_WALL_THRESHOLD,
             normalize_detector: false,
+        }
+    }
+}
+
+/// CQPSK automatic frequency control at the 24 kHz IF (#162): coarse
+/// acquisition of a cold pipeline, tracking of the Costas phase, and when
+/// the Costas loop is held.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AfcParams {
+    /// IF samples per coarse acquisition block.
+    pub coarse_block_samples: u32,
+    /// Coarse acquisition blocks of a cold pipeline (0: no acquisition).
+    pub coarse_blocks: u32,
+    /// Share of the Costas phase moved into the rotator per symbol inside
+    /// a data unit (0: no tracking).
+    pub tracking_gain: f32,
+    /// Consecutive symbols outside any data unit after which a confirmed
+    /// pipeline holds its Costas loop (0: never held).
+    pub costas_hold_symbols: u32,
+}
+
+impl Default for AfcParams {
+    fn default() -> Self {
+        Self {
+            coarse_block_samples: afc::COARSE_BLOCK_SAMPLES,
+            coarse_blocks: afc::COARSE_BLOCKS,
+            tracking_gain: afc::TRACKING_GAIN,
+            costas_hold_symbols: afc::COSTAS_HOLD_SYMBOLS,
         }
     }
 }
@@ -313,6 +344,11 @@ mod tests {
         assert_eq!(params.gardner.gain_omega, 0.1 * 0.025 * 0.025);
         assert_eq!(params.costas.alpha, 0.008);
         assert_eq!(params.costas.beta, 0.008 * 0.008 / 4.0);
+        assert_eq!(params.costas.max_phase, std::f32::consts::FRAC_PI_4);
+        let afc = params.afc;
+        assert_eq!((afc.coarse_block_samples, afc.coarse_blocks), (360, 5));
+        assert_eq!(afc.tracking_gain, 1.0 / 2400.0);
+        assert_eq!(afc.costas_hold_symbols, 360);
         assert_eq!(params.sync.cqpsk_max_bit_errors, 6);
         assert_eq!(params.sync.c4fm_max_bit_errors, 3);
         assert_eq!(params.framing.cc_sync_timeout_samples, 24_000);

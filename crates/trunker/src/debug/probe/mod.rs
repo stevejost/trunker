@@ -551,6 +551,9 @@ impl ChannelTally {
             calls: self.calls,
             quality,
             idle_power: pipeline.idle_power(),
+            carrier_offset_hz: (role == ChannelRole::Control)
+                .then(|| pipeline.carrier_offset_hz())
+                .flatten(),
         }
     }
 }
@@ -751,9 +754,11 @@ pub(crate) mod tests {
         // The signal starts at sample 0 with no preamble, so the first
         // unit arrives while the Gardner loop is still pulling in. Since
         // #165 the wider receive filter passes the BAAA-B signal with
-        // 1.8 dB less gain, and the loop gain follows the level (#163):
-        // that unit may lose one symbol.
-        assert!(units[0].symbol_errors <= 1, "{}", units[0].symbol_errors);
+        // 1.8 dB less gain, and the loop gain follows the level (#163);
+        // since #162 the unit's sync also ends the AFC's coarse
+        // acquisition, which leaves up to about 150 Hz for the Costas loop
+        // to take out: that unit may lose two symbols.
+        assert!(units[0].symbol_errors <= 2, "{}", units[0].symbol_errors);
         assert!(units[1..].iter().all(|unit| unit.symbol_errors == 0));
 
         let kinds = |kind: &str| -> Vec<&Value> {

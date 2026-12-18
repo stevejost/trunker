@@ -38,6 +38,7 @@ use num_complex::Complex;
 
 use crate::call_stream::{CallInput, VoiceGrant};
 use crate::decode::quality::{EventQuality, VoiceQualityTap};
+use crate::dsp::afc::LoError;
 use crate::dsp::nco::Nco;
 use crate::dsp::quality::PowerMeter;
 use crate::p25::nid::NidIntegrityPolicy;
@@ -551,9 +552,9 @@ pub struct ChannelManager {
     decode_audio: bool,
     /// Global sample counter.
     sample_count: u64,
-    /// Costas loop state from the CC pipeline, used to seed new voice
-    /// channel pipelines for faster carrier acquisition.
-    cc_costas_seed: Option<(f32, f32)>,
+    /// The receiver's LO error measured on the control channel (#162):
+    /// every new voice channel's NCO corrects it.
+    lo_error: Option<LoError>,
     /// The voice channel cap and the calls it refused.
     capacity: Capacity,
     /// Channels expired due to call timeout (carrier was acquired).
@@ -781,7 +782,7 @@ impl ChannelManager {
             },
             decode_audio: config.decode_audio,
             sample_count: 0,
-            cc_costas_seed: None,
+            lo_error: None,
             capacity: Capacity::new(
                 config.max_channels,
                 (DROP_WARNING_INTERVAL_SECONDS * sample_rate) as u64,
@@ -1192,13 +1193,26 @@ impl ChannelManager {
         self.capacity.unreported.drain(..)
     }
 
-    /// Update the Costas loop seed from the control channel pipeline.
-    ///
-    /// Call this periodically (e.g., on each CC pipeline event) so that
-    /// newly spawned voice channels start with the CC's locked Costas
-    /// state, reducing acquisition from ~22 frames to ~2-5 frames.
-    pub fn update_costas_seed(&mut self, cc_pipeline: &ChannelPipeline) {
-        self.cc_costas_seed = cc_pipeline.costas_state();
+    /// Set the receiver's LO error, as measured on the control channel
+    /// (#162). Voice channels activated from now on are tuned to their
+    /// nominal frequency plus the error's offset there, so they start on
+    /// frequency from their first sample; channels already running keep
+    /// their own AFC.
+    pub fn set_lo_error(&mut self, lo_error: LoError) {
+        self.lo_error = Some(lo_error);
+    }
+
+    /// The LO error new voice channels are corrected for, if known.
+    pub fn lo_error(&self) -> Option<LoError> {
+        self.lo_error
+    }
+
+    /// The NCO offset that brings the voice channel at `frequency` to
+    /// 0 Hz, in hertz: its distance from the centre, plus the LO error's
+    /// offset at that frequency when the error is known.
+    fn channel_offset_hz(&self, frequency: Frequency) -> f64 {
+        let nominal = frequency.hz() as f64 - self.center_frequency_hz;
+        nominal + self.lo_error.map_or(0.0, |lo| lo.offset_hz(frequency))
     }
 
     /// Refresh an existing voice channel's timeout and talkgroup.
@@ -1266,7 +1280,7 @@ impl ChannelManager {
 
         // New channel: compute NCO offset and create pipeline.
         let source = source.unwrap_or(SourceId::UNKNOWN);
-        let offset_hz = frequency.hz() as f64 - self.center_frequency_hz;
+        let offset_hz = self.channel_offset_hz(frequency);
         let nco = Nco::new(offset_hz, self.sample_rate);
         let pipeline = match self.new_voice_pipeline(frequency) {
             Ok(p) => p,
@@ -1312,6 +1326,7 @@ impl ChannelManager {
             talkgroup = %talkgroup,
             source = %source,
             offset_hz = offset_hz,
+            lo_ppm = self.lo_error.map(LoError::ppm),
             "activated voice channel (thread)"
         );
 
@@ -1337,23 +1352,18 @@ impl ChannelManager {
         self.capacity.admit(frequency, self.active_channels.len());
     }
 
-    /// Build the decode pipeline for the voice channel at `frequency`,
-    /// seeded with the control channel's Costas state when one is known.
+    /// Build the decode pipeline for the voice channel at `frequency`.
     ///
-    /// The phase matters as much as the frequency: the LO error rotates
-    /// every channel's differential symbols by the same angle, and a
-    /// loop started at phase 0 can lock 90 degrees off (#116).
+    /// With the LO error known, the channel's NCO corrects it (see
+    /// [`channel_offset_hz`](Self::channel_offset_hz)), so the pipeline
+    /// is seeded on frequency: no coarse acquisition, and its Costas loop
+    /// starts at the centre of the right quadrant's basin, where a loop
+    /// left with the LO error could lock 90 degrees off (#116, #162).
     fn new_voice_pipeline(&self, frequency: Frequency) -> Result<ChannelPipeline, DecimationError> {
         let mut pipeline = ChannelPipeline::new(self.pipeline_config)?;
         pipeline.set_voice_frequency(frequency);
-        if let Some((phase, freq)) = self.cc_costas_seed {
-            pipeline.seed_costas(phase, freq);
-            tracing::debug!(
-                frequency = %frequency,
-                seed_phase = phase,
-                seed_freq = freq,
-                "seeded voice channel Costas loop from CC"
-            );
+        if self.lo_error.is_some() {
+            pipeline.seed_carrier_offset(0.0);
         }
         Ok(pipeline)
     }
@@ -1885,81 +1895,54 @@ mod tests {
     }
 
     #[test]
-    fn costas_seed_is_none_by_default() {
+    fn lo_error_is_unknown_by_default() {
         let manager = ChannelManager::new(make_config());
-        assert!(manager.cc_costas_seed.is_none());
+        assert_eq!(manager.lo_error(), None);
+        let frequency = Frequency::from_hz(851_062_500);
+        let nominal = frequency.hz() as f64 - manager.center_frequency_hz;
+        assert_eq!(manager.channel_offset_hz(frequency), nominal);
     }
 
     #[test]
-    fn update_costas_seed_from_cqpsk_pipeline() {
-        let mut manager = ChannelManager::new(make_config());
-        let config = PipelineConfig {
-            sample_rate: 2_400_000,
-            modulation: Modulation::Cqpsk,
-            nid_integrity: NidIntegrityPolicy::default(),
-            sync_timeout_samples: None,
-        };
-        let cc_pipeline = ChannelPipeline::new(config).unwrap();
-
-        manager.update_costas_seed(&cc_pipeline);
-        assert!(
-            manager.cc_costas_seed.is_some(),
-            "CQPSK pipeline should provide Costas seed"
-        );
-    }
-
-    #[test]
-    fn update_costas_seed_from_c4fm_pipeline_is_none() {
-        let mut manager = ChannelManager::new(make_config());
-        let config = PipelineConfig {
-            sample_rate: 2_400_000,
-            modulation: Modulation::C4fm,
-            nid_integrity: NidIntegrityPolicy::default(),
-            sync_timeout_samples: None,
-        };
-        let cc_pipeline = ChannelPipeline::new(config).unwrap();
-
-        manager.update_costas_seed(&cc_pipeline);
-        assert!(
-            manager.cc_costas_seed.is_none(),
-            "C4FM pipeline has no Costas loop"
-        );
-    }
-
-    #[test]
-    fn costas_seed_is_applied_to_new_channels() {
+    fn lo_error_retunes_new_channels_and_seeds_them_on_frequency() {
         let mut manager = ChannelManager::new(make_config());
         let ident_table = make_ident_table();
+        let frequency = Frequency::from_hz(851_062_500);
+        let nominal = frequency.hz() as f64 - manager.center_frequency_hz;
+        let lo_error = LoError::from_offset(446.0, Frequency::from_hz(853_450_000)).unwrap();
+        manager.set_lo_error(lo_error);
 
-        // Set a Costas seed as if the CC loop had locked.
-        let seed_freq = 0.005_f32;
-        manager.cc_costas_seed = Some((0.3, seed_freq));
-
-        // A new voice pipeline starts from the CC's phase and frequency.
+        let correction = manager.channel_offset_hz(frequency) - nominal;
+        assert!((correction - lo_error.offset_hz(frequency)).abs() < 1e-6);
+        assert!((correction - 444.75).abs() < 0.01, "{correction}");
         let pipeline = manager
-            .new_voice_pipeline(Frequency::from_hz(851_062_500))
+            .new_voice_pipeline(frequency)
             .expect("2.4 MS/s is a valid rate");
-        assert_eq!(pipeline.costas_state(), Some((0.3, seed_freq)));
+        assert_eq!(
+            pipeline.carrier_offset_hz(),
+            Some(0.0),
+            "seeded on frequency"
+        );
+        assert_eq!(pipeline.costas_state(), Some((0.0, 0.0)));
 
-        // Activating a channel via grant leaves the seed in place for
-        // future channels.
         let grant = make_grant_tsbk(0x6009, 100, 12345);
         manager.handle_grants(&voice_grants(&grant, &ident_table));
         assert_eq!(manager.active_channel_count(), 1);
         assert_eq!(
-            manager.cc_costas_seed,
-            Some((0.3, seed_freq)),
-            "Costas seed should persist for future channels"
+            manager.lo_error(),
+            Some(lo_error),
+            "kept for future channels"
         );
     }
 
     #[test]
-    fn unseeded_voice_pipeline_starts_cold() {
+    fn voice_pipeline_without_lo_error_starts_cold() {
         let manager = ChannelManager::new(make_config());
         let pipeline = manager
             .new_voice_pipeline(Frequency::from_hz(851_062_500))
             .expect("2.4 MS/s is a valid rate");
         assert_eq!(pipeline.costas_state(), Some((0.0, 0.0)));
+        assert_eq!(pipeline.carrier_offset_hz(), None, "acquires on its own");
     }
 
     #[test]

@@ -86,6 +86,8 @@ percentages and means to 2.
 | `role` | | `voice` or `control`. |
 | `calls` | | Calls that ended on the channel. |
 | `idle_power_dbfs` | dBFS | Mean IF power while the channel was idle and unsynced. Measurement runs from 100 ms after a voice terminator until the next transmission. Null on control channels and on channels never idle after a terminator. |
+| `carrier_offset_hz` | Hz | Control channels (CQPSK) only: the carrier's offset from the tuned frequency at the end of the run, as the AFC settled on it (#162). Absent while unknown. |
+| `lo_ppm` | ppm | With `carrier_offset_hz`, when the channel's frequency is known: the receiver's LO error it implies. |
 
 The other fields have the same meaning as in `call_quality`, summed over
 the whole run. A control channel has symbol figures only.

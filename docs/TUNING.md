@@ -175,10 +175,14 @@ test fails when it no longer matches the registry.
 | `gardner.ted_power_reference` | 0 | 0 to 100 | Timing error normalisation: symbol power the error is scaled to; 0 = nominal (gain-neutral) |
 | `costas.alpha` | 0.008 | 0 to 1 | Costas proportional gain, rad per unit of detector output |
 | `costas.beta` | 0.000016000002 | 0 to 0.1 | Costas integral gain, rad/symbol per unit of detector output |
-| `costas.max_phase` | 1.5707964 | 0.01 to 3.1415927 | Costas phase clamp, +/- rad |
+| `costas.max_phase` | 0.7853982 | 0.01 to 3.1415927 | Costas phase limit around its reference (seed or last sync), +/- rad |
 | `costas.max_frequency` | 0.01 | 0.000001 to 1 | Costas frequency clamp, +/- rad/symbol |
 | `costas.clamp_wall_symbols` | 100 | 1 to 1000000 | Symbols at the frequency clamp before the loop resets |
 | `costas.normalize_detector` | 0 | 0 or 1 | Costas detector over abs(product), times the nominal abs(product) (gain-neutral) |
+| `afc.coarse_block_samples` | 360 | 24 to 24000 | AFC coarse acquisition: IF samples per block |
+| `afc.coarse_blocks` | 5 | 0 to 100 | AFC coarse acquisition blocks of a cold pipeline; 0 = none |
+| `afc.tracking_gain` | 0.00041666668 | 0 to 1 | AFC: share of the Costas phase moved into the rotator per symbol in a data unit; 0 = off |
+| `afc.costas_hold_symbols` | 360 | 0 to 1000000 | Consecutive symbols outside a data unit before a confirmed Costas loop is held; 0 = never |
 | `sync.cqpsk_max_bit_errors` | 6 | 0 to 24 | Most bit errors (of 48) in a CQPSK frame sync |
 | `sync.c4fm_max_bit_errors` | 3 | 0 to 24 | Most bit errors (of 48) in a C4FM frame sync |
 | `sync.calibration_max_bit_errors` | 3 | 0 to 48 | Most bit errors of a CQPSK sync that recalibrates the slicer |
@@ -214,8 +218,8 @@ normalisation, not a lower loop gain.
 
 Some experiments of the receiver audit are code changes, not keys: the
 Kaiser flat decimator (`TRUNKER_DEC`), an AGC after the receive filter
-(`TRUNKER_AGC_POST`), an FLL, and receive-filter taps from a file (an
-MMSE design). They change the structure of the chain, so they stay as
+(`TRUNKER_AGC_POST`), an FLL (since #162 the AFC, `afc.*`), and
+receive-filter taps from a file (an MMSE design). They change the structure of the chain, so they stay as
 branches until one wins and becomes the code.
 
 ## The probe
@@ -245,8 +249,10 @@ p25 debug probe --clip DIR/tp1_if.cf32 [same options]
   `framing.cc_sync_timeout_samples` (24,000 IF samples, production's) or
   `framing.voice_sync_timeout_samples` (12,000, production's voice
   timeout). Two differences stay: a voice channel is decoded continuously
-  rather than from each grant, and its Costas loop is not seeded from
-  the control channel's. The probe's voice framing is not the trunk
+  rather than from each grant, and it is not tuned by the control
+  channel's LO error, so its AFC acquires the carrier cold (coarse
+  acquisition, #162), where a trunk voice pipeline starts settled on
+  frequency. The probe's voice framing is not the trunk
   voice pipeline's, so per channel `frames_expected` can differ by whole
   LDUs at call acquisition; score trunk-level acceptance (frames, calls,
   gold) on full decodes.
@@ -256,8 +262,9 @@ p25 debug probe --clip DIR/tp1_if.cf32 [same options]
   `channel_quality` line as `--quality` prints it ([QUALITY.md](QUALITY.md)).
   The stages are `if` (power dBFS), `agc` (gain dB and its spread, output
   RMS), `gardner` (error mean and RMS, % of symbols at the clip, omega
-  deviation), `carrier` (Costas phase per symbol and the offset in Hz it
-  implies, detector RMS), `slicer` (level error RMS, as phase error for
+  deviation), `carrier` (the carrier's rotation per symbol, the AFC's
+  offset plus the Costas phase, and the offset in Hz it implies, detector
+  RMS), `slicer` (level error RMS, as phase error for
   CQPSK), `sync` (count, ignored, mean bit errors), `framing` (NIDs,
   NID failures, coasts, rejected coasts, sync-timeout resets, TSBKs,
   voice frames and their mean FEC corrections) and `pulse` (median EVM
@@ -311,7 +318,7 @@ TP10) write one record per IF sample, so record *n* is `if_index` *n*.
 | TP3 | `rxf` | 24 kHz | CQPSK receive filter output `re`, `im` |
 | TP4 | `gardner` | symbol | `if_time` (the symbol's on-time instant in IF samples: newest IF index minus the Gardner delay and the receive filter's group delay), interpolated symbol `re`, `im`, `mu` (fraction), `omega` (samples per symbol), `raw_error` (before normalisation and clip), `error` (as used) |
 | TP5 | `pulse` | per TSDU | Data-aided pulse records, below |
-| TP6 | `carrier` | symbol | Differential product `product_re`, `product_im`; Costas `phase` (rad), `frequency` (rad/symbol), `detector` output |
+| TP6 | `carrier` | symbol | Differential product `product_re`, `product_im`; Costas `phase` (rad), `frequency` (rad/symbol), `detector` output; `afc_hz`, the offset the AFC removed ahead of the AGC (#162) |
 | TP7 | `slicer` | symbol | Soft `level` (±1, ±3 ideal) and the `dibit` decided (u8) |
 | TP8 | `sync` | event | Every frame sync: `bit_errors`, slicer thresholds `upper`, `mid`, `lower`, `spacing_symbols` since the last, `ignored` (inside an open data unit) |
 | TP9 | `framing` | event | `nid` (NAC, DUID, integrity), `tsbk` (opcode, last block), `voice_frame` (FEC corrections per codeword), `link_control`, `crypto_control`, `voice_header`, `data_fragment`, `error`, and the flywheel's `coast`, `coast_rejected`, `sync_timeout_reset` |
@@ -340,7 +347,8 @@ which carry no FEC, are the receiver's decisions. It writes:
   is in the `.cf32`), `first_symbol_offset` (the first symbol's on-time
   instant within the unit, from a fit of the Gardner instants to a
   5-sample grid), `timing_rms_samples` (jitter about that grid),
-  `cfo_rad_per_sample` (the mean Costas rotation per symbol / 5),
+  `cfo_rad_per_sample` (the mean carrier rotation per symbol, the AFC's
+  offset plus the Costas phase, / 5),
   `symbol_errors` (decisions that differ from what was sent), `dibits`
   (the sent dibits as a string of 0-3), and `fit`.
 
@@ -637,9 +645,10 @@ and 1,220). The voice differences:
   decode has none until the first grant about 3 s in; the same accounts
   for 853.1625, 852.575 and 853.6125.
 - **Acquisition: fewer frames on the clip.** The clip's pipeline starts
-  cold (unity-gain AGC, an unseeded Costas loop). A voice pipeline in
-  `p25 trunk` is seeded with the control channel's Costas state. So on
-  851.825 and OLD 851.85 the clip misses an LDU or two at call starts.
+  cold (unity-gain AGC, the AFC's coarse acquisition). A voice pipeline
+  in `p25 trunk` starts on frequency, tuned by the control channel's LO
+  error (#162). So on 851.825 and OLD 851.85 the clip misses an LDU or
+  two at call starts.
   (The table above was measured with the control channel's 1 s sync
   timeout on voice clips; voice clips now use production's 0.5 s.)
 - **Calls** count voice transmissions on the clip, and calls of the call
@@ -648,16 +657,33 @@ and 1,220). The voice differences:
 So use clips to compare parameter points with each other, and full
 decodes to measure the decoder.
 
-**A scoring hazard on OLD's control channel.** OLD's control channel sits
-about +570 Hz off (41 to 45° per symbol, close to the π/4 ambiguity), and
-without an FLL the Costas loop sometimes locks at start-up to the wrong
-side (about -554 Hz). Sync-timeout resets in seconds 1 to 3 follow, and
-OLD's TSBK count moves (9,903 against 9,825, 9,780, 9,702 or 9,621) for
-reasons that have nothing to do with the point being scored. Before
-reading a TSBK difference on OLD as a result, check for sync-timeout
-resets in the first seconds (TP9's `sync_timeout_reset` events, or the
-`framing` stats of second 0 to 3): a run with them lost TSBKs to
-start-up, not to the point. The cure is an FLL, not a scoring rule.
+**A former scoring hazard on OLD's control channel.** OLD's control
+channel sits about +520 to +600 Hz off (the receiver drifted 0.1 ppm
+over the recording; 41 to 45° per symbol, close to the π/4 ambiguity).
+Before the AFC (#162) the Costas loop sometimes locked at start-up to
+the wrong side (about -554 Hz); sync-timeout resets in seconds 1 to 3
+followed, and OLD's TSBK count moved (9,903 against 9,825, 9,780, 9,702
+or 9,621) for reasons that had nothing to do with the point being
+scored. The AFC's coarse acquisition removes the offset before the
+Costas loop starts, and `tests/cold_start_wideband.rs` checks 640 cold
+starts. If a TSBK difference on OLD still looks like start-up, check
+for sync-timeout resets in the first seconds (TP9's
+`sync_timeout_reset` events, or the `framing` stats of second 0 to 3).
+
+**The AFC keys (#162, #108).** `afc.coarse_block_samples` and
+`afc.coarse_blocks` set the coarse acquisition of a cold pipeline (0
+blocks: none, the Costas loop pulls in alone, ±600 Hz).
+`afc.tracking_gain` is the share of the Costas phase moved into the
+rotator per symbol inside a data unit (0: the rotator stays where
+acquisition or the seed put it). `afc.costas_hold_symbols` is how long a
+confirmed loop may sit outside a data unit before it is held. A sweep
+over the 16 SRRCS clips (RUSH1M, OLD, CC and RUSH weak channels) at
+tracking gains 0, 1/9600, 1/4800, 1/2400 and 1/1200 gave pooled voice
+impairment 3.81% at 0 and 3.99 to 4.01% for the others: gain 0 wins on
+the RUSH clips (852.7375 4.36 against 5.16%) and loses on RUSH1M and
+OLD (OLD 851.85 10.88 against 8.37%). Clips start cold, unlike trunk
+voice pipelines, so the default stays 1/2400 until full decodes show a
+difference.
 
 ## Workflow: from a sweep to a default
 

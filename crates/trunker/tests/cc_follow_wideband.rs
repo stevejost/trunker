@@ -61,18 +61,15 @@ const HEARTBEAT_SECONDS: u64 = 1;
 /// signal: a 1 s probe of 852.350 MHz, a 1 s probe of the silent
 /// candidate, then 852.350 MHz again.
 ///
-/// Raised from 3 for #155. This capture's LO offset (about 600 Hz) turns
+/// #155 raised this to 4: this capture's LO offset (about 600 Hz) turns
 /// the differential product by about pi/4, half-way between two Costas
-/// lock points, so a cold start can lock a quadrant off and find no
-/// sync until the next probe. With the spec receive filter the first
-/// probe here does so (acquired at 3 s, against 0 s with RRC). In 160
-/// cold starts across this capture, 9 failed to acquire within 1.5 s
-/// with the spec filter and 1 with RRC; on the rush-hour capture none
-/// failed with either. The fix is a frequency-locked loop ahead of the
-/// Costas loop, not the receive filter. (With the #165 filter the first
-/// probe acquires: 1 s, 9,861 TSBKs. Which quadrant a cold start picks
-/// is still chance, so the bound stays.)
-const MAX_ACQUISITION_SECONDS: u32 = 4;
+/// lock points, so a cold start could lock a quadrant off and find no
+/// sync until the next probe (9 of 160 cold starts failed within 1.5 s).
+/// Restored to 3 by #162/#108: the AFC's coarse acquisition takes the
+/// offset out before the Costas loop starts, and a rotated frame sync
+/// steps a loop that did lock a quadrant off. `tests/cold_start_wideband.rs`
+/// checks 640 cold starts at offsets up to 2.1 kHz.
+const MAX_ACQUISITION_SECONDS: u32 = 3;
 
 /// TSBKs in a single-frequency run of the whole capture.
 ///
@@ -83,9 +80,9 @@ const BASELINE_TSBKS: usize = 9_903;
 
 /// TSBKs the probes may cost (about 40 per second).
 ///
-/// Raised from 60 for #155, with [`MAX_ACQUISITION_SECONDS`]: acquiring
-/// at 3 s costs 120 (9,780 against 9,900).
-const MAX_TSBKS_LOST: usize = 140;
+/// Raised to 140 for #155 with [`MAX_ACQUISITION_SECONDS`], and restored
+/// to 60 with it by #162/#108.
+const MAX_TSBKS_LOST: usize = 60;
 
 /// Voice frames in a single-frequency run of the whole capture, which
 /// agrees with `p25 trunk --json-output`.

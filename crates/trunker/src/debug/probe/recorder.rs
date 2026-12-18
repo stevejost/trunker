@@ -316,18 +316,23 @@ impl Probe for Recorder {
         }
     }
 
-    fn carrier(&mut self, product: Complex<f32>, costas: &CostasLoop) {
-        self.symbol_costas_phase = costas.phase();
+    fn carrier(&mut self, product: Complex<f32>, costas: &CostasLoop, afc_offset_hz: f64) {
+        // The whole rotation per symbol: the AFC's offset plus what the
+        // Costas loop holds.
+        let afc_rotation = afc_offset_hz * std::f64::consts::TAU / f64::from(SYMBOL_RATE);
+        let rotation = f64::from(costas.phase()) + afc_rotation;
+        self.symbol_costas_phase = rotation as f32;
         if let Some(tap) = self.streams.carrier.as_mut() {
             tap.f32(product.re)
                 .f32(product.im)
                 .f32(costas.phase())
                 .f32(costas.frequency())
                 .f32(costas.last_error())
+                .f32(afc_offset_hz as f32)
                 .end();
         }
         if let Some(stats) = self.stats.as_mut() {
-            stats.current.costas_phase.add(f64::from(costas.phase()));
+            stats.current.costas_phase.add(rotation);
             stats
                 .current
                 .costas_detector

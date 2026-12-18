@@ -50,7 +50,7 @@ IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
 │  C4FM Demodulation Path       │ │  CQPSK Demodulation Path               │
 │  (fm_demod.rs, timing.rs)     │ │  (cqpsk_demod.rs)                      │
 │                               │ │                                        │
-│  IQ ──► FM Discriminator      │ │  IQ ──► AGC                            │
+│  IQ ──► FM Discriminator      │ │  IQ ──► AFC rotator ──► AGC            │
 │     ──► DC Blocker            │ │     ──► Receive Filter (flat to 4000)  │
 │     ──► RRC Matched Filter    │ │     ──► Gardner TED + Interpolator     │
 │     ──► Symbol Timing (M&M)   │ │     ──► Differential Decoder           │
@@ -237,11 +237,14 @@ Frame Sync ────────► Compares the 48-bit sync word bit by bit
 
 #### 3b. CQPSK Path
 
-**Files:** `dsp/cqpsk_demod.rs`, `dsp/agc.rs`, `dsp/cqpsk_rx_filter.rs`, `dsp/rrc_filter.rs`, `dsp/gardner.rs`, `dsp/costas.rs`, `dsp/diff_decoder.rs`, `dsp/interpolator.rs`, `dsp/slicer.rs`
+**Files:** `dsp/cqpsk_demod.rs`, `dsp/afc.rs`, `dsp/agc.rs`, `dsp/cqpsk_rx_filter.rs`, `dsp/rrc_filter.rs`, `dsp/gardner.rs`, `dsp/costas.rs`, `dsp/diff_decoder.rs`, `dsp/interpolator.rs`, `dsp/slicer.rs`
 
 ```
 IQ @ 24 kHz
     │
+    ▼
+AFC rotator ───────► Removes the carrier offset estimate (#162):
+    │                 coarse acquisition, then tracking (see below)
     ▼
 AGC ───────────────► Automatic gain control (normalizes power)
     │
@@ -257,9 +260,10 @@ Differential ──────► Decodes phase transitions (not absolute phase
     Decoder            π/4 DQPSK differential mapping
     │
     ▼
-Costas PLL ────────► Carrier recovery loop
-    │                 α = 0.008, β = α²/4
-    │                 Tracks residual carrier offset and phase
+Costas PLL ────────► Carrier recovery loop at symbol rate
+    │                 α = 0.008, β = α²/4, |z|-weighted detector
+    │                 Tracks the residual rotation per symbol, limited
+    │                 to ±π/4 around its reference (#108)
     ▼
 arg() + Rescale ───► Converts complex point to angle (radians)
     │                 Rescale: 1/(π/4) maps ±π/4, ±3π/4 to ±1, ±3
@@ -270,7 +274,62 @@ arg() + Rescale ───► Converts complex point to angle (radians)
     ▼
 Frame Sync ────────► Same 48-bit comparison as C4FM
                       Threshold: ≤ 6 of 48 bits differ (#156)
+                      Also the sync rotated by ±90° or 180° (#108)
 ```
+
+**Carrier recovery (#162, #108).** After the differential decoder, a
+carrier `Δf` hertz off turns every symbol's product by
+θ = 2π·Δf/4800 rad. The Costas loop estimates θ, but its detector has a
+lock point every π/2 (order 4), so on its own it pulls in only within
+±π/4, ±600 Hz; beyond that it locks a quadrant off and no sync ever
+matches. `dsp/afc.rs` puts an AFC ahead of it:
+
+- **Coarse acquisition.** A cold pipeline (nothing known about its
+  carrier) holds the Costas loop and estimates the offset from the lag-one
+  autocorrelation of the receive filter's output, R(1) = Σ y[n]·y*[n−1],
+  whose angle is 2π·Δf/24000: unambiguous to ±12 kHz. Each 15 ms block
+  retunes the rotator by its estimate; the filter's skirt biases a block
+  low, so the residual shrinks block by block, and after three the later
+  blocks are averaged in. Five blocks (75 ms) bring 3 kHz to within about
+  ±150 Hz, the data's own scatter, well inside the Costas basin; 100 ms
+  after a cold start the whole estimate is within 20 Hz of the carrier.
+  The first frame sync ends acquisition early. (A fourth-power estimator
+  on the symbol-rate products would alias at ±600 Hz, the problem itself;
+  an eighth power on the IF samples at ±1.5 kHz.)
+- **Tracking.** Inside a data unit, each symbol moves 1/2400 of the
+  Costas phase into the rotator (time constant 0.5 s), so the rotator
+  carries the carrier offset and the Costas loop only the jitter. The
+  rotator's offset is the pipeline's smooth carrier estimate; it counts
+  as settled once seeded, or 1.5 s (three time constants) of tracking
+  after a sync.
+- **Costas safeguards.** The phase may move only ±π/4 around a
+  reference, the seed or the phase at the last sync, so noise cannot
+  walk it into the next quadrant. A confirmed loop is held (its state
+  kept) after 360 consecutive symbols outside a data unit, so the noise
+  between transmissions does not move it either. A frame sync that
+  arrives rotated by +90°, −90° or 180° (the sync pattern with every
+  dibit moved one, two or three places along the BAAA-B Table 20 order
+  00, 01, 11, 10) means the loop did lock a quadrant off: the Costas
+  phase steps by that rotation (wrapped into (−π, π]) and the data unit
+  is framed. A rotated match is not acted on within two LDUs of a true
+  sync, where it can only be a false match.
+
+C4FM has no AFC: its discriminator does not care which quadrant.
+
+**LO error.** With the tuner and the sample clock on one reference, a
+channel at `f` arrives `ppm × f` off. In `p25 trunk` the control
+channel's settled offset (plus any correction its NCO already applies)
+gives one global estimate in ppm (`LoError`, updated while the control
+channel is locked). Every new voice channel's NCO is tuned to
+`f + ppm × f`, and its pipeline starts settled at 0 Hz: on frequency, no
+coarse acquisition. A retune to another control channel corrects its NCO
+the same way. Before the control channel has settled (its first 1.5 s),
+voice channels start cold and acquire on their own. The offset and ppm
+are reported in the control channel's `channel_quality` line
+(`carrier_offset_hz`, `lo_ppm`) and in the heartbeat (`cc_offset_hz`,
+`lo_ppm`). `--ppm` stays a static coarse trim of the tuner. The ppm is
+exposed for a later seed of the Gardner loop's symbol rate; Gardner does
+not use it yet.
 
 TIA-102.BAAA-B §8.3 and §8.5 shape CQPSK with the *full* Nyquist raised
 cosine (flat to 1920 Hz, zero from 2880 Hz), which has no intersymbol
@@ -645,8 +704,9 @@ Wideband IQ @ input sample rate (e.g. 6 MS/s, covering 851.05–853.90 MHz)
 
 Each voice channel:
   - NCO shifts the wideband signal to baseband for that channel
-  - Independent ChannelPipeline (decimation + demod + protocol), with the
-    Costas loop seeded from the control channel's phase and frequency
+  - Independent ChannelPipeline (decimation + demod + protocol); once the
+    LO error is known the NCO includes ppm × f and the AFC starts settled
+    at 0 Hz, otherwise the pipeline acquires its carrier cold (#162)
   - IMBE vocoder decodes voice frames
   - Expires once both the last grant and the last voice are older than
     call_timeout, or soon after the grant if no carrier ever appears.
