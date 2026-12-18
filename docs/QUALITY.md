@@ -114,3 +114,6 @@ These figures are for the receive filter that is flat over the
 transmitted spectrum (#155). Before it, the receiver's own intersymbol
 interference held even clean channels at 10 to 12° (15 to 17 dB), and the
 bad ones measured 17 to 18° with 21 to 33% impaired.
+
+To compare these figures between two decodes, per channel and per class,
+see [TUNING.md](TUNING.md).

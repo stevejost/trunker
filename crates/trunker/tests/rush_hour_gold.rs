@@ -31,6 +31,13 @@
 //! ```text
 //! cargo test --release -p trunker --test rush_hour_gold -- --ignored --nocapture
 //! ```
+//!
+//! To check a decode that already ran instead of decoding again, set
+//! `TRUNKER_RUSH_JSONL` to the stdout of `p25 trunk --input <wav>
+//! --frequency 853450000 --modulation cqpsk --json-output --quality`, e.g.
+//! a decode cache entry (docs/TUNING.md). That checks the digest, the
+//! counts and the quality lines; the call-event checks need the sink, so
+//! only the full decode runs them.
 
 mod common;
 
@@ -56,6 +63,9 @@ const RUSH_WAV: Sample = Sample {
     path: "samples/iq/SDRconnect_IQ_20261217_101353_852453125HZ.wav",
     variable: "TRUNKER_RUSH_WAV",
 };
+
+/// Names a finished `--quality` decode of the capture to check instead.
+const RUSH_JSONL_VARIABLE: &str = "TRUNKER_RUSH_JSONL";
 
 /// Sample rate in the WAV header, in samples per second.
 const SAMPLE_RATE: u32 = 6_000_000;
@@ -451,24 +461,21 @@ fn assert_good(megahertz: f64, figures: &ChannelFigures) {
     );
 }
 
-/// Print the measured figures of both runs, so a failing run shows all
-/// of them (and a passing one can re-measure the gold values).
-fn report(plain: &GoldRun, quality: &GoldRun) {
-    let (digest, hashed_lines) = decode_digest(&plain.lines);
-    let (frames, frequencies, talkgroups) = voice_frame_figures(&plain.lines);
-    let sink = &plain.sink;
+/// Print the digest and the voice figures of one output.
+fn report_output(lines: &str) {
+    let (digest, hashed_lines) = decode_digest(lines);
+    let (frames, frequencies, talkgroups) = voice_frame_figures(lines);
     eprintln!(
         "decode digest {digest:016x} over {hashed_lines} lines\n\
-         voice_frames={frames} voice_frequencies={} talkgroups={} calls={} \
-         sourced_calls={} peak_calls={} attributed_frames={}",
+         voice_frames={frames} voice_frequencies={} talkgroups={}",
         frequencies.len(),
         talkgroups.len(),
-        sink.calls.len(),
-        sink.sourced_calls(),
-        sink.peak_calls,
-        sink.attributed_frames(),
     );
-    let lines = quality_figures(&quality.lines);
+}
+
+/// Print the frame sums and channel figures of a `--quality` output.
+fn report_quality(lines: &str) {
+    let lines = quality_figures(lines);
     eprintln!(
         "call_quality lines={} decoded frames: calls={} channels={}",
         lines.call_decoded_frames.len(),
@@ -480,12 +487,24 @@ fn report(plain: &GoldRun, quality: &GoldRun) {
     }
 }
 
-/// Check the default run's decode against the gold values.
-fn check_decode(run: &GoldRun) {
-    let (frames, frequencies, talkgroups) = voice_frame_figures(&run.lines);
-    let sink = &run.sink;
-    let violations = sink.contract_violations();
-    assert!(violations.is_empty(), "call contract: {violations:#?}");
+/// Print the measured figures of both runs, so a failing run shows all
+/// of them (and a passing one can re-measure the gold values).
+fn report(plain: &GoldRun, quality: &GoldRun) {
+    report_output(&plain.lines);
+    let sink = &plain.sink;
+    eprintln!(
+        "calls={} sourced_calls={} peak_calls={} attributed_frames={}",
+        sink.calls.len(),
+        sink.sourced_calls(),
+        sink.peak_calls,
+        sink.attributed_frames(),
+    );
+    report_quality(&quality.lines);
+}
+
+/// Check an output's voice figures and digest against the gold values.
+fn check_output(lines: &str) {
+    let (frames, frequencies, talkgroups) = voice_frame_figures(lines);
     assert_eq!(frames, EXPECTED_VOICE_FRAMES, "voice frames");
     assert_eq!(
         frequencies.len(),
@@ -493,6 +512,19 @@ fn check_decode(run: &GoldRun) {
         "voice frequencies"
     );
     assert_eq!(talkgroups.len(), EXPECTED_TALKGROUPS, "talkgroups");
+    assert_eq!(
+        decode_digest(lines),
+        (EXPECTED_DECODE_DIGEST, EXPECTED_LINES),
+        "the default JSON output changed"
+    );
+}
+
+/// Check the default run's decode against the gold values.
+fn check_decode(run: &GoldRun) {
+    let sink = &run.sink;
+    let violations = sink.contract_violations();
+    assert!(violations.is_empty(), "call contract: {violations:#?}");
+    check_output(&run.lines);
     assert_eq!(sink.calls.len(), EXPECTED_CALLS, "calls");
     assert_eq!(
         sink.sourced_calls(),
@@ -500,16 +532,25 @@ fn check_decode(run: &GoldRun) {
         "sourced calls"
     );
     assert_eq!(sink.peak_calls, EXPECTED_PEAK_CALLS, "peak open calls");
-    let fraction = sink.attributed_frames() as f64 / frames.max(1) as f64;
+    let fraction = sink.attributed_frames() as f64 / EXPECTED_VOICE_FRAMES as f64;
     assert!(
         fraction >= MIN_ATTRIBUTED_FRACTION,
         "only {:.2}% of voice frames belong to a call",
         fraction * 100.0
     );
+}
+
+/// Check that the call and the channel quality lines each sum to the
+/// decode's voice frames.
+fn check_frame_totals(lines: &QualityLines) {
+    let call_sum: u64 = lines.call_decoded_frames.values().sum();
     assert_eq!(
-        decode_digest(&run.lines),
-        (EXPECTED_DECODE_DIGEST, EXPECTED_LINES),
-        "the default JSON output changed"
+        call_sum, EXPECTED_VOICE_FRAMES as u64,
+        "call_quality frames"
+    );
+    assert_eq!(
+        lines.channel_decoded_frames, EXPECTED_VOICE_FRAMES as u64,
+        "voice channel_quality frames"
     );
 }
 
@@ -525,15 +566,17 @@ fn check_frame_conservation(lines: &QualityLines, sink: &GoldSink) {
             "call {id}: call_quality decoded frames vs its end frame count"
         );
     }
-    let call_sum: u64 = lines.call_decoded_frames.values().sum();
-    assert_eq!(
-        call_sum, EXPECTED_VOICE_FRAMES as u64,
-        "call_quality frames"
-    );
-    assert_eq!(
-        lines.channel_decoded_frames, EXPECTED_VOICE_FRAMES as u64,
-        "voice channel_quality frames"
-    );
+    check_frame_totals(lines);
+}
+
+/// Check that the weak channels measure weak and the good ones good.
+fn check_channel_classes(lines: &QualityLines) {
+    for megahertz in WEAK_CHANNELS_MHZ {
+        assert_weak(megahertz, channel(&lines.channels, megahertz));
+    }
+    for megahertz in GOOD_CHANNELS_MHZ {
+        assert_good(megahertz, channel(&lines.channels, megahertz));
+    }
 }
 
 /// Check the `--quality` run's quality lines.
@@ -545,17 +588,44 @@ fn check_quality(run: &GoldRun) {
         "one call_quality per call"
     );
     check_frame_conservation(&lines, &run.sink);
-    for megahertz in WEAK_CHANNELS_MHZ {
-        assert_weak(megahertz, channel(&lines.channels, megahertz));
-    }
-    for megahertz in GOOD_CHANNELS_MHZ {
-        assert_good(megahertz, channel(&lines.channels, megahertz));
-    }
+    check_channel_classes(&lines);
+}
+
+/// Check a finished `--quality` decode, read back from its JSON lines:
+/// the output, one `call_quality` line per gold call, the frame totals and
+/// the channel classes. The call events are not in the JSON.
+fn check_cached_output(lines: &str) {
+    let quality = quality_figures(lines);
+    assert!(
+        !quality.channels.is_empty(),
+        "{RUSH_JSONL_VARIABLE} has no voice channel_quality lines: decode with --quality"
+    );
+    check_output(lines);
+    assert_eq!(
+        quality.call_decoded_frames.len(),
+        EXPECTED_CALLS,
+        "call_quality lines (one per call)"
+    );
+    check_frame_totals(&quality);
+    check_channel_classes(&quality);
+}
+
+/// Check the decode output named by `TRUNKER_RUSH_JSONL`.
+fn check_cached_decode(path: &Path) {
+    let lines = std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    report_output(&lines);
+    report_quality(&lines);
+    check_cached_output(&lines);
 }
 
 #[test]
-#[ignore = "needs the 7.3 GB rush-hour WAV in samples/iq/"]
+#[ignore = "needs the 7.3 GB rush-hour WAV in samples/iq/, or TRUNKER_RUSH_JSONL"]
 fn rush_hour_wav_matches_gold() {
+    if let Some(path) = std::env::var_os(RUSH_JSONL_VARIABLE) {
+        check_cached_decode(Path::new(&path));
+        return;
+    }
     let Some(path) = require_sample(&RUSH_WAV) else {
         return;
     };
@@ -626,6 +696,28 @@ fn frame_conservation_compares_each_call_with_its_end() {
     let message = failure.expect_err("a mismatch must fail");
     let message = message.downcast_ref::<String>().expect("a formatted panic");
     assert!(message.contains("call 1"), "{message}");
+}
+
+/// A cached decode without quality lines is refused with the fix, and one
+/// whose counts differ fails on them.
+#[test]
+fn cached_output_needs_quality_lines_and_gold_counts() {
+    let plain =
+        "{\"nac\":\"0x5FC\"}\n{\"type\":\"voice_frame\",\"frequency\":851.05,\"talkgroup\":1}\n";
+    let failure = std::panic::catch_unwind(|| check_cached_output(plain));
+    let message = failure.expect_err("an output without quality lines must fail");
+    let message = message.downcast_ref::<String>().expect("a formatted panic");
+    assert!(message.contains("--quality"), "{message}");
+
+    let quality = format!(
+        "{plain}{{\"type\":\"channel_quality\",\"role\":\"voice\",\"frequency\":851.05,\
+         \"impaired_pct\":0.0,\"phase_error_rms_deg\":4.0,\"snr_est_db\":30.0,\
+         \"clean\":1,\"corrected\":0,\"repeated\":0,\"muted\":0,\"silence\":0}}\n"
+    );
+    let failure = std::panic::catch_unwind(|| check_cached_output(&quality));
+    let message = failure.expect_err("one voice frame is not the gold count");
+    let message = message.downcast_ref::<String>().expect("a formatted panic");
+    assert!(message.contains("voice frames"), "{message}");
 }
 
 /// Decoded frames sum the five frame classes, not lost frames.

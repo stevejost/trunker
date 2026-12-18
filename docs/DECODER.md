@@ -2,6 +2,8 @@
 
 This document describes every stage of the `trunker` signal processing and protocol decode pipeline, from raw IQ samples to JSON output. Each block includes its source file, input/output types, and key parameters.
 
+To measure a change to the decoder (decode cache, scorer, gold tests), see [TUNING.md](TUNING.md).
+
 ---
 
 ## Signal Flow Overview
@@ -671,7 +673,8 @@ Each voice channel:
 ## Gold Baseline History
 
 Each intended change to the decode re-measures the gold baselines and
-explains every difference. The tests keep only the current values and
+explains every difference ([TUNING.md](TUNING.md) shows how to compare two
+decodes). The tests keep only the current values and
 the last change. Earlier accounts are kept here.
 
 ### Rush-hour capture (`tests/rush_hour_gold.rs`)

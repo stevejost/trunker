@@ -24,6 +24,9 @@ debug.log
 output.jsonl
 stderr.log
 
+# Python bytecode (tools/)
+__pycache__/
+
 # Profiling artifacts
 perf.data*
 flamegraph.svg

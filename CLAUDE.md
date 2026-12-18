@@ -71,6 +71,25 @@ cargo clippy -- -D warnings
 cargo fmt
 ```
 
+### Measuring decoder changes
+
+Decodes are slow (rush hour about 5.5 min). Never decode the same thing twice; see docs/TUNING.md.
+
+- **Use the cache.** Run every file decode through
+  `tools/decode.py --cache /home/fuzz/source/trunker-targets/decode_cache --bin <p25> -- <p25 args>`.
+  It prints the entry directory (`stdout.jsonl`, `stderr.log`, `meta.json`); a hit returns at once.
+  Copy a baseline binary out of the cargo target dir first, so a rebuild cannot replace it.
+- **Iterate on RUSH1M** (61 s capture, about 1 min). Decode the full rush-hour capture once, for acceptance.
+- **Never background a decode and sleep-poll it.** Run it in the foreground, or start one in the
+  background, do other work, then wait on it once.
+- **Compare two runs** with `tools/score.py <A> <B>` (cache entries or JSONL files): per-channel
+  and per-class deltas (`--weak` names the weak channels) and the check that A's TSBKs appear in B in
+  order. `--json` gives the same as JSON.
+- **The gold numbers live in the gold tests**, not in notes: `crates/trunker/tests/rush_hour_gold.rs`
+  (rush hour; `TRUNKER_RUSH_JSONL=<entry>/stdout.jsonl` checks a cached `--quality` decode instead of
+  decoding) and `crates/trunker/tests/cc_follow_wideband.rs` (the old wideband capture).
+- Python tool tests: `python3 -m unittest discover -s tools`.
+
 ---
 
 ## Key Design Decisions
