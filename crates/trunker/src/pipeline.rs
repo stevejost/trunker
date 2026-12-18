@@ -258,6 +258,21 @@ enum DemodPath {
     Cqpsk { demod: CqpskDemodulator },
 }
 
+/// Where the pipeline is in framing a data unit (#156).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// Between data units: symbols are dropped until a frame sync.
+    Idle,
+    /// After a detected frame sync, before the NID is accepted.
+    Synced,
+    /// After a frame sync the flywheel coasted through, before the NID
+    /// is accepted. The NID decides whether the unit is there at all.
+    Coasted,
+    /// The NID is accepted, so the unit's length is known. Lasts until
+    /// the receiver is done with the unit.
+    NidAccepted,
+}
+
 /// Configuration for constructing a channel pipeline.
 #[derive(Debug, Clone, Copy)]
 pub struct PipelineConfig {
@@ -293,15 +308,11 @@ pub struct ChannelPipeline {
     demod_path: DemodPath,
     status_deinterleaver: StatusDeinterleaver,
     receiver: DataUnitReceiver,
-    /// Whether a data unit is open: from its frame sync (detected or
-    /// coasted) until the receiver is done with it.
-    synced: bool,
+    /// Whether a data unit is open, how it began, and whether its NID is
+    /// accepted.
+    framing: Framing,
     /// Where the next frame sync of a voice transmission is due (#156).
     flywheel: SyncFlywheel,
-    /// Whether the open data unit was started by a coasted frame sync.
-    coasted: bool,
-    /// Whether the open data unit's NID has been decoded and accepted.
-    nid_accepted: bool,
     /// NAC of the voice transmission being received, from its last voice
     /// NID; `None` outside one. A coasted data unit must carry it.
     voice_nac: Option<Nac>,
@@ -384,10 +395,8 @@ impl ChannelPipeline {
             demod_path,
             status_deinterleaver: StatusDeinterleaver::new(),
             receiver: DataUnitReceiver::new(config.nid_integrity),
-            synced: false,
+            framing: Framing::Idle,
             flywheel: SyncFlywheel::default(),
-            coasted: false,
-            nid_accepted: false,
             voice_nac: None,
             current_nac: Nac::new(0),
             sample_count: 0,
@@ -421,7 +430,7 @@ impl ChannelPipeline {
 
         // Check sync timeout on every post-decimation sample so it fires
         // even when the demodulator is unlocked and stops producing symbols.
-        if !self.synced
+        if self.framing == Framing::Idle
             && let Some(timeout) = self.sync_timeout_samples
         {
             self.unsynced_samples += 1;
@@ -478,13 +487,7 @@ impl ChannelPipeline {
     /// RUSH1M keeping the first of such pairs lost two link control words
     /// (#156).
     fn data_unit_open(&self) -> bool {
-        self.synced && self.nid_accepted
-    }
-
-    /// Whether the open data unit was coasted into and its NID not yet
-    /// accepted.
-    fn coast_unconfirmed(&self) -> bool {
-        self.coasted && !self.nid_accepted
+        self.framing == Framing::NidAccepted
     }
 
     /// Take one symbol (not a frame sync's last): coast if the flywheel
@@ -498,8 +501,8 @@ impl ChannelPipeline {
     }
 
     /// Add the latest symbol's decision error and power to the symbol
-    /// quality sums, if it is inside a data unit (synced), and not in the
-    /// unchecked NID of a coasted one.
+    /// quality sums, if it is inside a data unit, and not in the unchecked
+    /// NID of a coasted one.
     ///
     /// The power is the mean IF power over the symbol period, before any
     /// AGC. Not the AGC's running estimate, which lags the true power for
@@ -508,7 +511,7 @@ impl ChannelPipeline {
     /// depends on the sampling phase.
     fn measure_symbol(&mut self) {
         let span_power = self.symbol_span_power.take();
-        if !self.synced || self.coast_unconfirmed() {
+        if matches!(self.framing, Framing::Idle | Framing::Coasted) {
             return;
         }
         let error = match &self.demod_path {
@@ -521,7 +524,7 @@ impl ChannelPipeline {
     /// Count an IF sample's power as idle power while the channel is
     /// between transmissions and unsynced.
     fn measure_idle_power(&mut self, filtered: Complex<f32>) {
-        if !self.synced
+        if self.framing == Framing::Idle
             && self
                 .idle_from_sample
                 .is_some_and(|from| self.sample_count >= from)
@@ -708,11 +711,7 @@ impl ChannelPipeline {
 
     /// Reset protocol state when a new frame sync is detected.
     fn handle_sync(&mut self) {
-        self.status_deinterleaver = StatusDeinterleaver::new();
-        self.receiver.reset();
-        self.synced = true;
-        self.coasted = false;
-        self.nid_accepted = false;
+        self.open_data_unit(Framing::Synced);
 
         let (upper, mid, lower) = match &self.demod_path {
             DemodPath::C4fm { timing, .. } => timing.slicer_thresholds(),
@@ -733,7 +732,7 @@ impl ChannelPipeline {
 
     /// Process a single decoded symbol through the protocol stack.
     fn handle_symbol(&mut self, dibit: Dibit) -> Option<ReceiverEvent> {
-        if !self.synced {
+        if self.framing == Framing::Idle {
             return None;
         }
 
@@ -743,15 +742,15 @@ impl ChannelPipeline {
             StreamSymbol::Status(_) => return None,
         };
 
-        // Feed to protocol receiver.
+        // Feed to protocol receiver. Its NID is checked while the unit's
+        // framing (coasted or not) is still known.
         let event = self.receiver.feed(data_dibit);
+        let event = self.track_voice_framing(event);
 
         // If receiver finished this data unit, wait for next sync.
         if self.receiver.is_done() {
-            self.synced = false;
+            self.framing = Framing::Idle;
         }
-
-        let event = self.track_voice_framing(event);
 
         // Update NAC from NID events.
         if let Some(ReceiverEvent::Nid(ref nid)) = event {
@@ -771,11 +770,15 @@ impl ChannelPipeline {
             sample = self.sample_count,
             "frame sync missed: coasting"
         );
+        self.open_data_unit(Framing::Coasted);
+    }
+
+    /// Start a data unit at a frame sync, detected ([`Framing::Synced`])
+    /// or coasted ([`Framing::Coasted`]).
+    fn open_data_unit(&mut self, framing: Framing) {
         self.status_deinterleaver = StatusDeinterleaver::new();
         self.receiver.reset();
-        self.synced = true;
-        self.coasted = true;
-        self.nid_accepted = false;
+        self.framing = framing;
     }
 
     /// Follow the NIDs of a voice transmission for the flywheel, and check
@@ -790,19 +793,19 @@ impl ChannelPipeline {
             }
             _ => return event,
         };
-        if self.coast_unconfirmed() && !self.continues_transmission(&nid) {
+        if self.framing == Framing::Coasted && !self.continues_transmission(&nid) {
             tracing::debug!(
                 frequency = ?self.voice_frequency,
                 nac = %nid.access_code,
                 duid = ?nid.data_unit,
                 "coasted data unit rejected"
             );
-            self.synced = false;
+            self.framing = Framing::Idle;
             self.flywheel.disarm();
             self.voice_nac = None;
             return None;
         }
-        self.nid_accepted = true;
+        self.framing = Framing::NidAccepted;
         match nid.data_unit {
             DataUnit::VoiceHeader => self.expect_voice(nid, HDU_SYMBOLS),
             DataUnit::VoiceLcFrameGroup | DataUnit::VoiceCcFrameGroup => {
@@ -819,14 +822,7 @@ impl ChannelPipeline {
     /// Whether `nid` can be the next data unit of the voice transmission
     /// being received.
     fn continues_transmission(&self, nid: &NetworkId) -> bool {
-        self.voice_nac == Some(nid.access_code)
-            && matches!(
-                nid.data_unit,
-                DataUnit::VoiceLcFrameGroup
-                    | DataUnit::VoiceCcFrameGroup
-                    | DataUnit::VoiceSimpleTerminator
-                    | DataUnit::VoiceLcTerminator
-            )
+        self.voice_nac == Some(nid.access_code) && nid.data_unit.continues_call()
     }
 
     /// A voice data unit `length` symbols long began with `nid`: another
@@ -843,12 +839,12 @@ impl ChannelPipeline {
         if self.voice_nac.is_some() {
             self.flywheel.expect_next_after(LDU_SYMBOLS);
         }
-        if self.coast_unconfirmed() {
+        if self.framing == Framing::Coasted {
             tracing::debug!(
                 frequency = ?self.voice_frequency,
                 "coasted data unit rejected: NID failed"
             );
-            self.synced = false;
+            self.framing = Framing::Idle;
             return None;
         }
         event
@@ -1406,6 +1402,7 @@ mod tests {
     // -- Frame sync flywheel (#156) --
 
     /// DUIDs of the synthetic data units.
+    const HDU_DUID: u16 = 0x0;
     const LDU1_DUID: u16 = 0x5;
     const LDU2_DUID: u16 = 0xA;
     const TSDU_DUID: u16 = 0x7;
@@ -1445,6 +1442,14 @@ mod tests {
             Self {
                 duid: TSDU_DUID,
                 symbols: TSDU_SYMBOLS,
+                ..Self::ldu(0)
+            }
+        }
+
+        fn hdu() -> Self {
+            Self {
+                duid: HDU_DUID,
+                symbols: HDU_SYMBOLS as usize,
                 ..Self::ldu(0)
             }
         }
@@ -1561,6 +1566,36 @@ mod tests {
         let events = frame_units(&units);
         assert_eq!(nids(&events), expected_nids(&units));
         assert_eq!(voice_frames(&events), 6 * 9, "every LDU's nine frames");
+    }
+
+    #[test]
+    fn ldu1_after_a_header_and_a_missed_sync_is_coasted_and_decoded() {
+        // The LDU1's sync is due one HDU (not one LDU) after the HDU's.
+        let units = [
+            UnitSpec::hdu(),
+            UnitSpec {
+                sync_lost: true,
+                ..UnitSpec::ldu(0)
+            },
+            UnitSpec::ldu(1),
+        ];
+        let events = frame_units(&units);
+        assert_eq!(nids(&events), expected_nids(&units));
+        assert_eq!(voice_frames(&events), 2 * 9, "both LDUs' nine frames");
+    }
+
+    #[test]
+    fn terminator_after_a_header_and_a_missed_sync_is_kept() {
+        let units = [
+            UnitSpec::hdu(),
+            UnitSpec {
+                duid: TDU_DUID,
+                sync_lost: true,
+                ..UnitSpec::ldu(0)
+            },
+        ];
+        let events = frame_units(&units);
+        assert_eq!(nids(&events), expected_nids(&units));
     }
 
     #[test]

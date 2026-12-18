@@ -491,6 +491,8 @@ impl Default for DataUnitReceiver {
 mod tests {
     use super::*;
     use crate::p25::crc;
+    use crate::p25::nid::MAX_CANDIDATE_DISTANCE;
+    use crate::p25::nid::test_support as nid_test_support;
     use crate::p25::trellis::TrellisEncoder;
     use crate::p25::tsbk::TsbkOpcode;
     use rand::SeedableRng;
@@ -1019,30 +1021,16 @@ mod tests {
     }
 
     /// The `nac`/`duid` NID word with exactly `errors` bit errors, chosen
-    /// so that BCH cannot correct it and every other codeword with the NAC
-    /// is at least `errors + CANDIDATE_MARGIN` bits away.
+    /// so that BCH cannot correct it but the candidates can (when `errors`
+    /// is within their distance).
     fn uncorrectable_word(nac: u16, duid: u8, errors: usize) -> u64 {
-        let nac = Nac::new(nac);
-        let data_unit = DataUnit::from_bits(duid);
-        let transmitted = make_nid_word(nac.value(), duid);
-        let mut rng = SmallRng::seed_from_u64(errors as u64);
-        loop {
-            let pattern = rand::seq::index::sample(&mut rng, 64, errors)
-                .iter()
-                .fold(0u64, |pattern, bit| pattern | 1u64 << bit);
-            let received = NidWord::from_dibits(&u64_to_dibits(transmitted ^ pattern)).unwrap();
-            let nearest_other = (0..16)
-                .map(DataUnit::from_bits)
-                .filter(|&other| other != data_unit)
-                .map(|other| received.distance(nac, other))
-                .min()
-                .unwrap();
-            if !received.decode().integrity_ok
-                && nearest_other >= errors as u32 + crate::p25::nid::CANDIDATE_MARGIN
-            {
-                return received.value();
-            }
-        }
+        let (nac, data_unit) = (Nac::new(nac), DataUnit::from_bits(duid));
+        let word = if errors <= MAX_CANDIDATE_DISTANCE as usize {
+            nid_test_support::recoverable_word(nac, data_unit, errors)
+        } else {
+            nid_test_support::uncorrectable_word(nac, data_unit, errors, errors as u32)
+        };
+        word.value()
     }
 
     /// The `nac`/`duid` NID word with its first `errors` bits flipped;
@@ -1186,24 +1174,23 @@ mod tests {
     #[test]
     fn voice_channel_rejects_a_nid_that_bch_corrects_to_another_nac() {
         // A 14-error LDU2 that BCH miscorrects to a codeword with another
-        // NAC, though the candidates alone would take it for the LDU2: BCH's
-        // codeword is nearer, so it is not a call NID.
+        // NAC: that codeword is nearer, so it is not a call NID, and the
+        // candidates do not take it for the LDU2 either.
         let nac = Nac::new(LOCKED_NAC);
         let transmitted = make_nid_word(LOCKED_NAC, LDU2);
         let mut rng = SmallRng::seed_from_u64(157);
         let received = std::iter::repeat_with(|| {
-            let pattern = rand::seq::index::sample(&mut rng, 64, 14)
-                .iter()
-                .fold(0u64, |pattern, bit| pattern | 1u64 << bit);
-            NidWord::from_dibits(&u64_to_dibits(transmitted ^ pattern)).unwrap()
+            NidWord::from_dibits(&u64_to_dibits(
+                transmitted ^ nid_test_support::random_errors(&mut rng, 14),
+            ))
+            .unwrap()
         })
         .find(|received| {
             let bch = received.decode();
-            bch.integrity_ok
-                && bch.access_code != nac
-                && NidCandidates::new(nac).decode(*received).is_some()
+            bch.integrity_ok && bch.access_code != nac
         })
         .unwrap();
+        assert_eq!(NidCandidates::new(nac).decode(received), None);
         let mut receiver = locked_receiver();
 
         let events = feed_nid(&mut receiver, received.value());

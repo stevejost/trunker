@@ -96,6 +96,12 @@ pub enum RxFilterError {
 
 /// The receive filter every CQPSK demodulator in this process uses, when
 /// chosen at start-up (the hidden `--cqpsk-rx-filter` option).
+///
+/// Temporary: this global, [`CqpskRxFilter::Rrc`], [`RxFilterError`] and
+/// the hidden option exist only for the live A/B of #155, and are to be
+/// removed once it is done. If the switch has to outlive that A/B, move it
+/// into `PipelineConfig` (next to `nid_integrity`) instead of keeping a
+/// process-wide global.
 static PROCESS_RX_FILTER: OnceLock<CqpskRxFilter> = OnceLock::new();
 
 /// Choose the receive filter for every CQPSK demodulator built from now

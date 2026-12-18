@@ -66,75 +66,23 @@ const CENTER_FREQUENCY_HZ: u64 = 852_453_125;
 /// The control channel during the capture, in Hz.
 const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 
-// Gold values, measured on feat/measure-round (2026-12-17) with this test
-// (`--nocapture` prints them) and with `p25 trunk --input <wav> --frequency
-// 853450000 --modulation cqpsk --max-voices 0 --json-output` (release
-// build). That JSON is byte-identical to the epic/live-sdr build's on the
-// CF32 conversion of the capture (md5 f83589e142a3ea34cad512f19745b554).
-// An intended change to the decode must re-measure them.
+// Gold values, measured with this test (`--nocapture` prints them) and with
+// `p25 trunk --input <wav> --frequency 853450000 --modulation cqpsk
+// --max-voices 0 --json-output` (release build). An intended change to the
+// decode must re-measure them and explain every difference, per frequency
+// and for the control channel, in its commit message. docs/DECODER.md
+// ("Gold Baseline History") keeps the account of each past change.
 //
-// Re-measured on fix/golay (#146): the complete Golay (23,12) decoder adds
-// 557 voice frames (56,435 -> 56,992) that the old decoder dropped as
-// uncorrectable, and 557 lines. Every frame decoded before is unchanged
-// and every other line is identical; only the digest, the line count and
-// the voice frame count moved.
-//
-// Re-measured on feat/rx-filter (#155): the CQPSK receive filter is now
-// flat over the TIA-102.BAAA-B transmitted spectrum instead of a root
-// raised cosine, which left about 22 dB of ISI. Voice frames 56,992 ->
-// 58,720 (+1,728): 1,368 frames that were lost inside calls now decode,
-// 297 more frames sit at call edges (LDUs before or after the first and
-// last decoded one, which `lost` does not count), and two calls are new
-// (852.6875 TG 3277, 54 frames; 851.85 TG 3671, 9 frames), so calls
-// 329 -> 331. Of the +1,728, the weak
-// four give 1,485 and 853.6125 144. The control channel loses no TSBK and
-// gains two whole TSDUs (6 TSBKs): one at the start, where it acquires
-// earlier (an IDEN_UP that also resolves the frequency of 23 earlier
-// TSBKs), and one mid-run. Lines 91,026 -> 93,495.
-//
-// Re-measured on feat/sync-flywheel (#156): the CQPSK frame sync accepts
-// 6 of 48 bit errors (3 of 24 dibits before), a missed sync inside a
-// voice transmission is coasted, and the slicer recalibrates only from
-// clean syncs. Voice frames 58,720 -> 59,071 (+351): 306 frames lost
-// inside calls now decode and 45 more sit at call edges. By channel:
-// 853.1625 +126, 852.7375 +90, 851.825 +72, 851.625 +45, 851.85 +9 and
-// 853.6125 +9; no other channel's voice frames change. The weak four's
-// missed LDUs fall 55 -> 23. The new lines are those frames plus the link
-// control (+44), low-speed data (+38), encryption sync (+19) and one
-// header word of the recovered LDUs and HDU. One of the link control
-// words is a TDULC on 853.8 between two calls (MFID 0x90, opcode 0x05).
-// No line is removed, and no recovered GRP_V_CH_USR names another
-// talkgroup than its call's. The
-// control channel is unchanged (12,147 TSBK lines). Lines 93,495 ->
-// 93,948.
-//
-// Re-measured for the LSD fix (feat/nid-candidates): the low-speed data
-// no longer leaves voice frame 9 eight dibits early when its first code
-// word fails. 72 frame 9s change in place, so only the digest moves: 8
-// go from 14 or 15 errors to fewer than 10, and 63 of the other 64 sit
-// in LDUs whose other frames are noisy too (most at a call's end). Voice
-// frames, lines and the control channel are unchanged.
-//
-// Re-measured for #157 (feat/nid-candidates). Voice frames 59,071 ->
-// 59,143 (+72), lines 93,948 -> 94,053 (+105):
-// - On a voice channel locked to a NAC, a NID that BCH cannot correct is
-//   matched against the call NIDs with that NAC. 15 LDUs (+135 frames,
-//   with their link control, encryption sync and low-speed data) and 12
-//   TDULC link control words are recovered: 851.625 +54, 851.825 +36,
-//   852.7375 +27, 853.1625 +9, 853.6125 +9. Every recovered GRP_V_CH_USR
-//   names its call's talkgroup. One recovered LDU1, the last before a
-//   call's TDULCs, decodes as garbage (frames of 13 to 15 errors).
-// - A NID that BCH decodes to another NAC is rejected. Those were 7 LDUs
-//   read one dibit late (the cyclic code turns 0x5FC into 0x7F1/0x7F2),
-//   emitted under those NACs with 12 to 15 errors per frame: 851.625 -36,
-//   851.825 -18, 853.6125 -9 (-63 frames).
-// Calls, talkgroups and the control channel (12,147 TSBK lines) are
-// unchanged. Weak four: impaired 7.27% -> 6.64%, LDUs missed 23 -> 18.
+// Last change (review of the CQPSK receiver round): candidate decoding no
+// longer accepts a NID that another NAC's codeword is nearer. One TDULC
+// link control word (CALL_TERM on 851.825, TG 3585) is no longer
+// recovered: lines 94,053 -> 94,052. Voice frames, calls and the control
+// channel (12,147 TSBK lines) are unchanged.
 
 /// FNV-1a digest of the default JSON output (every line).
-const EXPECTED_DECODE_DIGEST: u64 = 0xda19_0a6f_5c0c_c15b;
+const EXPECTED_DECODE_DIGEST: u64 = 0x7e13_5222_f223_1271;
 /// JSON lines in the default output.
-const EXPECTED_LINES: usize = 94_053;
+const EXPECTED_LINES: usize = 94_052;
 
 /// `voice_frame` lines in the decode.
 const EXPECTED_VOICE_FRAMES: usize = 59_143;
@@ -146,9 +94,6 @@ const EXPECTED_TALKGROUPS: usize = 42;
 const EXPECTED_CALLS: usize = 331;
 /// Calls whose start named a non-zero source unit. A call started from a
 /// grant update or from voice on a known channel has no source yet.
-///
-/// 319 before #155: of the two calls the receive filter recovers (TG 3671
-/// on 851.85 and TG 3277 on 852.6875), one starts with a source.
 const EXPECTED_SOURCED_CALLS: usize = 320;
 /// Most calls open at the same time. (The peak of voice pipelines is 11:
 /// a pipeline can run with no call, e.g. after a terminator.)
@@ -165,13 +110,9 @@ const WEAK_CHANNELS_MHZ: [f64; 4] = [851.625, 851.825, 852.7375, 853.1625];
 const GOOD_CHANNELS_MHZ: [f64; 3] = [851.05, 853.9, 853.2625];
 
 // Quality thresholds sit in the gaps between the two groups, with margin
-// on both sides. Measured with the spec receive filter (#155): the weak
-// channels 11.3-13.4 degrees, 14.1-15.8 dB, 6.4-12.8 % impaired; the good
-// ones 4.1-6.3 degrees, 22.6-40.0 dB, 0.0-0.96 % impaired. (With the RRC
-// before #155: weak 17.0-18.1 degrees, 10.6-11.2 dB, 20.8-32.4 %; good
-// 10.2-12.3 degrees, 14.7-17.0 dB, 0.0-0.96 %.) With the frame sync
-// flywheel (#156) the weak channels lose fewer frames: 5.9-9.8 %
-// impaired; the other figures are unchanged.
+// on both sides. Measured on the current decode: the weak channels
+// 11.3-13.4 degrees, 14.1-15.8 dB, 5.1-9.2 % impaired; the good ones
+// 4.1-6.3 degrees, 22.6-40.0 dB, 0.0-0.96 % impaired.
 
 /// A weak channel's RMS phase error is at least this, in degrees.
 const WEAK_MIN_PHASE_ERROR_DEG: f64 = 9.0;

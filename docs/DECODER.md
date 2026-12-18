@@ -279,9 +279,16 @@ spectrum is non-zero, and only rejects noise and adjacent energy above
 a root raised cosine (α = 0.2), the matched filter for an RRC
 transmitter. After the BAAA-B transmitter that cascade leaves a symbol
 signal-to-ISI ratio of only 22 dB (44 dB with the spec filter), which
-held even clean channels at about 11° of phase error. The hidden option
+held even clean channels at about 11° of phase error. Those figures are
+for the transmit and receive filters alone. The decimation filters ahead
+of the receive filter droop inside the signal band (at 2.4 MS/s about
+-0.5 dB at 1920 Hz and -1.2 dB at 2880 Hz), and the #155 review measured
+the end-to-end figure at about 29.5 dB at 2.4 MS/s and 26.6 dB at 6 MS/s
+(20.2 and 19.4 dB with the RRC). Compensating that droop is open work. The hidden option
 `--cqpsk-rx-filter rrc` brings the old filter back, for live A/B
-comparison only.
+comparison only. Its output matches the pre-#155 decoder except for
+`snr_est_db` in the `--quality` lines, which reads about 1 dB high: the
+SNR estimate's floor and noise bandwidth are those of the spec filter.
 
 #### 3c. Frame Sync Tolerance and the Flywheel (#156)
 
@@ -377,20 +384,29 @@ receiver settings and never transmitted; TIA-102.BAAD-B §2.5). Then:
   each, and were emitted under NAC 0x7F1 or 0x7F2.
 - **Candidates.** A NID that BCH cannot correct is compared with the
   words for the locked NAC and the DUIDs a call can continue with: LDU1,
-  LDU2, TDU and TDULC. The nearest is taken if it is within 16 bits and
+  LDU2, TDU and TDULC. The nearest is taken if it is within 16 bits,
   every other codeword with that NAC (all 16 DUIDs) is at least 4 bits
-  further away; otherwise the NID is rejected. A NID that BCH decodes to
-  another NAC is not compared: it is nearer that codeword (at most 11
-  bits) than any of the channel's (at least 12), and when it was tried,
-  it turned a one-dibit-late LDU2 into an LDU of misaligned frames.
+  further away, and no codeword with another NAC (all 65,536 codewords
+  are searched) is nearer; otherwise the NID is rejected. A tie with
+  another NAC goes to the locked one. A NID that BCH decodes to another
+  NAC is not compared: it is nearer that codeword (at most 11 bits) than
+  any of the channel's (at least 12), and when it was tried, it turned a
+  one-dibit-late LDU2 into an LDU of misaligned frames.
 
-A random word passes the candidate test with probability about 1.4e-4;
+A random word passes the candidate test with probability about 8e-5;
 on a locked channel, BCH alone accepted 5.5e-3 of random words (any NAC)
 before the gate. A transmitted NID is taken for the wrong DUID only if 14
 or more of its errors fall where two codewords differ; in simulation
-none was, from 12 to 17 errors, and 94% of NIDs with 16 errors were
-recovered. Words BCH corrects with the locked NAC are accepted as
-before (t = 11 is kept on purpose: d419cc7).
+none was, from 12 to 20 errors. Of the NIDs BCH cannot correct, 100% are
+recovered with 12 errors, 94% with 14 and 33% with 16. Another system's
+call NID with 12 to 16 errors is accepted about 8e-5 of the time (6e-4
+before the other-NAC check). Asking for 4 bits of margin against every
+NAC, as for the DUIDs, would leave the candidates almost useless: some
+one of the 65,536 codewords is nearly always within 17 bits of a word
+with 14 errors, so recovery would fall to 47% at 12 errors and to none
+from 14 errors up. Even the 1-bit margin cost 3 genuine LDUs on each of
+RUSH and RUSH1M and removed no wrong data. Words BCH corrects with the
+locked NAC are accepted as before (t = 11 is kept on purpose: d419cc7).
 
 On the rush-hour capture (304 s) the candidates recover 15 LDUs and 16
 TDULCs, at 12 to 16 bits. In 14 of the LDUs the link control or
@@ -402,8 +418,11 @@ The 15th, the last LDU1 before a call's TDULCs, decodes as garbage
 transmitter cut it short; BCH-decoded LDUs at call ends do the same. 12 of the 16 TDULCs carry a link
 control word that passes Reed-Solomon; the other 4 emit no line. The gate
 drops 7 LDUs read one dibit late (63 frames of 12 to 15 errors). Voice
-frames 59,071 → 59,143; the weak four's impaired frames 7.34% → 6.64%,
-their missed LDUs 23 → 18; the control channel is unchanged.
+frames 59,071 → 59,143; the weak four's impaired frames 7.27% → 6.64%
+(measured after the low-speed data fix, which had moved them from
+7.34%), their missed LDUs 23 → 18; the control channel is unchanged.
+The other-NAC check, added in review, gives up one of the 12 TDULC link
+control words (see the history below).
 
 **NID Integrity Policy** (`NidIntegrityPolicy`):
 - **Strict** (default): Reject NIDs that neither BCH nor the candidates
@@ -643,3 +662,99 @@ Each voice channel:
 | IMBE frame | 88 bits → 160 PCM samples | TIA-102.BACA |
 | Audio rate | 8000 Hz | TIA-102.BACA |
 | Max decimation/stage | 10x | `pipeline.rs` |
+
+---
+
+## Gold Baseline History
+
+Each intended change to the decode re-measures the gold baselines and
+explains every difference. The tests keep only the current values and
+the last change. Earlier accounts are kept here.
+
+### Rush-hour capture (`tests/rush_hour_gold.rs`)
+
+The first baseline was measured on feat/measure-round (2026-12-17) and was
+byte-identical to the epic/live-sdr build's output on the CF32 conversion
+of the capture (md5 f83589e142a3ea34cad512f19745b554).
+
+- **#146 (complete Golay (23,12) decoder):** 557 voice frames that the
+  old decoder dropped as uncorrectable now decode (56,435 → 56,992), with
+  557 more lines. Every frame decoded before is unchanged and every other
+  line is identical.
+- **#155 (CQPSK receive filter):** voice frames 56,992 → 58,720 (+1,728).
+  By channel: the weak four +1,485, 853.6125 +144, 852.6875 +54 (a new
+  call, TG 3277), 851.85 +27 (a new 9-frame call, TG 3671, and 18 lost
+  frames recovered), 851.8 +9 (an LDU at a call edge: frames expected
+  2,097 → 2,106) and 852.3 +9 (lost 9 → 0). In all, 1,368 frames that
+  were lost inside calls now decode, 297 more sit at call edges (which
+  `lost` does not count) and 63 are in the two new calls. Calls 329 →
+  331. 851.8 and 852.3 are good channels, and both improved. No good
+  channel's impaired share rose by more than 0.3 points (the most was
+  852.6875, 0.33% → 0.49%). The control channel loses no TSBK and gains
+  two whole TSDUs (6 TSBKs): one at the start, where it acquires earlier
+  (an IDEN_UP that also resolves the frequency fields of 24 earlier
+  control channel lines; the #155 commit message says 23), and one
+  mid-run. Lines 91,026 → 93,495.
+- **#156 (frame sync tolerance and the LDU flywheel):** voice frames
+  58,720 → 59,071 (+351): 306 frames lost inside calls now decode and 45
+  more sit at call edges. By channel: 853.1625 +126, 852.7375 +90,
+  851.825 +72, 851.625 +45, 851.85 +9 and 853.6125 +9. No other channel
+  changes. The weak four's missed LDUs fall 55 → 23. The new lines are
+  those frames, the link control (+44), the low-speed data (+38), the
+  encryption sync (+19) and one header word of the recovered LDUs and
+  HDU. One of the link control words is a TDULC on 853.8 between two
+  calls (MFID 0x90, opcode 0x05). No line is removed, and no recovered
+  GRP_V_CH_USR names a talkgroup other than its call's. The control
+  channel is unchanged (12,147 TSBK lines). Lines 93,495 → 93,948.
+- **Low-speed data fix:** voice frame 9 no longer starts eight dibits
+  early when the first LSD code word fails. 72 frame 9s change in place,
+  so only the digest moves: 8 go from 14 or 15 errors to fewer than 10,
+  and 63 of the other 64 sit in LDUs whose other frames are noisy too
+  (most at a call's end). The weak four's impaired share moves from
+  7.34% to 7.27%.
+- **#157 (NAC lock and NID candidates):** voice frames 59,071 → 59,143
+  (+72), lines 93,948 → 94,053 (+105). The candidates recover 15 LDUs
+  (+135 frames, with their link control, encryption sync and low-speed
+  data) and 12 TDULC link control words: 851.625 +54, 851.825 +36,
+  852.7375 +27, 853.1625 +9, 853.6125 +9. The NAC gate drops 7 LDUs read
+  one dibit late (63 frames of 12 to 15 errors that were emitted under
+  NAC 0x7F1 or 0x7F2): 851.625 −36, 851.825 −18, 853.6125 −9. Calls,
+  talkgroups and the control channel are unchanged. The weak four:
+  impaired 7.27% → 6.64%, missed LDUs 23 → 18.
+- **Review of the CQPSK receiver round (other-NAC check):** one TDULC link
+  control word recovered by #157 (CALL_TERM on 851.825, TG 3585) now has
+  another NAC's codeword nearer than its call NID, so it is rejected.
+  Lines 94,053 → 94,052. Voice frames, calls, every quality figure but
+  that call's measured symbols (9,448 → 9,481, as the data units framed
+  after the rejected NID differ), and the control channel are unchanged.
+  On RUSH1M the same check drops one LDU1 on 851.675 (TG 4059: 9 frames,
+  its link control and low-speed data) and one TDULC link control word.
+
+### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
+
+TSBKs:
+
+- **#155:** 9,897 → 9,900. Two whole TSDUs are gained (one at the start,
+  where it acquires earlier, and one mid-run), and one is lost at about
+  151 s (SYNC_BCST 04:16:17.100Z with its 0x05 and RFSS_STS_BCST blocks).
+  That TSDU is never framed (no CRC fails in either run, and a permissive
+  NID does not bring it back), so its frame sync or NID was marginal.
+- **#156:** 9,900 → 9,903. The frame sync now tolerates 6 of 48 bit
+  errors, and the TSDU at about 151 s (3 TSBKs) is back. No other TSBK
+  changes.
+
+Voice frames:
+
+- **#146:** with this test's config and only 852.350 MHz listed, the
+  complete Golay (23,12) decoder keeps 103 frames the old one dropped
+  (11,102 → 11,205 in `p25 trunk --json-output`, which agrees). The
+  constant was 11,064 before.
+- **#155:** 11,205 → 11,475. 851.85 MHz +252 (234 lost frames recovered,
+  18 more at a call edge) and 853.1625 MHz +18 (lost frames recovered).
+  Every other channel and call is unchanged.
+- **#156:** 11,475 → 11,592, all on 851.85 MHz (+117: 99 lost frames
+  recovered, 18 more at a call edge; LDUs missed 16 → 5).
+- **#157:** 11,592 → 11,601. One LDU2 on 851.85 MHz whose NID BCH could
+  not correct (LDUs missed 5 → 4). The LSD fix changes 21 voice frame 9s
+  in place (4 now decode with fewer than 10 errors) and adds none.
+- **Review (other-NAC check):** unchanged; the output is byte-identical.
