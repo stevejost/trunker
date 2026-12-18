@@ -51,7 +51,7 @@ IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
 │  (fm_demod.rs, timing.rs)     │ │  (cqpsk_demod.rs)                      │
 │                               │ │                                        │
 │  IQ ──► FM Discriminator      │ │  IQ ──► AGC                            │
-│     ──► DC Blocker            │ │     ──► Receive Filter (flat to 2880)  │
+│     ──► DC Blocker            │ │     ──► Receive Filter (flat to 4000)  │
 │     ──► RRC Matched Filter    │ │     ──► Gardner TED + Interpolator     │
 │     ──► Symbol Timing (M&M)   │ │     ──► Differential Decoder           │
 │     ──► 4-Level Slicer        │ │     ──► Costas PLL                     │
@@ -246,7 +246,7 @@ IQ @ 24 kHz
 AGC ───────────────► Automatic gain control (normalizes power)
     │
     ▼
-Receive Filter ────► Flat to 2880 Hz, cosine taper to zero at 3840 Hz
+Receive Filter ────► Flat to 4000 Hz, cosine taper to zero at 6000 Hz
     │                 51 taps, Blackman window, operates on I+jQ
     ▼
 Gardner TED ───────► Gardner timing error detector
@@ -272,28 +272,53 @@ Frame Sync ────────► Same 48-bit comparison as C4FM
                       Threshold: ≤ 6 of 48 bits differ (#156)
 ```
 
-The transmitter shapes CQPSK with the *full* Nyquist raised cosine of
-TIA-102.BAAA-B §8.3 and §8.5 (flat to 1920 Hz, zero from 2880 Hz), which
-has no intersymbol interference (ISI) on its own. So the receive filter
-must not shape the pulse again: it is flat wherever the transmitted
-spectrum is non-zero, and only rejects noise and adjacent energy above
-2880 Hz. BAAA-B does not specify a CQPSK receive filter. Until #155 we used
-a root raised cosine (α = 0.2), the matched filter for an RRC
-transmitter. After the BAAA-B transmitter that cascade leaves a symbol
-signal-to-ISI ratio of only 22 dB (44 dB with the spec filter), which
-held even clean channels at about 11° of phase error. Those figures are
-for the transmit and receive filters alone. The decimation filters ahead
-of the receive filter droop inside the signal band (at 2.4 MS/s about
--0.5 dB at 1920 Hz and -1.2 dB at 2880 Hz), and the #155 review measured
-the end-to-end figure at about 29.5 dB at 2.4 MS/s and 26.6 dB at 6 MS/s
-(20.2 and 19.4 dB with the RRC). Compensating that droop is open work. The hidden option
-`--cqpsk-rx-filter rrc` brings the old filter back, for live A/B
-comparison only. It reverts the receive filter alone. The sync flywheel, the LSD
-fix and NID candidates stay active, so the output is not the pre-#155
-decoder's. Phase error returns to the old level. Under rrc, `snr_est_db` in
-the `--quality` lines reads about 0.3 dB high on average (range -0.4 to
-+0.8 dB), because the SNR estimate's floor and noise bandwidth are those of
-the spec filter.
+TIA-102.BAAA-B §8.3 and §8.5 shape CQPSK with the *full* Nyquist raised
+cosine (flat to 1920 Hz, zero from 2880 Hz), which has no intersymbol
+interference (ISI) on its own, so the receive filter must not shape the
+pulse again: it must be flat wherever the transmitted spectrum is
+non-zero. BAAA-B does not specify a CQPSK receive filter. Until #155 we
+used a root raised cosine (α = 0.2), the matched filter for an RRC
+transmitter, which leaves a symbol signal-to-ISI ratio (SIR) of only
+22 dB after the BAAA-B pulse. #155 replaced it with a raised cosine
+shaped filter flat over the BAAA-B band (to 2880 Hz, zero at 3840 Hz).
+
+The SRRCS transmitters do not send the BAAA-B pulse. Measured on the
+air with the bench (#164: four recordings, two receivers, control and
+voice channels, all within 0.2 dB to 4 kHz), their pulse is linear and
+Gaussian with B·T 0.423: −3 dB at 2030 Hz, −11.7 dB at 4 kHz, −26 dB at
+6 kHz, then a cliff (−30 dB at 6.25 kHz). It is nearly Nyquist on its
+own (about −35 dB of ISI), so what creates ISI is a receive filter
+narrower than the pulse. Behind the decimators the #155 filter left only
+23 to 29 dB of SIR on it (at carrier offsets of 0 to 600 Hz). Since #165
+the filter keeps the raised cosine shape and 51 taps but is flat to
+4000 Hz and zero at 6000 Hz, edges taken from the measurement:
+
+| Symbol SIR against the measured pulse (decimator + receive filter) | 0 Hz offset | 600 Hz offset |
+|---|---|---|
+| #155 filter (2880/3840), 2.4 MS/s | 26.5 dB | 22.6 dB |
+| #155 filter (2880/3840), 6 MS/s | 28.8 dB | 23.4 dB |
+| #165 filter (4000/6000), 2.4 MS/s | 46.8 dB | 42.2 dB |
+| #165 filter (4000/6000), 6 MS/s | 43.1 dB | 38.1 dB |
+
+At every supported rate (2.4 to 9.6 MS/s) it is 37.6 dB or more up to
+600 Hz off. `dsp/cqpsk_rx_filter.rs` guards this (≥ 35 dB at 2.4 and
+6 MS/s, 0 and 600 Hz) with the pulse modelled in `dsp/cqpsk_mod.rs`
+(`TransmitPulse::MeasuredSrrcs`). The decimators' in-band droop needs no
+compensation: with the wider filter it acts as part of a near-matched
+response, and the loss against a matched filter is only 0.41 dB at
+2.4 MS/s and 0.24 dB at 6 MS/s. Against the BAAA-B pulse, which is not
+on the air, the same chain gives 25 to 31 dB, because that droop now
+falls inside a band the filter passes flat; the test keeps that case
+documented. On the clip bench the on-air optimum is flat between edges
+of 4000 and 5500 Hz; 4000/6000 ranks first over every SRRCS clip, and
+the old edges fail two holdout clips.
+
+The hidden option `--cqpsk-rx-filter rrc` brings the RRC back, for live
+A/B comparison only. It reverts the receive filter alone: the sync
+flywheel, the LSD fix and NID candidates stay active, so the output is
+not the pre-#155 decoder's. Under rrc, `snr_est_db` in the `--quality`
+lines is not calibrated, because the SNR estimate's floor and noise
+bandwidth are those of the spec filter.
 
 #### 3c. Frame Sync Tolerance and the Flywheel (#156)
 
@@ -736,6 +761,18 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   On RUSH1M the same check drops one LDU1 on 851.675 (TG 4059: 9 frames,
   its link control and low-speed data) and one TDULC link control word.
 
+- **#165 (receive filter matched to the measured on-air pulse):** voice
+  frames 59,143 → 59,278 (+135), all on channels that were impaired:
+  851.625 +54, 851.825 +27, 852.7375 +27, 853.1625 +9 (the weak four:
+  impaired 6.64% → 3.45%, LDUs missed 18 → 5) and 853.6125 +18 (2.93% →
+  1.84%; one more LDU found, frames expected +9). No channel loses a
+  frame; all voice channels together go from 1.97% to 1.23% impaired.
+  The recovered LDUs add 73 link control, 6 encryption sync and 16
+  low-speed data lines. The control channel gains one TSBK (an
+  RFSS_STS_BCST) and loses none: 12,147 → 12,148. Calls (331),
+  talkgroups (42) and voice frequencies (23) are unchanged. Phase error
+  drops by 1.3 to 3.2° on every channel. Lines 94,052 → 94,283.
+
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 
 TSBKs:
@@ -764,3 +801,8 @@ Voice frames:
   not correct (LDUs missed 5 → 4). The LSD fix changes 21 voice frame 9s
   in place (4 now decode with fewer than 10 errors) and adds none.
 - **Review (other-NAC check):** unchanged; the output is byte-identical.
+- **#165:** 11,601 → 11,628, on the two weak channels only: 851.85 MHz
+  +18 (impaired 12.48% → 8.30%, LDUs missed 4 → 2) and 853.1625 MHz +9
+  (one more LDU found; 3.21% → 1.45%). TSBKs unchanged (9,903, every line
+  identical). With the candidate list the first probe of 852.350 MHz now
+  acquires (at 1 s, against 3 s).

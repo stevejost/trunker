@@ -83,19 +83,25 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// Last change (review of the CQPSK receiver round): candidate decoding no
-// longer accepts a NID that another NAC's codeword is nearer. One TDULC
-// link control word (CALL_TERM on 851.825, TG 3585) is no longer
-// recovered: lines 94,053 -> 94,052. Voice frames, calls and the control
-// channel (12,147 TSBK lines) are unchanged.
+// Last change (#165, the CQPSK receive filter matched to the measured
+// on-air pulse: flat to 4000 Hz, zero at 6000 Hz, instead of 2880/3840).
+// Voice frames 59,143 -> 59,278 (+135), all on channels that were
+// impaired: 851.625 +54, 851.825 +27, 852.7375 +27, 853.1625 +9 (the weak
+// four: impaired 6.64% -> 3.45%, LDUs missed 18 -> 5) and 853.6125 +18
+// (2.93% -> 1.84%; one more LDU found, so 9 more frames expected). No
+// channel lost a frame. The recovered LDUs add 73 link_control, 6
+// crypto_control and 16 data_fragment lines. The control channel gains
+// one TSBK (an RFSS_STS_BCST, 12,147 -> 12,148) and loses none: every
+// baseline TSBK is in the new decode, in order and unchanged. Calls (331),
+// talkgroups and voice frequencies are unchanged. Lines 94,052 -> 94,283.
 
 /// FNV-1a digest of the default JSON output (every line).
-const EXPECTED_DECODE_DIGEST: u64 = 0x7e13_5222_f223_1271;
+const EXPECTED_DECODE_DIGEST: u64 = 0xfbcd_6ec2_abe8_651c;
 /// JSON lines in the default output.
-const EXPECTED_LINES: usize = 94_052;
+const EXPECTED_LINES: usize = 94_283;
 
 /// `voice_frame` lines in the decode.
-const EXPECTED_VOICE_FRAMES: usize = 59_143;
+const EXPECTED_VOICE_FRAMES: usize = 59_278;
 /// Distinct voice channel frequencies carrying voice frames.
 const EXPECTED_VOICE_FREQUENCIES: usize = 23;
 /// Distinct talkgroups carrying voice frames.
@@ -121,22 +127,24 @@ const GOOD_CHANNELS_MHZ: [f64; 3] = [851.05, 853.9, 853.2625];
 
 // Quality thresholds sit in the gaps between the two groups, with margin
 // on both sides. Measured on the current decode: the weak channels
-// 11.3-13.4 degrees, 14.1-15.8 dB, 5.1-9.2 % impaired; the good ones
-// 4.1-6.3 degrees, 22.6-40.0 dB, 0.0-0.96 % impaired.
+// 8.1-11.4 degrees, 14.8-17.8 dB, 2.4-5.1 % impaired; the good ones
+// 1.9-3.4 degrees, 25.6-32.2 dB, 0.0-0.96 % impaired. (#165 moved both
+// groups: the weak channels from 11.3-13.4 degrees and 5.1-9.2 %, the good
+// ones from 4.1-6.3 degrees.)
 
 /// A weak channel's RMS phase error is at least this, in degrees.
-const WEAK_MIN_PHASE_ERROR_DEG: f64 = 9.0;
+const WEAK_MIN_PHASE_ERROR_DEG: f64 = 6.0;
 /// A weak channel's SNR estimate is at most this, in dB.
-const WEAK_MAX_SNR_DB: f64 = 19.0;
+const WEAK_MAX_SNR_DB: f64 = 21.0;
 /// At least this percentage of a weak channel's frames is impaired.
-const WEAK_MIN_IMPAIRED_PCT: f64 = 3.5;
+const WEAK_MIN_IMPAIRED_PCT: f64 = 1.8;
 
 /// A good channel's RMS phase error is at most this, in degrees.
-const GOOD_MAX_PHASE_ERROR_DEG: f64 = 8.0;
+const GOOD_MAX_PHASE_ERROR_DEG: f64 = 5.0;
 /// A good channel's SNR estimate is at least this, in dB.
-const GOOD_MIN_SNR_DB: f64 = 20.0;
+const GOOD_MIN_SNR_DB: f64 = 23.0;
 /// At most this percentage of a good channel's frames is impaired.
-const GOOD_MAX_IMPAIRED_PCT: f64 = 2.5;
+const GOOD_MAX_IMPAIRED_PCT: f64 = 1.5;
 
 /// FNV-1a 64-bit offset basis.
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;

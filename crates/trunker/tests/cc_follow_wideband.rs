@@ -69,14 +69,16 @@ const HEARTBEAT_SECONDS: u64 = 1;
 /// cold starts across this capture, 9 failed to acquire within 1.5 s
 /// with the spec filter and 1 with RRC; on the rush-hour capture none
 /// failed with either. The fix is a frequency-locked loop ahead of the
-/// Costas loop, not the receive filter.
+/// Costas loop, not the receive filter. (With the #165 filter the first
+/// probe acquires: 1 s, 9,861 TSBKs. Which quadrant a cold start picks
+/// is still chance, so the bound stays.)
 const MAX_ACQUISITION_SECONDS: u32 = 4;
 
 /// TSBKs in a single-frequency run of the whole capture.
 ///
 /// Last changed by #156 (9,900 -> 9,903): the frame sync's tolerance
-/// brings back a TSDU at about 151 s. docs/DECODER.md ("Gold Baseline
-/// History") has the earlier changes.
+/// brings back a TSDU at about 151 s; #165 left it unchanged.
+/// docs/DECODER.md ("Gold Baseline History") has the earlier changes.
 const BASELINE_TSBKS: usize = 9_903;
 
 /// TSBKs the probes may cost (about 40 per second).
@@ -88,10 +90,14 @@ const MAX_TSBKS_LOST: usize = 140;
 /// Voice frames in a single-frequency run of the whole capture, which
 /// agrees with `p25 trunk --json-output`.
 ///
-/// Last changed by #157 (11,592 -> 11,601): one LDU2 on 851.85 MHz whose
-/// NID BCH could not correct. docs/DECODER.md ("Gold Baseline History")
-/// has the earlier changes.
-const BASELINE_VOICE_FRAMES: usize = 11_601;
+/// Last changed by #165 (11,601 -> 11,628): the receive filter matched to
+/// the measured on-air pulse recovers frames on the two weak channels
+/// only, 851.85 MHz +18 (impaired 12.48% -> 8.30%, LDUs missed 4 -> 2)
+/// and 853.1625 MHz +9 (one more LDU found; 3.21% -> 1.45%). No other
+/// channel changes, and the single-frequency run keeps all 9,903 TSBKs,
+/// in order and unchanged. docs/DECODER.md ("Gold Baseline History") has
+/// the earlier changes.
+const BASELINE_VOICE_FRAMES: usize = 11_628;
 
 /// Largest fraction of voice frames the probe may cost (one call is
 /// granted in the first 1.25 s).

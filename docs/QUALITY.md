@@ -65,7 +65,7 @@ A dash means there was nothing to measure.
 | `evm_pct`, `evm_db` | %, dB | RMS error vector magnitude relative to the RMS ideal symbol. For CQPSK that is the unit circle (phase EVM). For C4FM it is the RMS of the ideal levels ±1 and ±3, √5 levels. |
 | `phase_error_rms_deg` | degrees | CQPSK: RMS phase error of the differential symbols. Null for C4FM. |
 | `deviation_error_rms_hz` | Hz | C4FM: RMS deviation error (one level is 600 Hz). Null for CQPSK. |
-| `snr_est_db` | dB | CQPSK: Es/N0 estimated from the phase error. The demodulator's own 4.1° error floor is removed first, and the receive filter's noise bandwidth (1.09 dB wider than the symbol rate) is added back. Within 0.75 dB of the true Es/N0 from 10 to 24 dB on a synthetic signal. At 8 dB it reads about 1 dB high, and below that it saturates near 8 dB. Above about 24 dB the floor dominates, so a high figure means only "very clean". 40 dB is the maximum. Null for C4FM. |
+| `snr_est_db` | dB | CQPSK: Es/N0 estimated from the phase error. The demodulator's own 1.1° error floor is removed first, and the receive filter's effective noise bandwidth on the on-air pulse (0.73 dB wider than the symbol rate) is added back. Within 0.25 dB of the true Es/N0 from 10 to 30 dB on a synthetic signal with the measured SRRCS pulse. At 8 dB it reads about 1 dB high, and below that it saturates near 8 dB. Above about 30 dB the floor dominates, so a high figure means only "very clean". 40 dB is the maximum. In a wideband decode the decimator narrows the noise bandwidth a little, so the figure reads 0.3 to 0.5 dB high. Null for C4FM. |
 | `power_dbfs` | dBFS | Mean received power while synced: the IF power (channel filtered, before any AGC) averaged over each measured symbol's period. 0 dBFS is \|x\|² = 1. |
 | `sync_losses` | | Transmissions that missed at least one whole LDU. |
 | `ldus_missed` | LDUs | Whole LDUs missed (each is 9 frames, 180 ms). |
@@ -102,18 +102,23 @@ On the SRRCS rush-hour capture the two groups separate cleanly:
 
 | Group | Phase error | SNR | Impaired |
 |-------|-------------|-----|----------|
-| Channels that sound clean | 4 to 6.5° | 22 to 40 dB | under 1% |
-| Channels that sound bad | 11 to 13.5° | 14 to 16 dB | 6 to 13% |
+| Channels that sound clean | 1.8 to 4° | 24 to 33 dB | under 1.2% |
+| Channels that sound bad | 8 to 11.5° | 15 to 18 dB | 2.4 to 5% |
 
-As a rough guide for CQPSK: below 7° (SNR above 20 dB) sounds clean.
-Around 9° (18 dB) the listener hears the odd repeat. From 11° (16 dB)
-repeats are frequent, and above about 15° (13 dB) the audio breaks up. The
-control channels measure 4.6° (rush hour) to 7° (the CC sample).
+As a rough guide for CQPSK: below 7° (SNR above 19 dB) sounds clean.
+Around 9° (17 dB) the listener hears the odd repeat. From 11° (15 dB)
+repeats are frequent, and above about 15° (12 dB) the audio breaks up.
+Clean channels read about 2 to 3°, near the demodulator's own floor. The
+control channels measure 2.9° (RUSH1M) and 3.3° (rush hour) to 5.2° (the
+CC sample).
 
-These figures are for the receive filter that is flat over the
-transmitted spectrum (#155). Before it, the receiver's own intersymbol
-interference held even clean channels at 10 to 12° (15 to 17 dB), and the
-bad ones measured 17 to 18° with 21 to 33% impaired.
+These figures are for the receive filter flat over the pulse the SRRCS
+transmitters actually send (#165: a Gaussian measured on the air, much
+wider than the TIA-102.BAAA-B raised cosine). With the earlier filter,
+flat only over the BAAA-B band (#155), the filter itself cut the pulse:
+clean channels read 4 to 6.5° and the bad ones 11 to 13.5° with 5 to 9%
+impaired. Before #155, with an RRC receive filter, even clean channels
+read 10 to 12° and the bad ones 17 to 18° with 21 to 33% impaired.
 
 To compare these figures between two decodes, per channel and per class,
 see [TUNING.md](TUNING.md).

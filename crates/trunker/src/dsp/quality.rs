@@ -18,7 +18,7 @@
 
 use std::f64::consts::FRAC_PI_4;
 
-use super::cqpsk_rx_filter::SPEC_RX_NOISE_BANDWIDTH_DB;
+use super::cqpsk_rx_filter::RX_EFFECTIVE_NOISE_BANDWIDTH_DB;
 use crate::pipeline::Modulation;
 
 /// Largest ideal symbol level on the 4-level scale.
@@ -36,18 +36,20 @@ const C4FM_HERTZ_PER_LEVEL: f64 = 600.0;
 const C4FM_MEAN_SQUARED_LEVEL: f64 = 5.0;
 
 /// RMS phase error of the CQPSK demodulator on a noise-free signal, in
-/// radians (4.1°).
+/// radians (1.1°).
 ///
-/// Measured by modulating random dibits with `cqpsk_modulate` (the
-/// TIA-102.BAAA-B raised cosine), adding white Gaussian noise at Es/N0 of
-/// 40 dB, and running the result through `CqpskDemodulator` with the spec
-/// receive filter (#155): the RMS phase error levels off at about 4.1°
-/// (4.5° at 30 dB, 3.7° at 80 dB). It comes from the demodulator itself
-/// (Gardner timing jitter, Costas loop noise and the small ISI left by the
-/// 51-tap filters), so it is subtracted before the phase error is turned
-/// into an SNR estimate. Before #155 the RRC receive filter put the floor
-/// at 6.3° on an RRC test signal, and at 11.8° on a BAAA-B one.
-pub const CQPSK_PHASE_ERROR_FLOOR_RAD: f64 = 4.1 * std::f64::consts::PI / 180.0;
+/// Measured by modulating random dibits with the measured on-air pulse
+/// (`TransmitPulse::MeasuredSrrcs`, #164) and running them through
+/// `CqpskDemodulator` with the default receive filter (#165), at Es/N0 of
+/// 80 dB: 1.08° (1.25° at 40 dB, where the noise adds 0.6°). It comes
+/// from the demodulator itself (Gardner timing jitter, Costas loop noise
+/// and the ISI left by the pulse and the 51-tap filter), so it is
+/// subtracted before the phase error is turned into an SNR estimate.
+/// Before #165 it was 4.1°, measured on the BAAA-B raised cosine through
+/// the 2880/3840 Hz filter (2.0° through the #165 filter); before #155,
+/// with the RRC receive filter, 6.3° on an RRC test signal and 11.8° on
+/// a BAAA-B one.
+pub const CQPSK_PHASE_ERROR_FLOOR_RAD: f64 = 1.1 * std::f64::consts::PI / 180.0;
 
 /// Largest SNR estimate, in dB: the estimate when the measured phase error
 /// is at or below the floor.
@@ -147,17 +149,17 @@ impl SymbolQuality {
 /// radians.
 ///
 /// At high SNR, differential detection gives a phase error variance of
-/// about B/(Es/N0), where B is the receive filter's noise bandwidth in
-/// symbol rates. The demodulator's own floor
+/// about B/(Es/N0), where B is the receive filter's effective noise
+/// bandwidth in symbol rates. The demodulator's own floor
 /// ([`CQPSK_PHASE_ERROR_FLOOR_RAD`]) is removed first, and B
-/// ([`SPEC_RX_NOISE_BANDWIDTH_DB`]) added back. Calibrated against a
-/// synthetic signal with known noise, the estimate is within 0.75 dB of
-/// Es/N0 from 10 to 24 dB. It reads about 1 dB high at 8 dB, and below
-/// that the phase error saturates and the estimate stays near 8 dB. Above
-/// about 24 dB the floor dominates, and the figure means only "very
-/// clean"; it is capped at 40 dB. With the old RRC receive filter (the
-/// hidden `--cqpsk-rx-filter rrc`) the noise bandwidth is the symbol rate
-/// and the estimate reads about 1 dB high.
+/// ([`RX_EFFECTIVE_NOISE_BANDWIDTH_DB`]) added back. Calibrated against a
+/// synthetic signal with the measured on-air pulse and known noise, the
+/// estimate is within 0.25 dB of Es/N0 from 10 to 30 dB. It reads about
+/// 1 dB high at 8 dB, and below that the phase error saturates and the
+/// estimate stays near 8 dB. Above about 30 dB the floor dominates, and
+/// the figure means only "very clean"; it is capped at 40 dB. With the
+/// old RRC receive filter (the hidden `--cqpsk-rx-filter rrc`) the floor
+/// and B are not the RRC's, so the estimate is off.
 ///
 /// On air this is a modulation error ratio (MER, an SINR): simulcast
 /// delay spread and co-channel interference count as noise, not only
@@ -168,7 +170,7 @@ pub fn cqpsk_snr_estimate_db(phase_error_rms_rad: f64) -> f64 {
     if noise <= 0.0 {
         return MAX_SNR_ESTIMATE_DB;
     }
-    (SPEC_RX_NOISE_BANDWIDTH_DB - 10.0 * noise.log10()).min(MAX_SNR_ESTIMATE_DB)
+    (RX_EFFECTIVE_NOISE_BANDWIDTH_DB - 10.0 * noise.log10()).min(MAX_SNR_ESTIMATE_DB)
 }
 
 /// Quality figures derived from [`SymbolQuality`] sums.
@@ -330,9 +332,9 @@ mod tests {
     #[test]
     fn snr_estimate_removes_the_floor_and_adds_the_noise_bandwidth() {
         // 0.1 rad of noise on top of the floor: 20 dB through an RRC, plus
-        // the spec filter's wider noise bandwidth.
+        // the receive filter's effective noise bandwidth.
         let total = (0.01 + CQPSK_PHASE_ERROR_FLOOR_RAD.powi(2)).sqrt();
-        let expected = 20.0 + SPEC_RX_NOISE_BANDWIDTH_DB;
+        let expected = 20.0 + RX_EFFECTIVE_NOISE_BANDWIDTH_DB;
         assert!((cqpsk_snr_estimate_db(total) - expected).abs() < 1e-9);
     }
 

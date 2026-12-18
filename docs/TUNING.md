@@ -163,8 +163,8 @@ test fails when it no longer matches the registry.
 | `agc.alpha` | 0.005 | 0.000001 to 1 | AGC power smoothing factor, per 24 kHz IF sample |
 | `agc.reference` | 0.85 | 0.01 to 10 | AGC target RMS amplitude (full scale 1.0) |
 | `rx_filter.rrc` | 0 | 0 or 1 | CQPSK receive filter: 0 the #155 spec filter, 1 the old RRC (alpha 0.2) |
-| `rx_filter.passband_edge_hz` | 2880 | 500 to 6000 | Spec receive filter: end of the flat passband, Hz |
-| `rx_filter.stopband_edge_hz` | 3840 | 600 to 12000 | Spec receive filter: where the cosine taper reaches zero, Hz |
+| `rx_filter.passband_edge_hz` | 4000 | 500 to 6000 | Spec receive filter: end of the flat passband, Hz |
+| `rx_filter.stopband_edge_hz` | 6000 | 600 to 12000 | Spec receive filter: where the cosine taper reaches zero, Hz |
 | `rx_filter.taps` | 51 | 5 to 255 | Receive filter taps at the 24 kHz IF (spec or RRC) |
 | `gardner.gain_mu` | 0.025 | 0 to 1 | Timing loop proportional gain, samples per unit of error |
 | `gardner.gain_omega` | 0.0000625 | 0 to 0.01 | Timing loop integral gain, samples/symbol per unit of error x abs(symbol) |
@@ -198,10 +198,12 @@ and `gardner.ted_power_alpha` (in the code they are `Option`s).
 
 **The normalisation experiments are gain-neutral at the nominal level.**
 The Gardner and Costas loops see symbols far above the AGC reference: the
-spec receive filter passes the signal band with about 6.1 dB of gain, so
-|symbol|² is about 2.94 at the nominal level (`agc.reference` 0.85) where
-the AGC output power is 0.72 (measured on the CC-sample clip: 3.26, as
-in-band noise adds to it). The pipeline derives this nominal symbol power
+spec receive filter passes the signal band with about 4.3 dB of gain, so
+|symbol|² is about 1.96 at the nominal level (`agc.reference` 0.85) where
+the AGC output power is 0.72. That nominal is computed on the BAAA-B
+raised cosine; the measured on-air pulse (#164) gives about 3.05, as the
+filter passes more of it. (With the #155 filter edges the nominal was
+2.94 and the CC-sample clip measured 3.26.) The pipeline derives this nominal symbol power
 from `agc.reference` and the receive filter's taps. Turning on
 `gardner.ted_power_alpha` scales the timing error to it
 (`gardner.ted_power_reference` 0 means "the nominal"; a value overrides

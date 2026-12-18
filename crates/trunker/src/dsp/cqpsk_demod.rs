@@ -294,6 +294,7 @@ impl Default for CqpskDemodulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dsp::cqpsk_mod::TransmitPulse;
     use crate::dsp::quality::SymbolQuality;
     use crate::pipeline::Modulation;
 
@@ -379,11 +380,15 @@ mod tests {
         assert!(!locked);
     }
 
-    /// Run random dibits from the BAAA-B transmitter, with white Gaussian
-    /// noise at `esn0_db`, through a demodulator with `rx_filter` and
-    /// return the quality sums of every symbol after the loops settle.
-    fn measured_quality(esn0_db: f64, rx_filter: CqpskRxFilter) -> SymbolQuality {
-        use crate::dsp::cqpsk_mod::cqpsk_modulate;
+    /// Run random dibits from a transmitter with `pulse`, with white
+    /// Gaussian noise at `esn0_db`, through a demodulator with `rx_filter`
+    /// and return the quality sums of every symbol after the loops settle.
+    fn measured_quality(
+        esn0_db: f64,
+        rx_filter: CqpskRxFilter,
+        pulse: TransmitPulse,
+    ) -> SymbolQuality {
+        use crate::dsp::cqpsk_mod::cqpsk_modulate_with;
         use crate::p25::types::Dibit;
         use rand::rngs::SmallRng;
         use rand::{Rng, SeedableRng};
@@ -395,7 +400,7 @@ mod tests {
         let dibits: Vec<Dibit> = (0..20_000)
             .map(|_| Dibit::new(rng.random_range(0..4)))
             .collect();
-        let clean = cqpsk_modulate(&dibits, SAMPLES_PER_SYMBOL, 0.2);
+        let clean = cqpsk_modulate_with(&dibits, SAMPLES_PER_SYMBOL, pulse);
         let signal_power =
             clean.iter().map(|c| f64::from(c.norm_sqr())).sum::<f64>() / clean.len() as f64;
         let noise_power = signal_power * SAMPLES_PER_SYMBOL as f64 / 10f64.powf(esn0_db / 10.0);
@@ -423,28 +428,29 @@ mod tests {
         quality
     }
 
-    /// SNR estimate of the spec-filter demodulator at `esn0_db`.
+    /// SNR estimate of the spec-filter demodulator at `esn0_db`, on the
+    /// measured on-air pulse.
     fn estimated_snr_db(esn0_db: f64) -> f64 {
-        let quality = measured_quality(esn0_db, CqpskRxFilter::Spec);
+        let quality = measured_quality(esn0_db, CqpskRxFilter::Spec, TransmitPulse::MeasuredSrrcs);
         quality.metrics(Modulation::Cqpsk).snr_est_db.unwrap()
     }
 
     /// Raw RMS phase error (no floor removed) at `esn0_db`, in degrees.
-    fn phase_error_deg(esn0_db: f64, rx_filter: CqpskRxFilter) -> f64 {
-        let quality = measured_quality(esn0_db, rx_filter);
+    fn phase_error_deg(esn0_db: f64, rx_filter: CqpskRxFilter, pulse: TransmitPulse) -> f64 {
+        let quality = measured_quality(esn0_db, rx_filter, pulse);
         quality
             .metrics(Modulation::Cqpsk)
             .phase_error_rms_deg
             .unwrap()
     }
 
-    /// Largest error of the SNR estimate from 10 to 24 dB Es/N0, in dB, as
+    /// Largest error of the SNR estimate from 10 to 30 dB Es/N0, in dB, as
     /// documented on `cqpsk_snr_estimate_db`.
-    const SNR_ESTIMATE_TOLERANCE_DB: f64 = 0.75;
+    const SNR_ESTIMATE_TOLERANCE_DB: f64 = 0.25;
 
     #[test]
-    fn snr_estimate_tracks_es_n0_from_10_to_24_db() {
-        for esn0_db in [10.0, 12.0, 16.0, 20.0, 24.0] {
+    fn snr_estimate_tracks_es_n0_from_10_to_30_db() {
+        for esn0_db in [10.0, 12.0, 16.0, 20.0, 24.0, 30.0] {
             let estimate = estimated_snr_db(esn0_db);
             assert!(
                 (estimate - esn0_db).abs() <= SNR_ESTIMATE_TOLERANCE_DB,
@@ -465,16 +471,26 @@ mod tests {
     }
 
     /// The floor subtracted by the SNR estimate is the phase error of the
-    /// spec chain on a clean BAAA-B signal.
+    /// spec chain on a noise-free signal with the measured on-air pulse.
     #[test]
     fn spec_chain_phase_error_floor_matches_the_constant() {
         use crate::dsp::quality::CQPSK_PHASE_ERROR_FLOOR_RAD;
         let floor_deg = CQPSK_PHASE_ERROR_FLOOR_RAD.to_degrees();
-        let measured = phase_error_deg(40.0, CqpskRxFilter::Spec);
+        let measured = phase_error_deg(80.0, CqpskRxFilter::Spec, TransmitPulse::MeasuredSrrcs);
         assert!(
-            (measured - floor_deg).abs() < 0.3,
+            (measured - floor_deg).abs() < 0.1,
             "{measured:.2} vs {floor_deg:.2} deg"
         );
+    }
+
+    /// The BAAA-B raised cosine, documented: the spec chain's floor on it
+    /// is about 2°, twice the measured pulse's. The Gardner detector's
+    /// pattern jitter grows as the excess bandwidth shrinks, and α = 0.2
+    /// has far less than the Gaussian.
+    #[test]
+    fn spec_chain_phase_error_floor_on_a_baaa_b_signal() {
+        let measured = phase_error_deg(80.0, CqpskRxFilter::Spec, TransmitPulse::RaisedCosine(0.2));
+        assert!((1.8..2.3).contains(&measured), "{measured:.2} deg");
     }
 
     /// Regression guard that documents #155: on a BAAA-B signal the RRC
@@ -482,7 +498,7 @@ mod tests {
     /// however clean the signal.
     #[test]
     fn rrc_chain_is_isi_limited_on_a_baaa_b_signal() {
-        let rrc = phase_error_deg(40.0, CqpskRxFilter::Rrc);
+        let rrc = phase_error_deg(40.0, CqpskRxFilter::Rrc, TransmitPulse::RaisedCosine(0.2));
         assert!(
             (11.0..13.0).contains(&rrc),
             "RRC chain at 40 dB: {rrc:.2} deg"

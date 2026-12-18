@@ -306,7 +306,7 @@ mod tests {
         let rx_filter = params.rx_filter;
         assert_eq!(
             (rx_filter.passband_edge_hz, rx_filter.stopband_edge_hz),
-            (2880.0, 3840.0)
+            (4000.0, 6000.0)
         );
         assert_eq!(rx_filter.taps, 51);
         assert_eq!(params.gardner.gain_mu, 0.025);

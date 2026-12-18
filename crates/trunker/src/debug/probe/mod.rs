@@ -747,11 +747,14 @@ pub(crate) mod tests {
 
         let units = pulse::read_units(&taps).unwrap();
         assert!(units.len() >= 28, "{} pulse units", units.len());
-        assert!(
-            units
-                .iter()
-                .all(|unit| unit.symbol_errors == 0 && unit.blocks == 2)
-        );
+        assert!(units.iter().all(|unit| unit.blocks == 2));
+        // The signal starts at sample 0 with no preamble, so the first
+        // unit arrives while the Gardner loop is still pulling in. Since
+        // #165 the wider receive filter passes the BAAA-B signal with
+        // 1.8 dB less gain, and the loop gain follows the level (#163):
+        // that unit may lose one symbol.
+        assert!(units[0].symbol_errors <= 1, "{}", units[0].symbol_errors);
+        assert!(units[1..].iter().all(|unit| unit.symbol_errors == 0));
 
         let kinds = |kind: &str| -> Vec<&Value> {
             lines.iter().filter(|line| line["type"] == kind).collect()
