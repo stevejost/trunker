@@ -220,7 +220,7 @@ fn open_input(args: &ProbeArgs, params: &ReceiverParams) -> Result<ProbeInput> {
         modulation,
         decimator_fingerprint: clip::decimator_fingerprint(sample_rate, &params.decimation)?,
         source: Some(ClipSource {
-            path: path.display().to_string(),
+            path: clip::source_path_string(path),
             center_frequency_hz: center,
             sample_rate_hz: sample_rate,
             start_sample: 0,

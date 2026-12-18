@@ -180,6 +180,17 @@ pub fn read_sidecar(clip: &Path) -> Result<ClipSidecar, ClipError> {
     Ok(sidecar)
 }
 
+/// The path recorded for a clip's source recording: the canonical
+/// absolute path, so one recording reached by a relative path in one plan
+/// and an absolute path in another matches. Falls back to the path as
+/// given when it cannot be resolved (for example, the file is missing).
+pub fn source_path_string(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
+
 /// Whether `clip` holds what `wanted` describes: its sidecar reads, its
 /// channel, decimator and source (path, size, modification time, centre,
 /// rate and range) match, and its data file has the `if_samples` the
@@ -230,6 +241,17 @@ mod tests {
             }),
             if_samples: Some(3),
         }
+    }
+
+    #[test]
+    fn source_path_is_the_same_for_relative_and_absolute_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("rec.iq");
+        std::fs::write(&file, b"x").unwrap();
+        let roundabout = dir.path().join(".").join("rec.iq");
+        assert_eq!(source_path_string(&file), source_path_string(&roundabout));
+        let missing = dir.path().join("missing.iq");
+        assert_eq!(source_path_string(&missing), missing.display().to_string());
     }
 
     /// Write `sidecar()` and a data file of `samples` IF samples.

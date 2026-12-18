@@ -259,7 +259,7 @@ impl RecordingInfo {
                 &params.decimation,
             )?,
             source: Some(ClipSource {
-                path: recording.path.display().to_string(),
+                path: clip::source_path_string(&recording.path),
                 center_frequency_hz: Some(center),
                 sample_rate_hz: self.sample_rate,
                 start_sample,
