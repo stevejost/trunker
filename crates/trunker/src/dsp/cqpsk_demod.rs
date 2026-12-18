@@ -15,14 +15,16 @@ use num_complex::Complex;
 
 use super::agc::Agc;
 use super::costas::CostasLoop;
-use super::cqpsk_rx_filter::{CqpskRxFilter, process_rx_filter};
+use super::cqpsk_rx_filter::{CqpskRxFilter, nominal_symbol_power, rx_filter_coefficients};
 use super::diff_decoder::DifferentialDecoder;
 use super::gardner::GardnerTed;
+use super::probe::{NoProbe, Probe};
 use super::quality::level_error;
 use super::rrc_filter::ComplexRrcFilter;
 use super::slicer::DibitSlicer;
-use super::sync::{CQPSK_MAX_SYNC_BIT_ERRORS, SyncDetector};
+use super::sync::SyncDetector;
 use super::timing::SymbolEvent;
+use crate::params::ReceiverParams;
 
 /// Number of dibits in the frame sync pattern.
 const SYNC_DIBITS: usize = 24;
@@ -36,17 +38,18 @@ const SYNC_NEGATIVE_INDICES: [usize; 13] = [5, 8, 9, 12, 13, 14, 15, 17, 19, 20,
 /// Most bit errors in a frame sync whose symbols recalibrate the slicer:
 /// 3, as strict as the frame sync rule before #156.
 ///
-/// A sync with more errors (up to [`CQPSK_MAX_SYNC_BIT_ERRORS`]) still
+/// A sync with more errors (up to
+/// [`CQPSK_MAX_SYNC_BIT_ERRORS`](super::sync::CQPSK_MAX_SYNC_BIT_ERRORS)) still
 /// frames its data unit, but it was most likely received in a fade, and
 /// slicer levels taken from it are wrong for the whole unit. Calibrating
 /// from them made RUSH's weak four channels repeat 11% more frames.
-const CALIBRATION_MAX_SYNC_BIT_ERRORS: u32 = 3;
+pub const CALIBRATION_MAX_SYNC_BIT_ERRORS: u32 = 3;
 
 /// Costas loop alpha for CQPSK, matching OP25 default.
-const COSTAS_ALPHA: f32 = 0.008;
+pub const COSTAS_ALPHA: f32 = 0.008;
 
 /// Costas loop beta derived from alpha (alpha^2 / 4).
-const COSTAS_BETA: f32 = COSTAS_ALPHA * COSTAS_ALPHA / 4.0;
+pub const COSTAS_BETA: f32 = COSTAS_ALPHA * COSTAS_ALPHA / 4.0;
 
 /// Rescale factor: converts arg() output (radians) to 4-level deviation.
 /// At +/-pi/4 and +/-3pi/4, this maps to +/-1 and +/-3.
@@ -58,10 +61,12 @@ const RESCALE: f32 = 1.0 / FRAC_PI_4;
 /// synchronized dibits compatible with the protocol decoder.
 #[derive(Debug)]
 pub struct CqpskDemodulator {
+    /// The parameters every stage was built from, kept across resets.
+    params: ReceiverParams,
     agc: Agc,
-    /// Which receive filter `rx_filter` holds, kept across resets.
-    rx_filter_kind: CqpskRxFilter,
     rx_filter: ComplexRrcFilter,
+    /// Group delay of the receive filter, in IF samples.
+    rx_filter_delay: f32,
     gardner: GardnerTed,
     diff_decoder: DifferentialDecoder,
     costas: CostasLoop,
@@ -76,29 +81,41 @@ pub struct CqpskDemodulator {
 }
 
 impl CqpskDemodulator {
-    /// Create a new CQPSK demodulator with default P25 parameters, and
-    /// the process's receive filter (see
-    /// [`process_rx_filter`](super::cqpsk_rx_filter::process_rx_filter)).
+    /// Create a new CQPSK demodulator with the production parameters
+    /// ([`ReceiverParams::production`]: the defaults, and the process's
+    /// receive filter).
     pub fn new() -> Self {
-        Self::with_rx_filter(process_rx_filter())
+        Self::with_params(&ReceiverParams::production())
     }
 
-    /// Create a new CQPSK demodulator with the given receive filter.
+    /// Create a new CQPSK demodulator with default parameters and the
+    /// given receive filter.
     pub fn with_rx_filter(rx_filter: CqpskRxFilter) -> Self {
+        let mut params = ReceiverParams::default();
+        params.rx_filter.kind = rx_filter;
+        Self::with_params(&params)
+    }
+
+    /// Create a CQPSK demodulator from `params` (the AGC, receive filter,
+    /// Gardner, Costas and sync parts).
+    pub fn with_params(params: &ReceiverParams) -> Self {
         // Bootstrap slicer with expected output levels.
         // After rescaling, the 4 constellation points map to +/-3, +/-1.
         let mut slicer = DibitSlicer::new();
         slicer.calibrate(3.0, -3.0);
+        let coefficients = rx_filter_coefficients(&params.rx_filter);
+        let nominal_power = nominal_symbol_power(params.agc.reference, &coefficients);
 
         Self {
-            agc: Agc::default(),
-            rx_filter_kind: rx_filter,
-            rx_filter: ComplexRrcFilter::from_coefficients(rx_filter.coefficients()),
-            gardner: GardnerTed::new(),
+            params: *params,
+            agc: Agc::new(params.agc.alpha, params.agc.reference),
+            rx_filter_delay: (coefficients.len() - 1) as f32 / 2.0,
+            rx_filter: ComplexRrcFilter::from_coefficients(coefficients),
+            gardner: GardnerTed::with_params(&params.gardner, nominal_power),
             diff_decoder: DifferentialDecoder::new(),
-            costas: CostasLoop::new(COSTAS_ALPHA, COSTAS_BETA),
+            costas: CostasLoop::with_params(&params.costas, nominal_power),
             slicer,
-            sync_detector: SyncDetector::new(CQPSK_MAX_SYNC_BIT_ERRORS),
+            sync_detector: SyncDetector::new(params.sync.cqpsk_max_bit_errors),
             locked: false,
             sync_samples: Vec::with_capacity(SYNC_DIBITS * 2),
             last_level_error: 0.0,
@@ -113,7 +130,12 @@ impl CqpskDemodulator {
 
     /// The receive filter this demodulator uses.
     pub fn rx_filter(&self) -> CqpskRxFilter {
-        self.rx_filter_kind
+        self.params.rx_filter.kind
+    }
+
+    /// Bit errors of the latest 24 dibits against the frame sync.
+    pub fn sync_bit_errors(&self) -> u32 {
+        self.sync_detector.error_count()
     }
 
     /// Whether the demodulator has locked to a frame sync.
@@ -158,7 +180,7 @@ impl CqpskDemodulator {
     /// cold start — zeroed AGC, bootstrap slicer thresholds, clean
     /// receive filter (of the same kind), fresh Costas + Gardner.
     pub fn reset_tracking(&mut self) {
-        *self = Self::with_rx_filter(self.rx_filter_kind);
+        *self = Self::with_params(&self.params);
     }
 
     /// Like [`reset_tracking`](Self::reset_tracking), but keep the AGC
@@ -171,7 +193,7 @@ impl CqpskDemodulator {
     /// keeps its gain and only restarts the tracking loops.
     pub fn reset_tracking_keep_agc(&mut self) {
         let agc = std::mem::take(&mut self.agc);
-        *self = Self::with_rx_filter(self.rx_filter_kind);
+        *self = Self::with_params(&self.params);
         self.agc = agc;
     }
 
@@ -180,22 +202,41 @@ impl CqpskDemodulator {
     /// Returns `Some(SymbolEvent)` at symbol boundaries, or `None`
     /// for inter-symbol samples.
     pub fn process(&mut self, sample: Complex<f32>) -> Option<SymbolEvent> {
+        self.process_probed(sample, &mut NoProbe)
+    }
+
+    /// [`process`](Self::process), reporting every stage's output to
+    /// `probe`.
+    #[inline]
+    pub fn process_probed<P: Probe>(
+        &mut self,
+        sample: Complex<f32>,
+        probe: &mut P,
+    ) -> Option<SymbolEvent> {
         // AGC -> receive filter -> Gardner (produces symbol-rate output).
         let normalized = self.agc.process(sample);
+        probe.agc(normalized, &self.agc);
         let filtered = self.rx_filter.process(normalized);
+        probe.rx_filter(filtered);
         let symbol = self.gardner.process(filtered)?;
+        probe.gardner(
+            &self.gardner,
+            self.gardner.on_time_delay() + self.rx_filter_delay,
+        );
 
         // DiffDecoder(complex) -> Costas -> arg -> rescale.
         let diff_complex = self.diff_decoder.process_complex(symbol);
         let corrected = self.costas.process(diff_complex);
-        self.process_level(corrected.arg() * RESCALE)
+        probe.carrier(diff_complex, &self.costas);
+        self.process_level(corrected.arg() * RESCALE, probe)
     }
 
     /// Slice one symbol's rescaled level (in levels, ±1 and ±3 ideal) to
     /// a dibit, look for the frame sync and calibrate the slicer from it.
-    fn process_level(&mut self, level: f32) -> Option<SymbolEvent> {
+    fn process_level<P: Probe>(&mut self, level: f32, probe: &mut P) -> Option<SymbolEvent> {
         self.last_level_error = level_error(level);
         let dibit = self.slicer.slice(level);
+        probe.slicer(level, dibit);
         self.sync_samples.push(level);
 
         // Trim sync_samples unconditionally to prevent unbounded growth
@@ -208,7 +249,11 @@ impl CqpskDemodulator {
         // Feed to sync detector.
         if self.sync_detector.feed(dibit) {
             self.locked = true;
-            if self.sync_detector.error_count() <= CALIBRATION_MAX_SYNC_BIT_ERRORS {
+            self.gardner.on_lock();
+            let sync = &self.params.sync;
+            if sync.calibrate_slicer
+                && self.sync_detector.error_count() <= sync.calibration_max_bit_errors
+            {
                 self.calibrate_from_sync();
             }
             return Some(SymbolEvent::SyncDetected(dibit));
@@ -474,7 +519,7 @@ mod tests {
         let mut synced = false;
         for &level in levels {
             synced = matches!(
-                demod.process_level(level),
+                demod.process_level(level, &mut NoProbe),
                 Some(SymbolEvent::SyncDetected(_))
             );
         }

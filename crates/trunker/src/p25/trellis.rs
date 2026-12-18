@@ -40,18 +40,17 @@ const CONSTELLATION_PAIRS: [(u8, u8); 16] = [
 const PAIR_INDEX: [[usize; NUM_STATES]; NUM_STATES] =
     [[0, 15, 12, 3], [4, 11, 8, 7], [13, 2, 1, 14], [9, 6, 5, 10]];
 
-/// Half-rate trellis encoder (test-only).
+/// Half-rate trellis encoder.
 ///
 /// Encodes a sequence of input dibits into constellation pairs using a
-/// 4-state finite state machine. Only needed for constructing test vectors.
-#[cfg(test)]
+/// 4-state finite state machine. Used for test vectors and to re-encode
+/// decoded TSBKs for the data-aided pulse tap (#164).
 #[derive(Debug, Default)]
 pub struct TrellisEncoder {
     /// Current FSM state.
     state: usize,
 }
 
-#[cfg(test)]
 impl TrellisEncoder {
     /// Create a new encoder at the initial state (0).
     pub fn new() -> Self {

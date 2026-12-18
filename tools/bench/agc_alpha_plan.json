@@ -1,0 +1,17 @@
+{
+  "note": "#172 acceptance: four AGC alphas (main's 0.005, the audit's 0.002 and 0.05, and 0.001 from its proposed sweep) over three RUSH1M tune clips and one holdout.",
+  "clip_set": "srrcs_clips.json",
+  "clips": ["rush1m_cc_853450000", "rush1m_851625000", "rush1m_852737500", "rush1m_853162500"],
+  "modulation": "cqpsk",
+  "grid": {"agc.alpha": [0.001, 0.002, 0.005, 0.05]},
+  "objective": {
+    "terms": [
+      {"metric": "impaired_pct", "role": "voice", "weight": 1},
+      {"metric": "tsbks", "role": "control", "weight": 0.01}
+    ],
+    "tie_break": {"metric": "phase_error_rms_deg", "role": "any"}
+  },
+  "guards": [
+    {"metric": "impaired_pct", "role": "voice", "tolerance": 0.5}
+  ]
+}

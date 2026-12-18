@@ -1,0 +1,48 @@
+{
+  "note": "SRRCS gold recordings as 24 kHz IF clips for p25 debug sweep (#172). Whole recordings, so a clip's figures compare with the same channel in a full decode. Each recording has at least one holdout clip. Paths are relative to this file: the recordings in samples/iq/, the clips in samples/if_clips/ (both git-ignored). From a checkout without samples, copy this file and point the paths at the samples. Cut with: p25 debug filter --clip-set tools/bench/srrcs_clips.json",
+  "clip_dir": "../../samples/if_clips",
+  "recordings": {
+    "rush1m": {
+      "path": "../../samples/iq/SDRconnect_IQ_20261217_100226_852771968HZ.wav",
+      "note": "RUSH1M: 61 s at 6 MS/s, centre 852.771968 MHz (from the name), CC 853.45"
+    },
+    "old": {
+      "path": "../../samples/iq/srrcs_wideband_852350000_2400k_cf32.iq",
+      "format": "cf32",
+      "sample_rate_hz": 2400000,
+      "center_frequency_hz": 852350000,
+      "note": "OLD: 234 s at 2.4 MS/s, CC 852.35 at the centre"
+    },
+    "cc": {
+      "path": "../../samples/iq/srrcs_cc_852350000_2400k_cf32.iq",
+      "format": "cf32",
+      "sample_rate_hz": 2400000,
+      "center_frequency_hz": 852350000,
+      "note": "CC sample: 29 s at 2.4 MS/s, the control channel only"
+    }
+  },
+  "clips": [
+    {"name": "rush1m_cc_853450000", "recording": "rush1m", "frequency_hz": 853450000,
+     "role": "control", "tag": "tune"},
+    {"name": "rush1m_851625000", "recording": "rush1m", "frequency_hz": 851625000,
+     "role": "voice", "tag": "tune", "note": "weak"},
+    {"name": "rush1m_851825000", "recording": "rush1m", "frequency_hz": 851825000,
+     "role": "voice", "tag": "tune", "note": "weak"},
+    {"name": "rush1m_852737500", "recording": "rush1m", "frequency_hz": 852737500,
+     "role": "voice", "tag": "tune", "note": "weak, the busiest weak channel"},
+    {"name": "rush1m_853162500", "recording": "rush1m", "frequency_hz": 853162500,
+     "role": "voice", "tag": "holdout", "note": "weak"},
+    {"name": "rush1m_852575000", "recording": "rush1m", "frequency_hz": 852575000,
+     "role": "voice", "tag": "tune", "note": "good"},
+    {"name": "rush1m_853612500", "recording": "rush1m", "frequency_hz": 853612500,
+     "role": "voice", "tag": "holdout", "note": "good, the busiest channel"},
+    {"name": "old_cc_852350000", "recording": "old", "frequency_hz": 852350000,
+     "role": "control", "tag": "tune"},
+    {"name": "old_851850000", "recording": "old", "frequency_hz": 851850000,
+     "role": "voice", "tag": "tune", "note": "the weak channel of OLD"},
+    {"name": "old_853162500", "recording": "old", "frequency_hz": 853162500,
+     "role": "voice", "tag": "holdout", "note": "weak"},
+    {"name": "ccs_852350000", "recording": "cc", "frequency_hz": 852350000,
+     "role": "control", "tag": "holdout"}
+  ]
+}

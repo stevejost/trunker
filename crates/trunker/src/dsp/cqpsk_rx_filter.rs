@@ -21,7 +21,10 @@
 use std::f32::consts::{FRAC_PI_4, PI};
 use std::sync::OnceLock;
 
+use super::agc::DEFAULT_REFERENCE;
+use super::cqpsk_mod::nyquist_raised_cosine;
 use super::rrc_filter::design_rrc;
+use crate::params::RxFilterParams;
 
 /// IF sample rate of the CQPSK demodulator, in hertz.
 const IF_SAMPLE_RATE_HZ: f32 = 24_000.0;
@@ -34,16 +37,16 @@ const SAMPLES_PER_SYMBOL: usize = 5;
 /// transmit filter reaches zero here (TIA-102.BAAA-B §8.3), so a receive
 /// filter flat to this edge passes the whole transmitted spectrum
 /// unchanged.
-const RX_PASSBAND_EDGE_HZ: f32 = 2880.0;
+pub const RX_PASSBAND_EDGE_HZ: f32 = 2880.0;
 
 /// Frequency where the receive filter's cosine taper reaches zero, in
 /// hertz. A design choice, not a BAAA-B figure: the taper is 960 Hz wide,
 /// as wide as the transmit filter's own taper (1920 to 2880 Hz).
-const RX_STOPBAND_EDGE_HZ: f32 = 3840.0;
+pub const RX_STOPBAND_EDGE_HZ: f32 = 3840.0;
 
 /// Taps of the receive filter at the 24 kHz IF: ±5 symbols, the same
 /// span and cost as the RRC it replaced.
-const RX_TAPS: usize = 51;
+pub const RX_TAPS: usize = 51;
 
 /// Equivalent noise bandwidth of the spec receive filter relative to the
 /// symbol rate, in dB: 6173 Hz against 4800 Hz. White noise reaches the
@@ -53,6 +56,11 @@ pub const SPEC_RX_NOISE_BANDWIDTH_DB: f64 = 1.09;
 
 /// Roll-off of the RRC receive filter used before #155 (as OP25).
 const RRC_ROLLOFF: f32 = 0.2;
+
+/// Roll-off of the transmit Nyquist raised cosine filter: flat to
+/// 1920 Hz and zero from 2880 Hz, at 4800 symbols/s (TIA-102.BAAA-B
+/// §8.3).
+pub const TX_ROLLOFF: f32 = 0.2;
 
 /// Below this, a denominator of the raised cosine formula counts as zero
 /// and its limit is used instead.
@@ -74,11 +82,56 @@ pub enum CqpskRxFilter {
 impl CqpskRxFilter {
     /// Unit-energy FIR coefficients at the 24 kHz IF ([`RX_TAPS`] taps).
     pub fn coefficients(self) -> Vec<f32> {
-        match self {
-            Self::Spec => design_spec_rx(),
-            Self::Rrc => design_rrc(SAMPLES_PER_SYMBOL, RRC_ROLLOFF, RX_TAPS),
-        }
+        rx_filter_coefficients(&RxFilterParams {
+            kind: self,
+            ..RxFilterParams::default()
+        })
     }
+}
+
+/// Unit-energy FIR coefficients at the 24 kHz IF of the receive filter
+/// `params` describes.
+pub fn rx_filter_coefficients(params: &RxFilterParams) -> Vec<f32> {
+    match params.kind {
+        CqpskRxFilter::Spec => design_spec_rx(
+            params.passband_edge_hz,
+            params.stopband_edge_hz,
+            params.taps,
+        ),
+        CqpskRxFilter::Rrc => design_rrc(SAMPLES_PER_SYMBOL, RRC_ROLLOFF, params.taps),
+    }
+}
+
+/// Power of the on-time symbols after the receive filter `rx_coefficients`
+/// (|symbol|², the AGC's full scale 1.0 squared), at the nominal level:
+/// the AGC holds the IF at `agc_reference` RMS and the IF carries only
+/// the BAAA-B transmitted signal.
+///
+/// A unit-energy transmit pulse at 5 samples per symbol has mean power
+/// 1/5 per sample, so the AGC scales it by √5 · `agc_reference`; the
+/// symbol is then that times the peak of the transmit-receive cascade.
+/// About 2.94 with the defaults (`agc_reference` 0.85, spec filter): the
+/// spec filter passes the signal band with 6.1 dB of gain. On air the
+/// CC-sample clip measured 3.26, as noise inside the band adds to it.
+pub fn nominal_symbol_power(agc_reference: f32, rx_coefficients: &[f32]) -> f32 {
+    let transmit = nyquist_raised_cosine(SAMPLES_PER_SYMBOL, TX_ROLLOFF);
+    let peak = (0..transmit.len() + rx_coefficients.len() - 1)
+        .map(|n| {
+            transmit
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| Some(t * rx_coefficients.get(n.checked_sub(i)?)?))
+                .sum::<f32>()
+                .abs()
+        })
+        .fold(0.0, f32::max);
+    SAMPLES_PER_SYMBOL as f32 * (agc_reference * peak).powi(2)
+}
+
+/// [`nominal_symbol_power`] of the default AGC reference and the spec
+/// receive filter.
+pub fn default_nominal_symbol_power() -> f32 {
+    nominal_symbol_power(DEFAULT_REFERENCE, &CqpskRxFilter::Spec.coefficients())
 }
 
 /// Error setting the process-wide CQPSK receive filter.
@@ -133,19 +186,21 @@ fn chosen(cell: &OnceLock<CqpskRxFilter>) -> CqpskRxFilter {
 }
 
 /// Design the spec receive filter: a raised cosine response, flat to
-/// [`RX_PASSBAND_EDGE_HZ`] and zero from [`RX_STOPBAND_EDGE_HZ`],
-/// truncated to [`RX_TAPS`] with a Blackman window, at unit energy.
+/// `passband_edge_hz` and zero from `stopband_edge_hz` (by default
+/// [`RX_PASSBAND_EDGE_HZ`] and [`RX_STOPBAND_EDGE_HZ`]), truncated to
+/// `taps` with a Blackman window, at unit energy.
 ///
 /// A raised cosine of "symbol rate" R and roll-off α is flat to
-/// (1 − α)·R/2 and zero from (1 + α)·R/2, so R = 6720 Hz and α = 1/7.
-fn design_spec_rx() -> Vec<f32> {
-    let rate = RX_PASSBAND_EDGE_HZ + RX_STOPBAND_EDGE_HZ;
-    let rolloff = (RX_STOPBAND_EDGE_HZ - RX_PASSBAND_EDGE_HZ) / rate;
-    let centre = (RX_TAPS - 1) as f32 / 2.0;
-    let mut coefficients: Vec<f32> = (0..RX_TAPS)
+/// (1 − α)·R/2 and zero from (1 + α)·R/2, so by default R = 6720 Hz and
+/// α = 1/7.
+fn design_spec_rx(passband_edge_hz: f32, stopband_edge_hz: f32, taps: usize) -> Vec<f32> {
+    let rate = passband_edge_hz + stopband_edge_hz;
+    let rolloff = (stopband_edge_hz - passband_edge_hz) / rate;
+    let centre = (taps - 1) as f32 / 2.0;
+    let mut coefficients: Vec<f32> = (0..taps)
         .map(|i| {
             let t = (i as f32 - centre) * rate / IF_SAMPLE_RATE_HZ;
-            raised_cosine(t, rolloff) * blackman(i, RX_TAPS)
+            raised_cosine(t, rolloff) * blackman(i, taps)
         })
         .collect();
     normalize_energy(&mut coefficients);
@@ -187,13 +242,9 @@ pub(crate) fn normalize_energy(coefficients: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsp::cqpsk_mod::nyquist_raised_cosine;
+    use crate::dsp::cqpsk_mod::cqpsk_modulate;
     use crate::dsp::rrc_filter::RrcFilter;
-
-    /// Roll-off of the transmit Nyquist raised cosine filter: flat to
-    /// 1920 Hz and zero from 2880 Hz, at 4800 symbols/s (TIA-102.BAAA-B
-    /// §8.3).
-    const TX_ROLLOFF: f32 = 0.2;
+    use crate::p25::types::Dibit;
 
     /// Magnitude response of real coefficients at `hz`, linear.
     fn magnitude(coefficients: &[f32], hz: f32) -> f32 {
@@ -265,6 +316,49 @@ mod tests {
             rrc.abs() < 0.05,
             "an RRC's noise bandwidth is the symbol rate: {rrc:.3} dB"
         );
+    }
+
+    #[test]
+    fn nominal_symbol_power_is_what_the_filter_hands_on() {
+        // A long modulated signal at 0.85 RMS through the spec filter:
+        // the mean |on-time symbol|² is the nominal symbol power.
+        let coefficients = CqpskRxFilter::Spec.coefficients();
+        let mut state: u32 = 0x1234_5678;
+        let dibits: Vec<Dibit> = (0..4000)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                Dibit::new((state >> 30) as u8)
+            })
+            .collect();
+        let signal = cqpsk_modulate(&dibits, SAMPLES_PER_SYMBOL, TX_ROLLOFF);
+        let rms = (signal.iter().map(|s| s.norm_sqr()).sum::<f32>() / signal.len() as f32).sqrt();
+        let half = coefficients.len() / 2;
+        let symbols: Vec<f32> = (100..dibits.len() - 100)
+            .map(|k| {
+                let at = k * SAMPLES_PER_SYMBOL;
+                let filtered: num_complex::Complex<f32> = coefficients
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &c)| signal[at + half - i] * c)
+                    .sum();
+                (filtered * (0.85 / rms)).norm_sqr()
+            })
+            .collect();
+        let measured = symbols.iter().sum::<f32>() / symbols.len() as f32;
+        let nominal = nominal_symbol_power(0.85, &coefficients);
+        assert!((nominal - 2.94).abs() < 0.02, "nominal {nominal}");
+        assert!(
+            (measured / nominal - 1.0).abs() < 0.01,
+            "{measured} vs {nominal}"
+        );
+    }
+
+    #[test]
+    fn nominal_symbol_power_scales_with_the_agc_reference() {
+        let coefficients = CqpskRxFilter::Spec.coefficients();
+        let ratio =
+            nominal_symbol_power(1.7, &coefficients) / nominal_symbol_power(0.85, &coefficients);
+        assert!((ratio - 4.0).abs() < 1e-4, "{ratio}");
     }
 
     #[test]

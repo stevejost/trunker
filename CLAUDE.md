@@ -68,9 +68,14 @@ All five must be clean before a change is done.
 
 ## Measuring decoder changes
 
-- Iterate on the 61 s RUSH1M recording, and run full RUSH once for acceptance.
-- Run decodes in the foreground. Don't background a decode and sleep-poll it.
-- Compare runs with `--quality`, which emits `channel_quality` and `call_quality` lines: impaired %, phase error, SNR and missed LDUs. Report weak and good channels separately.
+Decodes are slow (RUSH takes about 5.5 min), so never decode the same thing twice. Details are in `docs/TUNING.md`.
+
+- **Use the cache.** Run every file decode through `tools/decode.py --cache <dir> --bin <p25> -- <p25 args>`, or set `TRUNKER_DECODE_CACHE`. A hit returns at once. Copy a baseline binary out of the cargo target dir first, so a rebuild can't replace it.
+- **Iterate on the 61 s RUSH1M recording, and decode full RUSH once for acceptance.** For receiver parameters, use the bench instead: `p25 debug sweep` over 24 kHz IF clips takes seconds.
+- **Run decodes in the foreground.** Never background one and sleep-poll it.
+- **Compare runs** with `tools/score.py <A> <B>`. It gives per-channel and per-class deltas (`--weak` names the weak channels) and checks that A's TSBKs appear in B in order. Decodes need `--quality` for this.
+- **The gold numbers live in the gold tests**, not in notes. `TRUNKER_RUSH_JSONL=<entry>/stdout.jsonl` checks a cached decode; that tests the binary that made the entry.
+- Python tool tests: `python3 -m unittest discover -s tools`.
 - Live checks on the SDR use alternating A/B slices in ABBA order, never one before/after pair.
 
 ## Review gates

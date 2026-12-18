@@ -1,0 +1,687 @@
+# Tuning the Decoder (developer bench)
+
+This is developer documentation. It describes how we measure a change to
+the receiver and how the compiled-in defaults are chosen. None of it is a
+user feature: `p25 cc`, `p25 trunk` and live mode take no tuning
+parameters, and the bench lives under `p25 debug` and hidden flags only.
+Sweeps end as new compiled-in defaults (#172).
+
+For what the stages do, see [DECODER.md](DECODER.md). For the quality
+figures the bench scores, see [QUALITY.md](QUALITY.md).
+
+## Decode cache and scorer
+
+A full decode of the rush-hour capture takes about 5.5 minutes, and the
+same baseline used to be decoded several times by different people and
+agents. `tools/decode.py` runs a file decode once and keeps its output;
+`tools/score.py` reads one or two outputs and prints the figures that
+matter. Both are Python 3, standard library only.
+
+### Running a decode through the cache
+
+```text
+tools/decode.py --cache <cache-dir> \
+    --bin <path to a p25 binary> -- \
+    trunk --input <capture> --frequency 853450000 --modulation cqpsk --json-output --quality
+```
+
+Everything after `--` goes to the binary unchanged. The script prints the
+entry's directory on stdout (and `hit` or `miss: decoded` on stderr). An
+entry holds:
+
+| File | Contents |
+|------|----------|
+| `stdout.jsonl` | The decode's JSON lines |
+| `stderr.log` | Its stderr |
+| `meta.json` | Arguments, binary path, SHA-256 and `--version`, `cwd_git_describe` (`git describe` of the directory decode.py ran in, which says nothing about the binary's source), input path/size/mtime, wall and user CPU seconds |
+
+The key is a hash over the SHA-256 of the binary, the exact argument list,
+the input file's resolved path, size and modification time, the SHA-256
+of every other argument that names a file (`--params`, `--clip`, `--plan`,
+`--clip-set`: edit one and it is a new decode), and `RUST_LOG` and any
+`TRUNKER_*` variables that are set. Hashing the binary rather than naming
+a commit keys an uncommitted build correctly. Change any argument (even
+its order) and it is a new entry.
+
+On a hit the script returns at once. On a miss it runs the decode in the
+foreground, writes the entry into a temporary directory and renames it into
+place: a failed or interrupted decode leaves no entry, and the error shows
+the tail of its stderr. The binary is hashed again after the decode; if it
+was rebuilt in place meanwhile, nothing is cached. Only file decodes can
+be cached (an `--input` file is required), and only stdout and stderr are
+kept, so a decode that writes files of its own (`--tap-dir`,
+`--audio-file`, `--output-dir`, `-o`) is refused: a hit would not write
+them.
+
+`--cache` may be left out when `TRUNKER_DECODE_CACHE` names the directory.
+Copy a binary you want to keep comparing against out of the cargo target
+directory (for example to `<bin-dir>/p25-main-<commit>`, outside it):
+the next build overwrites it in place.
+
+### Scoring and comparing
+
+```text
+tools/score.py RUN [RUN_B] [--weak 851.625,851.825,852.7375,853.1625] [--json]
+```
+
+A run is a JSONL file or a cache entry directory. For one run it prints:
+
+- **per voice channel:** voice frames (`voice_frame` lines), and from its
+  `channel_quality` line frames expected, `impaired_pct`, `ldus_missed`,
+  `phase_error_rms_deg` and `snr_est_db`; then the control channel;
+- **classes:** `weak` (the `--weak` frequencies; the default is the
+  rush-hour weak four, pass `--weak ''` for none), `good` (every other
+  voice channel) and `control`. Class figures are recomputed from the
+  channel counts: impaired is (lost + repeated + muted) / frames expected,
+  phase error is the symbol-weighted RMS, SNR the symbol-weighted mean in
+  dB;
+- **totals:** voice frames, calls (`call_quality` lines, so `--quality`
+  runs only), TSBK lines (lines without a `type`) and all lines.
+
+Quality figures need a `--quality` decode; without one they print as `-`.
+
+Given two runs A and B it prints every figure as `A>B` with `B - A`, and
+checks that **the TSBKs of A appear in B, in order**. Frequencies that a
+grant or status message derives from the band plan (every field with
+`frequency` in its name except `base_frequency`) are left out when lines
+are matched, so a frequency that was `null` in A and has a value in B
+counts as `filled`, not as a difference. It reports:
+
+| Name | Meaning |
+|------|---------|
+| `missing` | A's TSBK is nowhere among B's unmatched lines (A line numbers) |
+| `moved` | A's TSBK is in B, but out of order (A line numbers) |
+| `extra` | B's TSBK has no match in A (B line numbers) |
+| `changed` | Matched, but a frequency changed other than from `null` (A/B line numbers) |
+
+The check passes when nothing is missing, moved or changed; extra lines
+are allowed. The exit status is 2 when it fails, 0 otherwise.
+
+`--json` prints the same figures as one JSON object (`channels`, `classes`,
+`totals` for one run; `a`, `b`, `delta` and `tsbk` for two) for scripts.
+
+### Gold tests on a cached decode
+
+The Rust gold tests stay the authority for digests and counts. The
+rush-hour test can check a cached `--quality` decode instead of decoding
+again:
+
+```text
+TRUNKER_RUSH_JSONL=<entry>/stdout.jsonl \
+    cargo test --release -p trunker --test rush_hour_gold -- --ignored --nocapture
+```
+
+That checks the digest, the counts, the frame totals and the channel
+classes **of a decode some binary made earlier, not of the code under
+test**: the test says so, and prints the binary and its hash from the
+entry's `meta.json`. Make sure the entry is from the binary you mean. The call-event checks (start/end contract, sourced calls, peak
+calls) need the decoder's event sink, so only a full run of the test
+checks them.
+
+### Tests of the tools
+
+```text
+python3 -m unittest discover -s tools
+```
+
+## Receiver parameters
+
+Every number the receive chain is tuned by lives in one plain struct,
+`ReceiverParams` (`crates/trunker/src/params/`), with one nested struct
+per stage. Its defaults are the stages' own constants, so production
+decodes exactly as before; each stage constructor takes its struct. A
+registry names every tunable with a dotted key, a range and a meaning.
+
+Only `p25 debug` subcommands accept parameters: `probe` and `params`
+(`--set`, `--params`), `filter` (the `decimation.*` keys a clip is cut
+with) and `sweep` (its plan):
+
+```text
+p25 debug params                          # every key, value, range, meaning
+p25 debug params --set agc.alpha=0.01     # values after a change
+p25 debug params --format json > p.json   # a --params file to edit
+p25 debug params --format markdown        # the table below
+```
+
+`--set KEY=VALUE` may be repeated and is applied after `--params FILE`.
+A params file is one JSON object, flat (`{"agc.alpha": 0.01}`) or nested
+(`{"agc": {"alpha": 0.01}}`); flags take `true`/`false` or 0/1. Every
+error names the key and the value: an unknown key gets the nearest keys
+(`did you mean agc.alpha?`), a value out of range gets the range, and a
+fractional value for an integer key is refused rather than rounded.
+
+The table is generated by `p25 debug params --format markdown`; a unit
+test fails when it no longer matches the registry.
+
+| Key | Default | Range | Meaning |
+|-----|---------|-------|---------|
+| `decimation.cutoff_hz` | 6250 | 1000 to 12000 | Cutoff (-6 dB) of every decimation stage, Hz |
+| `decimation.max_stage_factor` | 10 | 2 to 25 | Largest decimation factor of one stage |
+| `decimation.primary_ref_taps` | 201 | 11 to 4001 | Taps of the first and final stages at 2.4 MS/s input (scaled with the rate) |
+| `decimation.intermediate_ref_taps` | 61 | 11 to 1001 | Taps of intermediate stages at 240 kS/s input (scaled with the rate) |
+| `decimation.min_taps` | 51 | 3 to 1001 | Fewest taps of any decimation stage |
+| `agc.alpha` | 0.005 | 0.000001 to 1 | AGC power smoothing factor, per 24 kHz IF sample |
+| `agc.reference` | 0.85 | 0.01 to 10 | AGC target RMS amplitude (full scale 1.0) |
+| `rx_filter.rrc` | 0 | 0 or 1 | CQPSK receive filter: 0 the #155 spec filter, 1 the old RRC (alpha 0.2) |
+| `rx_filter.passband_edge_hz` | 2880 | 500 to 6000 | Spec receive filter: end of the flat passband, Hz |
+| `rx_filter.stopband_edge_hz` | 3840 | 600 to 12000 | Spec receive filter: where the cosine taper reaches zero, Hz |
+| `rx_filter.taps` | 51 | 5 to 255 | Receive filter taps at the 24 kHz IF (spec or RRC) |
+| `gardner.gain_mu` | 0.025 | 0 to 1 | Timing loop proportional gain, samples per unit of error |
+| `gardner.gain_omega` | 0.0000625 | 0 to 0.01 | Timing loop integral gain, samples/symbol per unit of error x abs(symbol) |
+| `gardner.omega_limit` | 0.002 | 0 to 1 | Largest deviation of samples per symbol from 5, samples (absolute) |
+| `gardner.error_clip` | 1 | 0.01 to 100 | Timing error clipped to +/- this |
+| `gardner.acquisition_gain_mu` | 0 | 0 to 1 | Proportional gain until the first frame sync; 0 = gain_mu throughout (off) |
+| `gardner.ted_power_alpha` | 0 | 0 to 1 | Timing error normalisation: symbol power smoothing per symbol; 0 = off |
+| `gardner.ted_power_reference` | 0 | 0 to 100 | Timing error normalisation: symbol power the error is scaled to; 0 = nominal (gain-neutral) |
+| `costas.alpha` | 0.008 | 0 to 1 | Costas proportional gain, rad per unit of detector output |
+| `costas.beta` | 0.000016000002 | 0 to 0.1 | Costas integral gain, rad/symbol per unit of detector output |
+| `costas.max_phase` | 1.5707964 | 0.01 to 3.1415927 | Costas phase clamp, +/- rad |
+| `costas.max_frequency` | 0.01 | 0.000001 to 1 | Costas frequency clamp, +/- rad/symbol |
+| `costas.clamp_wall_symbols` | 100 | 1 to 1000000 | Symbols at the frequency clamp before the loop resets |
+| `costas.normalize_detector` | 0 | 0 or 1 | Costas detector over abs(product), times the nominal abs(product) (gain-neutral) |
+| `sync.cqpsk_max_bit_errors` | 6 | 0 to 24 | Most bit errors (of 48) in a CQPSK frame sync |
+| `sync.c4fm_max_bit_errors` | 3 | 0 to 24 | Most bit errors (of 48) in a C4FM frame sync |
+| `sync.calibration_max_bit_errors` | 3 | 0 to 48 | Most bit errors of a CQPSK sync that recalibrates the slicer |
+| `sync.calibrate_slicer` | 1 | 0 or 1 | Recalibrate the CQPSK slicer from sync symbols (0 = fixed +/-2, 0) |
+| `framing.sync_tolerance_symbols` | 1 | 0 to 100 | Symbols a voice frame sync may be late before the flywheel coasts |
+| `framing.max_coasted_syncs` | 2 | 0 to 100 | Most consecutive frame syncs the flywheel coasts through |
+| `framing.cc_sync_timeout_samples` | 24000 | 240 to 2400000 | Bench only: control channel IF samples without frame sync before a restart |
+| `framing.voice_sync_timeout_samples` | 12000 | 240 to 2400000 | Bench only: voice channel IF samples without frame sync before a restart |
+| `c4fm.dc_block_alpha` | 0.999 | 0.9 to 0.99999 | C4FM DC blocker pole |
+| `c4fm.rrc_rolloff` | 0.2 | 0.05 to 1 | C4FM RRC receive filter roll-off |
+| `c4fm.rrc_span_symbols` | 5 | 1 to 20 | C4FM RRC receive filter span each side, symbols |
+| `c4fm.initial_outer_deviation_hz` | 1800 | 100 to 5000 | C4FM slicer's starting outer-symbol deviation, Hz |
+| `c4fm.search_window_symbols` | 96 | 24 to 10000 | C4FM symbols tried at one sampling phase before the next |
+
+Keys that are off by default take 0 for off: `gardner.acquisition_gain_mu`
+and `gardner.ted_power_alpha` (in the code they are `Option`s).
+
+**The normalisation experiments are gain-neutral at the nominal level.**
+The Gardner and Costas loops see symbols far above the AGC reference: the
+spec receive filter passes the signal band with about 6.1 dB of gain, so
+|symbol|² is about 2.94 at the nominal level (`agc.reference` 0.85) where
+the AGC output power is 0.72 (measured on the CC-sample clip: 3.26, as
+in-band noise adds to it). The pipeline derives this nominal symbol power
+from `agc.reference` and the receive filter's taps. Turning on
+`gardner.ted_power_alpha` scales the timing error to it
+(`gardner.ted_power_reference` 0 means "the nominal"; a value overrides
+it), and `costas.normalize_detector` multiplies the normalised detector
+by it. So at the nominal level both loops keep their gains, and only the
+dependence on the level goes: a sweep of these keys measures
+normalisation, not a lower loop gain.
+
+Some experiments of the receiver audit are code changes, not keys: the
+Kaiser flat decimator (`TRUNKER_DEC`), an AGC after the receive filter
+(`TRUNKER_AGC_POST`), an FLL, and receive-filter taps from a file (an
+MMSE design). They change the structure of the chain, so they stay as
+branches until one wins and becomes the code.
+
+## The probe
+
+`p25 debug probe` decodes **one** channel with the chosen parameters,
+prints the decoded events as JSON lines on stdout (as `p25 debug
+decode-cc` does), and records the test points asked for.
+
+```text
+p25 debug probe --input <recording> --frequency 851625000 \
+    [--center-freq HZ] [-s RATE] [--format cf32|u8] \
+    [--modulation cqpsk|c4fm] [--role control|voice] \
+    [--set KEY=VALUE]... [--params FILE] \
+    [--tap all|TP1,TP4,...] [--tap-dir DIR] [--stats] [--start S] [--seconds S] \
+    [--pulse-track-symbols N] [--pulse-amplitude-track]
+
+p25 debug probe --clip DIR/tp1_if.cf32 [same options]
+```
+
+- **Input.** A wideband recording (CF32, U8, or an SDRconnect WAV, whose
+  header gives the rate and whose name gives the centre frequency) plus
+  `--frequency`; or a 24 kHz IF clip (below). The channel is shifted to
+  0 Hz by the NCO and decimated exactly as in `p25 trunk`.
+- **Framing.** `--role` says what the channel carries, `control`
+  (default) or `voice`, and the probe frames it as `p25 trunk` frames
+  that channel: strict NID, and the sync timeout of
+  `framing.cc_sync_timeout_samples` (24,000 IF samples, production's) or
+  `framing.voice_sync_timeout_samples` (12,000, production's voice
+  timeout). Two differences stay: a voice channel is decoded continuously
+  rather than from each grant, and its Costas loop is not seeded from
+  the control channel's. The probe's voice framing is not the trunk
+  voice pipeline's, so per channel `frames_expected` can differ by whole
+  LDUs at call acquisition; score trunk-level acceptance (frames, calls,
+  gold) on full decodes.
+- **`--stats`** prints, for every second of IF, one JSON line per stage
+  (`"type": "probe_stats"`, `"stage"`, `"second"`), then one
+  `probe_summary` line per stage over the whole run, then the channel's
+  `channel_quality` line as `--quality` prints it ([QUALITY.md](QUALITY.md)).
+  The stages are `if` (power dBFS), `agc` (gain dB and its spread, output
+  RMS), `gardner` (error mean and RMS, % of symbols at the clip, omega
+  deviation), `carrier` (Costas phase per symbol and the offset in Hz it
+  implies, detector RMS), `slicer` (level error RMS, as phase error for
+  CQPSK), `sync` (count, ignored, mean bit errors), `framing` (NIDs,
+  NID failures, coasts, rejected coasts, sync-timeout resets, TSBKs,
+  voice frames and their mean FEC corrections) and `pulse` (median EVM
+  and |P(f)| of the TP5 fits).
+- **`--start`** skips that much input first (read, not decoded), and
+  **`--seconds`** stops after that much more. TP1's sidecar records the
+  range decoded.
+
+The tap directory also gets `params.json`, the parameters of the run.
+
+### Cost when off
+
+The stages call a `Probe` trait at each test point (`dsp/probe.rs`). The
+pipeline and demodulators are generic over it: production passes
+`NoProbe`, whose methods are empty, so the hooks compile away and there
+is no test-point branch at all, per sample or per block. Only the probe
+pays for its recorder. Defaults are checked byte-identical on the gold
+samples (CC, OLD, RUSH1M, and the RUSH gold digest), and the CPU time of
+OLD is compared with alternate runs of main and the branch.
+
+## Test points
+
+A stream tap writes `tpN_name.bin`: packed little-endian records, one per
+IF sample or per symbol, and `tpN_name.json`, its header:
+
+```json
+{"tap": "TP4", "name": "gardner", "data_file": "tp4_gardner.bin",
+ "records": 48210, "record_bytes": 32, "rate_hz": 4800,
+ "fields": [["if_time", "f64"], ["re", "f32"], ...],
+ "modulation": "cqpsk", "frequency_hz": 851625000, "source": {...},
+ "params": {...}, "changed": ["agc.alpha=0.01"]}
+```
+
+`fields` maps straight onto a numpy structured dtype:
+`np.fromfile(bin, dtype=[(n, '<' + t[0] + str(int(t[1:]) // 8)) for n, t in fields])`.
+Event taps write `tpN_name.jsonl`, one JSON object per event, each
+stamped with `if_index` (IF samples so far) and `symbol` (symbols so
+far). IF sample indices count from the first IF sample of the run.
+
+**Indices across taps.** The per-symbol taps (TP4, TP6, TP7) write one
+record per symbol, so record *i* is symbol *i*: the `symbol` stamp of an
+event tap counts the same symbols. A TP8 sync event is stamped after its
+last symbol, so its 24 sync symbols are records `symbol - 24` to
+`symbol - 1` of TP4, TP6 and TP7. The per-sample taps (TP1, TP2, TP3,
+TP10) write one record per IF sample, so record *n* is `if_index` *n*.
+
+| Tap | Name | Rate | Contents |
+|-----|------|------|----------|
+| TP1 | `if` | 24 kHz | IF after the NCO and decimator: `tp1_if.cf32` plus `tp1_if.json`, which is a clip sidecar, so the pair is an IF clip |
+| TP2 | `agc` | 24 kHz | CQPSK AGC output `re`, `im` and its `gain` |
+| TP3 | `rxf` | 24 kHz | CQPSK receive filter output `re`, `im` |
+| TP4 | `gardner` | symbol | `if_time` (the symbol's on-time instant in IF samples: newest IF index minus the Gardner delay and the receive filter's group delay), interpolated symbol `re`, `im`, `mu` (fraction), `omega` (samples per symbol), `raw_error` (before normalisation and clip), `error` (as used) |
+| TP5 | `pulse` | per TSDU | Data-aided pulse records, below |
+| TP6 | `carrier` | symbol | Differential product `product_re`, `product_im`; Costas `phase` (rad), `frequency` (rad/symbol), `detector` output |
+| TP7 | `slicer` | symbol | Soft `level` (±1, ±3 ideal) and the `dibit` decided (u8) |
+| TP8 | `sync` | event | Every frame sync: `bit_errors`, slicer thresholds `upper`, `mid`, `lower`, `spacing_symbols` since the last, `ignored` (inside an open data unit) |
+| TP9 | `framing` | event | `nid` (NAC, DUID, integrity), `tsbk` (opcode, last block), `voice_frame` (FEC corrections per codeword), `link_control`, `crypto_control`, `voice_header`, `data_fragment`, `error`, and the flywheel's `coast`, `coast_rejected`, `sync_timeout_reset` |
+| TP10 | `c4fm` | 24 kHz | C4FM `discriminator` output and the matched-filtered `baseband` (the eye, at every sampling phase) |
+
+TP2, TP3, TP4, TP5 and TP6 exist on CQPSK only, TP10 on C4FM only;
+`--tap all` selects the taps of the modulation decoded.
+
+Not covered by a tap: the raw recording (read it directly for a wideband
+PSD), trellis path metrics (only the decoded result is exposed), and the
+status symbols as a stream (they are in the TP5 records and at every 36th
+symbol of TP7 from each TP8 sync).
+
+### TP5: the data-aided pulse tap (#164)
+
+For every TSDU whose NID decodes and whose TSBKs all pass the CRC, the
+tap rebuilds what was sent: the frame sync is the known pattern, the NID
+is re-encoded from its NAC and DUID (BCH), each TSBK is trellis-encoded
+again from its checked bytes and interleaved, and the status symbols,
+which carry no FEC, are the receiver's decisions. It writes:
+
+- `tp5_pulse.cf32`: the raw IF of each unit (before the AGC and receive
+  filter), with 25 samples of margin each side;
+- `tp5_pulse.jsonl`: per unit `nac`, `blocks`, `if_start` (absolute IF
+  index of its first sample), `file_offset` and `if_samples` (where it
+  is in the `.cf32`), `first_symbol_offset` (the first symbol's on-time
+  instant within the unit, from a fit of the Gardner instants to a
+  5-sample grid), `timing_rms_samples` (jitter about that grid),
+  `cfo_rad_per_sample` (the mean Costas rotation per symbol / 5),
+  `symbol_errors` (decisions that differ from what was sent), `dibits`
+  (the sent dibits as a string of 0-3), and `fit`.
+
+`fit` is a least-squares fit of a complex FIR of ±4 symbols (41 taps at
+5 samples per symbol) from the unit's π/4-DQPSK symbols (TIA-102.BAAA-B
+Table 21, the differential phase from the sent dibits) to its IF:
+`evm_db` (residual over fitted power), and `magnitude_db` and
+`magnitude_negative_db` of |P(+f)| and |P(-f)| relative to DC at
+`frequencies_hz`. Before the fit the carrier is removed in two steps:
+the Costas offset, then a data-aided track (the mean of s*ₖ·y(tₖ) over
+±`track_half_window_symbols` symbols, 12 by default, linear between
+symbols). The track always removes the phase; with
+`--pulse-amplitude-track` it also divides out the amplitude relative to
+the unit's mean (`amplitude_track` in the record), so simulcast fading
+within a unit is not counted as residual. `--pulse-track-symbols N` sets
+the half window. The phase step is needed: on the SRRCS simulcast
+control channel the carrier phase wanders by 1 to 3 rad within one TSDU,
+and without the track the fit's EVM is about +5 dB; with it, about −20
+dB. On seconds 5 to 10 of the CC sample the amplitude track takes the
+median EVM from −11.7 to −14.6 dB (65 TSDUs).
+The constant phase of the differential encoding and the IF gain fall into
+the complex taps. The tap's IF includes the decimator, so the fit is
+transmitter plus decimator: divide the decimator's response out, or cut
+the clip with a flat decimator. The decimator acts at f plus the carrier
+offset, and the pulse is complex, so |P(+f)| and |P(-f)| differ (up to
+0.3 dB at a 500 Hz offset): compare both. The summary's
+`magnitude_db_median` is |P(+f)|. The fit covers TSDUs only: voice units
+have no re-encoder yet. On a synthetic signal with a known pulse,
+a 100 Hz offset and a carrier phase wandering ±2 rad at 8 Hz, the fit
+recovers the pulse to within 0.5 dB out to 4 kHz (unit test
+`the_pulse_tap_recovers_the_transmit_pulse_to_4_khz`).
+
+On the first 20 s of the rush-hour control channel (853.450 MHz,
+`--tap pulse --stats`), 264 TSDUs fit with a median EVM of −20.0 dB and
+a median |P(f)| (transmitter, simulcast channel and 6 MS/s decimator) of
+−1.05, −3.87, −6.00, −8.58, −12.79 and −16.91 dB at 960, 1920, 2400,
+2880, 3500 and 4000 Hz.
+
+## IF clips
+
+A clip is one channel's 24 kHz IF as CF32 (`x.cf32`) with a sidecar
+(`x.json`):
+
+```json
+{"format": "cf32", "sample_rate_hz": 24000, "frequency_hz": 851625000,
+ "modulation": null, "decimator_fingerprint": "6c1f0e2a9b3d4c57",
+ "source": {"path": "...", "center_frequency_hz": 852771968,
+            "sample_rate_hz": 6000000, "start_sample": 0, "end_sample": null,
+            "file_bytes": 1452038800, "modified_ns": 1766001234000000000},
+ "if_samples": 1452038}
+```
+
+`format` and `sample_rate_hz` must be `cf32` and 24000; other fields
+may be added and are ignored. `decimator_fingerprint` is a hash of the
+decimator as built from the recording's rate: every stage's factor and
+the bits of its taps, and `DECIMATOR_REVISION` (`debug/probe/clip.rs`),
+which is bumped when the NCO or the filtering code changes in a way the
+taps do not show. So a clip cut by another decimator, whether from other
+`decimation.*` keys or from changed code, is stale. Probing a clip with
+other `decimation.*` keys warns, because the decimator does not run on a
+clip. A clip runs
+straight into the demodulator, so it decodes exactly as the channel did
+inside the wideband decode, in a fraction of the time. TP1 writes a clip.
+
+### Cutting clips
+
+`p25 debug filter` cuts clips: every channel asked for is shifted to 0 Hz
+by the NCO and decimated exactly as `p25 trunk` does, all of them in one
+pass over the recording (one thread per channel), and written raw (no
+normalisation).
+
+```text
+p25 debug filter --input <recording> --frequency 851625000,853450000 \
+    --clip-dir <clip dir> \
+    [--center-freq HZ] [-s RATE] [--format cf32|u8] \
+    [--start S] [--seconds S] [--set decimation.KEY=VALUE]... [--force]
+
+p25 debug filter --clip-set tools/bench/srrcs_clips.json [--force]
+```
+
+An SDRconnect WAV (RIFF or RF64) gives its own rate and, by its name, its
+centre; CF32 and U8 need `-s` and `--center-freq`. With `--clip-dir`, a
+clip is named `<recording stem>_<frequency>.cf32`. The sidecar records
+the source path, size and modification time, the centre, the channel,
+the recording's rate,
+the range cut (`start_sample`, `end_sample` in recording samples), the
+decimator's fingerprint and `if_samples`.
+
+**The cache rule.** A clip whose sidecar matches all of these, and whose
+data file holds `if_samples` samples, is fresh and is kept (`clip fresh:`
+on stderr). Anything else (another decimator, another range, a recording
+of another size or modification time, a clip cut short) is cut again. A
+clip is written to `x.cf32.part` and renamed when complete; its sidecar
+is written last. `--force` cuts again regardless. Keep clips on disk
+(`samples/if_clips/`, git-ignored, is the SRRCS set's), never in a
+RAM-disk scratchpad: a 61 s channel is 11.7 MB, a 234 s one 45 MB.
+
+Cutting the whole SRRCS clip set (11 clips from RUSH1M, OLD and the CC
+sample, 6.4 GB of recordings) takes 30 s of wall time. `filter -o FILE
+--output-rate HZ --offset HZ` still writes one channel at any rate,
+normalised to 0.5 RMS unless `--no-normalize`; it is not a clip.
+
+**Clips match full decodes.** With the production parameters, the probe
+on a control-channel clip prints exactly the TSBK lines of the full
+decode: the CC sample's clip is byte-identical to `p25 cc` (1,220 lines),
+and the RUSH1M (2,415) and OLD (9,903) control channel clips give the
+same lines, in order, as `p25 trunk`.
+
+## Clip sets
+
+A clip set names recordings and the clips to cut from them, and tags each
+clip `tune` or `holdout`. `tools/bench/srrcs_clips.json` is the set for
+the SRRCS gold recordings:
+
+| Recording | Tune | Holdout |
+|-----------|------|---------|
+| RUSH1M (6 MS/s, 61 s) | CC 853.45; weak 851.625, 851.825, 852.7375; good 852.575 | weak 853.1625; good 853.6125 |
+| OLD (2.4 MS/s, 234 s) | CC 852.35; weak 851.85 | weak 853.1625 |
+| CC sample (2.4 MS/s, 29 s) | | CC 852.35 |
+
+```json
+{
+  "clip_dir": "../../samples/if_clips",
+  "recordings": {
+    "old": {"path": "../../samples/iq/srrcs_wideband_852350000_2400k_cf32.iq", "format": "cf32",
+            "sample_rate_hz": 2400000, "center_frequency_hz": 852350000}
+  },
+  "clips": [
+    {"name": "old_851850000", "recording": "old", "frequency_hz": 851850000,
+     "role": "voice", "tag": "tune", "start_seconds": 0, "seconds": 60, "note": "weak"}
+  ]
+}
+```
+
+- `clip_dir` and recording paths may be relative to the set file. The
+  SRRCS set's are: the recordings in `samples/iq/`, the clips in
+  `samples/if_clips/`. A checkout without the samples (a worktree) copies
+  the set and points the paths at a checkout that has them.
+- A recording has `path`, and `format` (`cf32` or `u8`; a WAV is
+  recognised by its header), `sample_rate_hz` and `center_frequency_hz`
+  where the file does not give them.
+- A clip has a unique `name` (its file name, letters, digits, `_`, `-`,
+  `.`), its `recording`, `frequency_hz`, `role` (`control` or `voice`)
+  and `tag` (`tune` or `holdout`); `start_seconds` and `seconds` cut a
+  range (the whole recording by default); `note` is free text.
+- Unknown fields are refused, so a typo is an error, not a silent default.
+
+The SRRCS clips are whole recordings so that a clip's figures can be put
+next to the same channel in a full decode.
+
+**The holdout rule.** Every recording has at least one holdout clip, and
+a sweep only tunes on `tune` clips. A holdout clip is never looked at to
+choose a point; it only vetoes points that make it worse. Do not move a
+clip from holdout to tune because a sweep's result disappoints. If the
+holdout clips stop telling you anything new, add new ones from a new
+recording.
+
+## Sweeps
+
+`p25 debug sweep --plan PLAN [--jobs N]` decodes every clip of the plan
+at every parameter point, judges the points, and picks the best one that
+no holdout clip vetoes. Missing or stale clips are cut first (the plan's
+base decimator is the one checked). Each (point, clip) pair is one decode
+on a thread pool of `--jobs` threads (half the cores by default); the
+results do not depend on the number of threads. A clip decodes as the
+probe decodes it with the clip's role: strict NID, the control or voice
+sync timeout (`framing.cc_sync_timeout_samples`,
+`framing.voice_sync_timeout_samples`), no decimator. This is the bench's
+sweep runner; there is no need for a script that runs probes in
+parallel.
+
+### Writing a plan
+
+```json
+{
+  "clip_set": "srrcs_clips.json",
+  "clips": ["rush1m_cc_853450000", "rush1m_851625000", "rush1m_852737500",
+            "rush1m_853162500"],
+  "modulation": "cqpsk",
+  "base": {"costas": {"alpha": 0.008}},
+  "grid": {"agc.alpha": [0.001, 0.002, 0.005, 0.05]},
+  "objective": {
+    "terms": [
+      {"metric": "impaired_pct", "role": "voice", "weight": 1},
+      {"metric": "tsbks", "role": "control", "weight": 0.01}
+    ],
+    "tie_break": {"metric": "phase_error_rms_deg", "role": "any"}
+  },
+  "guards": [{"metric": "impaired_pct", "role": "voice", "tolerance": 0.5}]
+}
+```
+
+- `clip_set` is relative to the plan. `clips` picks clips by name (all
+  of the set if absent). `modulation` is `cqpsk` (default) or `c4fm`.
+- `base` is a parameter object (flat or nested, as a `--params` file)
+  applied to the production parameters; every point starts from it. It
+  may set `decimation.*` keys: the clips are then cut again with that
+  decimator.
+- `grid` gives values per key and the points are every combination (the
+  first key in alphabetical order varies slowest); or `points` lists
+  key-value objects. Not both. Keys and values go through the registry,
+  so an unknown key gets `did you mean ...?` and a value out of range gets
+  the range. `decimation.*` keys cannot be swept: clips are cut after the
+  decimator. Tune those on full decodes.
+- Point 0 is always the base. A grid point equal to the base, or to an
+  earlier point, is dropped, so the base's own value in a grid is not
+  decoded twice.
+
+**Metrics** (each knows which way is better): `impaired_pct` (lower),
+`voice_frames` (higher), `tsbks` (higher), `ldus_missed` (lower),
+`phase_error_rms_deg` (lower), `snr_est_db` (higher), `evm_pct` (lower).
+Over several clips a metric is pooled from the sums, as `score.py`
+pools classes: impaired is all impaired frames over all frames expected,
+counts are summed, phase error and EVM are symbol-weighted RMS.
+
+**The objective** is minimised over the **tune** clips only: the sum of
+each term's weight times its pooled value, signed so that smaller is
+better (a `tsbks` term counts negatively). `role` (`voice`, `control`,
+`any`) picks the clips a term pools. The weights turn unlike units into
+one number; with the weights above, 100 TSBKs on the control channel are
+worth one point of voice impairment. The `tie_break` decides between
+points with equal objectives.
+
+**Guards** apply to the **holdout** clips only. For each guard and each
+holdout clip of its role, the point's value may be worse than the base's
+by at most `tolerance`, in the metric's unit (percentage points for
+`impaired_pct`, TSBKs for `tsbks`). A point that breaks a guard on any
+holdout clip is rejected, whatever its objective. A holdout clip that
+had a value at the base and has none at the point (nothing decoded) also
+rejects it.
+
+A plan is refused unless it has at least one term and one guard, every
+term has a tune clip to measure and every guard a holdout clip to check,
+weights are above 0 and tolerances at least 0. Unknown fields are
+refused.
+
+### Reading the results
+
+Standard output gets JSON lines: one `sweep_result` per (point, clip)
+with `tsbks`, `voice_frames`, `calls` and the clip's `quality` figures as
+`--quality` prints them; then one `sweep_point` per point with its
+`label`, `changed` (keys that differ from production), `objective`, each
+term's value, `tie_break`, `rejected`, `violations` and `rank` (1 is the
+best accepted point; `null` if rejected). Standard error gets the table.
+
+The #172 acceptance sweep, `tools/bench/agc_alpha_plan.json` (four AGC
+alphas: main's 0.005, the audit's 0.002 and 0.05, and 0.001; three
+RUSH1M tune clips and one holdout), 16 decodes on 16 threads in 0.2 s
+of wall time (2.1 s of CPU):
+
+```text
+point  rank  agc.alpha  objective  impaired_pct(voice)  tsbks(control)  tie:phase_error_rms_deg  holdout
+0      3     0.005      -14.683    9.47                 2415.00         10.60                    ok
+1      2     0.001      -16.020    8.04                 2406.00         10.72                    ok
+2      1     0.002      -16.219    7.90                 2412.00         10.61                    ok
+3      4     0.05       -13.139    10.65                2379.00         10.75                    ok
+
+per clip: voice impaired_pct / phase error deg, control TSBKs / phase error deg
+point  rush1m_cc_853450000[tune]  rush1m_851625000[tune]  rush1m_852737500[tune]  rush1m_853162500[holdout]
+0      2415 / 4.3                 9.34 / 12.5             9.50 / 14.0             4.27 / 12.4
+1      2406 / 4.4                 6.56 / 13.0             8.44 / 14.0             4.27 / 14.0
+2      2412 / 4.4                 6.89 / 12.5             8.17 / 13.9             4.27 / 12.8
+3      2379 / 4.4                 11.64 / 12.7            10.38 / 14.1            4.27 / 12.1
+```
+
+This agrees with the receiver audit's direction (0.002 better than
+0.005, 0.05 worse on every clip), on the current receiver rather than
+the audit's prototype. It is one minute of one recording: a candidate for
+full decodes, not yet a default.
+
+**Clips against full decodes.** At the base point a clip's figures match
+the same channel in the full decode, with differences that come from
+where the clip starts and how it acquires, not from the receiver:
+
+| Clip | Voice frames (full / clip) | Impaired % | LDUs missed | Phase error ° |
+|------|---------------------------|------------|-------------|---------------|
+| RUSH1M 851.625 | 592 / 592 | 9.34 / 9.34 | 2 / 2 | 12.6 / 12.4 |
+| RUSH1M 851.825 | 315 / 297 | 3.81 / 4.04 | 0 / 0 | 11.4 / 11.7 |
+| RUSH1M 852.7375 | 2,119 / 2,218 | 9.47 / 9.50 | 5 / 5 | 13.9 / 14.0 |
+| RUSH1M 853.1625 | 288 / 333 | 4.38 / 4.39 | 1 / 1 | 12.2 / 12.2 |
+| RUSH1M 852.575 | 1,795 / 1,876 | 0.00 / 0.00 | 0 / 0 | 5.7 / 5.8 |
+| RUSH1M 853.6125 | 2,790 / 2,835 | 0.36 / 0.35 | 0 / 0 | 8.9 / 8.8 |
+| OLD 851.85 | 1,350 / 1,341 | 12.48 / 12.56 | 4 / 4 | 15.5 / 15.4 |
+| OLD 853.1625 | 405 / 405 | 3.21 / 3.21 | 0 / 0 | 11.7 / 11.7 |
+
+Control channel clips give exactly the full decode's TSBKs (2,415, 9,903
+and 1,220). The voice differences:
+
+- **Clip boundaries: more frames on the clip.** The clip runs from the
+  first sample of the recording. `p25 trunk` starts a voice pipeline only
+  on a grant, so a transmission already on the air when the recording
+  began is decoded on the clip and not in the full decode. On 852.7375
+  the clip decodes 98 frames in the first two seconds, where the full
+  decode has none until the first grant about 3 s in; the same accounts
+  for 853.1625, 852.575 and 853.6125.
+- **Acquisition: fewer frames on the clip.** The clip's pipeline starts
+  cold (unity-gain AGC, an unseeded Costas loop). A voice pipeline in
+  `p25 trunk` is seeded with the control channel's Costas state. So on
+  851.825 and OLD 851.85 the clip misses an LDU or two at call starts.
+  (The table above was measured with the control channel's 1 s sync
+  timeout on voice clips; voice clips now use production's 0.5 s.)
+- **Calls** count voice transmissions on the clip, and calls of the call
+  tracker in the full decode, so they can differ by one.
+
+So use clips to compare parameter points with each other, and full
+decodes to measure the decoder.
+
+**A scoring hazard on OLD's control channel.** OLD's control channel sits
+about +570 Hz off (41 to 45° per symbol, close to the π/4 ambiguity), and
+without an FLL the Costas loop sometimes locks at start-up to the wrong
+side (about -554 Hz). Sync-timeout resets in seconds 1 to 3 follow, and
+OLD's TSBK count moves (9,903 against 9,825, 9,780, 9,702 or 9,621) for
+reasons that have nothing to do with the point being scored. Before
+reading a TSBK difference on OLD as a result, check for sync-timeout
+resets in the first seconds (TP9's `sync_timeout_reset` events, or the
+`framing` stats of second 0 to 3): a run with them lost TSBKs to
+start-up, not to the point. The cure is an FLL, not a scoring rule.
+
+## Workflow: from a sweep to a default
+
+1. **Clips.** `p25 debug filter --clip-set tools/bench/srrcs_clips.json`
+   (or let the sweep cut them). Add clips to the set when a new
+   recording shows a new problem; give each recording a holdout.
+2. **Sweep.** Write a plan around the question (one stage's keys, a
+   coarse grid first, then a finer one around the best point) and run
+   `p25 debug sweep --plan PLAN > results.jsonl`. Iterate in seconds.
+3. **Pick a point.** Take the best accepted point. Prefer a point whose
+   neighbours in the grid are also good to a lone best; a narrow optimum
+   on one minute of audio is usually noise. Look at the per-clip table:
+   a point that wins on one clip and loses on the others is not a
+   default.
+4. **Change the compiled-in default.** Change the stage's constant (the
+   registry's default follows it), regenerate the table above with
+   `p25 debug params --format markdown`, and say in the commit which
+   sweep chose the value.
+5. **Confirm with full decodes through the cache.** Decode RUSH1M, OLD
+   and the CC sample with the new binary and the old one through
+   `tools/decode.py`, compare with `tools/score.py A B` (the TSBK check
+   must pass; look at the weak, good and control classes), then decode
+   RUSH once for acceptance and update the gold digest in
+   `rush_hour_gold.rs` with the reason. A new default changes production
+   output by design, so the gold changes in the same commit, never
+   silently.
+
+Never expose a swept parameter as a user option: the sweep's product is
+a constant in the code.

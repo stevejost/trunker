@@ -13,6 +13,7 @@ samples/iq/*.u8
 samples/iq/*.cu8
 samples/iq/audio/
 !samples/iq/.gitkeep
+samples/if_clips/
 
 # Environment files (secrets)
 .env
@@ -23,6 +24,9 @@ samples/iq/audio/
 debug.log
 output.jsonl
 stderr.log
+
+# Python bytecode (tools/)
+__pycache__/
 
 # Profiling artifacts
 perf.data*

@@ -32,9 +32,30 @@ pub fn deinterleave(received: &[Dibit; CODING_DIBITS]) -> [Dibit; CODING_DIBITS]
     output
 }
 
+/// Interleave 98 coded dibits from trellis order to transmitted order:
+/// the inverse of [`deinterleave`].
+pub fn interleave(coded: &[Dibit; CODING_DIBITS]) -> [Dibit; CODING_DIBITS] {
+    let mut output = [Dibit::new(0); CODING_DIBITS];
+    for (coded_index, &transmitted_index) in DEINTERLEAVE_TABLE.iter().enumerate() {
+        output[transmitted_index] = coded[coded_index];
+    }
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interleave_undoes_deinterleave() {
+        let mut transmitted = [Dibit::new(0); CODING_DIBITS];
+        for (i, dibit) in transmitted.iter_mut().enumerate() {
+            *dibit = Dibit::new((i % 4) as u8);
+        }
+        let coded = deinterleave(&transmitted);
+        assert_eq!(interleave(&coded), transmitted);
+        assert_ne!(coded, transmitted, "the permutation is not the identity");
+    }
 
     #[test]
     fn deinterleave_table_is_valid_permutation() {

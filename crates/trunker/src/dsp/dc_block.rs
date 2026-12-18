@@ -5,6 +5,9 @@
 //! center frequency is not perfectly aligned with the P25 carrier,
 //! which manifests as a DC offset in the discriminator output.
 
+/// Default pole: -3 dB at about 3.8 Hz at the 24 kHz IF.
+pub const DEFAULT_ALPHA: f32 = 0.999;
+
 /// Single-pole IIR DC blocking filter.
 ///
 /// Implements `y[n] = x[n] - x[n-1] + alpha * y[n-1]` where alpha
@@ -47,7 +50,7 @@ impl DcBlocker {
 
 impl Default for DcBlocker {
     fn default() -> Self {
-        Self::new(0.999)
+        Self::new(DEFAULT_ALPHA)
     }
 }
 
