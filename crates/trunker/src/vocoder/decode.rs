@@ -90,12 +90,20 @@ impl ImbeDecoder {
     pub fn decode(&mut self, frame: ReceivedFrame, buffer: &mut AudioBuffer) -> FrameClass {
         // Encryption is the caller's concern: an encrypted frame's b0 is
         // ciphertext, and its audio is never played.
-        let (class, errors) = self.classifier.classify_with_errors(&frame, false);
+        let (class, errors, bootstrap) = self.classifier.classify_with_errors(&frame, false);
         match class {
             FrameClass::Repeated => self.repeat(buffer),
             FrameClass::Muted | FrameClass::Silence => self.silence(buffer),
             FrameClass::Clean | FrameClass::Corrected => {
-                if !self.synthesize(&frame, &errors, buffer) {
+                // A clear frame classed as speech has a pitch period, and
+                // descrambling it fails only on a logic bug. This guard
+                // repeats the previous frame, which the classifier does
+                // not count.
+                let synthesized = match bootstrap {
+                    Bootstrap::Period(period) => self.synthesize(&frame, period, &errors, buffer),
+                    Bootstrap::Silence | Bootstrap::Invalid => false,
+                };
+                if !synthesized {
                     self.repeat(buffer);
                     return FrameClass::Repeated;
                 }
@@ -128,20 +136,18 @@ impl ImbeDecoder {
         self.classifier.error_rate()
     }
 
-    /// Synthesize a frame the classifier passed as speech (Sections 8–11)
-    /// and save its parameters for the next frame. Returns `false`, with
-    /// nothing changed, if the frame cannot be decoded: its b0 is not a
-    /// pitch period, or descrambling ran out of bits (a logic bug, not an
-    /// RF condition), and the caller repeats the previous frame instead.
+    /// Synthesize a frame the classifier passed as speech, with pitch
+    /// period b0 `period` (Sections 8–11), and save its parameters for the
+    /// next frame. Returns `false`, with nothing changed, if descrambling
+    /// ran out of bits (a logic bug, not an RF condition); the caller then
+    /// repeats the previous frame instead.
     fn synthesize(
         &mut self,
         frame: &ReceivedFrame,
+        period: u8,
         errors: &EnhanceErrors,
         buffer: &mut AudioBuffer,
     ) -> bool {
-        let Bootstrap::Period(period) = Bootstrap::new(&frame.chunks) else {
-            return false;
-        };
         let params = BaseParams::new(period);
         // Descramble chunks into quantized amplitudes, voice decisions, and gain index.
         let Ok((amplitudes, mut voice, gain_index)) = descramble(&frame.chunks, &params) else {

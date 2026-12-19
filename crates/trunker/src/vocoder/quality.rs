@@ -54,13 +54,15 @@ impl FrameClassifier {
         self.classify_with_errors(frame, encrypted).0
     }
 
-    /// [`classify`](Self::classify), also returning the frame's error
-    /// parameters (Eqs 95–96), which the vocoder's smoothing uses.
+    /// [`classify`](Self::classify), also returning what the vocoder needs
+    /// to synthesize the frame: its error parameters (Eqs 95–96), for the
+    /// smoothing, and its bootstrap b0, a pitch period whenever the class
+    /// is clean or corrected and the call is not `encrypted`.
     pub(crate) fn classify_with_errors(
         &mut self,
         frame: &ReceivedFrame,
         encrypted: bool,
-    ) -> (FrameClass, EnhanceErrors) {
+    ) -> (FrameClass, EnhanceErrors, Bootstrap) {
         let errors = EnhanceErrors::new(&frame.errors, self.error_rate);
         self.error_rate = errors.rate;
         let bootstrap = Bootstrap::new(&frame.chunks);
@@ -77,7 +79,7 @@ impl FrameClassifier {
         } else {
             FrameClass::Corrected
         };
-        (class, errors)
+        (class, errors, bootstrap)
     }
 
     /// The current error rate εR.
