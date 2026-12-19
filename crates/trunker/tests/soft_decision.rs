@@ -18,6 +18,8 @@
 //!   decodes and the vocoder's class of each, for the garbage check on
 //!   real signals (no truth there).
 
+mod synthetic;
+
 use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::Path;
@@ -30,7 +32,6 @@ use trunker::debug::probe::pulse::encode_tsbk;
 use trunker::decode::quality::VoiceQualityTap;
 use trunker::dsp::cqpsk_mod::{TransmitPulse, cqpsk_modulate_with};
 use trunker::dsp::probe::Probe;
-use trunker::p25::coding::{golay, hamming};
 use trunker::p25::consts::{
     CODING_DIBITS, DIBITS_PER_STATUS_UPDATE, FRAME_SYNC, NID_DIBITS, SYNC_SYMBOLS, TSBK_DIBITS,
     VOICE_FRAME_DIBITS,
@@ -42,9 +43,7 @@ use trunker::p25::receiver::ReceiverEvent;
 use trunker::p25::soft::SoftDibit;
 use trunker::p25::trellis;
 use trunker::p25::types::{Dibit, Frequency, Nac};
-use trunker::p25::voice::descramble::descramble;
 use trunker::p25::voice::frame::{VoiceDecoding, VoiceFrame};
-use trunker::p25::voice::pn::PseudoRandom;
 use trunker::params::ReceiverParams;
 use trunker::pipeline::{ChannelPipeline, Modulation, PipelineConfig};
 use trunker::vocoder::{FrameClass, FrameClassifier, ReceivedFrame};
@@ -62,18 +61,12 @@ const TSDU_SYMBOLS: usize = 360;
 const LDU_PAYLOAD_DIBITS: usize = 784;
 /// Where the nine voice frames start among those payload dibits.
 const VOICE_FRAME_OFFSETS: [usize; 9] = [0, 72, 164, 256, 348, 440, 532, 624, 712];
-/// Coded bits of the chunks u_0..u_7.
-const CHUNK_BITS: [usize; 8] = [23, 23, 23, 23, 15, 15, 15, 7];
 /// Data bits of the chunks u_0..u_7.
 const DATA_BITS: [usize; 8] = [12, 12, 12, 12, 11, 11, 11, 7];
 /// The FEC-protected chunks, u_0..u_6.
 const PROTECTED_CHUNKS: usize = 7;
 /// Largest pitch index b_0 of a voice frame (BABA: 0..=207).
 const MAX_VOICE_PITCH: u32 = 207;
-/// DUIDs (BAAA-B Table 15).
-const LDU1_DUID: u8 = 0x5;
-const LDU2_DUID: u8 = 0xA;
-const TSDU_DUID: u8 = 0x7;
 /// NAC of the synthetic transmissions.
 const TEST_NAC: u16 = 0x293;
 /// Idle symbols before the first data unit.
@@ -112,22 +105,10 @@ struct Stream {
     tsbks: Vec<SentTsbk>,
 }
 
-/// The low `count` dibits of `word`, most significant first.
-fn word_dibits(word: u64, count: usize) -> impl Iterator<Item = Dibit> {
-    (0..count)
-        .rev()
-        .map(move |i| Dibit::new(((word >> (2 * i)) & 0x03) as u8))
-}
-
-/// Alternating outer points, for idle symbols.
-fn idle(index: usize) -> Dibit {
-    Dibit::new(if index.is_multiple_of(2) { 0b01 } else { 0b11 })
-}
-
 impl Stream {
     fn new() -> Self {
         Self {
-            dibits: (0..WARMUP_SYMBOLS).map(idle).collect(),
+            dibits: synthetic::idle_dibits(WARMUP_SYMBOLS),
             ..Self::default()
         }
     }
@@ -137,8 +118,8 @@ impl Stream {
     /// Returns the stream index of each payload dibit.
     fn push_unit(&mut self, duid: u8, payload: &[Dibit], symbols: usize) -> Vec<usize> {
         let nid = NidWord::encode(Nac::new(TEST_NAC), DataUnit::from_bits(duid)).value();
-        let header: Vec<Dibit> = word_dibits(FRAME_SYNC, SYNC_SYMBOLS)
-            .chain(word_dibits(nid, NID_DIBITS))
+        let header: Vec<Dibit> = synthetic::word_dibits(FRAME_SYNC, SYNC_SYMBOLS)
+            .chain(synthetic::word_dibits(nid, NID_DIBITS))
             .collect();
         let mut data = header.iter().chain(payload).copied().enumerate();
         let mut positions = Vec::with_capacity(payload.len());
@@ -151,7 +132,7 @@ impl Stream {
                 }
                 dibit
             } else {
-                idle(position)
+                synthetic::idle(position)
             };
             self.dibits.push(dibit);
         }
@@ -160,11 +141,11 @@ impl Stream {
     }
 
     /// Append an LDU of nine random voice frames.
-    fn push_ldu(&mut self, index: usize, map: &InterleaveMap, rng: &mut SmallRng) {
+    fn push_ldu(&mut self, index: usize, rng: &mut SmallRng) {
         let duid = if index.is_multiple_of(2) {
-            LDU1_DUID
+            synthetic::DUID_LDU1
         } else {
-            LDU2_DUID
+            synthetic::DUID_LDU2
         };
         let mut payload: Vec<Dibit> = (0..LDU_PAYLOAD_DIBITS)
             .map(|_| Dibit::new(rng.random_range(0..4)))
@@ -173,7 +154,8 @@ impl Stream {
             .map(|_| random_frame(rng))
             .collect();
         for (offset, frame) in VOICE_FRAME_OFFSETS.iter().zip(&chunks) {
-            payload[*offset..][..VOICE_FRAME_DIBITS].copy_from_slice(&map.encode(frame));
+            payload[*offset..][..VOICE_FRAME_DIBITS]
+                .copy_from_slice(&synthetic::voice_frame(frame));
         }
         let positions = self.push_unit(duid, &payload, LDU_SYMBOLS);
         for (offset, frame) in VOICE_FRAME_OFFSETS.iter().zip(chunks) {
@@ -193,10 +175,10 @@ impl Stream {
         }
         let crc = crc16(&bytes[..10]);
         bytes[10..].copy_from_slice(&crc.to_be_bytes());
-        let positions = self.push_unit(TSDU_DUID, &encode_tsbk(&bytes), TSDU_SYMBOLS);
+        let positions = self.push_unit(synthetic::DUID_TSDU, &encode_tsbk(&bytes), TSDU_SYMBOLS);
         let data: Vec<Dibit> = bytes
             .iter()
-            .flat_map(|&byte| word_dibits(u64::from(byte), 4))
+            .flat_map(|&byte| synthetic::word_dibits(u64::from(byte), 4))
             .collect();
         self.tsbks.push(SentTsbk {
             data: std::array::from_fn(|i| data[i]),
@@ -215,67 +197,6 @@ fn random_frame(rng: &mut SmallRng) -> [u32; 8] {
             return chunks;
         }
     }
-}
-
-/// Where each coded bit of a voice frame travels: `[chunk][bit]` (bit 0
-/// the LSB) to (dibit, whether the dibit's MSB). Read off the decoder's
-/// own deinterleaver, so the encoder is its exact inverse.
-struct InterleaveMap([[(usize, bool); 23]; 8]);
-
-impl InterleaveMap {
-    fn new() -> Self {
-        let mut map = [[(usize::MAX, false); 23]; 8];
-        for dibit in 0..VOICE_FRAME_DIBITS {
-            for msb in [true, false] {
-                let mut dibits = [Dibit::new(0); VOICE_FRAME_DIBITS];
-                dibits[dibit] = Dibit::new(if msb { 0b10 } else { 0b01 });
-                for (chunk, bits) in map.iter_mut().enumerate() {
-                    let word = descramble(&dibits, chunk);
-                    if word != 0 {
-                        bits[word.trailing_zeros() as usize] = (dibit, msb);
-                    }
-                }
-            }
-        }
-        for (chunk, bits) in map.iter().enumerate() {
-            assert!(
-                bits[..CHUNK_BITS[chunk]]
-                    .iter()
-                    .all(|b| b.0 < VOICE_FRAME_DIBITS)
-            );
-        }
-        Self(map)
-    }
-
-    /// The 72 dibits of a voice frame carrying `chunks`: Golay and
-    /// Hamming coded, PN scrambled from u_0 and interleaved.
-    fn encode(&self, chunks: &[u32; 8]) -> [Dibit; VOICE_FRAME_DIBITS] {
-        let coded = code_chunks(chunks);
-        let mut bits = [0u8; VOICE_FRAME_DIBITS];
-        for (chunk, word) in coded.iter().enumerate() {
-            for bit in 0..CHUNK_BITS[chunk] {
-                let (dibit, msb) = self.0[chunk][bit];
-                bits[dibit] |= (((word >> bit) & 1) as u8) << u8::from(msb);
-            }
-        }
-        bits.map(Dibit::new)
-    }
-}
-
-/// The coded chunks of a voice frame (BAAA-B §7.5, BABA §7.4).
-fn code_chunks(chunks: &[u32; 8]) -> [u32; 8] {
-    let seed = chunks[0] as u16;
-    let mut pn = PseudoRandom::new(seed);
-    let mut coded = [0u32; 8];
-    coded[0] = golay::standard::encode(seed);
-    for i in 1..=3 {
-        coded[i] = golay::standard::encode(chunks[i] as u16) ^ pn.next_23();
-    }
-    for i in 4..=6 {
-        coded[i] = u32::from(hamming::standard::encode(chunks[i] as u16)) ^ pn.next_15();
-    }
-    coded[7] = chunks[7];
-    coded
 }
 
 // ---------------------------------------------------------------------------
@@ -669,11 +590,11 @@ struct Case {
     esn0_db: Vec<f64>,
 }
 
-fn voice_stream(seed: u64, map: &InterleaveMap) -> Stream {
+fn voice_stream(seed: u64) -> Stream {
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut stream = Stream::new();
     for index in 0..LDUS_PER_POINT {
-        stream.push_ldu(index, map, &mut rng);
+        stream.push_ldu(index, &mut rng);
     }
     stream
 }
@@ -858,7 +779,6 @@ fn print_crossings(out: &mut impl std::io::Write, name: &str, points: &[Point]) 
 #[test]
 #[ignore = "measurement: prints the #167 noise sweep (about a minute in release)"]
 fn synthetic_sweep() {
-    let map = InterleaveMap::new();
     let awgn: Vec<f64> = (2..=16).map(f64::from).collect();
     let faded: Vec<f64> = (4..=26).step_by(2).map(f64::from).collect();
     let cases = [
@@ -887,7 +807,7 @@ fn synthetic_sweep() {
     let mut out = std::io::stderr();
     writeln!(out, "Es/N0 | FER hard soft | impaired hard soft | garbage hard soft | receiver FER, impaired, garbage hard soft | TSBK error hard soft receiver(soft) | slips").expect("stderr");
     for case in &cases {
-        let voice_stream = voice_stream(1, &map);
+        let voice_stream = voice_stream(1);
         let tsbk_stream = tsbk_stream(2);
         let (signal, delay) = modulate(&voice_stream, case.pulse);
         let voice = (voice_stream, signal, delay);

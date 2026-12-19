@@ -46,9 +46,12 @@ fn build_opus_tags() -> Vec<u8> {
     tags
 }
 
-/// Convert f32 samples (IMBE vocoder range ~[-1000, 1000]) to i16.
+/// Convert f32 samples (IMBE vocoder range ~[-1000, 1000]) to i16 by a
+/// plain clamp.
 ///
-/// Matches the same conversion path used by WavWriter.
+/// This is not the product path: WavWriter and the Opus writer level each
+/// stream with the `Leveler` first. The round trip below only needs
+/// deterministic i16 input.
 fn f32_to_i16(samples: &[f32]) -> Vec<i16> {
     samples
         .iter()
@@ -96,7 +99,7 @@ fn round_trip_ogg_opus_8khz_mono() {
         *sample = (2.0 * std::f32::consts::PI * 300.0 * t).sin() * 500.0;
     }
 
-    // Convert to i16 (same path as WavWriter uses).
+    // Convert to i16 by a plain clamp (no leveling).
     let pcm_i16 = f32_to_i16(&pcm_f32);
 
     // --- Encode to OGG/Opus ---

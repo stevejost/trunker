@@ -64,7 +64,7 @@ pub struct Call {
     /// A grant names the requesting unit; link control names the unit
     /// actually talking (TIA-102.AABF-D §7.3.1).
     pub source_confirmed: bool,
-    /// Source named by the explicit grant for this call, if any.
+    /// Source named by the initial grant for this call, if any.
     ///
     /// Kept when link control corrects `source`, so repeats of that grant
     /// are still recognised as refreshes.

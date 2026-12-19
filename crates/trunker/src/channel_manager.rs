@@ -24,16 +24,17 @@
 //! thread has reported its events. At equal samples, voice comes before
 //! expiry, and expiry before a grant.
 //!
-//! With [`IqDelivery::Lossless`] (file input) a sync waits for every voice
-//! thread to catch up, so the watermark is the current sample and decoding
-//! the same input twice produces the same inputs in the same order.
+//! With [`IqDelivery::Lossless`] (regular files) a sync waits for every
+//! voice thread to catch up, so the watermark is the current sample and
+//! decoding the same input twice produces the same inputs in the same
+//! order.
 //!
-//! With [`IqDelivery::DropWhenLagging`] (live input) the manager never
-//! waits. A lagging voice thread holds the watermark back, by at most one
-//! full IQ queue (about 0.44 s at 2.4 MS/s); a voice event that arrives
-//! after the watermark has passed it is dropped and counted (see
-//! [`ChannelManager::late_voice_events`]), so a grant is never applied
-//! before earlier voice.
+//! With [`IqDelivery::DropWhenLagging`] (live input: an SDR, a FIFO or a
+//! pipe) the manager never waits. A lagging voice thread holds the
+//! watermark back, by at most one full IQ queue (about 0.44 s at
+//! 2.4 MS/s); a voice event that arrives after the watermark has passed
+//! it is dropped and counted (see [`ChannelManager::late_voice_events`]),
+//! so a grant is never applied before earlier voice.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::thread;
@@ -86,7 +87,7 @@ pub enum IqDelivery {
     /// Wait for room in a lagging thread's queue, so every sample reaches
     /// every voice thread, and wait for voice threads at each sync point.
     ///
-    /// Use for file input: decoding the same file twice produces the same
+    /// Use for regular files: decoding the same file twice produces the same
     /// voice events in the same order.
     Lossless,
     /// Drop batches for a lagging thread and never wait for voice threads
@@ -3549,7 +3550,7 @@ mod tests {
     /// Talkgroup of the call on a respawned channel.
     const NEW_TALKGROUP: u16 = 200;
 
-    /// Run released inputs through a call stream that saw an explicit
+    /// Run released inputs through a call stream that saw an initial
     /// grant of `frequency` to [`NEW_TALKGROUP`].
     fn calls_after_new_grant(frequency: Frequency, inputs: &[CallInput]) -> Vec<CallEvent> {
         let mut calls = CallStream::new();
@@ -3558,7 +3559,7 @@ mod tests {
             frequency,
             talkgroup: TalkgroupId::new(NEW_TALKGROUP),
             source: Some(SourceId::new(1234)),
-            kind: GrantKind::Explicit,
+            kind: GrantKind::Initial,
             service_options: None,
         };
         calls.handle_grant(grant, &mut out);
@@ -3630,13 +3631,13 @@ mod tests {
     // Live ordering: the watermark-gated reorder buffer (#128)
     // -------------------------------------------------------------------
 
-    /// An explicit grant of `frequency` to `talkgroup`.
-    fn explicit_grant(frequency: Frequency, talkgroup: u16) -> VoiceGrant {
+    /// An initial grant of `frequency` to `talkgroup`.
+    fn initial_grant(frequency: Frequency, talkgroup: u16) -> VoiceGrant {
         VoiceGrant {
             frequency,
             talkgroup: TalkgroupId::new(talkgroup),
             source: Some(SourceId::new(u32::from(talkgroup) + 1_000)),
-            kind: GrantKind::Explicit,
+            kind: GrantKind::Initial,
             service_options: None,
         }
     }
@@ -3684,13 +3685,13 @@ mod tests {
         insert_lagging_channel(&mut manager, frequency, script, gate);
         let mut calls = CallStream::new();
         let mut call_events = Vec::new();
-        for grant in manager.handle_grants(&[explicit_grant(frequency, 100)]) {
+        for grant in manager.handle_grants(&[initial_grant(frequency, 100)]) {
             calls.handle_grant(grant, &mut call_events);
         }
 
         let mut inputs = run_samples(&mut manager, 2000);
         assert!(inputs.is_empty(), "the lagging thread holds the watermark");
-        let ready = manager.handle_grants(&[explicit_grant(frequency, 200)]);
+        let ready = manager.handle_grants(&[initial_grant(frequency, 200)]);
         assert!(ready.is_empty(), "the grant waits for earlier voice");
 
         // The thread catches up: its voice from sample 1000 now arrives
@@ -3759,7 +3760,7 @@ mod tests {
         // Held in the reverse of release order.
         manager.pending.push(PendingInput {
             sample_index: 100,
-            input: CallInput::Grant(explicit_grant(low, 300)),
+            input: CallInput::Grant(initial_grant(low, 300)),
         });
         manager.pending.push(PendingInput {
             sample_index: 100,
@@ -3795,17 +3796,17 @@ mod tests {
         let fed = 10 * block_samples(&manager);
         let mut inputs = run_samples(&mut manager, fed);
 
-        let ready = manager.handle_grants(&[explicit_grant(frequency, 100)]);
+        let ready = manager.handle_grants(&[initial_grant(frequency, 100)]);
         assert!(ready.is_empty(), "held until the next sync");
         manager.sync(&mut inputs);
         assert_eq!(input_labels(&inputs), ["grant 100"]);
 
         let grants = [
-            explicit_grant(frequency, 200),
-            explicit_grant(out_of_band, 300),
+            initial_grant(frequency, 200),
+            initial_grant(out_of_band, 300),
         ];
         let ready = manager.handle_grants(&grants);
-        assert_eq!(ready, [explicit_grant(frequency, 200)]);
+        assert_eq!(ready, [initial_grant(frequency, 200)]);
         assert!(manager.pending.is_empty(), "no pipeline, so not held");
     }
 

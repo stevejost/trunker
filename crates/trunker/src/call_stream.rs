@@ -12,7 +12,7 @@
 //!   call. A pending call is silently replaced by any grant for another
 //!   talkgroup, and its first voice frame announces it.
 //! - Grant updates may be up to a second stale, so they never change an
-//!   active call. Only an explicit grant can displace one: for another
+//!   active call. Only an initial grant can displace one: for another
 //!   talkgroup, or for the same talkgroup with a known source that is
 //!   neither the call's granted source nor its current source (a missed
 //!   terminator followed by a new key-up).
@@ -72,9 +72,11 @@ use crate::p25::voice::control::GroupVoiceTraffic;
 /// How a grant relates to the transmission on its channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrantKind {
-    /// A channel grant sent when a unit keys up (GRP_V_CH_GRANT 0x00, or
-    /// Motorola MOT_GRG_CN_GRANT 0x02/$90 for a supergroup).
-    Explicit,
+    /// The initial channel grant sent when a unit keys up (GRP_V_CH_GRANT
+    /// 0x00, or Motorola MOT_GRG_CN_GRANT 0x02/$90 for a supergroup). Not
+    /// "explicit": in AABC-E that names the channel form, and the
+    /// explicit GRP_V_CH_GRANT_UPDT_EXP is a [`GrantKind::Update`].
+    Initial,
     /// A periodic reminder of a channel in use (GRP_V_CH_GRANT_UPDT 0x02,
     /// GRP_V_CH_GRANT_UPDT_EXP 0x03, or Motorola MOT_GRG_CN_GRANT_UPDT
     /// 0x03/$90). May arrive up to about 1 s late.
@@ -92,7 +94,7 @@ pub struct VoiceGrant {
     /// Requesting unit; `None` when the grant type does not carry one or
     /// it is not an assignable unit address.
     pub source: Option<SourceId>,
-    /// Whether this is an explicit grant or a grant update.
+    /// Whether this is an initial grant or a grant update.
     pub kind: GrantKind,
     /// The grant's service options (emergency, encrypted, priority...);
     /// `None` for the grant updates that carry none.
@@ -298,7 +300,7 @@ impl CallStream {
     ///
     /// A grant for a pending call's talkgroup refreshes it; a grant for any
     /// other talkgroup silently replaces it. An active call ignores grant
-    /// updates and is displaced only by an explicit grant for another
+    /// updates and is displaced only by an initial grant for another
     /// talkgroup, or for its own talkgroup with a different known source.
     /// A grant that starts or refreshes a call gives it the grant's service
     /// options, if the grant carries them.
@@ -310,10 +312,10 @@ impl CallStream {
         match current {
             Some((CallState::Active, talkgroup)) => match grant.kind {
                 GrantKind::Update => {}
-                GrantKind::Explicit if talkgroup == grant.talkgroup => {
-                    self.explicit_grant_for_active_call(grant, out);
+                GrantKind::Initial if talkgroup == grant.talkgroup => {
+                    self.initial_grant_for_active_call(grant, out);
                 }
-                GrantKind::Explicit => self.replace_call(grant, out),
+                GrantKind::Initial => self.replace_call(grant, out),
             },
             Some((_, talkgroup)) if talkgroup == grant.talkgroup => {
                 self.fill_in_source(grant);
@@ -435,7 +437,7 @@ impl CallStream {
         !self.ended_quality.is_empty()
     }
 
-    /// An explicit grant for an active call's own talkgroup.
+    /// An initial grant for an active call's own talkgroup.
     ///
     /// Motorola repeats the initial grant two or three times with the same
     /// source; those are refreshes, and fill in the source if the call had
@@ -443,7 +445,7 @@ impl CallStream {
     /// has corrected the call's source, so a grant matching either one is
     /// a refresh. Any other known source means the terminator was missed
     /// and a new unit keyed up, so the call is displaced.
-    fn explicit_grant_for_active_call(&mut self, grant: VoiceGrant, out: &mut Vec<CallEvent>) {
+    fn initial_grant_for_active_call(&mut self, grant: VoiceGrant, out: &mut Vec<CallEvent>) {
         let (Some(source), Some(call)) = (grant.source, self.tracker.get_call(&grant.frequency))
         else {
             return;
@@ -535,7 +537,7 @@ impl CallStream {
         }
     }
 
-    /// Record the source an explicit grant named for the channel's call.
+    /// Record the source an initial grant named for the channel's call.
     fn set_granted_source(&mut self, frequency: Frequency, source: SourceId) {
         if let Some(call) = self.tracker.get_call_mut(&frequency) {
             call.granted_source = Some(source);
@@ -820,7 +822,7 @@ impl CallStream {
 /// Resolve every voice grant carried by a TSBK to the frequency to
 /// listen to.
 ///
-/// Explicit grants carry the requesting unit; grant updates carry no
+/// Initial grants carry the requesting unit; grant updates carry no
 /// source. A Motorola supergroup grant uses the supergroup as its
 /// talkgroup. An explicit channel pair (GRP_V_CH_GRANT_UPDT_EXP) is
 /// followed on Channel (T), the FNE transmit (TIA-102.AABC-E §2.3.9,
@@ -855,7 +857,7 @@ struct GrantAssignment {
     talkgroup: TalkgroupId,
     /// Requesting unit, if the grant names an assignable one.
     source: Option<SourceId>,
-    /// Explicit grant or grant update.
+    /// Initial grant or grant update.
     kind: GrantKind,
     /// Service options, if the grant carries them.
     service_options: Option<ServiceOptions>,
@@ -886,7 +888,7 @@ fn grant_assignments(payload: &TsbkPayload) -> Vec<GrantAssignment> {
             channel: *channel,
             talkgroup: *talkgroup,
             source: source.assignable(),
-            kind: GrantKind::Explicit,
+            kind: GrantKind::Initial,
             service_options: Some(*service_options),
         }],
         // The vendor regroup grant's octet 2 has no public layout, so it
@@ -900,7 +902,7 @@ fn grant_assignments(payload: &TsbkPayload) -> Vec<GrantAssignment> {
             channel: *channel,
             talkgroup: *supergroup,
             source: source.assignable(),
-            kind: GrantKind::Explicit,
+            kind: GrantKind::Initial,
             service_options: None,
         }],
         TsbkPayload::GroupVoiceChannelGrantUpdate {
@@ -999,14 +1001,14 @@ mod tests {
     /// priority 4, as GRP_V_CH_GRANT carries them.
     const CLEAR_OPTIONS: u8 = 0x04;
 
-    /// An explicit grant on the test frequency for a clear call; source 0
+    /// An initial grant on the test frequency for a clear call; source 0
     /// means none.
     fn grant(talkgroup: u16, source: u32) -> VoiceGrant {
         VoiceGrant {
             frequency: frequency(),
             talkgroup: TalkgroupId::new(talkgroup),
             source: SourceId::new(source).assignable(),
-            kind: GrantKind::Explicit,
+            kind: GrantKind::Initial,
             service_options: Some(ServiceOptions::new(CLEAR_OPTIONS)),
         }
     }
@@ -1278,7 +1280,7 @@ mod tests {
             stream.handle_grant(replacement, &mut out);
             stream.handle_voice_event(&clear_header(), &mut out);
             stream.handle_voice_event(&frame_with_audio(), &mut out);
-            let source = if replacement.kind == GrantKind::Explicit {
+            let source = if replacement.kind == GrantKind::Initial {
                 "7"
             } else {
                 "-"
@@ -1331,10 +1333,10 @@ mod tests {
         );
     }
 
-    // -- Row f: active + explicit grant for its talkgroup, same source --
+    // -- Row f: active + initial grant for its talkgroup, same source --
 
     #[test]
-    fn repeat_explicit_grant_is_a_refresh() {
+    fn repeat_initial_grant_is_a_refresh() {
         let mut stream = CallStream::new();
         let mut out = active_call(&mut stream, 1);
         out.clear();
@@ -1345,7 +1347,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_grant_fills_in_unknown_source_with_update() {
+    fn initial_grant_fills_in_unknown_source_with_update() {
         let mut stream = CallStream::new();
         let mut out = Vec::new();
         stream.handle_grant(update(100), &mut out);
@@ -1365,10 +1367,10 @@ mod tests {
         );
     }
 
-    // -- Row g: active + explicit grant, same talkgroup, new source --
+    // -- Row g: active + initial grant, same talkgroup, new source --
 
     #[test]
-    fn explicit_grant_with_new_source_starts_new_call() {
+    fn initial_grant_with_new_source_starts_new_call() {
         let mut stream = CallStream::new();
         let mut out = active_call(&mut stream, 2);
         out.clear();
@@ -1436,7 +1438,7 @@ mod tests {
         );
     }
 
-    // -- Row h: active + explicit grant for another talkgroup --
+    // -- Row h: active + initial grant for another talkgroup --
 
     #[test]
     fn grant_for_new_talkgroup_displaces_call() {
@@ -1986,7 +1988,7 @@ mod tests {
 
     // -- service options --
 
-    /// An explicit grant on the test frequency with service options.
+    /// An initial grant on the test frequency with service options.
     fn grant_with_options(talkgroup: u16, source: u32, options: u8) -> VoiceGrant {
         VoiceGrant {
             service_options: Some(ServiceOptions::new(options)),
@@ -2479,7 +2481,7 @@ mod tests {
         table
     }
 
-    /// An explicit grant as `voice_grants` resolves it, with options.
+    /// An initial grant as `voice_grants` resolves it, with options.
     fn resolved_grant(talkgroup: u16, source: u32, options: ServiceOptions) -> VoiceGrant {
         VoiceGrant {
             service_options: Some(options),
@@ -2500,7 +2502,7 @@ mod tests {
         }
     }
 
-    fn explicit_grant_payload(source: u32) -> TsbkPayload {
+    fn initial_grant_payload(source: u32) -> TsbkPayload {
         TsbkPayload::GroupVoiceChannelGrant {
             service_options: DEFAULT_OPTIONS,
             channel: ChannelNumber::new(KNOWN_CHANNEL),
@@ -2511,7 +2513,7 @@ mod tests {
 
     #[test]
     fn voice_grants_keeps_grant_source() {
-        let grants = voice_grants(&tsbk(explicit_grant_payload(4242)), &ident_table());
+        let grants = voice_grants(&tsbk(initial_grant_payload(4242)), &ident_table());
         assert_eq!(grants, [resolved_grant(100, 4242, DEFAULT_OPTIONS)]);
     }
 
@@ -2550,9 +2552,9 @@ mod tests {
     #[test]
     fn voice_grants_unassigned_or_special_source_is_none() {
         for source in [0, 0xFF_FFFC, 0xFF_FFFF] {
-            let grants = voice_grants(&tsbk(explicit_grant_payload(source)), &ident_table());
+            let grants = voice_grants(&tsbk(initial_grant_payload(source)), &ident_table());
             assert_eq!(grants[0].source, None, "{source:#X}");
-            assert_eq!(grants[0].kind, GrantKind::Explicit);
+            assert_eq!(grants[0].kind, GrantKind::Initial);
         }
     }
 
@@ -2625,7 +2627,7 @@ mod tests {
     }
 
     #[test]
-    fn voice_grants_motorola_grant_is_explicit_for_supergroup() {
+    fn voice_grants_motorola_grant_is_initial_for_supergroup() {
         let grants = voice_grants(
             &tsbk(TsbkPayload::MotorolaGroupRegroupChannelGrant {
                 service_options: 0,

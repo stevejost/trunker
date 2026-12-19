@@ -19,9 +19,9 @@
 //! Set `TRUNKER_WIDEBAND_IQ` to read the capture from another path.
 
 mod common;
+mod synthetic;
 
 use std::collections::BTreeMap;
-use std::f64::consts::TAU;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -35,10 +35,10 @@ use trunker::decode::{DecoderEvent, EventSink};
 use trunker::dsp::cqpsk_mod::cqpsk_modulate;
 use trunker::output::call_writer::AudioFormat;
 use trunker::p25::ident::IdentTable;
-use trunker::p25::nid::{DataUnit, NidIntegrityPolicy, NidWord};
+use trunker::p25::nid::NidIntegrityPolicy;
 use trunker::p25::service_options::ServiceOptions;
 use trunker::p25::tsbk::{Tsbk, TsbkHeader, TsbkOpcode, TsbkPayload};
-use trunker::p25::types::{ChannelNumber, Dibit, Frequency, Nac, SourceId, TalkgroupId};
+use trunker::p25::types::{ChannelNumber, Dibit, Frequency, SourceId, TalkgroupId};
 use trunker::pipeline::Modulation;
 use trunker::sdr::cf32_reader::Cf32Reader;
 use trunker::sdr::passband::Passband;
@@ -81,82 +81,37 @@ const SECOND_CHANNEL_DELAY_SYMBOLS: usize = 77;
 /// Synthetic frames per channel.
 const FRAMES: usize = 30;
 
-/// Symbols per frame: sync, NID, idle padding.
+/// Symbols per frame: a TDU and idle padding.
 const FRAME_SYMBOLS: usize = 180;
-
-/// Every 36th symbol from the start of frame sync is a status symbol.
-const STATUS_PERIOD: usize = 36;
 
 /// Network access code of the synthetic channels.
 const TEST_NAC: u16 = 0x293;
 
-/// DUID of a voice simple terminator (TDU): a NID with no payload.
-const TDU_DUID: u8 = 0x3;
-
-/// Frame sync pattern (48 bits).
-const FRAME_SYNC: u64 = 0x5575_F5FF_77FF;
-
-/// Alternating outer constellation points used for idle symbols.
-fn idle(index: usize) -> Dibit {
-    Dibit::new(if index.is_multiple_of(2) { 0b01 } else { 0b11 })
-}
-
-/// NID word as transmitted: BCH codeword and TIA-102.BAAA-B Table 18 P
-/// bit.
-fn nid_word(nac: u16, duid: u8) -> u64 {
-    NidWord::encode(Nac::new(nac), DataUnit::from_bits(duid)).value()
-}
-
-/// The low `count` dibits of `word`, most significant first.
-fn word_dibits(word: u64, count: usize) -> impl Iterator<Item = Dibit> {
-    (0..count)
-        .rev()
-        .map(move |i| Dibit::new(((word >> (2 * i)) & 0x03) as u8))
-}
-
-/// One frame: sync and a TDU NID with status symbols inserted, then idle.
+/// One frame: a TDU, then idle.
 fn frame_dibits() -> Vec<Dibit> {
-    let mut data = word_dibits(FRAME_SYNC, 24).chain(word_dibits(nid_word(TEST_NAC, TDU_DUID), 32));
-    (0..FRAME_SYMBOLS)
-        .map(|position| {
-            if (position + 1).is_multiple_of(STATUS_PERIOD) {
-                Dibit::new(0b11)
-            } else {
-                data.next().unwrap_or_else(|| idle(position))
-            }
-        })
-        .collect()
+    let mut frame = synthetic::tdu(TEST_NAC);
+    let length = frame.len();
+    frame.extend((length..FRAME_SYMBOLS).map(synthetic::idle));
+    frame
 }
 
 /// CQPSK baseband for one channel, `delay_symbols` of extra idle first.
 fn channel_baseband(delay_symbols: usize) -> Vec<Complex<f32>> {
-    let mut dibits: Vec<Dibit> = (0..WARMUP_SYMBOLS + delay_symbols).map(idle).collect();
+    let mut dibits = synthetic::idle_dibits(WARMUP_SYMBOLS + delay_symbols);
     for _ in 0..FRAMES {
         dibits.extend(frame_dibits());
     }
-    dibits.extend((0..WARMUP_SYMBOLS).map(idle));
+    dibits.extend(synthetic::idle_dibits(WARMUP_SYMBOLS));
     cqpsk_modulate(&dibits, SAMPLES_PER_SYMBOL, EXCESS_BANDWIDTH)
 }
 
 /// Sum of the two channels, each shifted to its offset from the center.
 fn two_channel_signal() -> Vec<Complex<f32>> {
-    let offsets = [-12_500.0, 12_500.0];
     let channels = [
-        channel_baseband(0),
-        channel_baseband(SECOND_CHANNEL_DELAY_SYMBOLS),
+        (channel_baseband(0), -12_500.0),
+        (channel_baseband(SECOND_CHANNEL_DELAY_SYMBOLS), 12_500.0),
     ];
-    let length = channels.iter().map(Vec::len).max().unwrap_or(0);
-    (0..length)
-        .map(|n| {
-            let mut sum = Complex::new(0.0, 0.0);
-            for (channel, offset) in channels.iter().zip(offsets) {
-                let phase = TAU * offset * n as f64 / f64::from(SYNTHETIC_RATE);
-                let tone = Complex::new(phase.cos() as f32, phase.sin() as f32);
-                sum += channel.get(n).copied().unwrap_or_default() * tone;
-            }
-            sum * 0.5
-        })
-        .collect()
+    synthetic::mix(&channels, SYNTHETIC_RATE)
 }
 
 fn tsbk(opcode: TsbkOpcode, payload: TsbkPayload) -> Tsbk {
