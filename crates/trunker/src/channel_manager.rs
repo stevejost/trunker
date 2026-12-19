@@ -24,13 +24,14 @@
 //! thread has reported its events. At equal samples, voice comes before
 //! expiry, and expiry before a grant.
 //!
-//! With [`IqDelivery::Lossless`] (file input) a sync waits for every voice
-//! thread to catch up, so the watermark is the current sample and decoding
-//! the same input twice produces the same inputs in the same order.
+//! With [`IqDelivery::Lossless`] (regular files) a sync waits for every
+//! voice thread to catch up, so the watermark is the current sample and
+//! decoding the same input twice produces the same inputs in the same
+//! order.
 //!
-//! With [`IqDelivery::DropWhenLagging`] (live input) the manager never
-//! waits. A lagging voice thread holds the watermark back, by at most one
-//! full IQ queue (about 0.44 s at 2.4 MS/s); a voice event that arrives
+//! With [`IqDelivery::DropWhenLagging`] (live input: an SDR, a FIFO or a
+//! pipe) the manager never waits. A lagging voice thread holds the
+//! watermark back, by at most one full IQ queue (about 0.44 s at 2.4 MS/s); a voice event that arrives
 //! after the watermark has passed it is dropped and counted (see
 //! [`ChannelManager::late_voice_events`]), so a grant is never applied
 //! before earlier voice.
@@ -86,7 +87,7 @@ pub enum IqDelivery {
     /// Wait for room in a lagging thread's queue, so every sample reaches
     /// every voice thread, and wait for voice threads at each sync point.
     ///
-    /// Use for file input: decoding the same file twice produces the same
+    /// Use for regular files: decoding the same file twice produces the same
     /// voice events in the same order.
     Lossless,
     /// Drop batches for a lagging thread and never wait for voice threads

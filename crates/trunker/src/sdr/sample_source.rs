@@ -34,6 +34,22 @@ impl SampleSource {
         matches!(self, SampleSource::Soapy(_) | SampleSource::Sdrplay(_))
     }
 
+    /// Whether this reads a regular file, which can be read as slowly as
+    /// the decoder needs (#131).
+    ///
+    /// A CF32 or U8 reader may be reading a FIFO, a pipe or a device fed
+    /// in real time, which is not a regular file. A WAV reader needs to
+    /// seek, so its input is always taken as a regular file. If the file's
+    /// metadata cannot be read, it is taken as regular too.
+    pub fn reads_regular_file(&self) -> bool {
+        match self {
+            SampleSource::Cf32(reader) => is_regular(reader.file()),
+            SampleSource::U8(reader) => is_regular(reader.file()),
+            SampleSource::Wav(_) => true,
+            SampleSource::Soapy(_) | SampleSource::Sdrplay(_) => false,
+        }
+    }
+
     /// The analog passband in front of the samples (#168): the tuner
     /// filter of a live radio. A file does not record its filter:
     ///
@@ -103,6 +119,14 @@ impl SdrStatsHandles {
     }
 }
 
+/// Whether `file` is a regular file; `true` if its metadata cannot be read.
+fn is_regular(file: &std::fs::File) -> bool {
+    match file.metadata() {
+        Ok(metadata) => metadata.is_file(),
+        Err(_) => true,
+    }
+}
+
 impl Iterator for SampleSource {
     type Item = Complex<f32>;
 
@@ -129,10 +153,23 @@ mod tests {
         let reader = Cf32Reader::open(file.path(), 2_400_000).unwrap();
         let source = SampleSource::Cf32(reader);
         assert!(!source.is_live());
+        assert!(source.reads_regular_file());
         assert!(source.sdr_stats_handles().is_none());
         assert!(source.device_error().is_none());
         assert_eq!(source.passband(), Passband::Flat);
         assert_eq!(source.count(), 2);
+    }
+
+    /// A device file such as `/dev/null` stands in for a FIFO or pipe:
+    /// neither is a regular file, and opening one does not block.
+    #[cfg(unix)]
+    #[test]
+    fn file_reader_on_a_device_is_not_a_regular_file() {
+        let path = std::path::Path::new("/dev/null");
+        let cf32 = SampleSource::Cf32(Cf32Reader::open(path, 2_400_000).unwrap());
+        let u8 = SampleSource::U8(U8Reader::open(path, 2_400_000).unwrap());
+        assert!(!cf32.reads_regular_file());
+        assert!(!u8.reads_regular_file());
     }
 
     /// A WAV file of one IQ sample (0.5, -0.5) at `sample_rate`, and a
@@ -153,6 +190,7 @@ mod tests {
     fn wav_source_is_a_file_source() {
         let (_file, source) = wav_source(48_000);
         assert!(!source.is_live());
+        assert!(source.reads_regular_file());
         assert!(source.sdr_stats_handles().is_none());
         assert_eq!(source.collect::<Vec<_>>(), [Complex::new(0.5, -0.5)]);
     }

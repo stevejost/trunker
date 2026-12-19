@@ -72,6 +72,11 @@ impl U8Reader {
         self.sample_rate
     }
 
+    /// The file being read, for its metadata.
+    pub(crate) fn file(&self) -> &File {
+        self.reader.get_ref()
+    }
+
     /// Fill the internal buffer with the next chunk of samples.
     ///
     /// Returns the number of complete samples read, or 0 at EOF.

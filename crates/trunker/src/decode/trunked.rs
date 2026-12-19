@@ -795,13 +795,14 @@ fn send<S: EventSink + ?Sized>(sink: Option<&mut S>, event: DecoderEvent) -> boo
 
 /// Choose how IQ reaches voice threads for a sample source.
 ///
-/// Files are decoded losslessly, so the output is deterministic. A live
-/// SDR drops IQ for a lagging voice thread rather than stall the radio.
+/// Regular files are decoded losslessly, so the output is deterministic.
+/// A live SDR, or a FIFO or pipe fed in real time (#131), drops IQ for a
+/// lagging voice thread rather than stall the writer.
 fn iq_delivery_for(source: &SampleSource) -> IqDelivery {
-    if source.is_live() {
-        IqDelivery::DropWhenLagging
-    } else {
+    if source.reads_regular_file() {
         IqDelivery::Lossless
+    } else {
+        IqDelivery::DropWhenLagging
     }
 }
 
@@ -2759,5 +2760,15 @@ mod tests {
         let reader = crate::sdr::cf32_reader::Cf32Reader::open(file.path(), 2_400_000).unwrap();
         let source = SampleSource::Cf32(reader);
         assert_eq!(iq_delivery_for(&source), IqDelivery::Lossless);
+    }
+
+    /// `/dev/null` stands in for a FIFO: neither is a regular file.
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_file_input_drops_when_lagging() {
+        let path = std::path::Path::new("/dev/null");
+        let reader = crate::sdr::cf32_reader::Cf32Reader::open(path, 2_400_000).unwrap();
+        let source = SampleSource::Cf32(reader);
+        assert_eq!(iq_delivery_for(&source), IqDelivery::DropWhenLagging);
     }
 }
