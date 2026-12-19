@@ -2,9 +2,10 @@
 //!
 //! [`ReceiverParams::default`] is built from the stages' own constants, so a
 //! pipeline built from it decodes exactly as before. Production
-//! ([`ChannelPipeline::new`](crate::pipeline::ChannelPipeline::new)) always
-//! uses the defaults; only the developer bench (`p25 debug probe`, see
-//! docs/TUNING.md) builds pipelines from changed parameters. There are no
+//! ([`ChannelPipeline::for_channelizer`](crate::pipeline::ChannelPipeline::for_channelizer),
+//! with [`ReceiverParams::production`]) always uses the defaults; only the
+//! developer bench (`p25 debug probe`, see docs/TUNING.md) builds pipelines
+//! from changed parameters. There are no
 //! user RF knobs: a sweep that finds a better value changes the constant.
 //!
 //! [`registry`] names every field with a dotted key (`agc.alpha`) for
@@ -14,6 +15,7 @@ pub mod registry;
 
 use crate::dsp::cqpsk_rx_filter::{self, CqpskRxFilter};
 use crate::dsp::{afc, agc, costas, cqpsk_demod, dc_block, gardner, sync, timing};
+use crate::p25::consts;
 use crate::pipeline;
 
 /// Every tunable of the receive chain, one struct per stage.
@@ -308,7 +310,7 @@ impl Default for C4fmParams {
             dc_block_alpha: dc_block::DEFAULT_ALPHA,
             rrc_rolloff: pipeline::C4FM_RRC_ROLLOFF,
             rrc_span_symbols: pipeline::C4FM_RRC_SPAN_SYMBOLS,
-            initial_outer_deviation_hz: pipeline::C4FM_OUTER_DEVIATION_HZ,
+            initial_outer_deviation_hz: consts::DEVIATION_OUTER_HZ,
             search_window_symbols: timing::SEARCH_WINDOW_SYMBOLS,
         }
     }

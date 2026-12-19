@@ -57,7 +57,7 @@ pub fn decode_clip(
     params: &ReceiverParams,
     voice: Option<Frequency>,
 ) -> Result<ClipOutcome, DecimationError> {
-    let mut pipeline = bench_pipeline(None, modulation, params, voice)?;
+    let mut pipeline = bench_pipeline(modulation, params, voice)?;
     let mut tally = ChannelTally::new(CHANNEL_RATE);
     let mut outcome = ClipOutcome::default();
     for &sample in samples {

@@ -18,8 +18,7 @@ use crate::decode::event::{DecoderEvent, EventSink};
 use crate::decode::heartbeat::HeartbeatState;
 use crate::decode::quality::QualityTally;
 use crate::dsp::afc::LoError;
-use crate::dsp::channelizer::{ChannelTap, Channelizer, FrontEnd};
-use crate::dsp::nco::Nco;
+use crate::dsp::channelizer::{ChannelTap, Channelizer};
 use crate::output::call_recorder::{CallRecorder, CompletedRecording};
 use crate::output::call_writer::AudioFormat;
 use crate::output::json;
@@ -72,9 +71,6 @@ pub struct TrunkedDecoderConfig {
     /// For streaming a recorded file to live listeners. Live SDR input is
     /// already real time and should leave this off.
     pub realtime: bool,
-    /// How channels get their IF: the FFT channelizer (the default), or
-    /// the per-channel DDC for A/B comparison (#145).
-    pub front_end: FrontEnd,
 }
 
 /// Seconds of signal between stats lines in stats mode.
@@ -148,39 +144,29 @@ fn control_channel_candidates(config: &TrunkedDecoderConfig) -> Vec<Frequency> {
         .collect()
 }
 
-/// How the control channel reaches its pipeline's IF.
-enum Tuner {
-    /// Its tap of the channel manager's channelizer (#145).
-    Tap(ChannelTap),
-    /// The per-channel DDC (A/B only): an NCO when the channel is off
-    /// centre (more than 0.1 Hz), then the pipeline's own decimation.
-    Nco(Option<Nco>),
-}
-
 /// A control channel receiver: its pipeline, the frequency it is tuned
-/// to, and how it gets there.
+/// to, and its tap of the channel manager's channelizer (#145).
 struct ControlReceiver {
     pipeline: ChannelPipeline,
     /// Frequency `pipeline` is tuned to.
     frequency: Frequency,
-    tuner: Tuner,
-    /// Hertz the tuner adds to the nominal offset to correct the LO error
+    tap: ChannelTap,
+    /// Hertz the tap adds to the nominal offset to correct the LO error
     /// known when it was tuned; the pipeline's AFC removes the rest.
     lo_correction_hz: f64,
 }
 
 impl ControlReceiver {
     /// A fresh control channel receiver for `frequency`, tapping
-    /// `channelizer`, or with its own NCO and decimation when there is
-    /// none. With the LO error known (`lo_error`, measured on an earlier
-    /// control channel), the tuning corrects it and the pipeline starts
-    /// on frequency (#162); otherwise the pipeline acquires the carrier
-    /// on its own.
+    /// `channelizer`. With the LO error known (`lo_error`, measured on an
+    /// earlier control channel), the tap corrects it and the pipeline
+    /// starts on frequency (#162); otherwise the pipeline acquires the
+    /// carrier on its own.
     fn new(
         config: &TrunkedDecoderConfig,
         frequency: Frequency,
         lo_error: Option<LoError>,
-        channelizer: Option<&Channelizer>,
+        channelizer: &Channelizer,
     ) -> anyhow::Result<Self> {
         let pipeline_config = PipelineConfig {
             sample_rate: config.sample_rate,
@@ -188,61 +174,34 @@ impl ControlReceiver {
             nid_integrity: config.nid_integrity,
             sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
         };
-        let front_end = match channelizer {
-            Some(_) => FrontEnd::Channelizer,
-            None => FrontEnd::Ddc,
-        };
-        let mut pipeline = ChannelPipeline::for_front_end(pipeline_config, front_end)?;
+        let mut pipeline = ChannelPipeline::for_channelizer(pipeline_config)?;
         let lo_correction_hz = lo_error.map_or(0.0, |lo| lo.offset_hz(frequency));
         if let Some(lo_error) = lo_error {
             pipeline.seed_lo_error(lo_error);
         }
         let offset_hz = frequency.hz() as f64 - config.center_frequency as f64 + lo_correction_hz;
-        let tuner = match channelizer {
-            Some(channelizer) => Tuner::Tap(channelizer.tap(offset_hz)),
-            None => Tuner::Nco(
-                (offset_hz.abs() > 0.1).then(|| Nco::new(offset_hz, f64::from(config.sample_rate))),
-            ),
-        };
         Ok(Self {
             pipeline,
             frequency,
-            tuner,
+            tap: channelizer.tap(offset_hz),
             lo_correction_hz,
         })
     }
 
-    /// With the per-channel DDC, shift one wideband sample to baseband
-    /// and feed it to the pipeline. A channelizer tap takes its IF from
-    /// the channelizer instead (see [`Self::extract`]).
-    fn process_sample(&mut self, iq_sample: Complex<f32>) -> Option<ReceiverEvent> {
-        let sample = match &mut self.tuner {
-            Tuner::Nco(Some(nco)) => nco.shift(iq_sample),
-            Tuner::Nco(None) => iq_sample,
-            Tuner::Tap(_) => return None,
-        };
-        self.pipeline.process_sample(sample)
-    }
-
     /// The offset from the centre the channelizer tap is tuned to, in
-    /// hertz; `None` with the per-channel DDC.
+    /// hertz.
     #[cfg(test)]
-    fn tap_offset_hz(&self) -> Option<f64> {
-        match &self.tuner {
-            Tuner::Tap(tap) => Some(tap.offset_hz()),
-            Tuner::Nco(_) => None,
-        }
+    fn tap_offset_hz(&self) -> f64 {
+        self.tap.offset_hz()
     }
 
-    /// With a channelizer tap, append the channel's IF of the block
-    /// `channelizer` just completed to `out`.
+    /// Append the channel's IF of the block `channelizer` just completed
+    /// to `out`.
     fn extract(&mut self, channelizer: &Channelizer, out: &mut Vec<Complex<f32>>) {
-        if let Tuner::Tap(tap) = &mut self.tuner {
-            tap.extract(channelizer, out);
-        }
+        self.tap.extract(channelizer, out);
     }
 
-    /// The carrier's offset from its nominal frequency in hertz (NCO
+    /// The carrier's offset from its nominal frequency in hertz (tap
     /// correction plus AFC estimate), once the pipeline knows it.
     fn offset_hz(&self) -> Option<f64> {
         let estimate = self.pipeline.carrier_offset_hz()?;
@@ -393,10 +352,8 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
     /// channel, emit any heartbeat or stats line that is due, then let the
     /// control channel follower act on its timeouts.
     ///
-    /// With the channelizer, the channel manager runs it: the voice
-    /// channels get their IF of each block as it completes, then the
-    /// control channel. With the per-channel DDC the control channel takes
-    /// the sample first, as before #145.
+    /// The channel manager runs the channelizer: the voice channels get
+    /// their IF of each block as it completes, then the control channel.
     ///
     /// Returns `Ok(false)` if the sink requested shutdown, and an error if
     /// a control channel pipeline could not be built.
@@ -415,11 +372,6 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             self.stats.iq_power_count += 1;
         }
 
-        if let Some(event) = self.cc.process_sample(iq_sample)
-            && !self.process_cc_event(event, sink.as_deref_mut())?
-        {
-            return Ok(false);
-        }
         self.voice_events.clear();
         self.voice
             .channel_manager
@@ -952,9 +904,8 @@ struct VoiceCalls {
 }
 
 impl VoiceCalls {
-    /// Build the channel manager, with the channelizer unless the config
-    /// asks for the per-channel DDC, and the recorder from the decoder
-    /// config. Fails when the sample rate is not a multiple of the IF.
+    /// Build the channel manager and the recorder from the decoder config.
+    /// Fails when the sample rate is not a multiple of the IF.
     fn new(
         config: &TrunkedDecoderConfig,
         iq_delivery: IqDelivery,
@@ -971,7 +922,7 @@ impl VoiceCalls {
             iq_delivery,
             passband,
         };
-        let channel_manager = ChannelManager::with_front_end(manager_config, config.front_end)?;
+        let channel_manager = ChannelManager::new(manager_config)?;
         let recorder = config
             .output_dir
             .as_deref()
@@ -1074,6 +1025,8 @@ fn report_stats(
         expired_timeout: channel_manager.expired_timeout(),
         expired_no_carrier: channel_manager.expired_no_carrier(),
         dropped_calls: channel_manager.dropped_calls(),
+        dropped_iq_batches: channel_manager.dropped_iq_batches(),
+        late_voice_events: channel_manager.late_voice_events(),
         sdr_stats: sdr_handles.map(|h| h.snapshot()),
         iq_power_db,
         quality,
@@ -1188,6 +1141,10 @@ struct TrunkStats {
     prev_expired_no_carrier: u64,
     /// Total calls dropped at the voice channel cap at last report.
     prev_dropped_calls: u64,
+    /// Total IQ blocks dropped for lagging voice threads at last report.
+    prev_dropped_iq_batches: u64,
+    /// Total voice events released too late to order at last report.
+    prev_late_voice_events: u64,
     /// Total SDR chunks at last report (for computing delta).
     prev_sdr_chunks: u64,
     /// Accumulated raw IQ power (|sample|^2) over interval.
@@ -1207,6 +1164,11 @@ struct StatsSnapshot {
     expired_no_carrier: u64,
     /// Calls dropped at the voice channel cap so far.
     dropped_calls: u64,
+    /// IQ blocks dropped for lagging voice threads so far (live only).
+    dropped_iq_batches: u64,
+    /// Voice events that arrived after their sample was released (live
+    /// only).
+    late_voice_events: u64,
     /// `(chunk_count, overflow_count)` from the SDR reader thread, if live.
     sdr_stats: Option<(u64, u64)>,
     /// Average raw IQ power (|sample|^2) over this interval.
@@ -1224,6 +1186,8 @@ impl TrunkStats {
             prev_expired_timeout: 0,
             prev_expired_no_carrier: 0,
             prev_dropped_calls: 0,
+            prev_dropped_iq_batches: 0,
+            prev_late_voice_events: 0,
             prev_sdr_chunks: 0,
             iq_power_sum: 0.0,
             iq_power_count: 0,
@@ -1265,7 +1229,26 @@ impl TrunkStats {
             self.prev_sdr_chunks = chunks;
         }
 
-        self.write_dropped_calls(snap.dropped_calls, out);
+        // Losses, each only once there are any, so a run without them
+        // prints the same line as before (#141).
+        write_count_if_any(
+            out,
+            "dropped_calls",
+            snap.dropped_calls,
+            &mut self.prev_dropped_calls,
+        );
+        write_count_if_any(
+            out,
+            "dropped_iq_batches",
+            snap.dropped_iq_batches,
+            &mut self.prev_dropped_iq_batches,
+        );
+        write_count_if_any(
+            out,
+            "late_voice_events",
+            snap.late_voice_events,
+            &mut self.prev_late_voice_events,
+        );
         let _ = writeln!(out, "{}", snap.quality.as_deref().unwrap_or_default());
 
         // Reset interval counters.
@@ -1275,16 +1258,15 @@ impl TrunkStats {
         self.prev_expired_timeout = snap.expired_timeout;
         self.prev_expired_no_carrier = snap.expired_no_carrier;
     }
+}
 
-    /// Append the calls dropped at the voice channel cap, only once there
-    /// are any, so a run without drops prints the same line as before.
-    fn write_dropped_calls(&mut self, dropped_calls: u64, out: &mut impl Write) {
-        if dropped_calls > 0 {
-            let delta = dropped_calls - self.prev_dropped_calls;
-            let _ = write!(out, " dropped_calls={dropped_calls} (+{delta})");
-        }
-        self.prev_dropped_calls = dropped_calls;
+/// Append ` name=total (+delta)` once `total` is above zero, the delta
+/// since `previous`, which becomes `total`.
+fn write_count_if_any(out: &mut impl Write, name: &str, total: u64, previous: &mut u64) {
+    if total > 0 {
+        let _ = write!(out, " {name}={total} (+{})", total - *previous);
     }
+    *previous = total;
 }
 
 #[cfg(test)]
@@ -1482,11 +1464,12 @@ mod tests {
         let table = ident_table();
         let mut config = manager_config();
         config.max_channels = Some(0);
-        let mut capped = VoiceCalls::with_parts(ChannelManager::new(config), None);
+        let mut capped = VoiceCalls::with_parts(ChannelManager::new(config).unwrap(), None);
         capped.handle_grants(&grant(0x6009, 100, 1), &table);
         assert_eq!(capped.call_stream.active_call_count(), 0, "over the cap");
 
-        let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
+        let mut voice =
+            VoiceCalls::with_parts(ChannelManager::new(manager_config()).unwrap(), None);
         voice.handle_grants(&grant(OUT_OF_BAND_CHANNEL, 100, 1), &table);
         assert_eq!(voice.call_stream.active_call_count(), 0, "out of band");
 
@@ -1497,7 +1480,8 @@ mod tests {
     #[test]
     fn grants_start_calls_on_every_resolvable_channel() {
         let table = ident_table();
-        let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
+        let mut voice =
+            VoiceCalls::with_parts(ChannelManager::new(manager_config()).unwrap(), None);
         voice.handle_grants(&grant(UNRESOLVABLE_CHANNEL, 100, 1), &table);
         assert_eq!(voice.call_stream.active_call_count(), 0, "unresolvable");
 
@@ -1516,7 +1500,8 @@ mod tests {
     #[test]
     fn call_events_order_start_audio_end() {
         let table = ident_table();
-        let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
+        let mut voice =
+            VoiceCalls::with_parts(ChannelManager::new(manager_config()).unwrap(), None);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
         voice.handle_call_inputs(&[frame_with_audio(), frame_with_audio(), terminator()]);
 
@@ -1541,7 +1526,8 @@ mod tests {
     #[test]
     fn link_control_source_reaches_sink_as_update() {
         let table = ident_table();
-        let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
+        let mut voice =
+            VoiceCalls::with_parts(ChannelManager::new(manager_config()).unwrap(), None);
         voice.handle_grants(&grant_update_explicit(0x6009, 100), &table);
         voice.handle_call_inputs(&[frame_with_audio(), link_control(100, 55)]);
 
@@ -1564,7 +1550,8 @@ mod tests {
     #[test]
     fn deliver_call_events_stops_when_sink_shuts_down() {
         let table = ident_table();
-        let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
+        let mut voice =
+            VoiceCalls::with_parts(ChannelManager::new(manager_config()).unwrap(), None);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
         voice.handle_call_inputs(&[frame_with_audio(), frame_with_audio()]);
 
@@ -1578,7 +1565,8 @@ mod tests {
     #[test]
     fn deliver_call_events_without_sink_discards() {
         let table = ident_table();
-        let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
+        let mut voice =
+            VoiceCalls::with_parts(ChannelManager::new(manager_config()).unwrap(), None);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
         voice.handle_call_inputs(&[frame_with_audio()]);
 
@@ -1589,7 +1577,8 @@ mod tests {
     #[test]
     fn shutdown_ends_open_calls_through_voice_calls() {
         let table = ident_table();
-        let mut voice = VoiceCalls::with_parts(ChannelManager::new(manager_config()), None);
+        let mut voice =
+            VoiceCalls::with_parts(ChannelManager::new(manager_config()).unwrap(), None);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
         voice.handle_call_inputs(&[frame_with_audio()]);
         voice.finish();
@@ -1605,7 +1594,7 @@ mod tests {
     /// Voice calls with a WAV recorder writing into `dir`.
     fn recording_voice(dir: &std::path::Path, config: ChannelManagerConfig) -> VoiceCalls {
         let recorder = CallRecorder::new(dir, AudioFormat::Wav);
-        VoiceCalls::with_parts(ChannelManager::new(config), Some(recorder))
+        VoiceCalls::with_parts(ChannelManager::new(config).unwrap(), Some(recorder))
     }
 
     /// Recording file names in `dir`, sorted.
@@ -1769,7 +1758,6 @@ mod tests {
             heartbeat_seconds: 0,
             control_channels: Vec::new(),
             realtime: false,
-            front_end: FrontEnd::default(),
         }
     }
 
@@ -1852,7 +1840,7 @@ mod tests {
             ["acquired 852000000", "lost 852000000"]
         );
         assert_eq!(decoder.cc_follower.frequency().hz(), ALTERNATE_CC_HZ);
-        assert_eq!(decoder.cc.tap_offset_hz(), Some(100_000.0), "retuned");
+        assert_eq!(decoder.cc.tap_offset_hz(), 100_000.0, "retuned");
         let out = String::from_utf8(decoder.out.clone()).unwrap();
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 2, "{out}");
@@ -1892,36 +1880,16 @@ mod tests {
     fn tune_event_moves_the_control_channel_tap() {
         let config = decoder_config(None);
         let mut decoder = decoder_with_call(&config);
-        assert_eq!(decoder.cc.tap_offset_hz(), Some(0.0));
+        assert_eq!(decoder.cc.tap_offset_hz(), 0.0);
         assert_eq!(decoder.cc.pipeline.total_decimation(), 1, "fed at the IF");
 
         retune(&mut decoder, ALTERNATE_CC_HZ);
-        assert_eq!(decoder.cc.tap_offset_hz(), Some(100_000.0));
+        assert_eq!(decoder.cc.tap_offset_hz(), 100_000.0);
         assert_eq!(decoder.cc_tunes, 1);
 
         retune(&mut decoder, config.center_frequency);
-        assert_eq!(decoder.cc.tap_offset_hz(), Some(0.0));
+        assert_eq!(decoder.cc.tap_offset_hz(), 0.0);
         assert_eq!(decoder.cc_tunes, 2);
-    }
-
-    #[test]
-    fn tune_event_moves_the_control_channel_nco_with_the_ddc() {
-        let config = TrunkedDecoderConfig {
-            front_end: FrontEnd::Ddc,
-            ..decoder_config(None)
-        };
-        let mut decoder = decoder_with_call(&config);
-        assert!(
-            matches!(decoder.cc.tuner, Tuner::Nco(None)),
-            "the center needs no NCO"
-        );
-        assert_eq!(decoder.cc.pipeline.total_decimation(), 100);
-
-        retune(&mut decoder, ALTERNATE_CC_HZ);
-        assert!(matches!(decoder.cc.tuner, Tuner::Nco(Some(_))));
-
-        retune(&mut decoder, config.center_frequency);
-        assert!(matches!(decoder.cc.tuner, Tuner::Nco(None)));
     }
 
     #[test]
@@ -1932,7 +1900,6 @@ mod tests {
             .voice
             .channel_manager
             .channelizer()
-            .unwrap()
             .samples_per_block();
         let mut sink = CollectingSink::new();
         let running = AtomicBool::new(true);
@@ -1959,7 +1926,6 @@ mod tests {
             .voice
             .channel_manager
             .channelizer()
-            .unwrap()
             .samples_per_block();
         // The follower has moved to the alternate; the Tune is pending.
         decoder.cc_follower = CcFollower::new(
@@ -1987,7 +1953,7 @@ mod tests {
 
     #[test]
     fn a_control_channel_tuned_with_the_lo_error_reports_its_whole_offset() {
-        // #162: with the LO error known, the NCO carries the correction and
+        // #162: with the LO error known, the tap carries the correction and
         // the pipeline starts at 0 Hz. The heartbeat, the quality line and
         // the voice channels' LO error must all see the sum.
         let config = decoder_config(None);
@@ -1996,12 +1962,12 @@ mod tests {
         let channelizer =
             Channelizer::new(config.sample_rate, &ReceiverParams::production().decimation).unwrap();
         let receiver =
-            ControlReceiver::new(&config, frequency, Some(lo_error), Some(&channelizer)).unwrap();
+            ControlReceiver::new(&config, frequency, Some(lo_error), &channelizer).unwrap();
 
         let offset_hz = lo_error.offset_hz(frequency);
         assert_eq!(
             receiver.tap_offset_hz(),
-            Some(100_000.0 + offset_hz),
+            100_000.0 + offset_hz,
             "the tap corrects it"
         );
         assert_eq!(receiver.offset_hz(), Some(offset_hz));
@@ -2014,8 +1980,10 @@ mod tests {
     #[test]
     fn an_unknown_lo_error_leaves_the_offset_to_the_pipeline() {
         let config = decoder_config(None);
-        let receiver =
-            ControlReceiver::new(&config, Frequency::from_hz(ALTERNATE_CC_HZ), None, None).unwrap();
+        let channelizer =
+            Channelizer::new(config.sample_rate, &ReceiverParams::production().decimation).unwrap();
+        let frequency = Frequency::from_hz(ALTERNATE_CC_HZ);
+        let receiver = ControlReceiver::new(&config, frequency, None, &channelizer).unwrap();
 
         assert_eq!(receiver.lo_correction_hz, 0.0);
         assert_eq!(
@@ -2164,7 +2132,6 @@ mod tests {
             heartbeat_seconds: 10,
             control_channels: vec![],
             realtime: false,
-            front_end: FrontEnd::default(),
         };
         assert_eq!(config.sample_rate, 2_400_000);
         assert_eq!(config.center_frequency, 852_350_000);
@@ -2172,24 +2139,41 @@ mod tests {
         assert!(config.control_channels.is_empty());
     }
 
+    /// A stats snapshot with nothing to report.
+    fn quiet_snapshot() -> StatsSnapshot {
+        StatsSnapshot {
+            elapsed_seconds: 10,
+            tsbk_count: 0,
+            active_voices: 0,
+            cc_offset_hz: None,
+            expired_timeout: 0,
+            expired_no_carrier: 0,
+            dropped_calls: 0,
+            dropped_iq_batches: 0,
+            late_voice_events: 0,
+            sdr_stats: None,
+            iq_power_db: -30.0,
+            quality: None,
+        }
+    }
+
+    fn stats_line(stats: &mut TrunkStats, snap: &StatsSnapshot) -> String {
+        let mut buf = Vec::new();
+        stats.report(snap, &mut buf);
+        String::from_utf8(buf).unwrap()
+    }
+
     #[test]
     fn trunk_stats_report_writes_output() {
         let mut stats = TrunkStats::new();
         let snap = StatsSnapshot {
-            elapsed_seconds: 10,
             tsbk_count: 42,
             active_voices: 2,
             cc_offset_hz: Some(446.04),
             expired_timeout: 1,
-            expired_no_carrier: 0,
-            dropped_calls: 0,
-            sdr_stats: None,
-            iq_power_db: -30.0,
-            quality: None,
+            ..quiet_snapshot()
         };
-        let mut buf = Vec::new();
-        stats.report(&snap, &mut buf);
-        let line = String::from_utf8(buf).unwrap();
+        let line = stats_line(&mut stats, &snap);
         assert!(line.contains("tsbks=42"));
         assert!(line.contains("voices=2"));
         assert!(line.contains("cc_offset=446.0Hz"), "{line}");
@@ -2202,19 +2186,11 @@ mod tests {
         stats.cc_syncs = 5;
         stats.voice_frames = 10;
         let snap = StatsSnapshot {
-            elapsed_seconds: 10,
             tsbk_count: 42,
-            active_voices: 0,
-            cc_offset_hz: None,
-            expired_timeout: 0,
-            expired_no_carrier: 0,
-            dropped_calls: 0,
-            sdr_stats: None,
             iq_power_db: -100.0,
-            quality: None,
+            ..quiet_snapshot()
         };
-        let mut buf = Vec::new();
-        stats.report(&snap, &mut buf);
+        stats_line(&mut stats, &snap);
         assert_eq!(stats.cc_syncs, 0);
         assert_eq!(stats.voice_frames, 0);
         assert_eq!(stats.prev_tsbk_count, 42);
@@ -2224,60 +2200,31 @@ mod tests {
     fn trunk_stats_report_includes_sdr_stats() {
         let mut stats = TrunkStats::new();
         let snap = StatsSnapshot {
-            elapsed_seconds: 10,
-            tsbk_count: 0,
-            active_voices: 0,
-            cc_offset_hz: None,
-            expired_timeout: 0,
-            expired_no_carrier: 0,
-            dropped_calls: 0,
             sdr_stats: Some((100, 2)),
-            iq_power_db: -30.0,
-            quality: None,
+            ..quiet_snapshot()
         };
-        let mut buf = Vec::new();
-        stats.report(&snap, &mut buf);
-        let line = String::from_utf8(buf).unwrap();
+        let line = stats_line(&mut stats, &snap);
         assert!(line.contains("sdr_chunks=100"));
         assert!(line.contains("overflows=2"));
     }
 
     fn stats_line_with_dropped_calls(stats: &mut TrunkStats, dropped_calls: u64) -> String {
         let snap = StatsSnapshot {
-            elapsed_seconds: 10,
-            tsbk_count: 0,
-            active_voices: 0,
-            cc_offset_hz: None,
-            expired_timeout: 0,
-            expired_no_carrier: 0,
             dropped_calls,
-            sdr_stats: None,
-            iq_power_db: -30.0,
-            quality: None,
+            ..quiet_snapshot()
         };
-        let mut buf = Vec::new();
-        stats.report(&snap, &mut buf);
-        String::from_utf8(buf).unwrap()
+        stats_line(stats, &snap)
     }
 
     #[test]
     fn trunk_stats_report_appends_the_quality_suffix_last() {
         let mut stats = TrunkStats::new();
         let snap = StatsSnapshot {
-            elapsed_seconds: 10,
-            tsbk_count: 0,
-            active_voices: 0,
-            cc_offset_hz: None,
-            expired_timeout: 0,
-            expired_no_carrier: 0,
             dropped_calls: 2,
-            sdr_stats: None,
-            iq_power_db: -30.0,
             quality: Some(" quality: vf=0 impaired=- snr=- worst=-".to_string()),
+            ..quiet_snapshot()
         };
-        let mut buf = Vec::new();
-        stats.report(&snap, &mut buf);
-        let line = String::from_utf8(buf).unwrap();
+        let line = stats_line(&mut stats, &snap);
         assert!(
             line.ends_with(" dropped_calls=2 (+2) quality: vf=0 impaired=- snr=- worst=-\n"),
             "{line}"
@@ -2298,6 +2245,38 @@ mod tests {
         assert!(line.ends_with(" dropped_calls=5 (+2)\n"), "{line}");
         let line = stats_line_with_dropped_calls(&mut stats, 5);
         assert!(line.ends_with(" dropped_calls=5 (+0)\n"), "{line}");
+    }
+
+    /// Dropped IQ blocks and late voice events are live losses: the line
+    /// shows each, with its interval's delta, once there are any (#141).
+    #[test]
+    fn trunk_stats_report_shows_live_losses_once_there_are_any() {
+        let mut stats = TrunkStats::new();
+        let line = stats_line(&mut stats, &quiet_snapshot());
+        assert!(!line.contains("dropped_iq_batches"), "{line}");
+        assert!(!line.contains("late_voice_events"), "{line}");
+
+        let snap = StatsSnapshot {
+            dropped_iq_batches: 4,
+            ..quiet_snapshot()
+        };
+        let line = stats_line(&mut stats, &snap);
+        assert!(line.ends_with(" dropped_iq_batches=4 (+4)\n"), "{line}");
+        assert!(!line.contains("late_voice_events"), "{line}");
+
+        let snap = StatsSnapshot {
+            dropped_calls: 1,
+            dropped_iq_batches: 6,
+            late_voice_events: 1,
+            ..quiet_snapshot()
+        };
+        let line = stats_line(&mut stats, &snap);
+        assert!(
+            line.ends_with(
+                " dropped_calls=1 (+1) dropped_iq_batches=6 (+2) late_voice_events=1 (+1)\n"
+            ),
+            "{line}"
+        );
     }
 
     /// A JSON-mode decoder capped at one voice channel, which knows the

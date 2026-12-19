@@ -124,39 +124,18 @@ checks them.
 python3 -m unittest discover -s tools
 ```
 
-## Front-end A/B (`--front-end`, #145)
+## Front end (#145, #194)
 
 Production takes every channel's IF from the FFT channelizer
 (`dsp/channelizer.rs`, see DECODER.md). The per-channel DDC it replaced
-(an NCO and the decimation cascade per channel) stays behind a hidden
-option until the channelizer has been validated live:
-
-```text
-p25 trunk ... --front-end ddc
-p25 cc ... --front-end ddc
-```
-
-`--front-end channelizer` is the default. The option is hidden from
-`--help` and logs a warning when it is not the default. On files, compare
-the two through the decode cache and `tools/score.py`; `ddc` reproduces
-the pre-#145 decoder byte for byte (checked on RUSH1M and the control
-channel recording). Live, alternate the two in ABBA slices, as for any
-live A/B. Expect the voice frames of weak channels to differ in a few
-bits (each channel's IF is sampled at other instants), a few more link
-control words at the start of calls under the channelizer (a channel
-starts with the block its grant came in), and the DDC to cost about 0.17
-of a core per voice channel at 6 MS/s.
-
-The bench below (`p25 debug probe`, `p25 debug filter`) still cuts and
-reads channels with the DDC. Its IF is the channelizer's to within 1e-4 of
-the RMS, sampled at other instants, so a clip decodes as the channel did
-in production up to that difference, not bit for bit.
-
-Exit plan: once the live ABBA comparison has validated the channelizer,
-`FrontEnd::Ddc`, this option, the NCO paths of the channel manager and
-the trunked and control channel decoders, and the manager's wideband
-batching are deleted, and the bench moves onto the channelizer
-(`SingleChannel`) so its clips are bit-exact with production again.
+(an NCO and the decimation cascade per channel) was kept behind a hidden
+`--front-end ddc` option until a live ABBA comparison validated the
+channelizer, then deleted (#194). The bench below (`p25 debug probe`,
+`p25 debug filter`) cuts its channels with the same channelizer, run from
+the recording's first sample as `p25 trunk` runs it, so a clip is the IF
+`p25 trunk` cuts at the channel's nominal offset, bit for bit (a trunk
+voice channel's offset also carries the LO correction, see the probe's
+differences below).
 
 ## Receiver parameters
 
@@ -345,8 +324,10 @@ p25 debug probe --clip DIR/tp1_if.cf32 [same options]
 
 - **Input.** A wideband recording (CF32, U8, or an SDRconnect WAV, whose
   header gives the rate and whose name gives the centre frequency) plus
-  `--frequency`; or a 24 kHz IF clip (below). The channel is shifted to
-  0 Hz by the NCO and decimated exactly as in `p25 trunk`.
+  `--frequency`; or a 24 kHz IF clip (below). The channel is cut to the
+  IF by the channelizer exactly as in `p25 trunk`: run from the
+  recording's first sample, so `--start` skips IF samples, not the
+  channelizer's input, and the IF is a clip's of the same range.
 - **Framing.** `--role` says what the channel carries, `control`
   (default) or `voice`, and the probe frames it as `p25 trunk` frames
   that channel: strict NID, and the sync timeout of
@@ -418,7 +399,7 @@ TP10) write one record per IF sample, so record *n* is `if_index` *n*.
 
 | Tap | Name | Rate | Contents |
 |-----|------|------|----------|
-| TP1 | `if` | 24 kHz | IF after the NCO and decimator: `tp1_if.cf32` plus `tp1_if.json`, which is a clip sidecar, so the pair is an IF clip |
+| TP1 | `if` | 24 kHz | IF from the channelizer: `tp1_if.cf32` plus `tp1_if.json`, which is a clip sidecar, so the pair is an IF clip |
 | TP2 | `agc` | 24 kHz | CQPSK AGC output `re`, `im` and its `gain` |
 | TP3 | `rxf` | 24 kHz | CQPSK receive filter output `re`, `im` |
 | TP4 | `gardner` | symbol | `if_time` (the symbol's on-time instant in IF samples: newest IF index minus the Gardner delay and the receive filter's group delay), interpolated symbol `re`, `im`, `mu` (fraction), `omega` (samples per symbol), `raw_error` (before normalisation and clip), `error` (as used) |
@@ -510,22 +491,22 @@ A clip is one channel's 24 kHz IF as CF32 (`x.cf32`) with a sidecar
 may be added and are ignored. `decimator_fingerprint` is a hash of the
 decimator as built from the recording's rate: every stage's factor and
 the bits of its taps, and `DECIMATOR_REVISION` (`debug/probe/clip.rs`),
-which is bumped when the NCO or the filtering code changes in a way the
-taps do not show. So a clip cut by another decimator, whether from other
+which is bumped when the channelizer or the filtering code changes in a
+way the taps do not show (2: cut by the channelizer, #194). So a clip cut by another decimator, whether from other
 `decimation.*` keys or from changed code, is stale. Probing a clip with
 other `decimation.*` keys warns, because the decimator does not run on a
 clip. A clip runs
-straight into the demodulator, so it decodes as the channel did inside
-the wideband decode (exactly under `--front-end ddc`; to the
-channelizer's small difference from the DDC by default, see above), in a
-fraction of the time. TP1 writes a clip.
+straight into the demodulator, so it decodes exactly as the channel did
+inside the wideband decode, in a fraction of the time. TP1 writes a clip.
 
 ### Cutting clips
 
-`p25 debug filter` cuts clips: every channel asked for is shifted to 0 Hz
-by the NCO and decimated as `p25 trunk --front-end ddc` does, all of them in one
-pass over the recording (one thread per channel), and written raw (no
-normalisation).
+`p25 debug filter` cuts clips: every channel asked for is cut to the IF
+by the channelizer as `p25 trunk` cuts it, all of them from one
+channelizer in one pass over the recording, and written raw (no
+normalisation). As in `p25 trunk`, the recording's last partial block (up
+to 5 ms) is never filtered, so a clip to the end of a recording ends up
+to a block short of it.
 
 ```text
 p25 debug filter --input <recording> --frequency 851625000,853450000 \
@@ -554,7 +535,8 @@ is written last. `--force` cuts again regardless. Keep clips on disk
 RAM-disk scratchpad: a 61 s channel is 11.7 MB, a 234 s one 45 MB.
 
 Cutting the whole SRRCS clip set (11 clips from RUSH1M, OLD and the CC
-sample, 6.4 GB of recordings) takes 30 s of wall time. `filter -o FILE
+sample, 6.4 GB of recordings) takes 6 s of wall time from the page cache
+(one channelizer per recording; 30 s with the DDC's thread per clip). `filter -o FILE
 --output-rate HZ --offset HZ` still writes one channel at any rate,
 normalised to 0.5 RMS unless `--no-normalize`; it is not a clip.
 

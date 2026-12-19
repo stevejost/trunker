@@ -36,7 +36,7 @@ use std::sync::OnceLock;
 
 use super::agc::DEFAULT_REFERENCE;
 use super::cqpsk_mod::nyquist_raised_cosine;
-use super::rrc_filter::design_rrc;
+use super::fir_filter::design_rrc;
 use crate::params::RxFilterParams;
 
 /// IF sample rate of the CQPSK demodulator, in hertz.
@@ -281,7 +281,7 @@ pub(crate) fn normalize_energy(coefficients: &mut [f32]) {
 mod tests {
     use super::*;
     use crate::dsp::cqpsk_mod::{TransmitPulse, cqpsk_modulate, measured_pulse_response};
-    use crate::dsp::rrc_filter::RrcFilter;
+    use crate::dsp::fir_filter::FirFilter;
     use crate::p25::types::Dibit;
 
     /// Magnitude response of real coefficients at `hz`, linear.
@@ -609,11 +609,11 @@ mod tests {
     }
 
     /// The A/B option must rebuild exactly the filter used before #155:
-    /// `RrcFilter::new(4800.0, 24_000.0, 0.2, 5)`, read as its impulse
+    /// `FirFilter::rrc(4800.0, 24_000.0, 0.2, 5)`, read as its impulse
     /// response.
     #[test]
     fn rrc_filter_matches_the_old_design() {
-        let mut old = RrcFilter::new(4800.0, 24_000.0, 0.2, 5);
+        let mut old = FirFilter::rrc(4800.0, 24_000.0, 0.2, 5);
         let impulse_response: Vec<f32> = (0..RX_TAPS)
             .map(|n| old.process(if n == 0 { 1.0 } else { 0.0 }))
             .collect();

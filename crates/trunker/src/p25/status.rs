@@ -7,16 +7,17 @@
 use crate::p25::consts::{DIBITS_PER_STATUS_UPDATE, SYNC_SYMBOLS};
 use crate::p25::types::Dibit;
 
-/// Status symbol values transmitted by P25 repeaters and subscribers.
+/// Status symbol values (TIA-102.BAAA-B §7.4, Table 16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusCode {
-    /// Subscriber transmitting directly to another subscriber (0b00).
-    SubscriberDirect,
-    /// Inbound channel is busy (0b01).
+    /// Unknown, used for talk-around (0b00); sent by subscribers.
+    UnknownTalkAround,
+    /// Inbound channel is busy (0b01); sent by fixed stations.
     InboundBusy,
-    /// Subscriber transmitting to a repeater (0b10).
-    SubscriberRepeater,
-    /// Inbound channel is idle (0b11).
+    /// Unknown, used for inbound or outbound (0b10); sent by fixed
+    /// stations or subscribers.
+    UnknownInboundOrOutbound,
+    /// Inbound channel is idle (0b11); sent by fixed stations.
     InboundIdle,
 }
 
@@ -24,20 +25,20 @@ impl StatusCode {
     /// Parse a status code from a dibit value.
     pub fn from_dibit(dibit: Dibit) -> Self {
         match dibit.bits() {
-            0b00 => Self::SubscriberDirect,
+            0b00 => Self::UnknownTalkAround,
             0b01 => Self::InboundBusy,
-            0b10 => Self::SubscriberRepeater,
-            0b11 => Self::InboundIdle,
-            _ => unreachable!("dibit is constrained to 2 bits"),
+            0b10 => Self::UnknownInboundOrOutbound,
+            // 0b11: a dibit holds two bits.
+            _ => Self::InboundIdle,
         }
     }
 
     /// Convert to the dibit representation.
     pub fn to_dibit(self) -> Dibit {
         Dibit::new(match self {
-            Self::SubscriberDirect => 0b00,
+            Self::UnknownTalkAround => 0b00,
             Self::InboundBusy => 0b01,
-            Self::SubscriberRepeater => 0b10,
+            Self::UnknownInboundOrOutbound => 0b10,
             Self::InboundIdle => 0b11,
         })
     }
@@ -106,7 +107,7 @@ mod tests {
     fn status_code_variant_mapping() {
         assert_eq!(
             StatusCode::from_dibit(Dibit::new(0b00)),
-            StatusCode::SubscriberDirect
+            StatusCode::UnknownTalkAround
         );
         assert_eq!(
             StatusCode::from_dibit(Dibit::new(0b01)),
@@ -114,7 +115,7 @@ mod tests {
         );
         assert_eq!(
             StatusCode::from_dibit(Dibit::new(0b10)),
-            StatusCode::SubscriberRepeater
+            StatusCode::UnknownInboundOrOutbound
         );
         assert_eq!(
             StatusCode::from_dibit(Dibit::new(0b11)),
@@ -134,7 +135,7 @@ mod tests {
 
         // 12th symbol should be status (24 + 12 = 36 = one full period)
         let result = deinterleaver.feed(Dibit::new(0b00));
-        assert_eq!(result, StreamSymbol::Status(StatusCode::SubscriberDirect));
+        assert_eq!(result, StreamSymbol::Status(StatusCode::UnknownTalkAround));
     }
 
     #[test]

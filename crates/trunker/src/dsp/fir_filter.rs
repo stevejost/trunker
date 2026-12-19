@@ -1,24 +1,28 @@
-//! Root-raised-cosine (RRC) matched filter.
+//! Real-coefficient FIR filters for the IF: [`FirFilter`] for real
+//! samples and [`ComplexFirFilter`] for I/Q.
 //!
-//! Implements the receiver-side matched filter for P25 C4FM demodulation.
-//! The transmitter uses raised-cosine pulse shaping; this RRC filter
-//! completes the matched filter pair, providing zero inter-symbol
-//! interference (ISI) at the correct sampling instants.
+//! The C4FM path uses a root raised cosine ([`FirFilter::rrc`]) as its
+//! receive filter, after the FM discriminator. That is not the receiver
+//! TIA-102.BAAA-B §8.6 describes (an integrate-and-dump filter), and with
+//! the spec's C4FM transmit filter (the §8.3 raised cosine and the §8.4
+//! shaping filter, which the §8.6 integrate-and-dump undoes) it is not a
+//! matched pair: it leaves some inter-symbol interference at the sampling
+//! instants. The CQPSK demodulator's receive filter is designed in
+//! `cqpsk_rx_filter` (#155) and built with
+//! [`ComplexFirFilter::from_coefficients`].
 
 use std::f32::consts::PI;
 
 use num_complex::Complex;
 
-/// FIR root-raised-cosine matched filter.
-///
-/// Operates on real-valued baseband samples (post FM demodulation).
-/// Filters at the symbol rate to minimize ISI and maximize SNR
-/// at the symbol sampling points.
+/// FIR filter for real samples: a root raised cosine from
+/// [`rrc`](Self::rrc), or any design from
+/// [`from_coefficients`](Self::from_coefficients).
 ///
 /// The delay line is sized to a power of two so that circular buffer
 /// indexing uses a bitmask instead of modulo division.
 #[derive(Debug)]
-pub struct RrcFilter {
+pub struct FirFilter {
     coefficients: Vec<f32>,
     delay_line: Vec<f32>,
     delay_index: usize,
@@ -28,21 +32,20 @@ pub struct RrcFilter {
     num_taps: usize,
 }
 
-impl RrcFilter {
-    /// Design an RRC filter for the given parameters.
+impl FirFilter {
+    /// A root-raised-cosine filter, normalised to unit energy.
     ///
     /// * `symbol_rate` - Symbol rate in hertz (4800 for P25).
     /// * `sample_rate` - Sample rate in hertz (24000 for our pipeline).
     /// * `excess_bw` - Roll-off factor (0.2 for P25, matching OP25).
     /// * `num_symbols` - Filter span in symbols (each side). Total taps = 2 * num_symbols * sps + 1.
-    pub fn new(symbol_rate: f32, sample_rate: f32, excess_bw: f32, num_symbols: usize) -> Self {
+    pub fn rrc(symbol_rate: f32, sample_rate: f32, excess_bw: f32, num_symbols: usize) -> Self {
         let sps = (sample_rate / symbol_rate).round() as usize;
         let num_taps = 2 * num_symbols * sps + 1;
         Self::from_coefficients(design_rrc(sps, excess_bw, num_taps))
     }
 
-    /// Build a FIR filter from any real coefficients (for example the
-    /// CQPSK receive filter, see `cqpsk_rx_filter`).
+    /// A FIR filter with the given real coefficients, first tap first.
     pub fn from_coefficients(coefficients: Vec<f32>) -> Self {
         let buf_len = coefficients.len().next_power_of_two();
         Self {
@@ -60,7 +63,7 @@ impl RrcFilter {
         self.delay_index = 0;
     }
 
-    /// Process one baseband sample through the matched filter.
+    /// Filter one sample.
     #[inline]
     pub fn process(&mut self, sample: f32) -> f32 {
         self.delay_line[self.delay_index] = sample;
@@ -127,8 +130,8 @@ pub(crate) fn design_rrc(samples_per_symbol: usize, alpha: f32, num_taps: usize)
     coefficients
 }
 
-/// Real-coefficient FIR filter for complex (I/Q) samples: an RRC from
-/// [`new`](Self::new), or any design from
+/// Real-coefficient FIR filter for complex (I/Q) samples: a root raised
+/// cosine from [`rrc`](Self::rrc), or any design from
 /// [`from_coefficients`](Self::from_coefficients).
 ///
 /// Applies the same real-valued coefficients independently to the
@@ -136,27 +139,26 @@ pub(crate) fn design_rrc(samples_per_symbol: usize, alpha: f32, num_taps: usize)
 /// to complex convolution with a real-valued kernel. The CQPSK
 /// demodulator uses it as its receive filter (see `cqpsk_rx_filter`).
 #[derive(Debug)]
-pub struct ComplexRrcFilter {
-    filter_i: RrcFilter,
-    filter_q: RrcFilter,
+pub struct ComplexFirFilter {
+    filter_i: FirFilter,
+    filter_q: FirFilter,
 }
 
-impl ComplexRrcFilter {
-    /// Design a complex RRC filter with the given parameters.
-    ///
-    /// Parameters are identical to [`RrcFilter::new`].
-    pub fn new(symbol_rate: f32, sample_rate: f32, excess_bw: f32, num_symbols: usize) -> Self {
+impl ComplexFirFilter {
+    /// A root-raised-cosine filter; the parameters are those of
+    /// [`FirFilter::rrc`].
+    pub fn rrc(symbol_rate: f32, sample_rate: f32, excess_bw: f32, num_symbols: usize) -> Self {
         Self {
-            filter_i: RrcFilter::new(symbol_rate, sample_rate, excess_bw, num_symbols),
-            filter_q: RrcFilter::new(symbol_rate, sample_rate, excess_bw, num_symbols),
+            filter_i: FirFilter::rrc(symbol_rate, sample_rate, excess_bw, num_symbols),
+            filter_q: FirFilter::rrc(symbol_rate, sample_rate, excess_bw, num_symbols),
         }
     }
 
-    /// Build the filter from any real coefficients.
+    /// A filter with the given real coefficients, first tap first.
     pub fn from_coefficients(coefficients: Vec<f32>) -> Self {
         Self {
-            filter_i: RrcFilter::from_coefficients(coefficients.clone()),
-            filter_q: RrcFilter::from_coefficients(coefficients),
+            filter_i: FirFilter::from_coefficients(coefficients.clone()),
+            filter_q: FirFilter::from_coefficients(coefficients),
         }
     }
 
@@ -166,7 +168,7 @@ impl ComplexRrcFilter {
         self.filter_q.reset();
     }
 
-    /// Process one complex sample through the matched filter.
+    /// Filter one complex sample.
     #[inline]
     pub fn process(&mut self, sample: Complex<f32>) -> Complex<f32> {
         Complex::new(
@@ -223,7 +225,7 @@ mod tests {
 
     #[test]
     fn rrc_passes_dc_signal() {
-        let mut filter = RrcFilter::new(4800.0, 24_000.0, 0.2, 5);
+        let mut filter = FirFilter::rrc(4800.0, 24_000.0, 0.2, 5);
 
         // Feed constant input; after settling, output should be stable.
         for _ in 0..200 {
@@ -236,7 +238,7 @@ mod tests {
 
     #[test]
     fn rrc_clean_symbol_sequence() {
-        let mut filter = RrcFilter::new(4800.0, 24_000.0, 0.2, 5);
+        let mut filter = FirFilter::rrc(4800.0, 24_000.0, 0.2, 5);
         let sps = 5;
 
         // Create a symbol sequence: +3, -3, +3, -3, ...
@@ -275,7 +277,7 @@ mod tests {
 
     #[test]
     fn from_coefficients_convolves_with_them() {
-        let mut filter = ComplexRrcFilter::from_coefficients(vec![0.5, 0.25, -1.0]);
+        let mut filter = ComplexFirFilter::from_coefficients(vec![0.5, 0.25, -1.0]);
         let impulse = [
             Complex::new(1.0, -2.0),
             Complex::new(0.0, 0.0),
@@ -294,7 +296,7 @@ mod tests {
 
     #[test]
     fn complex_rrc_passes_dc() {
-        let mut filter = ComplexRrcFilter::new(4800.0, 24_000.0, 0.2, 5);
+        let mut filter = ComplexFirFilter::rrc(4800.0, 24_000.0, 0.2, 5);
         let dc = Complex::new(1.0, 0.5);
 
         for _ in 0..200 {
@@ -315,10 +317,10 @@ mod tests {
     }
 
     #[test]
-    fn complex_rrc_filters_channels_independently() {
-        let mut filter = ComplexRrcFilter::new(4800.0, 24_000.0, 0.2, 5);
-        let mut filter_i = RrcFilter::new(4800.0, 24_000.0, 0.2, 5);
-        let mut filter_q = RrcFilter::new(4800.0, 24_000.0, 0.2, 5);
+    fn complex_filter_filters_channels_independently() {
+        let mut filter = ComplexFirFilter::rrc(4800.0, 24_000.0, 0.2, 5);
+        let mut filter_i = FirFilter::rrc(4800.0, 24_000.0, 0.2, 5);
+        let mut filter_q = FirFilter::rrc(4800.0, 24_000.0, 0.2, 5);
 
         let sample_rate = 24_000.0;
         let tone_i = 2400.0_f32;
@@ -350,7 +352,7 @@ mod tests {
 
     #[test]
     fn complex_rrc_preserves_phase_of_passband_tone() {
-        let mut filter = ComplexRrcFilter::new(4800.0, 24_000.0, 0.2, 5);
+        let mut filter = ComplexFirFilter::rrc(4800.0, 24_000.0, 0.2, 5);
         let sample_rate = 24_000.0;
         let tone_hz = 2400.0; // Within passband (< 2880 Hz)
 

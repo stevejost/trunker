@@ -17,7 +17,7 @@ use crate::pipeline::Modulation;
 /// A test point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TapId {
-    /// TP1: the 24 kHz IF after the NCO and decimator.
+    /// TP1: the 24 kHz IF from the channelizer.
     If,
     /// TP2: the CQPSK AGC output and gain.
     Agc,
@@ -41,11 +41,7 @@ pub enum TapId {
 
 /// Every tap: id, short name, what it records.
 pub const TAPS: [(TapId, &str, &str); 10] = [
-    (
-        TapId::If,
-        "if",
-        "24 kHz IF after the NCO and decimator, CF32",
-    ),
+    (TapId::If, "if", "24 kHz IF from the channelizer, CF32"),
     (
         TapId::Agc,
         "agc",

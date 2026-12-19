@@ -25,7 +25,7 @@ use self::recorder::Recorder;
 use super::clip_set::ClipRole;
 use super::{DebugModulation, IqFormat};
 use crate::decode::quality::{CallQuality, ChannelQuality, ChannelRole, VoiceQualityTap};
-use crate::dsp::nco::Nco;
+use crate::dsp::channelizer::SingleChannel;
 use crate::output::event_handler::{self, GatedVocoder};
 use crate::output::json::channel_quality_line;
 use crate::p25::ident::IdentTable;
@@ -110,8 +110,9 @@ pub struct ProbeArgs {
     #[arg(long)]
     pub pulse_amplitude_track: bool,
 
-    /// Skip this many seconds of input first (they are read, not
-    /// decoded).
+    /// Skip this many seconds of input first. They are read, and a
+    /// recording's are channelized so the IF is the one `p25 trunk` cuts,
+    /// but not decoded.
     #[arg(long, value_name = "SECONDS", default_value_t = 0.0)]
     pub start: f64,
 
@@ -179,12 +180,11 @@ struct ProbeInput {
     samples: Box<dyn Iterator<Item = Complex<f32>>>,
     /// Sample rate in hertz.
     sample_rate: u32,
-    /// Shifts the channel to 0 Hz (wideband input off the centre only).
-    nco: Option<Nco>,
+    /// Cuts the channel's 24 kHz IF out of a recording as `p25 trunk`
+    /// does (#194); `None` for a clip, which is already the IF.
+    channel: Option<SingleChannel>,
     /// What TP1's sidecar records: the samples' origin.
     sidecar: ClipSidecar,
-    /// Whether the samples are already the 24 kHz IF (a clip).
-    at_if: bool,
 }
 
 /// Open `--clip` or `--input`.
@@ -203,14 +203,12 @@ fn open_input(args: &ProbeArgs, params: &ReceiverParams) -> Result<ProbeInput> {
     let center = args
         .center_freq
         .or_else(|| wav_reader::center_frequency_from_filename(path));
-    let nco = match (args.frequency, center) {
-        (Some(frequency), Some(center)) if frequency != center => {
-            let offset_hz = frequency as f64 - center as f64;
-            Some(Nco::new(offset_hz, f64::from(sample_rate)))
-        }
+    let offset_hz = match (args.frequency, center) {
+        (Some(frequency), Some(center)) => frequency as f64 - center as f64,
         (Some(_), None) => bail!("--frequency needs --center-freq: the file name does not give it"),
-        _ => None,
+        (None, _) => 0.0,
     };
+    let channel = SingleChannel::new(sample_rate, offset_hz, &params.decimation)?;
     let metadata = std::fs::metadata(path).ok();
     let sidecar = ClipSidecar {
         format: CLIP_FORMAT.to_string(),
@@ -232,9 +230,8 @@ fn open_input(args: &ProbeArgs, params: &ReceiverParams) -> Result<ProbeInput> {
     Ok(ProbeInput {
         samples,
         sample_rate,
-        nco,
+        channel: Some(channel),
         sidecar,
-        at_if: false,
     })
 }
 
@@ -259,9 +256,8 @@ fn open_clip(
     Ok(ProbeInput {
         samples: Box::new(Cf32Reader::open(clip, CHANNEL_RATE)?),
         sample_rate: CHANNEL_RATE,
-        nco: None,
+        channel: None,
         sidecar,
-        at_if: true,
     })
 }
 
@@ -306,7 +302,7 @@ pub(crate) fn open_recording(
 /// the probe decodes: `limit` of them after `skip`. A clip's sample is
 /// its source's decimation factor of source samples.
 fn narrow_source(input: &mut ProbeInput, skip: u64, limit: Option<u64>) {
-    let at_if = input.at_if;
+    let at_if = input.channel.is_none();
     let Some(source) = input.sidecar.source.as_mut() else {
         return;
     };
@@ -327,18 +323,15 @@ fn seconds_to_samples(seconds: f64, sample_rate: u32) -> u64 {
     (seconds * f64::from(sample_rate)).round() as u64
 }
 
-/// The pipeline the bench decodes one channel with, framed as
-/// `p25 trunk` frames that channel: strict NID (the default policy) and
-/// the control or voice sync timeout of `params`. `voice` is the voice
-/// channel's frequency (it labels the pipeline's logs, as in
-/// `p25 trunk`), `None` for a control channel. `decimate_from` is the
-/// input rate in hertz; `None` for samples already at the 24 kHz IF (a
-/// clip), which get no decimator.
+/// The pipeline the bench decodes one channel's 24 kHz IF with, framed
+/// as `p25 trunk` frames that channel: strict NID (the default policy)
+/// and the control or voice sync timeout of `params`. `voice` is the
+/// voice channel's frequency (it labels the pipeline's logs, as in
+/// `p25 trunk`), `None` for a control channel.
 ///
 /// Unlike `p25 trunk`, a voice channel is decoded continuously, not once
 /// per grant, and its Costas loop is not seeded from the control channel.
 pub(crate) fn bench_pipeline(
-    decimate_from: Option<u32>,
     modulation: Modulation,
     params: &ReceiverParams,
     voice: Option<Frequency>,
@@ -349,15 +342,12 @@ pub(crate) fn bench_pipeline(
         None => framing.cc_sync_timeout_samples,
     };
     let config = PipelineConfig {
-        sample_rate: decimate_from.unwrap_or(CHANNEL_RATE),
+        sample_rate: CHANNEL_RATE,
         modulation,
         nid_integrity: NidIntegrityPolicy::Strict,
         sync_timeout_samples: Some(timeout),
     };
-    let mut pipeline = match decimate_from {
-        Some(_) => ChannelPipeline::with_params(config, params)?,
-        None => ChannelPipeline::with_params_at_if(config, params)?,
-    };
+    let mut pipeline = ChannelPipeline::with_params_at_if(config, params)?;
     if let Some(frequency) = voice {
         pipeline.set_voice_frequency(frequency);
     }
@@ -373,8 +363,7 @@ pub fn run(args: &ProbeArgs, output: &mut impl Write) -> Result<()> {
     let mut input = open_input(args, &params)?;
     let voice = (args.role == ClipRole::Voice)
         .then(|| Frequency::from_hz(input.sidecar.frequency_hz.unwrap_or(0)));
-    let decimate_from = (!input.at_if).then_some(input.sample_rate);
-    let mut pipeline = bench_pipeline(decimate_from, modulation, &params, voice)?;
+    let mut pipeline = bench_pipeline(modulation, &params, voice)?;
     if let Some(dir) = &args.tap_dir {
         std::fs::create_dir_all(dir)?;
         taps::write_json(&dir.join("params.json"), &registry::to_json(&params))?;
@@ -442,8 +431,11 @@ impl Counters {
     }
 }
 
-/// Skip `skip` input samples, then run up to `limit` through the
-/// pipeline.
+/// Decode the input samples from `skip` up to `limit` of them: a clip's
+/// IF samples, or the IF samples a recording's channel yields there. A
+/// recording is channelized from its first sample, and read until the
+/// block holding the last sample wanted completes, so every IF sample is
+/// the one `p25 trunk` cuts (#194).
 fn decode(
     input: &mut ProbeInput,
     skip: u64,
@@ -452,29 +444,79 @@ fn decode(
     recorder: &mut Recorder,
     output: &mut impl Write,
 ) -> Result<ChannelTally> {
-    let mut tally = ChannelTally::new(input.sample_rate);
-    let mut ident_table = IdentTable::new();
-    let mut tsbk_count = 0;
-    let mut decoder: Option<GatedVocoder> = None;
-    let mut counters = Counters::default();
-    let skip = usize::try_from(skip).unwrap_or(usize::MAX);
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    for sample in input.samples.by_ref().skip(skip).take(limit) {
-        let sample = match input.nco.as_mut() {
-            Some(nco) => nco.shift(sample),
-            None => sample,
-        };
+    let mut decode = ProbeDecode::new();
+    let wanted = skip..skip.saturating_add(limit);
+    let Some(channel) = input.channel.as_mut() else {
+        let count = usize::try_from(limit).unwrap_or(usize::MAX);
+        let skip = usize::try_from(skip).unwrap_or(usize::MAX);
+        for sample in input.samples.by_ref().skip(skip).take(count) {
+            decode.feed(sample, pipeline, recorder, output)?;
+        }
+        return Ok(decode.tally);
+    };
+    let decimation = channel.decimation() as u64;
+    for (index, sample) in (0u64..).zip(input.samples.by_ref()) {
+        let if_samples = channel.push(sample);
+        if if_samples.is_empty() {
+            continue;
+        }
+        // IF sample m of the block ending at input `index` is the filter
+        // output at input block_start + m·D.
+        let block_start = index + 1 - if_samples.len() as u64 * decimation;
+        let input_indices = (0u64..).map(|m| block_start + m * decimation);
+        for (input_index, &if_sample) in input_indices.zip(if_samples) {
+            if wanted.contains(&input_index) {
+                decode.feed(if_sample, pipeline, recorder, output)?;
+            }
+        }
+        if index + 1 >= wanted.end {
+            break;
+        }
+    }
+    Ok(decode.tally)
+}
+
+/// What the probe keeps between IF samples.
+struct ProbeDecode {
+    tally: ChannelTally,
+    ident_table: IdentTable,
+    tsbk_count: u64,
+    decoder: Option<GatedVocoder>,
+    counters: Counters,
+}
+
+impl ProbeDecode {
+    /// Nothing decoded yet.
+    fn new() -> Self {
+        Self {
+            tally: ChannelTally::new(CHANNEL_RATE),
+            ident_table: IdentTable::new(),
+            tsbk_count: 0,
+            decoder: None,
+            counters: Counters::default(),
+        }
+    }
+
+    /// Run one IF sample through `pipeline`, recording its taps, and
+    /// print the event it completes and the taps' lines to `output`.
+    fn feed(
+        &mut self,
+        sample: Complex<f32>,
+        pipeline: &mut ChannelPipeline,
+        recorder: &mut Recorder,
+        output: &mut impl Write,
+    ) -> Result<()> {
         let event = pipeline.process_sample_probed(sample, recorder);
-        counters.update(pipeline, recorder);
+        self.counters.update(pipeline, recorder);
         if let Some(event) = event {
             recorder.note_event(&event);
-            tally.observe(&event, pipeline);
+            self.tally.observe(&event, pipeline);
             let nac = pipeline.current_nac();
             event_handler::handle_receiver_event(
                 nac,
-                &mut ident_table,
-                &mut tsbk_count,
-                &mut decoder,
+                &mut self.ident_table,
+                &mut self.tsbk_count,
+                &mut self.decoder,
                 None,
                 event,
                 output,
@@ -483,8 +525,8 @@ fn decode(
         for line in recorder.take_lines() {
             writeln!(output, "{line}")?;
         }
+        Ok(())
     }
-    Ok(tally)
 }
 
 /// The channel's quality over the probe, as `--quality` measures it.

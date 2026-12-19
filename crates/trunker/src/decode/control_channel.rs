@@ -8,15 +8,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use num_complex::Complex;
-
 use crate::decode::DecoderEvent;
 use crate::decode::event::CarrierEstimate;
 use crate::decode::heartbeat::HeartbeatState;
 use crate::decode::quality::{CallQuality, ChannelQuality, ChannelRole};
 use crate::dsp::afc::LoError;
-use crate::dsp::channelizer::{FrontEnd, SingleChannel};
-use crate::dsp::nco::Nco;
+use crate::dsp::channelizer::SingleChannel;
 use crate::dsp::quality::PowerMeter;
 use crate::output::event_handler::{self, GatedVocoder};
 use crate::output::json;
@@ -34,7 +31,7 @@ use crate::sdr::sample_source::SampleSource;
 pub struct ControlChannelConfig {
     /// Sample rate in Hz.
     pub sample_rate: u32,
-    /// NCO frequency offset in hertz (0.0 = no shift).
+    /// Offset of the channel from the centre in hertz (0.0 = the centre).
     pub offset_hz: f64,
     /// Modulation type (C4FM or CQPSK).
     pub modulation: pipeline::Modulation,
@@ -52,75 +49,26 @@ pub struct ControlChannelConfig {
     /// Frequency of the decoded channel, for the quality report (0 when
     /// unknown).
     pub channel_frequency: Frequency,
-    /// How the channel gets to its IF: the FFT channelizer (the default),
-    /// or the per-channel DDC for A/B comparison (#145).
-    pub front_end: FrontEnd,
 }
 
-/// How the decoded channel reaches the pipeline's IF.
-enum Tuner {
-    /// The FFT channelizer with this one channel (#145).
-    Channel(Box<SingleChannel>),
-    /// The per-channel DDC (A/B only): an NCO when off centre, then the
-    /// pipeline's own decimation.
-    Nco(Option<Nco>),
-}
-
-impl Tuner {
-    /// The tuner for `config`'s channel, and the pipeline it feeds.
-    fn build(config: &ControlChannelConfig) -> anyhow::Result<(ChannelPipeline, Self)> {
-        let pipeline_config = PipelineConfig {
-            sample_rate: config.sample_rate,
-            modulation: config.modulation,
-            nid_integrity: config.nid_integrity,
-            sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
-        };
-        let pipeline = ChannelPipeline::for_front_end(pipeline_config, config.front_end)?;
-        if config.offset_hz != 0.0 {
-            tracing::info!(
-                offset_hz = config.offset_hz,
-                "tuning the channel off centre"
-            );
-        }
-        let tuner = match config.front_end {
-            FrontEnd::Channelizer => {
-                let decimation = ReceiverParams::production().decimation;
-                let channel =
-                    SingleChannel::new(config.sample_rate, config.offset_hz, &decimation)?;
-                Self::Channel(Box::new(channel))
-            }
-            FrontEnd::Ddc => Self::Nco(
-                (config.offset_hz != 0.0)
-                    .then(|| Nco::new(config.offset_hz, f64::from(config.sample_rate))),
-            ),
-        };
-        Ok((pipeline, tuner))
+/// The decoded channel at the 24 kHz IF, through the FFT channelizer
+/// (#145), and the pipeline it feeds.
+fn tune(config: &ControlChannelConfig) -> anyhow::Result<(ChannelPipeline, SingleChannel)> {
+    let pipeline = ChannelPipeline::for_channelizer(PipelineConfig {
+        sample_rate: config.sample_rate,
+        modulation: config.modulation,
+        nid_integrity: config.nid_integrity,
+        sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
+    })?;
+    if config.offset_hz != 0.0 {
+        tracing::info!(
+            offset_hz = config.offset_hz,
+            "tuning the channel off centre"
+        );
     }
-
-    /// Tune one wideband sample, feed what it yields to `pipeline` and
-    /// pass each event to `on_event`.
-    fn feed(
-        &mut self,
-        iq_sample: Complex<f32>,
-        pipeline: &mut ChannelPipeline,
-        mut on_event: impl FnMut(ReceiverEvent, &ChannelPipeline),
-    ) {
-        match self {
-            Self::Nco(nco) => {
-                let sample = nco.as_mut().map_or(iq_sample, |nco| nco.shift(iq_sample));
-                if let Some(event) = pipeline.process_sample(sample) {
-                    on_event(event, pipeline);
-                }
-            }
-            Self::Channel(channel) => {
-                for &sample in channel.push(iq_sample) {
-                    if let Some(event) = pipeline.process_sample(sample) {
-                        on_event(event, pipeline);
-                    }
-                }
-            }
-        }
-    }
+    let decimation = ReceiverParams::production().decimation;
+    let channel = SingleChannel::new(config.sample_rate, config.offset_hz, &decimation)?;
+    Ok((pipeline, channel))
 }
 
 /// What the decode loop keeps between events: the identifier table,
@@ -193,7 +141,7 @@ pub fn decode_control_channel(
     config: &ControlChannelConfig,
     running: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    let (mut pipeline, mut tuner) = Tuner::build(config)?;
+    let (mut pipeline, mut channel) = tune(config)?;
     let mut output = Output::new(config)?;
     let heartbeat_samples = u64::from(config.sample_rate) * config.heartbeat_seconds;
     let channel_frequency = config.channel_frequency;
@@ -204,9 +152,11 @@ pub fn decode_control_channel(
             tracing::info!("interrupted by signal");
             break;
         }
-        tuner.feed(iq_sample, &mut pipeline, |event, pipeline| {
-            output.handle(event, pipeline, channel_frequency, &mut stdout);
-        });
+        for &sample in channel.push(iq_sample) {
+            if let Some(event) = pipeline.process_sample(sample) {
+                output.handle(event, &pipeline, channel_frequency, &mut stdout);
+            }
+        }
 
         // CC mode has no voice channels.
         if let Some(event) = output.heartbeat.maybe_produce(
@@ -237,7 +187,7 @@ pub fn decode_control_channel(
 }
 
 /// The carrier estimate of a control channel at `frequency` (zero when
-/// unknown: no ppm) whose whole carrier offset, NCO correction included,
+/// unknown: no ppm) whose whole carrier offset, tap correction included,
 /// is `offset_hz` hertz, once it is known.
 pub(crate) fn carrier_estimate(
     offset_hz: Option<f64>,
@@ -323,7 +273,6 @@ mod tests {
             heartbeat_seconds: 10,
             quality: false,
             channel_frequency: Frequency::from_hz(0),
-            front_end: FrontEnd::default(),
         };
         assert_eq!(config.sample_rate, 2_400_000);
         assert_eq!(config.heartbeat_seconds, 10);
@@ -395,7 +344,6 @@ mod tests {
             heartbeat_seconds: 0,
             quality: true,
             channel_frequency: Frequency::from_hz(853_450_000),
-            front_end: FrontEnd::default(),
         };
         let mut pipeline = ChannelPipeline::new(PipelineConfig {
             sample_rate: config.sample_rate,

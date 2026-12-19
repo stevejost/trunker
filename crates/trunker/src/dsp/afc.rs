@@ -533,7 +533,7 @@ mod tests {
     use super::*;
     use crate::dsp::cqpsk_mod::{TransmitPulse, cqpsk_modulate_with};
     use crate::dsp::cqpsk_rx_filter::rx_filter_coefficients;
-    use crate::dsp::rrc_filter::ComplexRrcFilter;
+    use crate::dsp::fir_filter::ComplexFirFilter;
     use crate::p25::types::Dibit;
     use crate::params::RxFilterParams;
 
@@ -574,7 +574,7 @@ mod tests {
         let mut afc = Afc::new(&AfcParams::default());
         afc.restart();
         let mut filter =
-            ComplexRrcFilter::from_coefficients(rx_filter_coefficients(&RxFilterParams::default()));
+            ComplexFirFilter::from_coefficients(rx_filter_coefficients(&RxFilterParams::default()));
         let mut used = 0;
         for &sample in signal {
             if !afc.is_acquiring() {

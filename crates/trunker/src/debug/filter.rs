@@ -3,13 +3,13 @@
 //! Two jobs:
 //!
 //! - **IF clips** (`--frequency F... --clip-dir DIR`, or `--clip-set FILE`):
-//!   every channel asked for is shifted to 0 Hz by an NCO and decimated to
-//!   the 24 kHz IF exactly as `p25 trunk` does, in one pass over the
-//!   recording, and written as a clip: raw CF32 plus a sidecar recording
-//!   the source, centre, channel, rate, time range and the decimator's
-//!   fingerprint (see [`super::probe::clip`]). A clip that is already
-//!   there and fresh is kept; a stale one is cut again. The probe and the
-//!   sweep read clips. See docs/TUNING.md.
+//!   every channel asked for is cut to the 24 kHz IF by the channelizer
+//!   as `p25 trunk` cuts it at its nominal offset (#194), in one pass
+//!   over the recording, and written as a clip: raw CF32 plus a sidecar
+//!   recording the source, centre, channel, rate, time range and the
+//!   decimator's fingerprint (see [`super::probe::clip`]). A clip that is
+//!   already there and fresh is kept; a stale one is cut again. The probe
+//!   and the sweep read clips. See docs/TUNING.md.
 //! - **One channel at any rate** (`--offset --output-rate -o`): NCO shift,
 //!   decimating low-pass, optional normalisation to 0.5 RMS, CF32 out.
 //!
@@ -28,7 +28,8 @@ use super::IqFormat;
 use super::clip_set::{self, ClipSet, Recording};
 use super::probe::clip::{self, CLIP_FORMAT, ClipSidecar, ClipSource};
 use super::probe::{OpenedRecording, load_params, open_recording};
-use crate::dsp::filter::{DecimatingFilter, decimate};
+use crate::dsp::channelizer::{ChannelTap, Channelizer};
+use crate::dsp::filter::decimate;
 use crate::dsp::nco::Nco;
 use crate::params::ReceiverParams;
 use crate::pipeline::{CHANNEL_RATE, DecimationConfig};
@@ -36,9 +37,6 @@ use crate::sdr::wav_reader::{self, WavIqReader};
 
 /// Target RMS level for normalized output.
 const TARGET_RMS: f64 = 0.5;
-
-/// Input samples read and handed to the channel threads at a time.
-const BLOCK_SAMPLES: usize = 1 << 20;
 
 /// Arguments of `p25 debug filter`.
 #[derive(Debug, Args)]
@@ -310,10 +308,9 @@ pub fn cut_stale(
     Ok(())
 }
 
-/// One channel being cut: its NCO, decimator and output.
+/// One channel being cut: its tap of the channelizer and its output.
 struct ChannelCut {
-    nco: Option<Nco>,
-    filters: Vec<DecimatingFilter>,
+    tap: ChannelTap,
     /// Recording samples `[start, end)` that feed the clip.
     start: u64,
     end: u64,
@@ -322,24 +319,17 @@ struct ChannelCut {
 }
 
 impl ChannelCut {
-    /// The cut for `sidecar`, writing to `part`.
-    fn new(sidecar: &ClipSidecar, params: &ReceiverParams, part: &Path) -> Result<Self> {
+    /// The cut for `sidecar` from `channelizer`, writing to `part`.
+    fn new(sidecar: &ClipSidecar, channelizer: &Channelizer, part: &Path) -> Result<Self> {
         let Some(source) = &sidecar.source else {
             bail!("a clip being cut has a source");
         };
-        let decimation = DecimationConfig::compute_with(
-            source.sample_rate_hz,
-            CHANNEL_RATE,
-            &params.decimation,
-        )?;
         let offset_hz = sidecar.frequency_hz.unwrap_or(0) as f64
             - source.center_frequency_hz.unwrap_or(0) as f64;
-        let nco = (offset_hz != 0.0).then(|| Nco::new(offset_hz, f64::from(source.sample_rate_hz)));
         let file =
             File::create(part).with_context(|| format!("cannot create {}", part.display()))?;
         Ok(Self {
-            nco,
-            filters: decimation.filters(),
+            tap: channelizer.tap(offset_hz),
             start: source.start_sample,
             end: source.end_sample.unwrap_or(u64::MAX),
             writer: BufWriter::new(file),
@@ -347,18 +337,26 @@ impl ChannelCut {
         })
     }
 
-    /// Feed the part of `block` (recording samples from `block_start`)
-    /// that falls in the clip's range.
-    fn process(&mut self, block: &[Complex<f32>], block_start: u64) -> std::io::Result<()> {
-        let block_end = block_start + block.len() as u64;
-        let from = (self.start.clamp(block_start, block_end) - block_start) as usize;
-        let to = (self.end.clamp(block_start, block_end) - block_start) as usize;
-        for &sample in &block[from..to] {
-            let shifted = match self.nco.as_mut() {
-                Some(nco) => nco.shift(sample),
-                None => sample,
-            };
-            if let Some(out) = decimate(&mut self.filters, shifted) {
+    /// Write the IF samples of the block `channelizer` just completed
+    /// whose recording samples fall in the clip's range; `if_samples` is
+    /// a buffer.
+    fn process(
+        &mut self,
+        channelizer: &Channelizer,
+        if_samples: &mut Vec<Complex<f32>>,
+    ) -> std::io::Result<()> {
+        // IF sample m is the filter output at block_start + m·D.
+        let first = channelizer.block_start();
+        let decimation = channelizer.decimation() as u64;
+        let last = first + (channelizer.if_samples_per_block() as u64 - 1) * decimation;
+        if last < self.start || first >= self.end {
+            return Ok(());
+        }
+        if_samples.clear();
+        self.tap.extract(channelizer, if_samples);
+        let input_indices = (0u64..).map(|m| first + m * decimation);
+        for (index, out) in input_indices.zip(if_samples.iter()) {
+            if (self.start..self.end).contains(&index) {
                 self.writer.write_all(&out.re.to_le_bytes())?;
                 self.writer.write_all(&out.im.to_le_bytes())?;
                 self.if_samples += 1;
@@ -373,34 +371,44 @@ fn part_path(clip: &Path) -> PathBuf {
     clip.with_extension("cf32.part")
 }
 
-/// Cut `clips` from `recording` in one pass, one thread per clip for each
-/// block of samples, then move each into place and write its sidecar.
+/// Cut `clips` from `recording` in one pass through one channelizer,
+/// as `p25 trunk` channelizes it from its first sample, then move each
+/// into place and write its sidecar. As in `p25 trunk`, the IF of the
+/// recording's last partial block is never made, so a clip to the end
+/// of the recording ends up to a block short of it.
 fn cut(
     recording: &Recording,
     info: &RecordingInfo,
     clips: &[(&ClipRequest, ClipSidecar)],
     params: &ReceiverParams,
 ) -> Result<()> {
-    let mut samples =
+    let samples =
         open_recording(&recording.path, recording.format, Some(info.sample_rate))?.samples;
+    let mut channelizer = Channelizer::new(info.sample_rate, &params.decimation)?;
     let mut cuts = Vec::with_capacity(clips.len());
     for (request, sidecar) in clips {
         if let Some(dir) = request.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        cuts.push(ChannelCut::new(sidecar, params, &part_path(&request.path))?);
+        cuts.push(ChannelCut::new(
+            sidecar,
+            &channelizer,
+            &part_path(&request.path),
+        )?);
     }
     let last = cuts.iter().map(|cut| cut.end).max().unwrap_or(0);
-    let mut block = Vec::with_capacity(BLOCK_SAMPLES);
-    let mut position = 0u64;
-    while position < last {
-        block.clear();
-        block.extend(samples.by_ref().take(BLOCK_SAMPLES));
-        if block.is_empty() {
+    let block = channelizer.samples_per_block() as u64;
+    let mut if_samples = Vec::with_capacity(channelizer.if_samples_per_block());
+    for sample in samples {
+        if !channelizer.push(sample) {
+            continue;
+        }
+        for cut in &mut cuts {
+            cut.process(&channelizer, &mut if_samples)?;
+        }
+        if channelizer.block_start() + block >= last {
             break;
         }
-        process_block(&mut cuts, &block, position)?;
-        position += block.len() as u64;
     }
     for ((request, sidecar), mut cut) in clips.iter().zip(cuts) {
         cut.writer.flush()?;
@@ -413,23 +421,6 @@ fn cut(
         clip::write_sidecar(&request.path, &written)?;
     }
     Ok(())
-}
-
-/// Feed `block` to every cut, each on its own thread.
-fn process_block(cuts: &mut [ChannelCut], block: &[Complex<f32>], position: u64) -> Result<()> {
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = cuts
-            .iter_mut()
-            .map(|cut| scope.spawn(move || cut.process(block, position)))
-            .collect();
-        for handle in handles {
-            match handle.join() {
-                Ok(result) => result?,
-                Err(_) => bail!("a clip thread panicked"),
-            }
-        }
-        Ok(())
-    })
 }
 
 /// One channel at `output_rate`: NCO shift + LPF + decimate, then
@@ -563,6 +554,14 @@ mod tests {
             .collect()
     }
 
+    /// IF samples a clip of a whole recording of `count` samples at
+    /// `rate` holds: those of the channelizer's whole blocks.
+    fn whole_block_if_samples(rate: u32, count: usize) -> usize {
+        let decimation = ReceiverParams::production().decimation;
+        let channelizer = Channelizer::new(rate, &decimation).unwrap();
+        count / channelizer.samples_per_block() * channelizer.if_samples_per_block()
+    }
+
     fn read_cf32(path: &Path) -> Vec<Complex<f32>> {
         Cf32Reader::open(path, 24_000).unwrap().collect()
     }
@@ -625,7 +624,7 @@ mod tests {
         // Each tone lands at 0 Hz: a constant after the filter transient.
         for (clip, amplitude) in [(&up, 0.3), (&down, 0.2)] {
             let samples = read_cf32(clip);
-            assert_eq!(samples.len(), 24_000);
+            assert_eq!(samples.len(), whole_block_if_samples(48_000, 48_000));
             let settled = &samples[12_000..];
             assert!((compute_rms(settled) - amplitude).abs() < 0.02, "{clip:?}");
         }
@@ -688,6 +687,46 @@ mod tests {
         );
     }
 
+    /// #194: a clip is cut from a channelizer run from the recording's
+    /// first sample, as in `p25 trunk`, so a clip of part of a recording
+    /// is that part of the whole recording's clip, bit for bit, and so
+    /// is the probe's IF over that part.
+    #[test]
+    fn a_clip_of_part_of_a_recording_is_that_part_of_the_whole_clip() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_cf32_file(dir.path(), "wide.cf32", &two_tones(48_000.0, 9_600));
+        let source = recording(&input, Some(48_000), Some(CENTER_HZ));
+        let whole = dir.path().join("whole.cf32");
+        let part = dir.path().join("part.cf32");
+        let mut part_request = request(part.clone(), CENTER_HZ + 5_000);
+        part_request.start_seconds = 0.05;
+        part_request.seconds = Some(0.1);
+        let requests = [request(whole.clone(), CENTER_HZ + 5_000), part_request];
+        cut_with(&source, &requests, &ReceiverParams::production());
+
+        // 0.05 s is recording sample 2,400, IF sample 1,200.
+        assert_eq!(read_cf32(&part), read_cf32(&whole)[1_200..3_600]);
+
+        // The probe's TP1 over the same range is the same clip.
+        let taps = dir.path().join("taps");
+        let probe = ProbeArgs {
+            input: Some(input),
+            sample_rate: Some(48_000),
+            center_freq: Some(CENTER_HZ),
+            frequency: Some(CENTER_HZ + 5_000),
+            tap: vec!["if".to_string()],
+            tap_dir: Some(taps.clone()),
+            start: 0.05,
+            seconds: Some(0.1),
+            ..probe_args()
+        };
+        probe::run(&probe, &mut Vec::new()).unwrap();
+        assert_eq!(
+            std::fs::read(taps.join("tp1_if.cf32")).unwrap(),
+            std::fs::read(&part).unwrap()
+        );
+    }
+
     #[test]
     fn a_decimator_change_cuts_the_clip_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -745,7 +784,10 @@ mod tests {
         let origin = sidecar.source.unwrap();
         assert_eq!(origin.sample_rate_hz, 48_000);
         assert_eq!(origin.center_frequency_hz, Some(CENTER_HZ));
-        assert_eq!(read_cf32(&clip).len(), 2_400);
+        assert_eq!(
+            read_cf32(&clip).len(),
+            whole_block_if_samples(48_000, 4_800)
+        );
         assert!(
             dir.path()
                 .join(format!("clips/{stem}_{CENTER_HZ}.json"))

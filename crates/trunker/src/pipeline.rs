@@ -9,14 +9,13 @@
 use num_complex::Complex;
 
 use crate::dsp::afc::LoError;
-use crate::dsp::channelizer::FrontEnd;
 use crate::dsp::cqpsk_demod::CqpskDemodulator;
 use crate::dsp::dc_block::DcBlocker;
 use crate::dsp::filter::{self, DecimatingFilter};
+use crate::dsp::fir_filter::FirFilter;
 use crate::dsp::fm_demod::FmDemodulator;
 use crate::dsp::probe::{NoProbe, Probe, SyncTap};
 use crate::dsp::quality::{PowerMeter, SymbolQuality, level_error};
-use crate::dsp::rrc_filter::RrcFilter;
 use crate::dsp::sync::{HDU_SYMBOLS, LDU_SYMBOLS, SyncFlywheel};
 use crate::dsp::timing::{SymbolEvent, SymbolTiming};
 use crate::p25::consts::SYMBOL_RATE;
@@ -52,12 +51,17 @@ pub const CC_SYNC_TIMEOUT_SAMPLES: u32 = 24_000;
 /// sample can cost the entire call.
 pub const VOICE_SYNC_TIMEOUT_SAMPLES: u32 = 12_000;
 
-/// Reference filter parameters for first and final decimation stages.
+/// Reference filter parameters for first and final decimation stages: a
+/// stage gets [`PRIMARY_REF_TAPS`] taps at 2.4 MS/s, scaled with its input
+/// rate (see `compute_taps`), so its transition band is as wide at every
+/// rate, unless [`MIN_STAGE_TAPS`] raises the count. It does for the final
+/// stage at 240 kHz (51 taps, not 20), whose transition band is then
+/// narrower than the first stage's.
 ///
-/// This reference produces moderate tap counts that preserve CQPSK phase
-/// fidelity. At the final stage's low sample rate, fewer taps prevent the
-/// normalized cutoff from becoming so narrow that passband distortion
-/// disrupts the Costas PLL lock.
+/// The stages are windowed-sinc FIRs with symmetric taps, so their phase
+/// is linear: they delay every frequency alike and do not distort the
+/// CQPSK phase. What the tap count sets is the transition band, and with
+/// it the passband droop and the rejection of adjacent channels.
 const PRIMARY_REF_RATE: f32 = 2_400_000.0;
 /// Taps of a first or final stage at [`PRIMARY_REF_RATE`].
 pub const PRIMARY_REF_TAPS: f32 = 201.0;
@@ -76,16 +80,19 @@ pub const MIN_STAGE_TAPS: usize = 51;
 
 /// Low-pass filter cutoff frequency for all decimation stages (hertz).
 ///
-/// Set to half the 12.5 kHz P25 channel bandwidth. The actual P25 signal
-/// occupies only ~5760 Hz (4800 baud × 1.2 raised-cosine rolloff), so
-/// 6250 Hz provides ample margin. Using the same cutoff for all stages
+/// Set to half the 12.5 kHz P25 channel bandwidth. The TIA-102.BAAA-B
+/// CQPSK signal reaches ±2880 Hz (4800 baud × 1.2 raised-cosine rolloff /
+/// 2; SRRCS's measured pulse is somewhat wider, #164), so 6250 Hz leaves
+/// margin. C4FM's FM spectrum is wider (Carson about ±5.7 kHz), so its
+/// margin is small. Using the same cutoff for all stages
 /// is critical for CQPSK: wider intermediate cutoffs let adjacent-channel
 /// energy through that disrupts the Costas PLL phase tracking.
 pub const CHANNEL_CUTOFF_HZ: f32 = 6_250.0;
 
-/// Maximum decimation factor per stage. Kept at 10 to preserve CQPSK
-/// phase fidelity — stages larger than 10x create filters whose narrow
-/// normalized cutoff distorts phase, preventing the Costas loop from locking.
+/// Maximum decimation factor per stage: 10, a historical limit kept
+/// because it works; no measurement has shown a larger factor to be
+/// better or worse. The stages are linear-phase FIRs, so phase distortion
+/// is not a reason for it.
 pub const MAX_STAGE_FACTOR: usize = 10;
 
 /// Roll-off of the C4FM RRC receive filter.
@@ -93,10 +100,6 @@ pub const C4FM_RRC_ROLLOFF: f32 = 0.2;
 
 /// Span of the C4FM RRC receive filter on each side, in symbols.
 pub const C4FM_RRC_SPAN_SYMBOLS: usize = 5;
-
-/// Deviation of the outer C4FM symbols (±3) the slicer starts from, in
-/// hertz (TIA-102.BAAA-B: ±1800 Hz).
-pub const C4FM_OUTER_DEVIATION_HZ: f32 = 1_800.0;
 
 /// Error type for decimation configuration.
 #[derive(Debug, thiserror::Error)]
@@ -170,7 +173,8 @@ impl DecimationConfig {
     /// Compute the decimation stages required to reduce `sample_rate` to 24 kHz.
     ///
     /// Returns an error if the sample rate is not a multiple of 24000 or
-    /// cannot be factored into stages of 25x or less.
+    /// cannot be factored into stages of [`MAX_STAGE_FACTOR`] (10x) or
+    /// less.
     pub fn compute(sample_rate: u32) -> Result<Self, DecimationError> {
         Self::compute_to(sample_rate, CHANNEL_RATE)
     }
@@ -178,7 +182,8 @@ impl DecimationConfig {
     /// Compute decimation stages to reduce `sample_rate` to `target_rate`.
     ///
     /// Returns an error if `target_rate` does not evenly divide `sample_rate`
-    /// or the total decimation cannot be factored into stages of 25x or less.
+    /// or the total decimation cannot be factored into stages of
+    /// [`MAX_STAGE_FACTOR`] (10x) or less.
     ///
     /// When rates are equal (total decimation = 1), creates a single stage
     /// with decimation factor 1 that still applies the channel LPF. This
@@ -314,11 +319,11 @@ pub enum Modulation {
               boxing the CQPSK variant would add a pointer chase per sample"
 )]
 enum DemodPath {
-    /// C4FM: FM discriminator -> DC block -> RRC matched filter -> symbol timing.
+    /// C4FM: FM discriminator -> DC block -> RRC receive filter -> symbol timing.
     C4fm {
         demod: FmDemodulator,
         dc_block: DcBlocker,
-        rrc: RrcFilter,
+        rrc: FirFilter,
         timing: SymbolTiming,
     },
     /// CQPSK: coherent demodulation (AGC, receive filter, Gardner, diff decoder).
@@ -339,7 +344,7 @@ impl DemodPath {
                 Self::C4fm {
                     demod: FmDemodulator::new(),
                     dc_block: DcBlocker::new(c4fm.dc_block_alpha),
-                    rrc: RrcFilter::new(
+                    rrc: FirFilter::rrc(
                         SYMBOL_RATE as f32,
                         output_rate,
                         c4fm.rrc_rolloff,
@@ -477,29 +482,22 @@ impl ChannelPipeline {
         ))
     }
 
-    /// Build a pipeline with the production parameters for a channel of
-    /// wideband input at `config.sample_rate` that reaches its IF through
-    /// `front_end`: fed the 24 kHz IF by the channelizer (#145), so with
-    /// no decimation filter, or fed the NCO-shifted wideband samples and
-    /// decimating them itself (the per-channel DDC).
-    pub fn for_front_end(
-        config: PipelineConfig,
-        front_end: FrontEnd,
-    ) -> Result<Self, DecimationError> {
-        match front_end {
-            FrontEnd::Channelizer => Self::with_params_at_if(
-                PipelineConfig {
-                    sample_rate: CHANNEL_RATE,
-                    ..config
-                },
-                &ReceiverParams::production(),
-            ),
-            FrontEnd::Ddc => Self::new(config),
-        }
+    /// Build a pipeline with the production parameters for a channel that
+    /// the channelizer (#145) feeds at the 24 kHz IF, so with no decimation
+    /// filter. `config.sample_rate` is ignored: the pipeline always runs at
+    /// the IF.
+    pub fn for_channelizer(config: PipelineConfig) -> Result<Self, DecimationError> {
+        Self::with_params_at_if(
+            PipelineConfig {
+                sample_rate: CHANNEL_RATE,
+                ..config
+            },
+            &ReceiverParams::production(),
+        )
     }
 
     /// Build a pipeline for samples already at the 24 kHz IF (an IF clip
-    /// cut by the decimator): no decimation filter at all, so a clip
+    /// cut by the channelizer): no decimation filter at all, so a clip
     /// decodes exactly as the channel did inside the wideband decode.
     pub fn with_params_at_if(
         config: PipelineConfig,
@@ -845,17 +843,6 @@ impl ChannelPipeline {
         }
     }
 
-    /// Reset FIR delay lines after a gap in IQ samples.
-    ///
-    /// Called by voice threads when dropped batches are detected. Clears
-    /// stale samples from filter delay lines so they don't convolve with
-    /// post-gap samples and produce corrupted output.
-    pub fn reset_filters(&mut self) {
-        for filter in &mut self.filters {
-            filter.reset();
-        }
-    }
-
     /// Reset the entire signal path for re-acquisition.
     ///
     /// Clears decimation filter delay lines and all demodulator state
@@ -906,16 +893,16 @@ impl ChannelPipeline {
         }
         match &self.demod_path {
             DemodPath::Cqpsk { demod } => {
-                let (agc_gain, costas_phase, costas_freq, locked) = demod.diagnostics();
+                let diagnostics = demod.diagnostics();
                 let carrier_offset_hz = demod.carrier_offset_hz();
                 tracing::info!(
                     sample = self.sample_count,
                     unsynced_samples = self.unsynced_samples,
-                    agc_gain = format_args!("{agc_gain:.2}"),
-                    costas_phase = format_args!("{costas_phase:.4}"),
-                    costas_freq = format_args!("{costas_freq:.6}"),
+                    agc_gain = format_args!("{:.2}", diagnostics.agc_gain),
+                    costas_phase = format_args!("{:.4}", diagnostics.costas_phase),
+                    costas_freq = format_args!("{:.6}", diagnostics.costas_frequency),
                     carrier_offset_hz = format_args!("{carrier_offset_hz:.1}"),
-                    locked,
+                    locked = diagnostics.locked,
                     "control channel sync timeout: resetting demodulator"
                 );
             }
@@ -1077,6 +1064,7 @@ impl ChannelPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::p25::consts::DEVIATION_OUTER_HZ;
     use crate::p25::nid::NidWord;
 
     #[test]
@@ -1422,14 +1410,16 @@ mod tests {
         .expect("48 kHz is a valid rate")
     }
 
-    /// Deviation of the outer C4FM symbols (±3), in hertz.
-    const C4FM_OUTER_DEVIATION_HZ: f32 = 1_800.0;
-
     /// C4FM baseband (unit amplitude) of the synthetic frames: each dibit's
     /// level (01 → +3, 00 → +1, 10 → -1, 11 → -3) as an RRC-shaped
     /// frequency, with the outer levels near ±1800 Hz.
     fn synthetic_c4fm_frames() -> Vec<Complex<f32>> {
-        let mut shaping = RrcFilter::new(4800.0, TEST_RATE as f32, 0.2, 5);
+        let mut shaping = FirFilter::rrc(
+            SYMBOL_RATE as f32,
+            TEST_RATE as f32,
+            C4FM_RRC_ROLLOFF,
+            C4FM_RRC_SPAN_SYMBOLS,
+        );
         let levels = synthetic_dibits(WARMUP_SYMBOLS)
             .into_iter()
             .flat_map(|dibit| {
@@ -1445,7 +1435,7 @@ mod tests {
         shaped
             .into_iter()
             .map(|value| {
-                phase += value / peak * C4FM_OUTER_DEVIATION_HZ * radians_per_hz;
+                phase += value / peak * DEVIATION_OUTER_HZ * radians_per_hz;
                 Complex::from_polar(1.0, phase)
             })
             .collect()
@@ -1574,7 +1564,7 @@ mod tests {
     /// AGC gain of a CQPSK pipeline.
     fn agc_gain(pipeline: &ChannelPipeline) -> f32 {
         match &pipeline.demod_path {
-            DemodPath::Cqpsk { demod } => demod.diagnostics().0,
+            DemodPath::Cqpsk { demod } => demod.diagnostics().agc_gain,
             DemodPath::C4fm { .. } => panic!("C4FM pipeline has no AGC"),
         }
     }
@@ -1741,13 +1731,13 @@ mod tests {
             nid_integrity: NidIntegrityPolicy::default(),
             sync_timeout_samples,
         };
-        ChannelPipeline::for_front_end(config, FrontEnd::Channelizer).unwrap()
+        ChannelPipeline::for_channelizer(config).unwrap()
     }
 
     /// The carrier acquisition tests above, behind the channelizer (#145):
     /// within the Costas loop's reach, beyond a quadrant, and across the
     /// 4800 Hz symbol-rate alias, a cold pipeline finds the carrier and
-    /// decodes the frames as it does behind the DDC.
+    /// decodes the frames.
     #[test]
     fn behind_the_channelizer_a_cold_pipeline_acquires_across_the_alias_range() {
         for offset_hz in [-1_150.0, LO_OFFSET_HZ, 2_600.0, 3_000.0, 4_000.0, -3_000.0] {
@@ -2510,12 +2500,8 @@ mod tests {
         let params = ReceiverParams::default();
         let pipeline = ChannelPipeline::with_params_at_if(config(CHANNEL_RATE), &params).unwrap();
         assert_eq!(pipeline.total_decimation(), 1);
-        let production =
-            ChannelPipeline::for_front_end(config(2_400_000), FrontEnd::Channelizer).unwrap();
+        let production = ChannelPipeline::for_channelizer(config(2_400_000)).unwrap();
         assert_eq!(production.total_decimation(), 1);
-        let ddc = ChannelPipeline::for_front_end(config(2_400_000), FrontEnd::Ddc).unwrap();
-        assert_eq!(ddc.total_decimation(), 100);
-        assert!(ChannelPipeline::for_front_end(config(2_000_000), FrontEnd::Ddc).is_err());
         let error = ChannelPipeline::with_params_at_if(config(48_000), &params).err();
         assert!(
             matches!(

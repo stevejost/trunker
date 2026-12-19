@@ -32,10 +32,12 @@ pub struct DibitSlicer {
 }
 
 impl DibitSlicer {
-    /// Create a slicer with fixed, evenly-spaced thresholds.
+    /// Create a slicer with all three thresholds at 0.
     ///
-    /// Suitable for clean recordings. For noisy signals, use
-    /// adaptive thresholds calibrated from the frame sync pattern.
+    /// Until [`calibrate`](Self::calibrate) sets real thresholds, it reads
+    /// every sample as an outer symbol: +3 (dibit 01) above 0 and -3
+    /// (dibit 11) otherwise. That is enough to find the frame sync, whose
+    /// symbols are all ±3.
     pub fn new() -> Self {
         Self {
             upper: 0.0,

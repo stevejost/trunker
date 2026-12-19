@@ -10,7 +10,6 @@ use trunker::decode::TrunkedDecoderConfig;
 use trunker::decode::control_channel;
 use trunker::decode::heartbeat;
 use trunker::decode::trunked;
-use trunker::dsp::channelizer::FrontEnd;
 use trunker::dsp::cqpsk_rx_filter::{self, CqpskRxFilter};
 use trunker::output::call_writer::AudioFormat;
 use trunker::p25::nid::NidIntegrityPolicy;
@@ -116,34 +115,6 @@ impl From<CliCqpskRxFilter> for CqpskRxFilter {
             CliCqpskRxFilter::Rrc => Self::Rrc,
         }
     }
-}
-
-/// How channels get to the 24 kHz IF, for CLI argument parsing (#145,
-/// hidden: for A/B comparison of the channelizer with the old DDC only).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum CliFrontEnd {
-    /// The FFT channelizer (the default).
-    Channelizer,
-    /// A per-channel NCO and decimation cascade, as before #145.
-    Ddc,
-}
-
-impl From<CliFrontEnd> for FrontEnd {
-    fn from(front_end: CliFrontEnd) -> Self {
-        match front_end {
-            CliFrontEnd::Channelizer => Self::Channelizer,
-            CliFrontEnd::Ddc => Self::Ddc,
-        }
-    }
-}
-
-/// The front end for this run, logged when it is not the default.
-fn resolve_front_end(front_end: CliFrontEnd) -> FrontEnd {
-    let front_end = FrontEnd::from(front_end);
-    if front_end != FrontEnd::default() {
-        tracing::warn!(?front_end, "front end overridden (A/B testing only)");
-    }
-    front_end
 }
 
 /// Use `filter` for every CQPSK demodulator of this run, and log it when
@@ -317,12 +288,6 @@ enum Command {
         /// SNR estimate assumes the spec filter).
         #[arg(long, value_enum, default_value = "spec", hide = true)]
         cqpsk_rx_filter: CliCqpskRxFilter,
-
-        /// How channels reach the 24 kHz IF: channelizer (default) or
-        /// ddc, the per-channel NCO and decimation used before #145.
-        /// Hidden: for A/B comparison only.
-        #[arg(long, value_enum, default_value = "channelizer", hide = true)]
-        front_end: CliFrontEnd,
     },
 
     /// Decode a wideband P25 trunked system (control + voice channels).
@@ -494,12 +459,6 @@ enum Command {
         /// SNR estimate assumes the spec filter).
         #[arg(long, value_enum, default_value = "spec", hide = true)]
         cqpsk_rx_filter: CliCqpskRxFilter,
-
-        /// How channels reach the 24 kHz IF: channelizer (default) or
-        /// ddc, the per-channel NCO and decimation used before #145.
-        /// Hidden: for A/B comparison only.
-        #[arg(long, value_enum, default_value = "channelizer", hide = true)]
-        front_end: CliFrontEnd,
     },
 
     /// Diagnostic tools for inspecting IQ files and debugging the DSP pipeline.
@@ -546,11 +505,23 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    let result = run();
+    if result.is_err() {
+        // A fatal error must reach the user even when stderr was suppressed
+        // for a TUI (#149); returning it prints it to the restored stderr.
+        restore_stderr();
+    }
+    result
+}
+
+/// Parse the command line and run the command.
+fn run() -> Result<()> {
     // When stdout is piped (e.g., `p25 cc ... | p25 monitor`) and stderr is
     // the terminal, suppress all stderr output. SoapySDR and hardware
     // drivers print directly to stderr and cannot be individually silenced,
     // corrupting downstream TUI displays. A redirected stderr (a file, the
-    // journal) is kept: `p25 cc ... 2>decode.log | p25 monitor`.
+    // journal) is kept: `p25 cc ... 2>decode.log | p25 monitor`. A fatal
+    // error is still shown: `main` restores stderr to print it.
     // Skip suppression if RUST_LOG is set so debug output is visible.
     // `p25 listen` is exempt: its stdout is always piped audio and its
     // stderr carries the event stream. So is `p25 debug`: it reads files
@@ -558,14 +529,22 @@ fn main() -> Result<()> {
     // stderr would hide its errors. So is `p25 trunk` with `--serve` or
     // `--web`: it runs as a server, whose clients are not a TUI on this
     // terminal, and its listening address, warnings and errors must show.
+    // So is `p25 trunk` without `--json-output`: its stats lines and
+    // `--quality` table are on stderr. On a live SDR its stdout still
+    // carries heartbeat lines, so piping that into a TUI mixes the stats
+    // lines and driver noise into the terminal; that niche use is accepted.
     let cli = Cli::parse();
     let rust_log_set = std::env::var_os("RUST_LOG").is_some();
-    let serving = matches!(
-        &cli.command,
-        Command::Trunk { serve, web, .. } if serve.is_some() || web.is_some()
-    );
-    let keeps_stderr =
-        serving || matches!(cli.command, Command::Listen { .. } | Command::Debug { .. });
+    let keeps_stderr = match &cli.command {
+        Command::Trunk {
+            serve,
+            web,
+            json_output,
+            ..
+        } => serve.is_some() || web.is_some() || !json_output,
+        Command::Listen { .. } | Command::Debug { .. } => true,
+        _ => false,
+    };
     if !std::io::stdout().is_terminal()
         && std::io::stderr().is_terminal()
         && !rust_log_set
@@ -602,10 +581,8 @@ fn main() -> Result<()> {
             no_heartbeat,
             quality,
             cqpsk_rx_filter,
-            front_end,
         } => {
             apply_cqpsk_rx_filter(cqpsk_rx_filter)?;
-            let front_end = resolve_front_end(front_end);
             let running = setup_signal_handler()?;
             let settings = parse_settings(&device_settings.settings)?;
             let live = LiveDeviceArgs {
@@ -675,7 +652,6 @@ fn main() -> Result<()> {
                 heartbeat_seconds,
                 quality,
                 channel_frequency: Frequency::from_hz(channel_hz),
-                front_end,
             };
             control_channel::decode_control_channel(&mut sample_source, &cc_config, &running)?;
             check_device_error(&sample_source);
@@ -709,10 +685,8 @@ fn main() -> Result<()> {
             system,
             quality,
             cqpsk_rx_filter,
-            front_end,
         } => {
             apply_cqpsk_rx_filter(cqpsk_rx_filter)?;
-            let front_end = resolve_front_end(front_end);
             let running = setup_signal_handler()?;
             let settings = parse_settings(&device_settings.settings)?;
             let live = LiveDeviceArgs {
@@ -801,7 +775,6 @@ fn main() -> Result<()> {
                 heartbeat_seconds,
                 control_channels: frequency,
                 realtime,
-                front_end,
             };
             let event_sink = (!servers.is_empty())
                 .then_some(&mut servers as &mut dyn trunker::decode::EventSink);
@@ -877,27 +850,62 @@ const EXIT_CODE_DEVICE_ERROR: i32 = 2;
 /// file-based sources or normal SDR shutdown this is a no-op.
 fn check_device_error(source: &SampleSource) {
     if let Some(err) = source.device_error() {
+        restore_stderr();
         tracing::error!(error = %err, "SDR device error — exiting with code {EXIT_CODE_DEVICE_ERROR}");
         eprintln!("device error: {err}");
         process::exit(EXIT_CODE_DEVICE_ERROR);
     }
 }
 
-/// Permanently redirect stderr to `/dev/null`.
+/// The terminal's stderr, kept while [`suppress_stderr`] sends stderr to
+/// `/dev/null`, so that [`restore_stderr`] can show a fatal error (#149).
+#[cfg(unix)]
+static TERMINAL_STDERR: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
+
+/// Redirect stderr to `/dev/null` for the rest of the run.
 ///
 /// Called when stdout is piped and stderr is the terminal, so that stderr
 /// noise from SoapySDR drivers, tracing output, and overflow indicators
-/// doesn't corrupt downstream displays.
+/// doesn't corrupt downstream displays. The terminal's stderr is kept for
+/// [`restore_stderr`]; if it cannot be kept, stderr is left alone.
 /// A no-op on non-Unix platforms.
 fn suppress_stderr() {
     #[cfg(unix)]
-    unsafe {
-        let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
-        if devnull >= 0 {
-            libc::dup2(devnull, libc::STDERR_FILENO);
-            libc::close(devnull);
+    {
+        use std::os::fd::AsFd;
+        let Ok(terminal) = std::io::stderr().as_fd().try_clone_to_owned() else {
+            return;
+        };
+        let Ok(devnull) = std::fs::OpenOptions::new().write(true).open("/dev/null") else {
+            return;
+        };
+        if redirect_stderr(devnull.as_fd()) {
+            // Set once: `run` suppresses at most once.
+            let _ = TERMINAL_STDERR.set(terminal);
         }
     }
+}
+
+/// Point stderr back at the terminal after [`suppress_stderr`], so that a
+/// fatal error is seen. A no-op when stderr was not suppressed, and on
+/// non-Unix platforms.
+fn restore_stderr() {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        if let Some(terminal) = TERMINAL_STDERR.get() {
+            redirect_stderr(terminal.as_fd());
+        }
+    }
+}
+
+/// Make file descriptor 2 a duplicate of `target`; false if `dup2` fails.
+#[cfg(unix)]
+fn redirect_stderr(target: std::os::fd::BorrowedFd<'_>) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: dup2 on two open descriptors touches no memory; `target` is
+    // borrowed, so it stays open for the call.
+    unsafe { libc::dup2(target.as_raw_fd(), libc::STDERR_FILENO) >= 0 }
 }
 
 /// Install a Ctrl-C handler that sets the returned flag to `false`.
@@ -1312,40 +1320,6 @@ mod tests {
             "boxcar",
         ];
         assert!(Cli::try_parse_from(args).is_err());
-    }
-
-    /// The front end of a parsed `cc` or `trunk` command line.
-    fn parsed_front_end(args: &[&str]) -> CliFrontEnd {
-        match Cli::try_parse_from(args).expect("parses").command {
-            Command::Cc { front_end, .. } | Command::Trunk { front_end, .. } => front_end,
-            _ => panic!("not cc or trunk"),
-        }
-    }
-
-    #[test]
-    fn front_end_defaults_to_the_channelizer_and_ddc_parses() {
-        for command in ["cc", "trunk"] {
-            let default = parsed_front_end(&["p25", command, "--input", "x.iq"]);
-            assert_eq!(FrontEnd::from(default), FrontEnd::Channelizer, "{command}");
-            let args = ["p25", command, "--input", "x.iq", "--front-end", "ddc"];
-            assert_eq!(FrontEnd::from(parsed_front_end(&args)), FrontEnd::Ddc);
-        }
-        let args = ["p25", "cc", "--input", "x.iq", "--front-end", "polyphase"];
-        assert!(Cli::try_parse_from(args).is_err());
-    }
-
-    #[test]
-    fn front_end_is_hidden_from_help() {
-        use clap::CommandFactory;
-        let mut command = Cli::command();
-        for name in ["cc", "trunk"] {
-            let help = command
-                .find_subcommand_mut(name)
-                .expect("subcommand")
-                .render_long_help()
-                .to_string();
-            assert!(!help.contains("front-end"), "{name} help shows it");
-        }
     }
 
     #[test]

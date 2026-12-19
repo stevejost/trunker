@@ -635,7 +635,7 @@ trunker/
 │   │   ├── timing.rs            # Symbol timing recovery (C4FM path)
 │   │   ├── slicer.rs            # Dibit decision slicer
 │   │   ├── filter.rs            # FIR decimating low-pass filter
-│   │   ├── rrc_filter.rs        # Root raised cosine matched filter (C4FM)
+│   │   ├── fir_filter.rs        # Real-coefficient FIR filters (C4FM RRC, CQPSK receive filter)
 │   │   ├── cqpsk_rx_filter.rs   # CQPSK receive filter (BAAA-B §8.3)
 │   │   ├── dc_block.rs          # DC offset removal
 │   │   ├── agc.rs               # Automatic gain control
@@ -933,7 +933,7 @@ use_try_shorthand = true
 
 - **SDRplay: disable bias-T unless needed.** Use `--setting biasT_ctrl=false` unless you are powering an external LNA through the antenna port.
 
-- **Viewing logs while piping.** When stdout is piped (e.g., `p25 cc ... | p25 monitor`) and stderr is the terminal, stderr is suppressed to avoid corrupting the TUI. To see decode logs: `p25 cc ... 2>decode.log | p25 monitor`. Set `RUST_LOG=debug` for verbose output.
+- **Viewing logs while piping.** When stdout is piped (e.g., `p25 cc ... | p25 monitor`) and stderr is the terminal, stderr is suppressed to avoid corrupting the TUI. Fatal errors still reach the terminal, and `p25 trunk` without `--json-output` or with `--serve`/`--web`, `p25 listen` and `p25 debug` keep stderr. To see decode logs: `p25 cc ... 2>decode.log | p25 monitor`. Set `RUST_LOG=debug` for verbose output.
 
 ---
 

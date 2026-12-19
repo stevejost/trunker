@@ -10,8 +10,10 @@ use num_complex::Complex;
 /// Default smoothing factor for the RMS power estimate.
 ///
 /// Controls how quickly the AGC tracks power changes. A value of 0.005
-/// gives a time constant of ~200 samples, smoothing over many symbols
-/// to avoid injecting gain noise into the Costas loop during fades.
+/// gives a time constant of 1/alpha = 200 samples, 8.3 ms at the 24 kHz
+/// IF (40 symbols), a one-pole low-pass with its corner at
+/// alpha x 24 kHz / 2 pi = 19 Hz. It smooths over many symbols to avoid
+/// injecting gain noise into the Costas loop during fades.
 /// Too fast (e.g., 0.45) pumps gain sample-by-sample and destabilizes
 /// CQPSK carrier recovery.
 ///
