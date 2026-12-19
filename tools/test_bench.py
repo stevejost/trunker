@@ -10,11 +10,13 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import struct
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 
 BENCH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench")
 for sub in ("", "op25", "sdrtrunk", "dsdfme"):
@@ -142,6 +144,22 @@ class TrunkerNormalizeTest(unittest.TestCase):
         lines = [sync_line(2, 0, 0.0), trunker_grant(), frame(851.0), trunker_grant(),
                  sync_line(2, 400, 3.0)]
         self.assertEqual([round(t, 6) for t in trunker_normalize.line_times(lines)], [0, 1, 1.5, 2, 3])
+
+    def test_patch_lines_do_not_move_the_voice_times(self):
+        lines = [sync_line(2, 0, 0.0), trunker_grant(), frame(851.0), trunker_grant(),
+                 sync_line(2, 400, 3.0)]
+        patch = {"type": "patch_started", "supergroup": TALKGROUP, "members": [TALKGROUP],
+                 "stream_seconds": 1.0}
+        with_patch = lines[:2] + [patch] + lines[2:]
+        outputs = []
+        for run in (lines, with_patch):
+            entry = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, entry)
+            (entry / "meta.json").write_text("{}")
+            (entry / "stdout.jsonl").write_text("".join(json.dumps(line) + "\n" for line in run))
+            outputs.append(trunker_normalize.normalize(str(entry))[1:])
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertTrue(any(record["kind"] == "voice" for record in outputs[0]))
 
     def test_without_two_sync_broadcasts_there_is_no_clock(self):
         self.assertIsNone(trunker_normalize.line_times([sync_line(2, 0, 0.0), trunker_grant()]))
