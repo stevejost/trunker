@@ -159,6 +159,29 @@ export function parseAudioFrame(data) {
 }
 
 /**
+ * The server's investigate buffer as its `hello` advertises it (#236):
+ * { enabled, windowSeconds }. Anything but `investigate.enabled === true`
+ * with a positive whole `window_s` is off, so an older server, or one run
+ * with `--investigate-buffer 0`, disables the feature.
+ */
+export function parseInvestigate(hello) {
+  const info = hello && typeof hello === 'object' ? hello.investigate : null;
+  const window = info && Number.isInteger(info.window_s) ? info.window_s : 0;
+  const enabled = Boolean(info) && info.enabled === true && window > 0;
+  return { enabled, windowSeconds: enabled ? window : 0 };
+}
+
+/**
+ * The text frame asking the server to save the conversation of call
+ * `callId`, or null when its buffer is off or the id is not a call id.
+ * The server answers this client alone with an `investigate_reply`.
+ */
+export function investigateRequest(investigate, callId) {
+  if (!investigate?.enabled || !isId(callId)) return null;
+  return JSON.stringify({ type: 'investigate', call_id: callId });
+}
+
+/**
  * A call's identity on the page: its server call id and start time. Call ids
  * restart at 1 when the decoder restarts, so the id alone would mix up calls
  * kept across a reconnect (Recent, Replay, alerts); a snapshot replays the
@@ -192,6 +215,18 @@ export class Scanner {
     this.alerts = new Map();
     this.acknowledged = new Set();
     this.serverOffset = null;
+    /** The server's investigate buffer (see parseInvestigate); off until a hello says otherwise. */
+    this.investigate = parseInvestigate(null);
+  }
+
+  /** Take the investigate buffer from a `hello` frame; null (disconnected) turns it off. */
+  setInvestigate(hello) {
+    this.investigate = parseInvestigate(hello);
+  }
+
+  /** Whether the server can save a conversation now (a later Investigate button's state). */
+  investigateAvailable() {
+    return this.investigate.enabled;
   }
 
   /** Replace the talkgroup table from a `talkgroups` frame. */

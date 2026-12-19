@@ -79,6 +79,7 @@ function connect() {
   };
   socket.onclose = () => {
     scanner.resetCalls();
+    scanner.setInvestigate(null);
     update();
     const seconds = Math.round(retryMs / 1000);
     setStatus('down', `Reconnecting in ${seconds} s`);
@@ -103,6 +104,7 @@ function onText(text) {
 
 function onHello(message) {
   retryMs = RETRY_MIN_MS;
+  scanner.setInvestigate(message);
   const name = typeof message.system === 'string' && message.system ? message.system : 'P25 system';
   if (name !== systemName) {
     systemName = name;
