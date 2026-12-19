@@ -19,25 +19,39 @@
 //! two ways:
 //!
 //! 1. Within an [erasure budget](within_budget) that charges an erasure
-//!    3/2 of a parity symbol: 2e + ⌈3f/2⌉ ≤ n − k. For every f this keeps
-//!    the chance that a random word decodes at or below the errors-only
-//!    decoder's (f = 0, e ≤ (n − k)/2).
-//! 2. Failing that, with few erasures (f ≤ (n − k)/2), by the errors-only
-//!    decoder on the word as received, erased hexbits read as 0, which is
-//!    how every word was decoded before #170. P25 words hold many zero
-//!    hexbits (a clear call's ESS data is all zero but the algorithm ID),
-//!    so the 0 is often right, and a word with a right 0 at an erasure and
-//!    t errors elsewhere is beyond the budget but within this rule.
+//!    [3/2](ERASURE_COST_HALVES) of a parity symbol: 2e + ⌈3f/2⌉ ≤ n − k.
+//!    For every f, the chance that a uniformly random word decodes by this
+//!    rule alone is at or below the errors-only decoder's (f = 0,
+//!    e ≤ (n − k)/2); `erasure_budget_accepts_random_words_no_more_often`
+//!    checks it for each code.
+//! 2. Failing that, with [few erasures](errors_only_fallback)
+//!    (f ≤ (n − k)/2), by the errors-only decoder on the word as received,
+//!    erased hexbits read as 0, which is how every word was decoded before
+//!    #170. P25 words hold many zero hexbits (a clear call's ESS data is
+//!    all zero but the algorithm ID), so the 0 is often right, and a word
+//!    with a right 0 at an erasure and t errors elsewhere is beyond the
+//!    budget but within this rule.
 //!
-//! With many erasures the errors-only rule is not used: there the zeros
-//! read in for the erasures pull the word to the all-zero codeword. On the
-//! rush-hour capture that rule decoded 27 LDU2s whose parity, or nearly
-//! all of whose hexbits, were erased as an all-zero ESS (algorithm ID
-//! 0x00, an encrypted vote), and 13 LDU1s as an all-zero link control.
-//! Through the inner codes, uniformly random words decode far less often
-//! than before #170: in 5 million each, LC 2 against 119, ESS 277 against
-//! 3,005, HDU none against 2.5 million, TDULC 1 against 136,878 (the
-//! `erasure_rates` measurement in the tests).
+//! For 1 ≤ f ≤ (n − k)/2 the decoder accepts what either rule accepts, so
+//! a random word with f erasures can decode more often than errors-only,
+//! by at most rule 1's share: up to about 1.57 times for LC and TDULC (at
+//! f = 4), 1.45 for HDU (f = 4) and 1.17 for ESS (f = 1). With more
+//! erasures only rule 1 applies, at or below errors-only. The errors-only
+//! rule is not used there because the zeros read in for the erasures pull
+//! the word to the all-zero codeword. On the rush-hour capture it decoded
+//! 27 LDU2s whose parity, or nearly all of whose hexbits, were erased as
+//! an all-zero ESS (algorithm ID 0x00, an encrypted vote), and 13 LDU1s as
+//! an all-zero link control.
+//!
+//! Over all received words, the many-erasure words dominate: through the
+//! inner codes, uniformly random words decode far less often than by the
+//! errors-only decoder (this decoder with no erasures): in 5 million each,
+//! LC 2 against 119, ESS 277 against 3,005, HDU none against 2.5 million,
+//! TDULC 1 against 136,878 (the `erasure_rates` measurement in the tests).
+//! That baseline is not the decoder before #170, which also returned some
+//! corrections that were not codewords (16 of 200,000 random (24, 16)
+//! words) and so decoded random words a little more often still; this
+//! one checks that every correction is a codeword ([`bmcf`]).
 
 use super::bmcf;
 use super::galois::{Codeword, Polynomial, PolynomialCoefs, impl_polynomial_coefs};
@@ -336,11 +350,26 @@ impl Erasures {
     }
 }
 
+/// What the erasure budget charges an erasure, in halves of a parity
+/// symbol: 3, so an erasure costs 3/2 where the decoder needs 1. The
+/// extra half keeps a random word's chance of decoding within the budget
+/// at or below the errors-only decoder's for every erasure count (module
+/// docs, #170).
+const ERASURE_COST_HALVES: usize = 3;
+
 /// Whether a correction of `errors` errors and `erasures` erasures is
 /// accepted by a code with `parity` (n − k) parity symbols:
 /// 2e + ⌈3f/2⌉ ≤ n − k (see the module documentation).
 pub fn within_budget(parity: usize, errors: usize, erasures: usize) -> bool {
-    2 * errors + (3 * erasures).div_ceil(2) <= parity
+    2 * errors + (ERASURE_COST_HALVES * erasures).div_ceil(2) <= parity
+}
+
+/// Whether a word with `erasures` erasures may fall back to the
+/// errors-only decode of the word as received: f ≤ (n − k)/2, where the
+/// zeros read in for the erasures do not yet pull it to the all-zero
+/// codeword (module docs, #170).
+fn errors_only_fallback(parity: usize, erasures: usize) -> bool {
+    erasures <= parity / 2
 }
 
 /// Decode a hexbit word with Reed-Solomon errors-and-erasures correction,
@@ -356,16 +385,18 @@ fn decode<P: PolynomialCoefs>(
 ) -> Option<(Polynomial<P>, usize)> {
     let parity = P::syndromes();
     let erased = erasures.count();
-    let within_erasure_budget = within_budget(parity, 0, erased)
-        .then(|| correct::<P>(word, erasures))
-        .flatten()
-        .filter(|&(_, errors)| within_budget(parity, errors, erased));
-    within_erasure_budget.or_else(|| {
-        // The errors-only decode of the word as received (module docs).
-        (erased <= parity / 2)
-            .then(|| correct::<P>(word, Erasures::new()))
-            .flatten()
-    })
+    // The budget check before decoding only saves a Berlekamp-Massey run
+    // when the erasures alone exceed it.
+    if within_budget(parity, 0, erased)
+        && let Some((poly, errors)) = correct::<P>(word, erasures)
+        && within_budget(parity, errors, erased)
+    {
+        return Some((poly, errors));
+    }
+    if errors_only_fallback(parity, erased) {
+        return correct::<P>(word, Erasures::new());
+    }
+    None
 }
 
 /// Correct any word within 2e + f ≤ n − k of a codeword, without the
@@ -580,6 +611,39 @@ mod tests {
         }
     }
 
+    /// Number of words of length `n` within `radius` symbols of a given
+    /// word, over GF(2^6).
+    fn ball_volume(n: usize, radius: usize) -> f64 {
+        let binomial =
+            |n: usize, k: usize| (0..k).fold(1.0, |c, i| c * (n - i) as f64 / (i + 1) as f64);
+        let nonzero = f64::from(HEXBIT_VALUES - 1);
+        (0..=radius)
+            .map(|i| binomial(n, i) * nonzero.powi(i as i32))
+            .sum()
+    }
+
+    #[test]
+    fn erasure_budget_accepts_random_words_no_more_often() {
+        // A uniformly random word decodes with f erasures and up to e
+        // errors when its n − f other symbols lie within e of a codeword's:
+        // a chance of 64^k·V(n − f, e) / 64^(n − f), against
+        // 64^k·V(n, t) / 64^n errors-only. Rule 1 alone must not exceed
+        // errors-only at any f (module docs); an erasure costing 1 instead
+        // of 3/2 would, from f = 2.
+        for (n, k) in [(24, 12), (24, 16), (36, 20)] {
+            let parity = n - k;
+            let errors_only = ball_volume(n, parity / 2);
+            for erased in 1..=parity {
+                let Some(errors) = budget_errors(parity, erased) else {
+                    continue;
+                };
+                let erasures_cover = f64::from(HEXBIT_VALUES).powi(erased as i32);
+                let ratio = erasures_cover * ball_volume(n - erased, errors) / errors_only;
+                assert!(ratio <= 1.0, "({n}, {k}) f = {erased}: {ratio}");
+            }
+        }
+    }
+
     #[test]
     fn short_corrects_errata_at_capacity() {
         check_capacity::<24, ShortCoefs>(12, short::encode);
@@ -635,6 +699,73 @@ mod tests {
         );
     }
 
+    /// A clear call's encryption sync: algorithm ID 0x80 (hexbit 12 is
+    /// 0o40), key ID and message indicator zero.
+    fn clear_ess() -> [Hexbit; 24] {
+        let mut sent = [Hexbit::default(); 24];
+        sent[12] = Hexbit::new(0o40);
+        medium::encode(&mut sent);
+        sent
+    }
+
+    #[test]
+    fn clear_ess_with_four_erased_parity_hexbits_and_an_error_decodes() {
+        // ESS at f = 4: the budget allows one error (2 + 6 ≤ 8). For every
+        // 4 of the 8 parity hexbits erased and read as 0, and one error at
+        // each other position (zeroing the algorithm ID among them, which
+        // leaves the word 4 from the all-zero codeword), the clear ESS
+        // decodes as sent, never as the all-zero ESS (an encrypted vote).
+        let sent = clear_ess();
+        for erased in (0u32..1 << 8).filter(|mask| mask.count_ones() == 4) {
+            let mut base = sent;
+            let mut erasures = Erasures::new();
+            for position in (16..24).filter(|position| erased & 1 << (position - 16) != 0) {
+                base[position] = Hexbit::default();
+                erasures.insert(position);
+            }
+            for position in (0..24).filter(|&position| !erasures.contains(position)) {
+                for error in [0o01, 0o40, 0o77] {
+                    let mut received = base;
+                    received[position] = Hexbit::new(received[position].bits() ^ error);
+                    assert_eq!(
+                        medium::decode(&mut received, erasures),
+                        Some((&sent[..16], 1)),
+                        "erased {erased:08b}, error {error:o} at {position}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn link_control_with_most_hexbits_erased_does_not_decode() {
+        // As on the rush-hour capture: an LDU1 with 20 of its 24 hexbits
+        // in failed Hamming words, read as 0, is at most 4 hexbits from
+        // the all-zero codeword, which the errors-only decoder took for a
+        // link control with talkgroup 0. Twenty erasures are beyond both
+        // rules.
+        let mut sent = [Hexbit::default(); 24];
+        for (position, value) in [(5, 0o01), (9, 0o12), (10, 0o34), (11, 0o56)] {
+            sent[position] = Hexbit::new(value);
+        }
+        short::encode(&mut sent);
+        let mut received = [Hexbit::default(); 24];
+        let mut erasures = Erasures::new();
+        for position in 0..24 {
+            if position % 6 == 0 {
+                received[position] = sent[position];
+            } else {
+                erasures.insert(position);
+            }
+        }
+        let mut errors_only = received;
+        assert!(
+            short::decode(&mut errors_only, Erasures::new())
+                .is_some_and(|(data, _)| data.iter().all(|h| h.bits() == 0))
+        );
+        assert_eq!(short::decode(&mut received, erasures), None);
+    }
+
     #[test]
     fn many_erasures_read_as_zero_do_not_decode() {
         // A clear call's ESS (algorithm ID 0x80, all else zero) with its 8
@@ -642,9 +773,7 @@ mod tests {
         // all-zero codeword: the errors-only decoder took it for an
         // all-zero ESS, algorithm ID 0x00. With f = 8 > 4 it is not used,
         // and 8 erasures are beyond the budget.
-        let mut sent = [Hexbit::default(); 24];
-        sent[12] = Hexbit::new(0o40);
-        medium::encode(&mut sent);
+        let sent = clear_ess();
         let mut received = sent;
         let mut erasures = Erasures::new();
         for (position, hexbit) in received.iter_mut().enumerate().skip(16) {
@@ -783,8 +912,8 @@ mod tests {
     }
 
     /// Decode `trials` random codewords sent through `inner` at bit flip
-    /// probability `flip`, errors-only (erased hexbits read as 0, as
-    /// before #170) and with erasures. Returns both outcomes.
+    /// probability `flip`, errors-only (this decoder with no erasures, the
+    /// erased hexbits read as 0) and with erasures. Returns both outcomes.
     fn compare<const N: usize>(
         data_len: usize,
         (encode, decode): (Encoder<N>, Decoder<N>),
