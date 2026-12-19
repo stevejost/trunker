@@ -86,9 +86,12 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // #169 (wideband DC blocker). The default output is unchanged: digest,
 // lines (94,384), voice frames (59,296), calls (331), talkgroups, voice
 // frequencies and all 12,151 TSBKs. One quality figure moves: 853.8 MHz
-// idle_power_dbfs -65.9 -> -65.8, the new f32 rounding of the FFT input
-// across a 0.05 dB rounding edge (the WAV's DC is -85 dBFS, and no
-// decoded channel is on it). docs/DECODER.md has the earlier changes.
+// idle_power_dbfs -65.9 -> -65.8. Its idle window is the same 564,020 IF
+// samples on both binaries; main's unrounded -65.8500004 dB sat 3.5e-7 dB
+// from the rounding edge, and the blocker's passband power gain 1/a
+// (+2.27e-6 dB at 6 MS/s) moves it to -65.8499981. The WAV's DC is
+// -85 dBFS, and no decoded channel is on it; the warm start of the DC
+// estimate changes nothing here. docs/DECODER.md has the earlier changes.
 
 /// FNV-1a digest of the default JSON output (every line), on an x86_64
 /// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for

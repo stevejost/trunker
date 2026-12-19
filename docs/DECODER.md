@@ -227,17 +227,37 @@ decays at 27 dB a second, so one 10 dB under the carrier is under −60 dBc
 in 1.8 s. And the notch takes about π·f_c / 4800 of a 4800-baud channel
 sitting on 0 Hz, −35 dB at 0.5 Hz. On the CC capture (centred on the CC,
 its DC already set by hand with the dongle's 127.4) CQPSK keeps every TSBK
-at any corner from 0.3 to 2 Hz while its EVM rises 8.90 → 9.10% at 0.5 Hz;
-C4FM (its discriminator probably feels the notch most where the CQPSK
-envelope dips) goes 932 → 921 TSBKs at 0.5 Hz (926 at 0.4, 918 at 0.6,
-902 at 1 Hz, 881 at 2 Hz). Channels off the centre are untouched: the
-blocker's phase shift at 300 Hz is 0.1° and its gain within 0.001 dB.
+at any corner from 0.3 to 2 Hz while its EVM rises 8.90 → 9.10% at 0.5 Hz.
+C4FM there is a marginal decode of the wrong modulation, and its TSBK set
+churns by 27 to 30 at any corner (0.3 Hz: still 932, 27 lost and 27 new).
+Its net loss grows with the corner, which is the notch's share: 0 at
+0.3 Hz, −6 at 0.4, −11 at 0.5 (921), −14 at 0.6, −30 at 1 Hz, −51 at
+2 Hz. Channels off the centre are untouched: the blocker's phase shift at
+300 Hz is 0.1° and its gain within 0.001 dB.
+
+The estimate starts warm (#169 review). For its first 1 / (1 − a) samples,
+the pole's time constant (0.32 s), it is the mean of every sample so far;
+its gain shifts from 1 / (n + 1) down to 1 − a, where the pole takes over
+with no step. Started from zero, DC present from the first sample (every
+live start, where an RTL-SDR's DC can sit well above a weak carrier, and
+every bench clip cut mid-recording) reached a centred channel in full and
+took seconds to decay: on the CC capture re-encoded as its dongle's bytes
+(DC −21 dBc) C4FM lost a TSDU at 0.4 s, and a synthetic CQPSK control
+channel under DC 6 dB over its carrier took 0.91 s to its first TSBK
+(now 0.038 s, its first TSDU, as with no DC; `tests/dc_start_synthetic.rs`).
+The price is paid by a channel on 0 Hz in the first tenth of a second,
+where the early mean is mostly the channel's own signal (on the wideband
+capture −17 dBc at 20 ms, −31 dBc at 0.1 s) and a cold estimate held only
+the receiver's small DC: the wideband capture's first TSDU, at 0.04 s, is
+lost (below). The 640 cold starts of `tests/cold_start_wideband.rs` are
+unchanged (median 0.076 to 0.086 s, slowest 0.121 s, with either start).
 
 It costs about 1.35 ns a sample on the main thread (the channelizer's push
-2.43 → 3.78 ns at 6 MS/s, `target-cpu=native`), under 1% of a core live at
-6 MS/s; on RUSH the wall and CPU times stayed within run-to-run noise. The
-debug bench cuts its clips through the same channelizer
-(`DECIMATOR_REVISION` 3), so its IF is production's.
+2.43 → 3.78 ns at 6 MS/s, `target-cpu=native`; the warm start measures the
+same), under 1% of a core live at 6 MS/s; on RUSH the wall and CPU times
+stayed within run-to-run noise. The debug bench cuts its clips through
+the same channelizer (`DECIMATOR_REVISION` 4, the warm start; 3 was the
+blocker started from zero), so its IF is production's.
 
 The per-channel DDC was kept behind a hidden option for A/B comparison
 until a live ABBA comparison on the RSPdx-R2 validated the channelizer
@@ -1321,21 +1341,28 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   quality figure moves: 853.8 MHz `idle_power_dbfs` −65.9 → −65.8. The
   WAV's DC is −85 dBFS and no decoded channel sits on it (the nearest,
   852.4625 MHz, is 9.4 kHz away), so the blocker removes nothing that
-  matters here; the new f32 rounding of the FFT input moves that figure
-  across a 0.05 dB rounding edge. Wall and CPU time stay within noise (main 26.5 to
-  28.8 s wall, 34.7 to 38.0 s CPU over three runs; this 26.6 to 27.2 s,
-  34.5 to 34.9 s). RUSH1M is byte-identical. OLD (CC at the capture's
-  centre): voice frames, calls and every TSBK unchanged; the CC's
-  `phase_error_rms_deg` 3.4 → 3.5 and `snr_est_db` 25.6 → 25.4, the
-  notch at 0 Hz. Its U8 twin (the same bytes, which the CF32 is with
-  the dongle's 127.4 midpoint) now decodes byte-identical to the CF32;
-  on main it lost 3 TSBKs and its CC read 6.6° and 19.6 dB. The CC
-  capture: CQPSK every TSBK unchanged (1,226), EVM 8.90 → 9.10%, phase
-  5.1 → 5.2°, SNR 21.9 → 21.7 dB; C4FM 932 → 921 TSBKs (903 of main's
-  in order, 29 not, 18 new: a marginal decode of the wrong modulation
-  churning as the notch takes −35 dB of the channel). The CC capture
-  re-encoded as its dongle's bytes decodes CQPSK at 1,226 TSBKs and EVM
-  9.14% (main 1,226 and 17.79%) and C4FM at 918 (main 559).
+  matters here. That channel's idle window is the same 564,020 IF
+  samples on both binaries (its frame syncs and timeouts are identical);
+  main's unrounded figure, −65.8500004 dB, sat 3.5e-7 dB from the
+  rounding edge, and the blocker's passband power gain 1/a (+2.27e-6 dB
+  at 6 MS/s) moves it to −65.8499981. Wall and CPU time stay within
+  noise (main 26.5 to 28.8 s wall, 34.7 to 38.0 s CPU over three runs;
+  this 26.6 to 27.2 s, 34.5 to 34.9 s). RUSH1M is byte-identical. The
+  warm start of the DC estimate (#169 review) changes neither. The
+  wideband capture loses its first TSDU (see its section below). The CC
+  capture: CQPSK every TSBK unchanged (1,226), EVM 8.90 → 9.12%, phase
+  5.1 → 5.2°, SNR 21.9 → 21.7 dB, carrier offset 345.3 → 345.2 Hz (LO
+  0.4051 → 0.405 ppm), the notch at 0 Hz. C4FM 932 → 921 TSBKs (903 of
+  main's in order, 29 not, 18 new; EVM 24.87 → 25.28%). That decode is
+  marginal (the wrong modulation for this site), and it churns 27 to 30
+  TSBKs at any corner, even 0.3 Hz, where the count stays 932; only the
+  net −11 tracks the corner, the notch's −35 dB. Lines absent from the
+  CQPSK decode go 30 (20 distinct) → 33 (21). The CC capture re-encoded
+  as its dongle's bytes (DC −21 dBc) now decodes byte-identical to the
+  CF32 in both modulations; on main it read CQPSK EVM 17.79% (1,226
+  TSBKs) and C4FM 559 TSBKs, and with the blocker started from zero C4FM
+  lost a TSDU at 0.4 s (918). U8 now reads about 0.03 dB quieter (a step
+  of 1/128, not 1/127.5), which the AGC absorbs.
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 
@@ -1352,7 +1379,21 @@ TSBKs:
 - **Receiver round (#162, #163, #108):** 9,903 → 9,906: the capture's
   first TSDU (3 TSBKs), which the cold receiver missed while its AGC and
   timing loop settled. No other TSBK changes.
-- **#169 (wideband DC blocker):** unchanged (9,906).
+- **#169 (wideband DC blocker):** 9,906 → 9,903: the capture's first
+  TSDU (MOT_GRG_ADD_CMD, SCCB, MOT_GRG_ADD_CMD, at 0.04 s), which the
+  receiver round had won (#163). The warm DC estimate is, in the first
+  tenth of a second, mostly the control channel's own mean (it sits on
+  0 Hz: −17 dBc at 20 ms, −31 dBc at 0.1 s), where the cold one held
+  only the capture's DC (−39 dBc). Both patches it announced start at
+  the next repetition (0.458 and 0.887 s). Acquisition is otherwise
+  unchanged: the run's next TSDU decodes, and the 640 cold starts of
+  `tests/cold_start_wideband.rs` give the same median and slowest times
+  with either start. Every other TSBK is kept, in order and unchanged.
+  The control channel's `phase_error_rms_deg` 3.4 → 3.5, `snr_est_db`
+  25.6 → 25.4, `evm_pct` 6.02 → 6.18, the notch at 0 Hz. Its U8 twin
+  (the same bytes, which the CF32 is with the dongle's 127.4 midpoint)
+  decodes byte-identical to the CF32; on main it kept the first TSDU but
+  lost a later one (3 TSBKs), and its CC read 6.6° and 19.6 dB.
 
 Voice frames:
 
@@ -1376,4 +1417,5 @@ Voice frames:
   acquires (at 1 s, against 3 s).
 - **Receiver round (#162, #163, #108):** unchanged (11,628); 851.85 MHz
   impaired 8.30% → 7.43%.
-- **#169 (wideband DC blocker):** unchanged (11,628).
+- **#169 (wideband DC blocker):** unchanged (11,628), every call and
+  voice line identical in `p25 trunk --json-output`.
