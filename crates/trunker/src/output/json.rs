@@ -437,6 +437,13 @@ pub enum TsbkFields {
         /// Patched talkgroup IDs, exactly as transmitted.
         talkgroups: [u16; 3],
     },
+    /// Motorola group regroup delete command (MOT_GRG_DEL_CMD).
+    MotorolaGroupRegroupDelete {
+        /// Supergroup ID.
+        supergroup: u16,
+        /// Talkgroup IDs taken out of the supergroup, exactly as transmitted.
+        talkgroups: [u16; 3],
+    },
     /// Motorola group regroup channel grant (MOT_GRG_CN_GRANT).
     MotorolaGroupRegroupChannelGrant {
         /// Octet 2, raw and uninterpreted: no public text defines this
@@ -799,6 +806,14 @@ pub fn to_json_value(nac: Nac, tsbk: &Tsbk, ident_table: &IdentTable) -> TsbkJso
             supergroup,
             talkgroups,
         } => TsbkFields::MotorolaGroupRegroupAdd {
+            supergroup: supergroup.value(),
+            talkgroups: talkgroups.map(TalkgroupId::value),
+        },
+
+        TsbkPayload::MotorolaGroupRegroupDelete {
+            supergroup,
+            talkgroups,
+        } => TsbkFields::MotorolaGroupRegroupDelete {
             supergroup: supergroup.value(),
             talkgroups: talkgroups.map(TalkgroupId::value),
         },

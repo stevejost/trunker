@@ -27,8 +27,14 @@
 //! A patch also ends at once when its supergroup ID is granted with a
 //! standard group grant (GRP_V_CH_GRANT, _UPDT or _UPDT_EXP, MFID $00):
 //! that is a plain call on the talkgroup, so the patch is gone, and
-//! labelling the call with the old members would be wrong. The delete
-//! command (MOT_GRG_DEL_CMD) is not parsed, as its layout is not known.
+//! labelling the call with the old members would be wrong.
+//!
+//! The delete command (MOT_GRG_DEL_CMD, 0x01/$90) takes the talkgroups in
+//! its slots out of the patch, which ends when none are left. It has been
+//! seen only on RUSH, ending two one-talkgroup regroupings of 4013, each
+//! time three copies naming 4013 in every slot, 0.3 to 0.5 s after the
+//! last announcement and before standard grants of 4013 (#174). Partial
+//! deletes have not been observed.
 //!
 //! Time is the stream's own clock (seconds of signal since the decode
 //! began), never the wall clock, so a file decodes to the same events
@@ -52,10 +58,9 @@ use crate::p25::types::TalkgroupId;
 /// 2.2 s. 30 s is over three times the longest gap, so a patch outlives a
 /// burst of lost TSBKs, yet one that has gone ends within half a minute.
 ///
-/// The 2 h capture held no delete command, but RUSH holds probable ones:
-/// unparsed 0x01/$90 TSBKs naming supergroup 4013 just after its last
-/// announcement, each followed by standard grants of 4013. Those grants
-/// end the patch (see the module docs); expiry ends the rest.
+/// The 2 h capture held no delete command; RUSH holds two (see the module
+/// docs). Delete commands and standard grants end patches as soon as they
+/// are heard; expiry ends the rest.
 pub const PATCH_EXPIRY: Duration = Duration::from_secs(30);
 
 /// The null talkgroup address, "no group", which is never a patch member
@@ -69,9 +74,10 @@ pub enum PatchEvent {
     Started(PatchChange),
     /// An active patch gained or lost members.
     Updated(PatchChange),
-    /// A patch was not re-announced within [`PATCH_EXPIRY`], its
-    /// supergroup was granted with a standard group grant, or the decoder
-    /// stopped. Carries the members it last had.
+    /// A patch was not re-announced within [`PATCH_EXPIRY`], a delete
+    /// command took out its last members, its supergroup was granted with
+    /// a standard group grant, or the decoder stopped. Carries the members
+    /// it last had.
     Ended(PatchChange),
 }
 
@@ -139,8 +145,8 @@ impl PatchTable {
 
     /// Take a control channel TSBK decoded at `now`: first expire what has
     /// not been re-announced, then apply the TSBK if it is a
-    /// MOT_GRG_ADD_CMD or a standard group grant. Changes are pushed to
-    /// `out` in that order.
+    /// MOT_GRG_ADD_CMD, a MOT_GRG_DEL_CMD or a standard group grant.
+    /// Changes are pushed to `out` in that order.
     pub fn on_tsbk(&mut self, tsbk: &Tsbk, now: Duration, out: &mut Vec<PatchEvent>) {
         self.expire(now, out);
         match tsbk.payload {
@@ -148,6 +154,10 @@ impl PatchTable {
                 supergroup,
                 talkgroups,
             } => self.announce(supergroup, &talkgroups, now, out),
+            TsbkPayload::MotorolaGroupRegroupDelete {
+                supergroup,
+                talkgroups,
+            } => self.delete(supergroup, &talkgroups, now, out),
             TsbkPayload::GroupVoiceChannelGrant { talkgroup, .. }
             | TsbkPayload::GroupVoiceChannelGrantUpdateExplicit { talkgroup, .. } => {
                 self.standard_grant(talkgroup, now, out);
@@ -176,6 +186,41 @@ impl PatchTable {
         if let Some(patch) = self.patches.remove(&talkgroup) {
             out.push(PatchEvent::Ended(PatchChange {
                 supergroup: talkgroup,
+                members: patch.member_list(),
+                stream_time: now,
+            }));
+        }
+    }
+
+    /// Apply a delete command (MOT_GRG_DEL_CMD) of `supergroup` with the
+    /// talkgroups of its slots, at `now`: take them out of the patch, and
+    /// end the patch, with the members it had, when none are left. Null
+    /// talkgroups are ignored; a delete for a supergroup that is not
+    /// active, such as a repeat of one already applied, changes nothing.
+    pub fn delete(
+        &mut self,
+        supergroup: TalkgroupId,
+        talkgroups: &[TalkgroupId],
+        now: Duration,
+        out: &mut Vec<PatchEvent>,
+    ) {
+        let Some(patch) = self.patches.get_mut(&supergroup) else {
+            return;
+        };
+        let before = patch.member_list();
+        for talkgroup in talkgroups {
+            patch.members.remove(talkgroup);
+        }
+        if patch.members.is_empty() {
+            self.patches.remove(&supergroup);
+            out.push(PatchEvent::Ended(PatchChange {
+                supergroup,
+                members: before,
+                stream_time: now,
+            }));
+        } else if patch.members.len() != before.len() {
+            out.push(PatchEvent::Updated(PatchChange {
+                supergroup,
                 members: patch.member_list(),
                 stream_time: now,
             }));
@@ -447,6 +492,76 @@ mod tests {
         let ended = take(&mut table, MFID_STANDARD, explicit, 2.0);
         assert_eq!(ended, [PatchEvent::Ended(change(4013, &[4013], 2.0))]);
         assert!(table.is_empty());
+    }
+
+    /// A MOT_GRG_DEL_CMD payload for `supergroup` with `slots`.
+    fn delete_cmd(supergroup: u16, slots: [u16; 3]) -> TsbkPayload {
+        TsbkPayload::MotorolaGroupRegroupDelete {
+            supergroup: tg(supergroup),
+            talkgroups: slots.map(tg),
+        }
+    }
+
+    #[test]
+    fn a_delete_naming_every_member_ends_the_patch_once() {
+        // As on RUSH: three copies naming the one-member supergroup 4013.
+        let mut table = PatchTable::new();
+        announce(&mut table, 4013, [4013, 4013, 4013], 0.0);
+        announce(&mut table, 3705, [3707, 3707, 3705], 0.0);
+        let ended = take(&mut table, MFID_MOTOROLA, delete_cmd(4013, [4013; 3]), 8.0);
+        assert_eq!(ended, [PatchEvent::Ended(change(4013, &[4013], 8.0))]);
+        for seconds in [8.1, 8.2] {
+            let repeat = take(
+                &mut table,
+                MFID_MOTOROLA,
+                delete_cmd(4013, [4013; 3]),
+                seconds,
+            );
+            assert!(repeat.is_empty(), "a repeated delete changes nothing");
+        }
+        assert_eq!(table.members(tg(3705)), tgs(&[3705, 3707]));
+        let events = announce(&mut table, 4013, [4013, 4013, 4013], 9.0);
+        assert_eq!(events, [PatchEvent::Started(change(4013, &[4013], 9.0))]);
+    }
+
+    #[test]
+    fn a_delete_of_some_members_updates_the_patch() {
+        let mut table = PatchTable::new();
+        announce(&mut table, 3571, [3565, 3567, 3571], 0.0);
+        let updated = take(
+            &mut table,
+            MFID_MOTOROLA,
+            delete_cmd(3571, [3567, 3567, 0]),
+            1.0,
+        );
+        assert_eq!(
+            updated,
+            [PatchEvent::Updated(change(3571, &[3565, 3571], 1.0))]
+        );
+        let ended = take(
+            &mut table,
+            MFID_MOTOROLA,
+            delete_cmd(3571, [3565, 3571, 3571]),
+            2.0,
+        );
+        assert_eq!(ended, [PatchEvent::Ended(change(3571, &[3565, 3571], 2.0))]);
+    }
+
+    #[test]
+    fn a_delete_of_an_inactive_supergroup_or_of_non_members_changes_nothing() {
+        let mut table = PatchTable::new();
+        assert!(take(&mut table, MFID_MOTOROLA, delete_cmd(4013, [4013; 3]), 0.0).is_empty());
+        announce(&mut table, 3705, [3707, 3707, 3705], 0.0);
+        assert!(
+            take(
+                &mut table,
+                MFID_MOTOROLA,
+                delete_cmd(3705, [3709, 0, 3709]),
+                1.0
+            )
+            .is_empty()
+        );
+        assert_eq!(table.members(tg(3705)), tgs(&[3705, 3707]));
     }
 
     #[test]

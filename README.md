@@ -124,9 +124,10 @@ one starts, gains or loses members, or ends:
 `stream_seconds` is the time into the recording or stream. A patch's
 members are the talkgroups announced for it within the last 30 s; a
 patch not announced for 30 s ends (the control channel's outages do not
-count). A patch also ends as soon as its supergroup is granted as a plain
-talkgroup (a standard group grant), and every patch ends when the decoder
-stops. Voice events and
+count). The system's delete command (MOT_GRG_DEL_CMD) takes members out
+and ends the patch when none are left. A patch also ends as soon as its
+supergroup is granted as a plain talkgroup (a standard group grant), and
+every patch ends when the decoder stops. Voice events and
 `call_quality` lines of a call on a patched supergroup carry its members
 after `talkgroup`, as in
 `"talkgroup":3571,"source":12345,"patched_talkgroups":[3565,3571]`; the
