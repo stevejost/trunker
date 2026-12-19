@@ -314,9 +314,11 @@ a block whose soft decode fails its CRC is decoded again on the hard
 decisions, so soft decoding adds TSBKs and never loses one. On the
 control-channel recording through the C4FM path, hard decisions decoded
 785 TSBKs; soft decisions with a line metric (+3 and −3 six levels apart)
-221, and on the circle 932, a strict superset of the 785. Synthetic
-constant-envelope C4FM favours the circle too. Through the CQPSK path
-the output on the recordings was unchanged.
+221, and on the circle 932, a strict superset of the 785; OLD through
+the C4FM path gains 135 TSBKs and, with the hard retry, loses none.
+Synthetic constant-envelope C4FM favours the circle too. Through the
+CQPSK path the output of RUSH, RUSH1M and the control-channel recording
+is byte-identical to hard decoding.
 
 ### Soft-decision voice FEC (#167)
 
