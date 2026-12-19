@@ -83,79 +83,38 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// Quality lines only (#221: the end-of-transmission fill), on top of #174
-// below. The default output, and so the digest and every count here, is
-// unchanged; the --quality run's other lines are byte-identical. The
-// call_quality and channel_quality lines gain `fill`: 302 frames (227
-// counted repeated before, all FC0, and 75 silence, all D80) in 71 of the
-// 320 clear calls move out of every figure, so frames_expected falls by
-// 302. Clear calls' mean mos_estimate 3.29 -> 3.47, calls below 3.0
-// 69 -> 32, impaired share 0.93 -> 0.53 %. docs/DECODER.md lists the
-// channels. EXPECTED_FILL_FRAMES pins the 302.
-//
-// Change before (#174: supergroup patches), on top of #180 below. The decode
-// is the same: voice frames (59,296), calls (331), talkgroups, voice
-// frequencies and all 12,151 TSBKs are unchanged and in place. Lines
-// 94,397 -> 94,407. With the patch lines and the new field removed, the
-// output is byte-identical to before. The changes:
-// - 10 new lines, 5 patch_started and 5 patch_ended. 3571 (3565, 3571),
-//   3705 (3705, 3707) and 3327 (3327, 3329) start at 0.2-0.6 s and last
-//   the whole run. 4013 (4013 alone) runs 19.2-27.9 s and 103.6-107.1 s;
-//   each time it ends at the first of three MOT_GRG_DEL_CMD (0x01/$90)
-//   naming 4013, a few hundred ms after its last announcement. Standard
-//   grants of 4013 follow (the first at 49.4 s and 110.5 s).
-// - The 6 MOT_GRG_DEL_CMD lines, UNKNOWN with raw data 0FAD0FAD0FAD0FAD
-//   before, now carry supergroup 4013 and talkgroups [4013, 4013, 4013].
-// - 6,851 lines of calls granted on an active supergroup gain
-//   patched_talkgroups: 4,878 voice_frame, 1,151 link_control, 524
-//   data_fragment, 259 crypto_control and 39 voice_header (3571 4,005,
-//   3705 1,276, 3327 973, 4013 597). The 42 call_quality lines of those
-//   calls (not in the digest) gain it too. 4013's calls on standard grants
-//   are not labelled.
-// tools/score.py --extends against the #180 decode: the other 12,145
-// TSBKs match in order with no value changed; the 6 delete commands show
-// as 6 missing (UNKNOWN) and 6 extra (MOT_GRG_DEL_CMD) at the same
-// places; line kinds only in B: MOT_GRG_DEL_CMD 6, patch_started 5,
-// patch_ended 5.
-//
-
-// Change before (#180, #181: AABC-E protocol fields), on top of #145. The decode is the
-// same; only TSBK fields change, so voice frames (59,296), calls (331),
-// talkgroups, voice frequencies, TSBK lines (12,151) and lines (94,397)
-// are unchanged, and every TSBK is in its old place. Of the 94,397
-// default lines, 3,557 change, all on TSBKs and each one of these:
-// - 785 IDEN_UP_TDMA gain channel_type 3 and slots_per_carrier 2
-//   (identifiers 2, 3 and 5; bandwidth stays 12,500 Hz, now from the
-//   Channel Type instead of the spacing);
-// - 735 SNDCP_DATA_CH_GRANT gain the data service options (raw 0 or 1:
-//   NSAPI 0 or 1, no flag set) and their Channel (R) = $FFFF
-//   receive_frequency, null before, is now the implicit uplink (806.x);
-// - 662 SNDCP_DATA_CH_ANN_EXP gain the data service options from octet 2
-//   (all raw 0); the 649 with AA = 1 likewise fill receive_frequency,
-//   and the 13 with AA = 0 (Channel (T) $FFFF) keep null frequencies;
-// - 568 GRP_V_CH_GRANT gain service_options and its named flags (546
-//   raw 0x04, 22 raw 0x44 = encrypted, all TG 947; no emergency);
-// - 524 SYNC_BCST lose the "Z" from system_time and gain the decoded
-//   flags (all 0x00042A: system_time_unreliable, as IST = 1);
-// - 283 ACK_RSP_FNE gain emergency_alarm (all false);
-// - 80 MOT_GRG_CN_GRANT are unchanged: their octet 2 has no public layout,
-//   so it stays the raw service_options byte and is not interpreted.
-// No TSBK is protected. tools/score.py reports "TSBKs of A in B: NO" with
-// 3,557 missing and 3,557 extra: its match key is every non-frequency
-// field, so a line that gains fields no longer matches. No key is removed
-// and no line moves; the only changed values are system_time's "Z" and
-// receive_frequency going from null to set. The call_quality lines (not in the digest) gain
-// grant_options: 11 encrypted, exactly the 11 calls whose frames are
-// encrypted; 51 null (11 calls set up by grant updates only, and the 40
-// supergroup calls set up by MOT_GRG_CN_GRANT, which carry no options).
+// #170 (Reed-Solomon erasure decoding of LC, ESS, HDU and TDULC). Voice
+// frames (59,296), calls (331), talkgroups, voice frequencies and all
+// 12,151 TSBKs are unchanged and in place (tools/score.py: no TSBK
+// missing, moved, extra or changed), and so is every --quality line.
+// Lines 94,407 -> 94,384; only link_control and crypto_control lines
+// change:
+// - 27 crypto_control lines are gone, each an all-zero ESS (algorithm ID
+//   0x00, key 0, MI 0): LDU2s whose 8 parity hexbits (12), 19 or 20 of 24
+//   hexbits (14) or 7 hexbits (1) failed their Hamming words. Read as 0,
+//   those words lay a few hexbits from the all-zero codeword, and the
+//   errors-only decoder emitted it: a miscorrection, and an encrypted
+//   vote on a clear call (no call's verdict changed). Now they fail.
+// - 13 link_control lines are gone, each an all-zero LC (GRP_V_CH_USR,
+//   talkgroup 0, not the grant's): LDU1s with 20 of 24 hexbits erased.
+// - 17 link_control lines are new: LDU1s with their last 8 hexbits
+//   erased and no other error (16), and one with 4 erased. Each of the 8
+//   GRP_V_CH_USR names its grant's talkgroup; 4 are GRP_V_CH_UPDT and 5
+//   adjacent-site broadcasts.
+// Per frequency (MHz: ESS gone / LC gone / LC new): 851.05 1/0/1,
+// 851.2625 3/0/0, 851.325 1/0/0, 851.3875 2/3/1, 851.4375 0/1/1,
+// 851.65 0/0/1, 851.8 1/2/3, 851.825 7/0/1, 852.25 0/0/1, 852.3 2/0/0,
+// 852.4625 0/0/1, 852.575 3/0/1, 852.6875 2/1/1, 852.7375 1/1/1,
+// 853.1625 1/0/0, 853.6125 2/2/2, 853.7125 0/2/0, 853.8 0/1/1,
+// 853.9 1/0/1. docs/DECODER.md has the earlier changes.
 
 /// FNV-1a digest of the default JSON output (every line), on an x86_64
 /// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for
 /// the CPU at run time, and another CPU's rounding may change a few
 /// marginal frames.
-const EXPECTED_DECODE_DIGEST: u64 = 0xa7b1_7c34_216c_26eb;
+const EXPECTED_DECODE_DIGEST: u64 = 0x2594_8af9_a3b6_9dfa;
 /// JSON lines in the default output.
-const EXPECTED_LINES: usize = 94_407;
+const EXPECTED_LINES: usize = 94_384;
 
 /// `voice_frame` lines in the decode.
 const EXPECTED_VOICE_FRAMES: usize = 59_296;
