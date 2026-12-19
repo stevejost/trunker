@@ -93,7 +93,7 @@ Work is done when it passes these gates. In workflows each gate is a separate ag
 - **Graybeard:** the code is simple, idiomatic Rust, and the simplest form that works. No clever tricks or premature abstraction.
 - **Product owner:** scope. Does this need to exist now?
 
-Merges of epic or round branches into `main` need the maintainer's OK.
+A round merges into `main` once its gates pass and every output change is explained. Two kinds of change need the maintainer first: UX design (web UI layout and controls, how users interact) and dramatic changes in functionality, such as changing what users hear by default or removing a major capability.
 
 ## Code conventions
 
