@@ -16,10 +16,12 @@
 //! hexbits are Reed-Solomon decoded into either Link Control (9 bytes,
 //! RS short) or Crypto Control (12 bytes, RS medium).
 //!
-//! In the last LDU of a transmission SRRCS fills the extra pieces from
-//! piece 2 or 5 on with a word that is no codeword, as it fills the voice
-//! frames (#227): those words are erasures, the transmitter's and not a
-//! receive loss. See docs/DECODER.md §7.
+//! SRRCS sends a word that is no codeword (0x026) for a hexbit it marks
+//! as erased (#227). It fills every extra piece from piece 2 or 5 on with
+//! it in the last LDU of a transmission that ends in the voice fill, and
+//! sends it on single hexbits in the middle of transmissions. Those words
+//! are erasures, the transmitter's and not a receive loss. See
+//! docs/DECODER.md §7.
 
 use crate::p25::coding::reed_solomon::Erasures;
 use crate::p25::coding::{cyclic, hamming, reed_solomon};
@@ -470,7 +472,7 @@ mod tests {
         for &hb in hexbits {
             let coded = hamming_code::shortened::encode(hb & 0x3F);
             // 10 bits -> 5 dibits
-            for i in (0..5).rev() {
+            for i in (0..EXTRA_WORD_DIBITS).rev() {
                 dibits.push(Dibit::new(((coded >> (i * 2)) & 0x03) as u8));
             }
         }
@@ -623,7 +625,7 @@ mod tests {
         let mut extra = ExtraReceiver::new();
         for (index, hexbit) in hexbits.iter().enumerate() {
             let word = word(index, *hexbit);
-            for i in (0..5).rev() {
+            for i in (0..EXTRA_WORD_DIBITS).rev() {
                 extra.feed(Dibit::new(((word >> (i * 2)) & 0x03) as u8));
             }
         }
@@ -652,17 +654,28 @@ mod tests {
     /// every recording, and no codeword is within one bit of it.
     const SRRCS_FILL_WORD: u16 = 0x026;
 
+    /// Hamming words (hexbits) per extra piece.
+    const WORDS_PER_PIECE: usize = EXTRA_PIECE_DIBITS / EXTRA_WORD_DIBITS;
+
     /// A fresh extra receiver fed `hexbits`' codewords, with every word
     /// from extra piece `first_fill_piece` (1 to 6) on replaced by
     /// [`SRRCS_FILL_WORD`], as SRRCS fills the last LDU of a transmission.
     fn extra_with_fill(hexbits: &[Hexbit; 24], first_fill_piece: usize) -> ExtraReceiver {
-        let first_fill_word = (first_fill_piece - 1) * 4;
-        extra_from_words(hexbits, |index, hexbit| {
-            if index >= first_fill_word {
-                SRRCS_FILL_WORD
-            } else {
-                hamming_code::shortened::encode(hexbit.bits())
-            }
+        extra_with_fill_and_fault(hexbits, first_fill_piece, None)
+    }
+
+    /// As [`extra_with_fill`], with the word at `fault.0` (before the
+    /// fill) replaced by `fault.1`.
+    fn extra_with_fill_and_fault(
+        hexbits: &[Hexbit; 24],
+        first_fill_piece: usize,
+        fault: Option<(usize, u16)>,
+    ) -> ExtraReceiver {
+        let first_fill_word = (first_fill_piece - 1) * WORDS_PER_PIECE;
+        extra_from_words(hexbits, |index, hexbit| match fault {
+            _ if index >= first_fill_word => SRRCS_FILL_WORD,
+            Some((position, word)) if position == index => word,
+            _ => hamming_code::shortened::encode(hexbit.bits()),
         })
     }
 
@@ -684,6 +697,19 @@ mod tests {
             .decode_link_control()
             .expect("decodes");
         assert_eq!(lc.raw(), &lc_bytes);
+
+        // The fill leaves no budget (#170): one more fault in pieces 1 to
+        // 4 is refused. A wrong hexbit costs 2 · 1 + ⌈3 · 8 / 2⌉ = 14 > 12;
+        // an erased word (as on RUSH1M) makes 9 erasures, 14 > 12 again.
+        let wrong_hexbit = hamming_code::shortened::encode(hexbits[3].bits() ^ 1);
+        let erased_word = uncorrectable_hamming(hexbits[3].bits());
+        for faulty_word in [wrong_hexbit, erased_word] {
+            assert!(matches!(
+                extra_with_fill_and_fault(&hexbits, 5, Some((3, faulty_word)))
+                    .decode_link_control(),
+                Err(P25Error::RsShortUnrecoverable)
+            ));
+        }
 
         // Pieces 2 to 6 (fill from voice frame 4): 20 erasures.
         assert!(matches!(
