@@ -192,13 +192,13 @@ test fails when it no longer matches the registry.
 | `decimation.primary_ref_taps` | 201 | 11 to 4001 | Taps of the first and final stages at 2.4 MS/s input (scaled with the rate) |
 | `decimation.intermediate_ref_taps` | 61 | 11 to 1001 | Taps of intermediate stages at 240 kS/s input (scaled with the rate) |
 | `decimation.min_taps` | 51 | 3 to 1001 | Fewest taps of any decimation stage |
-| `agc.alpha` | 0.005 | 0.000001 to 1 | AGC power smoothing factor, per 24 kHz IF sample |
+| `agc.alpha` | 0.001 | 0.000001 to 1 | AGC power smoothing factor, per 24 kHz IF sample |
 | `agc.reference` | 0.85 | 0.01 to 10 | AGC target RMS amplitude (full scale 1.0) |
 | `rx_filter.rrc` | 0 | 0 or 1 | CQPSK receive filter: 0 the #155 spec filter, 1 the old RRC (alpha 0.2) |
 | `rx_filter.passband_edge_hz` | 4000 | 500 to 6000 | Spec receive filter: end of the flat passband, Hz |
 | `rx_filter.stopband_edge_hz` | 6000 | 600 to 12000 | Spec receive filter: where the cosine taper reaches zero, Hz |
 | `rx_filter.taps` | 51 | 5 to 255 | Receive filter taps at the 24 kHz IF (spec or RRC) |
-| `gardner.gain_mu` | 0.012 | 0 to 1 | Timing loop proportional gain after the first sync, samples per unit of normalised error |
+| `gardner.gain_mu` | 0.003 | 0 to 1 | Timing loop proportional gain after the first sync, samples per unit of normalised error |
 | `gardner.gain_omega` | 0.000002 | 0 to 0.01 | Timing loop integral gain after the first sync, samples/symbol per unit of normalised error |
 | `gardner.omega_limit` | 0.0005 | 0 to 0.5 | Largest deviation of samples per symbol from its centre (5 or the clock seed), samples |
 | `gardner.error_clip` | 1 | 0.01 to 100 | Normalised timing error clipped to +/- this |
@@ -236,10 +236,11 @@ receive filter's taps; `costas.normalize_detector` uses it.
 - **AGC.** The power estimate is the running mean of every sample until
   that would weight a sample less than `agc.alpha`, then the EMA. So the
   gain is right from the first sample after a start or a reset, instead
-  of ramping for about 80 ms from unity (#116). `agc.alpha` stays 0.005:
-  with the cold start fixed, 0.0005 to 0.005 are equal within the noise
-  on the clips (voice impaired 2.8 to 3.0%), and a slower AGC follows a
-  keyup more slowly.
+  of ramping for about 80 ms from unity (#116). With the cold start
+  fixed, 0.0005 to 0.005 were equal within the noise on the #163 clips
+  (voice impaired 2.8 to 3.0%), and a slower AGC follows a keyup more
+  slowly; `agc.alpha` stayed 0.005 until the fade retune below set it
+  to 0.001.
 - **Timing loop.** The Gardner error is divided by a mean of |on-time
   symbol|² (`gardner.power_alpha`, about 100 symbols), so its gains are in
   samples per unit of normalised error and do not depend on the level.
@@ -247,7 +248,8 @@ receive filter's taps; `costas.normalize_detector` uses it.
   error on the measured pulse. Until the first frame sync the loop
   acquires at `gardner.acquisition_gain_mu` (0.1: within 0.25 sample in
   about 35 symbols from half a symbol off) with omega held at its centre;
-  after it, it tracks at `gardner.gain_mu` and `gardner.gain_omega`.
+  after it, it tracks at `gardner.gain_mu` and `gardner.gain_omega`
+  (0.003 and 2e-6 since the fade retune below).
   Omega's centre is 5 samples per symbol, or a clock-error seed
   (`ChannelPipeline::seed_clock_error_ppm`), and `gardner.omega_limit`
   (100 ppm) bounds it around that centre. Every trunk pipeline after the
@@ -318,6 +320,73 @@ Kaiser flat decimator (`TRUNKER_DEC`), an AGC after the receive filter
 (`TRUNKER_AGC_POST`), an FLL (since #162 the AFC, `afc.*`), and
 receive-filter taps from a file (an MMSE design). They change the structure of the chain, so they stay as
 branches until one wins and becomes the code.
+
+### The fade retune (#201)
+
+`gardner.gain_mu` 0.012 → 0.003 and `agc.alpha` 0.005 → 0.001: a
+timing loop of about 100 ms (2.5 Hz noise bandwidth) instead of 25 ms
+(10 Hz), and an AGC of 42 ms instead of 8 ms. The #163 sweeps scored all
+impaired voice, which is dominated by noise-like errors, and found both
+flat (0.006 was already the best timing gain it tried). What separated
+trunker from SDRTrunk on RUSH was a different population: 81 voice
+codewords that only trunker lost, nearly all single codewords inside
+short frequency-selective simulcast nulls (they decorrelate in about
+20 ms) on the weak four. In a null the timing detector's output is
+mostly noise; slow loops ride through it. Both loops serve every CQPSK
+channel, control and voice; the C4FM path uses neither.
+
+Variants on 24 kHz IF clips around those events (round/eq-sync, not
+merged), with good channels as controls and RUSH1M as holdout:
+
+| Variant | 81 trunker-only events still impaired (mean bits) | 24 SDRTrunk-only events impaired | impaired codewords, RUSH event clips | impaired codewords, RUSH1M clips |
+|---|---|---|---|---|
+| production (0.012, 0.005) | 62 (12.1) | 6 | 257 | 91 |
+| `gardner.gain_mu` 0.003 | 47 (10.9) | 6 | 236 | 87 |
+| **`gain_mu` 0.003 + `agc.alpha` 0.001** | **44 (10.4)** | **5** | **228** | **79** |
+| fade gate, hard −3 dB, all loops | 48 (10.6) | 3 | 239 | 81 |
+| sync-trained equalizer, T/2 ±1 | 47 (10.9) | 8 | 308 | 108 |
+| sync-trained equalizer, T-spaced | 63 (12.2) | 5 | 272 | 92 |
+| sync re-anchor of timing, 0.5 | 61 (11.9) | 6 | 265 | 97 |
+| narrower rx filter | 70 (12.7) | 6 | 296 | 102 |
+
+The grid of the two keys is a flat plateau over 0.002 to 0.006 ×
+0.0005 to 0.002; the defaults sit inside it.
+
+Full decodes against main 1c9a3bf, and each constant alone:
+
+| Decode | weak four impaired, RUSH | voice frames, RUSH | weak four impaired, RUSH1M | voice frames, RUSH1M | OLD 851.85 impaired (LDUs missed) |
+|---|---|---|---|---|---|
+| main | 1.62% | 59,305 | 2.69% | 16,027 | 6.13% (1) |
+| `gain_mu` 0.003 alone | 1.40% | +9 | 2.36% | +18 | 6.64% (2) |
+| `agc.alpha` 0.001 alone | 1.36% | +9 | 2.78% | +0 | 6.28% (1) |
+| both (the defaults) | 1.25% | +18 | 2.33% | +18 | 6.64% (2) |
+
+- **RUSH:** +18 frames, two LDUs found (852.7375 and 853.6125; LDUs
+  missed 3 → 1); 851.625 0.80 → 0.49%, 851.825 1.76 → 1.28%, 852.7375
+  2.77 → 2.14%, 853.1625 2.13 → 1.97%, 853.6125 0.50 → 0.17%; 851.85
+  0.51 → 0.63% (one codeword of 792). All 12,151 TSBKs in place.
+  Shared LDUs against SDRTrunk: 0.78% impaired against its 0.76% (main
+  0.84% against 0.74%); first LDU impaired 2.05 → 1.71%.
+- **RUSH1M:** +18 frames (852.7375 and 853.1625, LDUs missed 2 → 0);
+  all 2,418 TSBKs in place.
+- **OLD:** −9 frames: one LDU on 851.85 at about 22 s, missed at a sync
+  loss (the probe shows its NID failing). It is marginal: every cold `p25 debug probe`
+  of that channel, from eight start times and main's loops included,
+  loses the same LDU. On the frames both decode, 851.85 has 9 codewords
+  of 11 or more bits that only main has and 5 that only this has. All
+  9,906 TSBKs in place, and the same on the U8 twin.
+- **CC capture:** CQPSK 1,226 TSBKs, byte-identical but for the quality
+  line (EVM 9.10 → 9.05%); C4FM byte-identical.
+- **Costs.** Hang-time TDULC link control lines on the weak channels:
+  −12 of 9,249 on RUSH (−4 on RUSH1M, −1 on OLD), all repeats within a
+  run except one CALL_TERM on 852.7375; calls are unchanged. The slower
+  AGC follows a downward step in level more slowly: a control channel
+  at 0 Hz under a DC 20 dB above it gets its first TSBK two TSDUs later
+  once the blocker switches on (`tests/dc_start_synthetic.rs`: 0.398 →
+  0.465 s; one TSDU at +15 dB, four at +35 dB). The RTL-SDR captures'
+  DC is far below that (−21 dBc in the dongle's bytes) and their TSBKs
+  are unchanged. User CPU on RUSH is flat (ABBA: main 30.4 and 30.1 s,
+  this 30.0 and 29.5 s).
 
 ### Soft-decision TSBK trellis (#167)
 
@@ -880,9 +949,9 @@ again: `afc.coarse_blocks`, `afc.costas_hold_symbols` and
 `costas.max_phase` made no difference, tracking gain 0 lost on the
 holdouts, `agc.alpha` and `gardner.gain_omega` were flat, and
 `gardner.gain_mu` from 0.005 to 0.014 scored 2.11 to 2.31% pooled with
-no consistent winner per clip (0.018 was worse), so the defaults stay
+no consistent winner per clip (0.018 was worse), so the defaults stayed
 (`agc.alpha` 0.005, `gardner.gain_mu` 0.012, `gardner.gain_omega` 2e-6,
-`costas.alpha` 0.008).
+`costas.alpha` 0.008) until the fade retune (#201) moved the first two.
 
 ## Workflow: from a sweep to a default
 

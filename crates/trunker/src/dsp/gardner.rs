@@ -32,21 +32,35 @@ pub const NOMINAL_OMEGA: f32 = 5.0;
 /// The normalised detector's S-curve has a slope of about 0.68 per sample
 /// of timing error near lock on the measured SRRCS pulse (#164) through
 /// the spec receive filter (test `detector_slope_is_the_documented_one`),
-/// so each symbol corrects 0.012 × 0.68 ≈ 0.8% of a timing error: a time
-/// constant of about 120 symbols (25 ms) and a loop noise bandwidth of
-/// about 10 Hz. The #163 sweep over the SRRCS clips was flat from 0.006
-/// to 0.016 (voice impaired 2.8 to 3.2%) and worse above (3.6% at 0.025,
-/// 4.7% at 0.05); 0.012 is the middle of the flat range. Before #163 the
-/// error was not normalised: 0.025 on symbols of the nominal power
-/// (about 3.05 after the AGC and the receive filter) was 0.076 in these
-/// units, six times this gain, and more on strong symbols.
-pub const GAIN_MU: f32 = 0.012;
+/// so each symbol corrects 0.003 × 0.68 ≈ 0.2% of a timing error: a time
+/// constant of about 490 symbols (100 ms) and a loop noise bandwidth of
+/// about 2.5 Hz.
+///
+/// Slow on purpose (#201). What the weak simulcast channels lose is single
+/// voice codewords inside short frequency-selective nulls, which
+/// decorrelate in about 20 ms. Inside a null the detector's output is
+/// mostly noise; a loop that follows it (0.012, the old gain: 25 ms,
+/// 10 Hz) leaves the timing off as the signal comes back, and one that
+/// averages over the null does not. The symbol clock itself needs no
+/// speed: once seeded from the LO error it is off by under a ppm, which
+/// the proportional path alone holds to about 0.001 sample. On 24 kHz IF clips around
+/// the 81 codewords that only trunker lost on RUSH, 0.003 left 47 of
+/// them impaired against 62 at 0.012 (44 with the slower AGC,
+/// [`agc::DEFAULT_ALPHA`](super::agc::DEFAULT_ALPHA)), and the grid of
+/// both was a flat plateau from 0.002 to 0.006. The #163 sweep, which
+/// scored all impaired voice, was flat from 0.006 to 0.016 and worse
+/// above (3.6% at 0.025, 4.7% at 0.05): its lowest point, 0.006, was
+/// already its best, and the fade events carry the trend further down.
+/// Before #163 the error was not normalised: 0.025 on symbols of the
+/// nominal power (about 3.05 after the AGC and the receive filter) was
+/// 0.076 in these units, 25 times this gain.
+pub const GAIN_MU: f32 = 0.003;
 
 /// Proportional gain until the first frame sync: each symbol corrects
 /// about 7% of a timing error, so a loop started half a symbol off
 /// settles within 0.25 sample in about 35 symbols (7 ms), early in the
 /// 82 ms header data unit (#116). The tracking gain alone would take
-/// about 280 symbols (60 ms).
+/// about 1100 symbols (235 ms), well past the header data unit.
 pub const ACQUISITION_GAIN_MU: f32 = 0.1;
 
 /// Integral gain while tracking: samples per symbol of rate correction
@@ -54,10 +68,11 @@ pub const ACQUISITION_GAIN_MU: f32 = 0.1;
 ///
 /// Small on purpose. The sample clock of a receiver is off by a few ppm
 /// at most once corrected (0.56 ppm on the SRRCS recordings), and the
-/// proportional path alone holds a 100 ppm offset to 0.06 sample of
+/// proportional path alone holds a 100 ppm offset to 0.25 sample of
 /// static timing error. The integrator only has to remove that error,
-/// slowly: its time constant is GAIN_MU / GAIN_OMEGA = 6000 symbols
-/// (1.25 s), so symbol noise hardly moves omega (damping 3.5). The
+/// slowly: its time constant is GAIN_MU / GAIN_OMEGA = 1500 symbols
+/// (0.31 s), and the loop is close to critically damped (damping 0.87,
+/// natural frequency 0.9 Hz; 3.5 with the #163 proportional gain). The
 /// #163 sweep found every integral gain from 0 to 1e-5 equal within the
 /// noise, and 8e-5 worse. Before #163 the effective integral gain at the
 /// nominal level was about 170 times this (3.3e-4), and it swung omega
@@ -80,8 +95,11 @@ pub const OMEGA_LIMIT_SAMPLES: f32 = 5e-4;
 pub const ERROR_CLIP: f32 = 1.0;
 
 /// Smoothing factor of the symbol power the error is divided by, per
-/// symbol (about 100 symbols, 21 ms: slower than the AGC, so a fade does
-/// not modulate the loop gain).
+/// symbol (about 100 symbols, 21 ms). It is about as long as a simulcast
+/// fade, so symbols in a fade's null, weaker than the mean, steer the
+/// loop less than strong ones. (Before #201 the AGC, at 40 symbols, was
+/// the faster of the two and flattened the fades first; it now averages
+/// over 200.)
 pub const POWER_ALPHA: f32 = 0.01;
 
 /// Size of the sample delay line. Must hold the 4 samples around the

@@ -43,16 +43,25 @@ const SYMBOLS: usize = 9_600;
 /// The DC's power over the carrier's, dB, and the seconds the channel
 /// may take to its first TSBK under it.
 ///
-/// At 0 and +20 dB the bound is the blocker's warm-up (0.32 s) and a
-/// TSDU's worth more: the first TSBK comes at 0.364 s and 0.398 s (0.038 s
-/// with no DC; 0.268 s and 1.059 s with the estimate started from zero).
+/// At 0 dB the bound is the blocker's warm-up (0.32 s) and a TSDU's worth
+/// more: the first TSBK comes at 0.364 s (0.038 s with no DC; 0.268 s
+/// with the estimate started from zero).
+///
+/// At +20 dB it is the warm-up and the AGC's catch-up: 0.465 s. Until the
+/// blocker switches, the AGC's power estimate holds the DC, so the
+/// channel comes out 20 dB too quiet after it, and the estimate rises to
+/// the carrier at the AGC's rate (alpha 0.001 since #201: within 2x after
+/// ln(50)/alpha = 3900 IF samples, 0.16 s). That costs two TSDUs of 33 ms
+/// against alpha 0.005 (0.398 s), one at +15 dB and four at +35 dB; real
+/// captures sit far from it (the DC of the two RTL-SDR recordings with
+/// the control channel at 0 Hz is 30 dB below the carrier).
 ///
 /// At +6 dB the receiver, not the blocker, is the limit (#234): frame
 /// syncs found under the DC confirm the AFC's carrier with the Costas loop
 /// pulled off by the DC, and the loop is then held between data units, so
-/// the first TSBK comes at 0.99 s. Its bound only guards that against
-/// getting worse.
-const DC_CASES: [(f32, f64); 3] = [(0.0, 0.45), (6.0, 1.1), (20.0, 0.45)];
+/// the first TSBK comes at 1.06 s (0.99 s before #201's slower
+/// loops). Its bound only guards that against getting worse.
+const DC_CASES: [(f32, f64); 3] = [(0.0, 0.45), (6.0, 1.1), (20.0, 0.5)];
 
 /// A standard (MFID 0) last-block TSBK, opcode 0x3D (IDEN_UP), with
 /// synthetic arguments.

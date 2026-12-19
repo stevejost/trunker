@@ -618,21 +618,22 @@ mod tests {
     }
 
     /// The BAAA-B raised cosine, documented: the spec chain's floor on it
-    /// is about 1.5°, more than the measured pulse's. The Gardner
+    /// is about 1.2°, more than the measured pulse's. The Gardner
     /// detector's pattern jitter grows as the excess bandwidth shrinks,
-    /// and α = 0.2 has far less than the Gaussian. (2.0° before the timing
-    /// loop's level plan, #163, when its effective gain was six times
-    /// higher.)
+    /// and α = 0.2 has far less than the Gaussian. (1.5° before the
+    /// slower tracking gain of #201, 2.0° before the timing loop's level
+    /// plan, #163, when its effective gain was 25 times today's. The
+    /// measured pulse's floor, 1.08°, is ISI and did not move.)
     #[test]
     fn spec_chain_phase_error_floor_on_a_baaa_b_signal() {
         let measured = phase_error_deg(80.0, CqpskRxFilter::Spec, TransmitPulse::RaisedCosine(0.2));
-        assert!((1.3..1.7).contains(&measured), "{measured:.2} deg");
+        assert!((1.0..1.4).contains(&measured), "{measured:.2} deg");
     }
 
     /// Regression guard that documents #155: on a BAAA-B signal the RRC
     /// receive filter's own ISI holds the phase error near 5 degrees,
     /// however clean the signal. (12° before #163: the timing loop's
-    /// pattern jitter on the RRC's ISI, at six times today's effective
+    /// pattern jitter on the RRC's ISI, at 25 times today's effective
     /// gain, more than doubled it. 5.8° with the AFC rotator ahead of
     /// the AGC, #162.)
     #[test]

@@ -338,7 +338,7 @@ mod tests {
             (201.0, 61.0)
         );
         assert_eq!(decimation.min_taps, 51);
-        assert_eq!((params.agc.alpha, params.agc.reference), (0.005, 0.85));
+        assert_eq!((params.agc.alpha, params.agc.reference), (0.001, 0.85));
         assert_eq!(params.rx_filter.kind, CqpskRxFilter::Spec);
         let rx_filter = params.rx_filter;
         assert_eq!(
@@ -347,7 +347,7 @@ mod tests {
         );
         assert_eq!(rx_filter.taps, 51);
         let gardner = params.gardner;
-        assert_eq!((gardner.gain_mu, gardner.gain_omega), (0.012, 2e-6));
+        assert_eq!((gardner.gain_mu, gardner.gain_omega), (0.003, 2e-6));
         assert_eq!((gardner.omega_limit, gardner.error_clip), (5e-4, 1.0));
         assert_eq!(
             (gardner.acquisition_gain_mu, gardner.power_alpha),

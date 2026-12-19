@@ -478,6 +478,7 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dsp::agc;
 
     const CLIP_SET: &str = r#"{
         "clip_dir": "/clips",
@@ -521,14 +522,16 @@ mod tests {
 
     #[test]
     fn a_grid_expands_after_the_base_without_repeating_it() {
+        // The base keeps production's agc.alpha (0.001 since #201), so
+        // the grid's 0.001 is the base and is not run twice.
         let plan = plan();
         let labels: Vec<String> = plan.points.iter().map(Point::label).collect();
         assert_eq!(
             labels,
             [
-                "agc.alpha=0.005",
                 "agc.alpha=0.001",
                 "agc.alpha=0.002",
+                "agc.alpha=0.005",
                 "agc.alpha=0.05"
             ]
         );
@@ -565,7 +568,7 @@ mod tests {
         .unwrap();
         assert_eq!(plan.points.len(), 3);
         assert_eq!(plan.points[2].params.gardner.gain_mu, 0.02);
-        assert_eq!(plan.points[2].params.agc.alpha, 0.005);
+        assert_eq!(plan.points[2].params.agc.alpha, agc::DEFAULT_ALPHA);
     }
 
     #[test]

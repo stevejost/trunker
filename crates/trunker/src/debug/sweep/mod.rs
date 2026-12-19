@@ -475,7 +475,9 @@ mod tests {
         assert_eq!(plan.points.len(), 4);
         assert_eq!(plan.clips.len(), 4);
         let gains = Plan::load(&bench.join("gardner_gain_plan.json")).unwrap();
-        assert_eq!(gains.points.len(), 15);
+        // The #163 grid (15 points) and production's base, which since
+        // #201 (gain_mu 0.003) is not one of them.
+        assert_eq!(gains.points.len(), 16);
         let set = clip_set::ClipSet::load(&bench.join("srrcs_clips.json")).unwrap();
         assert_eq!(gains.clips.len(), set.clips.len(), "every clip of the set");
         for recording in set.recordings.keys() {

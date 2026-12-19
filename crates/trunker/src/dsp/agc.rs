@@ -9,20 +9,35 @@ use num_complex::Complex;
 
 /// Default smoothing factor for the RMS power estimate.
 ///
-/// Controls how quickly the AGC tracks power changes. A value of 0.005
-/// gives a time constant of 1/alpha = 200 samples, 8.3 ms at the 24 kHz
-/// IF (40 symbols), a one-pole low-pass with its corner at
-/// alpha x 24 kHz / 2 pi = 19 Hz. It smooths over many symbols to avoid
-/// injecting gain noise into the Costas loop during fades.
-/// Too fast (e.g., 0.45) pumps gain sample-by-sample and destabilizes
-/// CQPSK carrier recovery.
+/// Controls how quickly the AGC tracks power changes. A value of 0.001
+/// gives a time constant of 1/alpha = 1000 samples, 42 ms at the 24 kHz
+/// IF (200 symbols), a one-pole low-pass with its corner at
+/// alpha x 24 kHz / 2 pi = 3.8 Hz. Too fast (e.g., 0.45) pumps gain
+/// sample-by-sample and destabilizes CQPSK carrier recovery.
 ///
-/// Kept by the #163 sweep: with the cold start fixed and the timing error
-/// normalised, 0.0005, 0.001, 0.002 and 0.005 are equal within the
-/// noise on the SRRCS clips (voice impaired 2.8 to 3.0%), and a slower
-/// AGC follows a keyup more slowly (to within 2× of the reference in 57
-/// samples at 0.005, 288 at 0.001).
-pub const DEFAULT_ALPHA: f32 = 0.005;
+/// Slow on purpose (#201): the AGC holds its gain through the short
+/// frequency-selective simulcast nulls (they decorrelate in about 20 ms)
+/// instead of raising the noise in them. The phase decisions do not
+/// depend on the gain, but the loops do: the Costas detector is not
+/// normalised, so with a steady gain the symbols in a null, which are
+/// weak, steer the carrier loop less. On 24 kHz IF clips around the 81
+/// voice codewords that only trunker lost on RUSH, this with the slower
+/// timing loop ([`gardner::GAIN_MU`](super::gardner::GAIN_MU) 0.003) left
+/// 44 of them impaired against 47 with the timing loop alone and 62
+/// before; the grid of both was a flat plateau over 0.0005 to 0.002.
+/// The #163 sweep, which scored all impaired voice, found 0.0005 to 0.005
+/// equal within the noise (2.8 to 3.0%), and the #172 RUSH1M clips
+/// ranked 0.001 and 0.002 above 0.005.
+///
+/// The cost is a keyup: after a step up from noise the output is too
+/// loud until the estimate catches up, within 2x of the reference after
+/// ln(0.75)/ln(1 - alpha) = 288 samples (60 symbols, 12 ms), against 57
+/// at 0.005. A voice pipeline starts a median 447 ms before the first
+/// header data unit's NID (#201), so it is in the EMA by then; the
+/// Gardner error is normalised and the Costas detector clipped
+/// ([`CostasParams::error_clip`](crate::params::CostasParams::error_clip)),
+/// so the overshoot cannot kick either loop far.
+pub const DEFAULT_ALPHA: f32 = 0.001;
 
 /// Default target RMS amplitude after normalization (full scale 1.0).
 pub const DEFAULT_REFERENCE: f32 = 0.85;
@@ -37,7 +52,8 @@ const MIN_POWER: f32 = 1e-12;
 ///
 /// A fixed seed is wrong by orders of magnitude on a real channel (about
 /// -44 dBFS against a seed of 0 dB), and an EMA of alpha 0.005 needs
-/// about 2000 samples (81 ms at the 24 kHz IF) to forget it (#116); the
+/// about 2000 samples (81 ms at the 24 kHz IF) to forget it (#116), and
+/// one of 0.001 five times as long; the
 /// running mean is right from the first sample and as smooth as the EMA
 /// after 1/alpha samples.
 #[derive(Debug, Clone, Copy)]
@@ -145,10 +161,10 @@ impl Default for Agc {
 mod tests {
     use super::*;
 
-    /// Number of samples needed for AGC with slow alpha (0.005) to settle.
-    /// Time constant is ~1/alpha = 200 samples. Convergence from the initial
-    /// power estimate to a very different target needs ~10x time constants.
-    const SETTLE_SAMPLES: usize = 2000;
+    /// Number of samples needed for the default AGC to settle. The time
+    /// constant is 1/alpha = 1000 samples; convergence from one power to a
+    /// very different one needs about 10 time constants.
+    const SETTLE_SAMPLES: usize = 10_000;
 
     #[test]
     fn constant_amplitude_converges_to_reference() {
@@ -365,13 +381,11 @@ mod tests {
         let keyup = Complex::new(WEAK_CHANNEL_AMPLITUDE, 0.0);
         let first = agc.process(keyup).norm();
         assert!(first > 10.0 * DEFAULT_REFERENCE, "{first}");
-        // Within 2x of the reference after ln(0.75)/ln(1 - alpha) ≈ 57
-        // samples.
-        let overshoot = (0..60).map(|_| agc.process(keyup).norm()).last();
-        assert!(
-            overshoot.is_some_and(|level| level < 2.0 * DEFAULT_REFERENCE),
-            "{overshoot:?}"
-        );
+        // Within 2x of the reference after ln(0.75)/ln(1 - alpha) ≈ 288
+        // samples (60 symbols, see DEFAULT_ALPHA), and not before 250.
+        let levels: Vec<f32> = (0..290).map(|_| agc.process(keyup).norm()).collect();
+        assert!(levels[249] > 2.0 * DEFAULT_REFERENCE, "{}", levels[249]);
+        assert!(levels[289] < 2.0 * DEFAULT_REFERENCE, "{}", levels[289]);
     }
 
     /// Compute variance of a slice of f32 values.
