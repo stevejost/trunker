@@ -225,6 +225,7 @@ fn control_quality_line(pipeline: &mut ChannelPipeline, config: &ControlChannelC
         },
         idle_power: PowerMeter::default(),
         carrier_offset_hz: pipeline.carrier_offset_hz(),
+        mos_estimate_mean: None,
     };
     json::channel_quality_line(&channel, config.modulation)
 }
