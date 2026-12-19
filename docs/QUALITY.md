@@ -81,14 +81,13 @@ percentages and means to 2.
 ## `channel_quality`
 
 ```jsonl
-{"type":"channel_quality","frequency":851.625,"role":"voice","calls":7,"frames_expected":640,...,"ldus_missed":5,"mos_estimate_mean":3.21,"idle_power_dbfs":-70.0}
+{"type":"channel_quality","frequency":851.625,"role":"voice","calls":7,"frames_expected":640,...,"ldus_missed":5,"idle_power_dbfs":-70.0}
 ```
 
 | Field | Unit | Meaning |
 |-------|------|---------|
 | `role` | | `voice` or `control`. |
 | `calls` | | Calls that ended on the channel. |
-| `mos_estimate_mean` | MOS | Mean `mos_estimate` of the channel's calls that have one, each call counting once whatever its length; 2 decimals. Null when no call has one, and on control channels. |
 | `idle_power_dbfs` | dBFS | Mean IF power while the channel was idle and unsynced. Measurement runs from 100 ms after a voice terminator until the next transmission. Null on control channels and on channels never idle after a terminator. |
 | `carrier_offset_hz` | Hz | Control channels (CQPSK) only: the carrier's offset from the tuned frequency at the end of the run, as the AFC settled on it (#162). Absent while unknown. |
 | `lo_ppm` | ppm | With `carrier_offset_hz`, when the channel's frequency is known: the receiver's LO error it implies. |
@@ -134,17 +133,17 @@ The calculation (`crates/trunker/src/decode/mos.rs`):
 | Constant | Value | Source |
 |----------|-------|--------|
 | R with all defaults | 93.2 | G.107 (06/2015) §7.7 and Table 3. |
-| Ie of IMBE (4.4 kbit/s voice, 7.2 kbit/s with FEC) | 23 | **Engineering estimate.** G.113 (09/2024) Appendix I lists no IMBE value. Its Table I.1 codecs nearest in bit rate span 19 to 24: G.723.1 ACELP 5.3 kbit/s 19, GSM half-rate VSELP 5.6 kbit/s 23, Japanese PDC VSELP 6.7 kbit/s 24. IMBE is below all of them in rate; this takes GSM half-rate's 23, the nearest. |
-| Bpl of IMBE's repeat and mute rules | 10.0 | **Engineering estimate.** G.113 Table I.4 lists no IMBE value. Its codec with the closest concealment is GSM-EFR (20 ms frames, like IMBE, with native concealment, GSM 06.61, that substitutes the last good frame's parameters and mutes after more bad frames): 10.0. G.711 without concealment is 4.3, and with G.711 Appendix I concealment 25.1. |
+| Ie of IMBE (4.4 kbit/s voice, 7.2 kbit/s with FEC) | 23 | **Engineering estimate.** G.113 (09/2024) Appendix I lists no IMBE value. Its Table I.1 codecs nearest in bit rate span 19 to 24: G.723.1 ACELP 5.3 kbit/s 19, GSM half-rate VSELP 5.6 kbit/s 23, Japanese PDC VSELP 6.7 kbit/s 24. IMBE is below all three in rate, so it is unlikely to beat the best of them; this takes GSM half-rate's 23, toward the conservative end of the span, until calibration. |
+| Bpl of IMBE's repeat and mute rules | 10.0 | **Engineering estimate.** G.113 Table I.4 lists no IMBE value. Its codec with the closest concealment is GSM-EFR, 10.0: 20 ms frames like IMBE, and concealment per GSM 06.61 that substitutes the last good frame's parameters. The schemes differ: GSM 06.61 attenuates step by step and mutes after consecutive bad frames, while full-rate IMBE (TIA-102.BABA-A §7.7 and §7.8) repeats without attenuation and mutes only when its error rate average exceeds 0.0875. IMBE hides long bursts worse, so this estimate probably errs high for burst loss. (G.113 Table I.4 derived 10.0 with EFR's Ie of 5, not 23.) G.711 without concealment is 4.3, and with G.711 Appendix I concealment 25.1. |
 | BurstR | 1 (random loss) | G.113 Appendix I recommends the BurstR term only for codecs with an efficient codec-state concealment, Bpl ≥ 16, which IMBE's estimate is not. P25 loss is in fact bursty (a missed LDU loses 9 frames at once); the E-model offers no validated way to rate that for this kind of codec. |
 | 95 | | The ceiling of Ie-eff, G.107 Eq 7-29. |
-| 0.035, 7·10⁻⁶, 1.0, 4.5 | | G.107 Eq B-4. |
+| 0, 100, 60, 0.035, 7·10⁻⁶, 1.0, 4.5 | | G.107 Eq B-4: the R scale, the cubic term's inflection, its coefficients and the MOS scale. |
 
-With these constants a call with no loss scores 3.6 (R = 70.2), the top
-of the "some users dissatisfied" band of G.107 Table B.1. 1% loss gives
-3.3, 2.5% 2.9, 5% 2.4, 10% 1.8, and 20% 1.3. Beyond 20% the E-model is
-extrapolated (G.107 Table 3 allows Ppl up to 20%), and the estimate
-rounds to 1.0 from about 47%.
+With these constants a call with no loss scores 3.6 (R = 70.2), the
+lower edge of the "some users dissatisfied" band of G.107 Table B.1. 1%
+loss gives 3.3, 2.5% 2.9, 5% 2.4, 10% 1.8, and 20% 1.3. Beyond 20% the
+E-model is extrapolated (G.107 Table 3 allows Ppl up to 20%), and the
+estimate rounds to 1.0 from about 46%.
 
 **Which frames count as lost.** The E-model counts packets the decoder
 did not get, with Bpl rating how well the codec hides them. In IMBE
@@ -171,17 +170,29 @@ opinion scale.
 An encrypted call has no estimate: trunker plays no audio for it, and
 on late entry its first frames are classified from ciphertext.
 
-On the rush-hour capture the weak four channels average 2.97 (median
-2.9) over 57 calls, against 3.35 (median 3.6) over 263 calls on the
-other channels; on RUSH1M 2.91 against 3.46. Most low scores on the
-good channels come from short calls that end in a few repeated frames
-after their last real one: frames that all decode to the same invalid
-pattern (u_0 = 0xFC0, every other chunk 0, 15 bits corrected). On the
-rush-hour capture they are 206 of the good channels' 275 impaired
-frames. A listener may not hear them, as the vocoder repeats the frame
-before, often a silence frame; if so, these calls look worse on both
-`impaired_pct` and `mos_estimate` than they sound. Without them the good
-channels would average 3.56.
+**Known bias: the end-of-transmission fill (#221).** Many SRRCS
+transmissions end their last LDU with a run of 1 to 8 frames that are
+not speech: `FC00000000000000000000` (b0 = 252, every other chunk 0),
+often after one or more `D800000000000000000000` frames (b0 = 216). The
+pattern is fixed: every FC0 frame corrects exactly 15 bits, and nearly
+all decode to the identical vector, which channel noise cannot produce.
+TIA-102.BABA-A §7.7 reserves every b0 ≥ 208 as invalid and repeats the
+previous frame for it; full-rate IMBE has no silence frame, so trunker's 216 to 219
+*silence* class is a convention outside BABA-A. trunker's vocoder does
+not take a silence frame's parameters as the previous frame's, so a
+repeat after a D80 frame re-synthesises the last speech frame. Whether
+listeners hear that tail is an open question for #221.
+
+Today the FC0 frames count as repeated, so they count as loss in both
+`impaired_pct` and `mos_estimate`, and short clean calls score low for a
+protocol reason, not an RF one. As a dated example, on the rush-hour
+capture decoded by round/mos e5ec5b8 (2026-12-19), the FC0 frames are
+206 of the good channels' 275 impaired frames: the good channels' mean
+`mos_estimate` is 3.35 with them and 3.56 without, and 40 good calls
+score below 3.0 instead of 6. The weak four channels average 2.97 on the
+same decode. #221 is to classify the fill as non-speech; the listener
+calibration of Ie and Bpl waits for it, so the constants do not absorb
+the artefact.
 
 ## Reading the figures
 
