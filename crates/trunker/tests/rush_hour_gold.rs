@@ -90,18 +90,22 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // output is byte-identical to before. The changes:
 // - 10 new lines, 5 patch_started and 5 patch_ended. 3571 (3565, 3571),
 //   3705 (3705, 3707) and 3327 (3327, 3329) start at 0.2-0.6 s and last
-//   the whole run. 4013 (4013 alone) runs 19.2-49.4 s and 103.6-110.5 s;
-//   each time it ends at the first standard GRP_V_CH_GRANT of 4013, which
-//   follows unparsed 0x01/$90 TSBKs (probably the delete command) naming
-//   4013 a few hundred ms after its last announcement.
+//   the whole run. 4013 (4013 alone) runs 19.2-27.9 s and 103.6-107.1 s;
+//   each time it ends at the first of three MOT_GRG_DEL_CMD (0x01/$90)
+//   naming 4013, a few hundred ms after its last announcement. Standard
+//   grants of 4013 follow (the first at 49.4 s and 110.5 s).
+// - The 6 MOT_GRG_DEL_CMD lines, UNKNOWN with raw data 0FAD0FAD0FAD0FAD
+//   before, now carry supergroup 4013 and talkgroups [4013, 4013, 4013].
 // - 6,851 lines of calls granted on an active supergroup gain
 //   patched_talkgroups: 4,878 voice_frame, 1,151 link_control, 524
 //   data_fragment, 259 crypto_control and 39 voice_header (3571 4,005,
 //   3705 1,276, 3327 973, 4013 597). The 42 call_quality lines of those
 //   calls (not in the digest) gain it too. 4013's calls on standard grants
 //   are not labelled.
-// tools/score.py --extends against the #180 decode: 0 missing, moved,
-// extra or changed TSBKs; line kinds only in B: patch_started 5,
+// tools/score.py --extends against the #180 decode: the other 12,145
+// TSBKs match in order with no value changed; the 6 delete commands show
+// as 6 missing (UNKNOWN) and 6 extra (MOT_GRG_DEL_CMD) at the same
+// places; line kinds only in B: MOT_GRG_DEL_CMD 6, patch_started 5,
 // patch_ended 5.
 //
 
@@ -139,7 +143,7 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 /// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for
 /// the CPU at run time, and another CPU's rounding may change a few
 /// marginal frames.
-const EXPECTED_DECODE_DIGEST: u64 = 0x235f_a01b_6a7d_a8f4;
+const EXPECTED_DECODE_DIGEST: u64 = 0xa7b1_7c34_216c_26eb;
 /// JSON lines in the default output.
 const EXPECTED_LINES: usize = 94_407;
 
