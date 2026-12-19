@@ -521,7 +521,8 @@ fn run() -> Result<()> {
     // drivers print directly to stderr and cannot be individually silenced,
     // corrupting downstream TUI displays. A redirected stderr (a file, the
     // journal) is kept: `p25 cc ... 2>decode.log | p25 monitor`. A fatal
-    // error is still shown: `main` restores stderr to print it.
+    // error is still shown: `main` restores stderr to print it. So is a
+    // panic: a hook prints it to the terminal (#212).
     // Skip suppression if RUST_LOG is set so debug output is visible.
     // `p25 listen` is exempt: its stdout is always piped audio and its
     // stderr carries the event stream. So is `p25 debug`: it reads files
@@ -867,8 +868,8 @@ static TERMINAL_STDERR: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::O
 /// Called when stdout is piped and stderr is the terminal, so that stderr
 /// noise from SoapySDR drivers, tracing output, and overflow indicators
 /// doesn't corrupt downstream displays. The terminal's stderr is kept for
-/// [`restore_stderr`]; if it cannot be kept, stderr is left alone.
-/// A no-op on non-Unix platforms.
+/// [`restore_stderr`], and panics are reported there (#212); if it cannot
+/// be kept, stderr is left alone. A no-op on non-Unix platforms.
 fn suppress_stderr() {
     #[cfg(unix)]
     {
@@ -879,10 +880,34 @@ fn suppress_stderr() {
         let Ok(devnull) = std::fs::OpenOptions::new().write(true).open("/dev/null") else {
             return;
         };
-        if redirect_stderr(devnull.as_fd()) {
-            // Set once: `run` suppresses at most once.
-            let _ = TERMINAL_STDERR.set(terminal);
+        if !redirect_stderr(devnull.as_fd()) {
+            return;
         }
+        if let Ok(copy) = terminal.try_clone() {
+            std::panic::set_hook(Box::new(report_panics_to(std::fs::File::from(copy))));
+        }
+        // Set once: `run` suppresses at most once.
+        let _ = TERMINAL_STDERR.set(terminal);
+    }
+}
+
+/// A panic hook that writes the panic to `terminal`, in the default hook's
+/// `thread '..' panicked at ..` form, while stderr stays suppressed (#212).
+///
+/// It replaces the default hook, whose output would go to `/dev/null`.
+/// Stderr is not restored, so driver noise stays off the TUI even after a
+/// worker panic that is caught and handled. No backtrace is printed: with
+/// `RUST_LOG` set, stderr is not suppressed and the default hook runs.
+#[cfg(unix)]
+fn report_panics_to(
+    terminal: std::fs::File,
+) -> impl Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static {
+    move |info| {
+        use std::io::Write;
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        // Best effort: a failed write has nowhere left to be reported.
+        let _ = writeln!(&terminal, "thread '{name}' {info}");
     }
 }
 
@@ -2509,5 +2534,37 @@ mod tests {
             panic!("expected cc");
         };
         assert_eq!(sdrplay.first_flag_used(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn panic_report_names_the_thread_location_and_message() {
+        const THREAD: &str = "panic-report-test";
+        let report = NamedTempFile::new().unwrap();
+        let hook = report_panics_to(report.reopen().unwrap());
+        // The hook is process-wide and tests run in parallel: route only
+        // this test's thread to it, then put the default hook back.
+        let others = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().name() == Some(THREAD) {
+                hook(info);
+            } else {
+                others(info);
+            }
+        }));
+        let joined = std::thread::Builder::new()
+            .name(THREAD.to_string())
+            .spawn(|| panic!("synthetic failure 212"))
+            .unwrap()
+            .join();
+        drop(std::panic::take_hook());
+        assert!(joined.is_err());
+        let text = std::fs::read_to_string(report.path()).unwrap();
+        assert!(
+            text.starts_with(&format!("thread '{THREAD}' panicked at ")),
+            "{text:?}"
+        );
+        assert!(text.contains(file!()), "{text:?}");
+        assert!(text.ends_with(":\nsynthetic failure 212\n"), "{text:?}");
     }
 }
