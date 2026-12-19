@@ -13,6 +13,9 @@ use trunker::p25::types::{Frequency, SourceId, TalkgroupId};
 use trunker::patch::PatchChange;
 use tungstenite::Message;
 
+use trunker::investigate::bundle::RunSettings;
+use trunker::investigate::{InvestigateConfig, Investigation};
+
 use super::*;
 
 const SYSTEM: &str = "srrcs";
@@ -32,7 +35,10 @@ fn start_server() -> (WebSink, SocketAddr) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let table = TalkgroupTable::parse(TALKGROUPS_CSV, Path::new("test.csv")).unwrap();
-    (serve(listener, SYSTEM.into(), &table).unwrap(), address)
+    (
+        serve(listener, SYSTEM.into(), &table, None).unwrap(),
+        address,
+    )
 }
 
 /// Open the feed as a client that sends no `Origin`.
@@ -82,7 +88,8 @@ fn expect_greeting(client: &mut Client) {
         next_json(client),
         json!({
             "type": "hello", "protocol": "trunker-web", "version": 1, "system": SYSTEM,
-            "audio": {"codec": "pcm_s16le", "sample_rate": 8000, "channels": 1, "frame_ms": 20}
+            "audio": {"codec": "pcm_s16le", "sample_rate": 8000, "channels": 1, "frame_ms": 20},
+            "investigate": {"enabled": false, "window_s": 0}
         })
     );
     assert_eq!(
@@ -376,9 +383,14 @@ fn shutdown_flushes_then_closes_clients() {
 
 #[test]
 fn bind_failure_is_actionable() {
-    let error = super::start("not-an-address", SYSTEM.into(), &TalkgroupTable::default())
-        .err()
-        .unwrap();
+    let error = super::start(
+        "not-an-address",
+        SYSTEM.into(),
+        &TalkgroupTable::default(),
+        None,
+    )
+    .err()
+    .unwrap();
     assert!(format!("{error}").contains("HOST:PORT"), "{error}");
 }
 
@@ -393,4 +405,161 @@ fn audio_message_layout_is_little_endian() {
     assert_eq!(&bytes[8..12], &[0x0D, 0x0C, 0x0B, 0x0A]);
     assert_eq!(&bytes[12..14], &(-2_i16).to_le_bytes());
     assert_eq!(bytes.len(), 12 + 320);
+}
+
+// ---------------------------------------------------------------------------
+// Investigate requests (#236)
+// ---------------------------------------------------------------------------
+
+/// Wideband rate of the investigate tests' synthetic decoder.
+const INVESTIGATE_RATE: u32 = 96_000;
+/// The investigate tests' window, seconds.
+const INVESTIGATE_WINDOW: u32 = 10;
+
+/// An investigate buffer saving under `dir`, and a server whose page can
+/// use it.
+fn start_investigating_server(dir: &Path) -> (WebSink, SocketAddr, Investigation) {
+    let settings = RunSettings {
+        sample_rate: INVESTIGATE_RATE,
+        center_frequency_hz: FREQUENCY_HZ,
+        modulation: trunker::pipeline::Modulation::Cqpsk,
+        nid_integrity: trunker::p25::nid::NidIntegrityPolicy::Strict,
+        cqpsk_rx_filter: trunker::dsp::cqpsk_rx_filter::CqpskRxFilter::Spec,
+        call_timeout_s: 3.0,
+        window_s: INVESTIGATE_WINDOW,
+        binary_version: "test".into(),
+        git_sha: None,
+    };
+    let config = InvestigateConfig::new(INVESTIGATE_WINDOW, dir.to_path_buf(), settings);
+    let investigation = Investigation::start(config).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let table = TalkgroupTable::parse(TALKGROUPS_CSV, Path::new("test.csv")).unwrap();
+    let sink = serve(
+        listener,
+        SYSTEM.into(),
+        &table,
+        Some(investigation.handle()),
+    )
+    .unwrap();
+    (sink, address, investigation)
+}
+
+/// Ask for a save of `call_id` and return the reply, skipping any feed
+/// messages before it.
+fn request_investigation(client: &mut Client, call_id: u64) -> Value {
+    let request = json!({"type": "investigate", "call_id": call_id}).to_string();
+    client.send(Message::text(request)).unwrap();
+    loop {
+        if let Message::Text(text) = next_message(client) {
+            let message: Value = serde_json::from_str(&text).unwrap();
+            if message["type"] == "investigate_reply" {
+                return message;
+            }
+        }
+    }
+}
+
+#[test]
+fn hello_says_the_buffer_is_off_and_requests_are_refused() {
+    let (sink, address) = start_server();
+    let mut client = connect(address);
+    expect_greeting(&mut client);
+    assert_eq!(
+        request_investigation(&mut client, 1),
+        json!({"type": "investigate_reply", "call_id": 1, "accepted": false,
+               "reason": "the investigate buffer is off"})
+    );
+    // Other text, and malformed requests, get no answer.
+    client.send(Message::text("not json")).unwrap();
+    client
+        .send(Message::text(r#"{"type":"subscribe"}"#))
+        .unwrap();
+    assert_eq!(request_investigation(&mut client, 2)["call_id"], json!(2));
+    sink.shutdown();
+}
+
+#[test]
+fn a_save_asked_for_over_the_socket_writes_a_bundle() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut sink, address, investigation) = start_investigating_server(root.path());
+    let investigate = investigation.handle();
+    let mut asker = connect(address);
+    let hello = next_json(&mut asker);
+    assert_eq!(
+        hello["investigate"],
+        json!({"enabled": true, "window_s": 10})
+    );
+    let mut other = connect(address);
+    wait_for_clients(&sink, 2);
+
+    // The decoder: a voice channel recording blocks, and a call on it
+    // whose audio the page receives.
+    let frequency = Frequency::from_hz(FREQUENCY_HZ);
+    let mut recorder = investigate.voice_recorder(frequency, 1, None);
+    let block: Vec<num_complex::Complex<f32>> = (0..100)
+        .map(|n| num_complex::Complex::from_polar(0.2, n as f32))
+        .collect();
+    let mut now = 0;
+    let mut run = |blocks: u64, now: &mut u64| {
+        for _ in 0..blocks {
+            recorder.record_block(*now + 1, &block);
+            *now += 400;
+            investigate.set_now(*now);
+        }
+    };
+    let call = start(7, false);
+    investigate.note_call(&call, now);
+    sink.handle_call(&call);
+    run(100, &mut now);
+    for sequence in 0..3 {
+        sink.handle_call(&audio(7, sequence));
+    }
+
+    let reply = request_investigation(&mut asker, 7);
+    assert_eq!(reply["accepted"], json!(true), "{reply}");
+    assert_eq!(reply["talkgroup"], json!(4101));
+    let bundle = reply["bundle"].as_str().unwrap().to_string();
+    assert!(bundle.starts_with("investigation-") && bundle.ends_with("-tg4101"));
+    // One save per talkgroup at a time.
+    let again = request_investigation(&mut asker, 7);
+    assert_eq!(again["accepted"], json!(false));
+    assert_eq!(
+        again["reason"],
+        json!("a save of talkgroup 4101 is already in progress")
+    );
+    assert_eq!(
+        request_investigation(&mut asker, 99)["reason"],
+        json!("call 99 is not in the investigate buffer")
+    );
+
+    run(50, &mut now);
+    let ended = end(7);
+    investigate.note_call(&ended, now);
+    sink.handle_call(&ended);
+    investigation.finish();
+
+    let manifest = trunker::investigate::bundle::read_manifest(&root.path().join(&bundle)).unwrap();
+    assert_eq!(manifest.status, "complete");
+    assert_eq!(manifest.talkgroup, 4101);
+    assert_eq!(manifest.requested_call_id, 7);
+    // Three blocks went in; the page has received all three, the last at
+    // the call's end.
+    assert_eq!(manifest.heard_samples, 3 * AUDIO_FRAME_SAMPLES as u64);
+    assert_eq!(manifest.channels.len(), 1);
+    assert_eq!(manifest.channels[0].blocks, 150);
+    let text = std::fs::read_to_string(root.path().join(&bundle).join("manifest.json")).unwrap();
+    assert!(!text.contains("1001"), "a unit ID in the manifest: {text}");
+
+    // The reply went to the asker alone: the other page saw only the feed.
+    other
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    while let Ok(message) = other.read() {
+        if let Message::Text(text) = message {
+            assert!(!text.contains("investigate_reply"), "{text}");
+        }
+    }
+    sink.shutdown();
 }

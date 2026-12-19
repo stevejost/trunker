@@ -9,6 +9,7 @@ pub mod channel_manager;
 pub mod debug;
 pub mod decode;
 pub mod dsp;
+pub mod investigate;
 pub mod monitor;
 pub mod output;
 pub mod p25;

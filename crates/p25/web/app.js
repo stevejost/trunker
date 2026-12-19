@@ -22,6 +22,8 @@ const player = new AudioPlayer();
 let systemName = null;
 let retryMs = RETRY_MIN_MS;
 let retryTimer = null;
+/** The open WebSocket, for the frames this page sends (Investigate); null while down. */
+let socket = null;
 
 // ---------- settings ----------
 
@@ -67,18 +69,21 @@ function connect() {
   clearTimeout(retryTimer);
   setStatus('', 'Connecting');
   const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const socket = new WebSocket(`${scheme}//${location.host}/ws`);
-  socket.binaryType = 'arraybuffer';
-  socket.onopen = () => {
+  const ws = new WebSocket(`${scheme}//${location.host}/ws`);
+  socket = ws;
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
     scanner.resetCalls();
     update();
   };
-  socket.onmessage = (message) => {
+  ws.onmessage = (message) => {
     if (typeof message.data === 'string') onText(message.data);
     else onAudio(message.data);
   };
-  socket.onclose = () => {
+  ws.onclose = () => {
+    if (socket === ws) socket = null;
     scanner.resetCalls();
+    scanner.setInvestigate(null);
     update();
     const seconds = Math.round(retryMs / 1000);
     setStatus('down', `Reconnecting in ${seconds} s`);
@@ -97,12 +102,14 @@ function onText(text) {
   if (!message || typeof message !== 'object') return;
   if (message.type === 'hello') onHello(message);
   else if (message.type === 'talkgroups') scanner.setTalkgroups(message.talkgroups);
+  else if (message.type === 'investigate_reply') scanner.handleInvestigateReply(message);
   else if (!scanner.handleEvent(message, now())) return;
   update();
 }
 
 function onHello(message) {
   retryMs = RETRY_MIN_MS;
+  scanner.setInvestigate(message);
   const name = typeof message.system === 'string' && message.system ? message.system : 'P25 system';
   if (name !== systemName) {
     systemName = name;
@@ -280,6 +287,49 @@ function modeNote(wait, t) {
   return scanner.manual ? 'Manual pick' : 'Scanning';
 }
 
+/** Ask the server to save `call`'s conversation (#236); the reply arrives as `investigate_reply`. */
+function investigate(call) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  const request = scanner.askInvestigate(call);
+  if (request) socket.send(request);
+  update();
+}
+
+/** Text of an Investigate button for `call`. */
+function investigateText(call) {
+  const asked = call ? scanner.investigation(call.id) : null;
+  if (asked?.state === 'asking') return 'Saving…';
+  if (asked?.state === 'saved') return 'Saved';
+  if (asked?.state === 'refused') return 'Not saved';
+  return 'Investigate';
+}
+
+/** Tooltip of an Investigate button for `call`: why it cannot be pressed, or what it did. */
+function investigateTitle(call) {
+  if (!scanner.investigateAvailable()) return 'The server\'s investigate buffer is off';
+  if (!call) return 'No call to investigate';
+  if (call.encrypted) return 'Encrypted calls are never saved';
+  const asked = scanner.investigation(call.id);
+  if (asked?.state === 'saved') return 'Saved on the server; it keeps recording until the conversation ends';
+  if (asked?.state === 'refused') return `Not saved: ${asked.reason ?? 'refused'}. Press to try again.`;
+  return `Save this conversation on the server, from up to ${scanner.investigate.windowSeconds} s back`;
+}
+
+/** Set an Investigate button's label, tooltip and state for `call`. */
+function renderInvestigate(button, call) {
+  setText(button, investigateText(call));
+  button.title = investigateTitle(call);
+  button.disabled = !scanner.canInvestigate(call);
+}
+
+/** The call the now-playing Investigate button saves: the playing call, else the last one of the held talkgroup. */
+function nowInvestigateCall() {
+  const call = scanner.current();
+  if (call) return call;
+  const talkgroup = scanner.holdCandidate();
+  return talkgroup === null ? null : scanner.recent.find((c) => c.talkgroup === talkgroup) ?? null;
+}
+
 function renderNowPlaying(t) {
   const call = scanner.current();
   const wait = scanner.waiting(t);
@@ -302,6 +352,7 @@ function renderNowPlaying(t) {
   if (call && document.activeElement !== select) select.value = String(scanner.priority(call.talkgroup));
   const lastTg = scanner.holdCandidate();
   $('replay10').disabled = !player.running || lastTg === null;
+  renderInvestigate($('investigate-now'), nowInvestigateCall());
   $('replay-note').hidden = player.clip === null;
 }
 
@@ -345,13 +396,21 @@ function renderRecent() {
       type: 'button', class: 'small', 'aria-label': `Replay ${label} at ${clockTime(call.startMs)}`,
       onclick: () => replay(store.forCall(call.key), label),
     }, 'Replay');
+    const investigateButton = el('button', {
+      type: 'button', class: 'small', 'aria-label': `Investigate ${label} at ${clockTime(call.startMs)}`,
+      onclick: () => investigate(call),
+    }, 'Investigate');
     const row = el('tr', {}, el('td', {}, clockTime(call.startMs)), el('td', {}, talkgroupCell(call.talkgroups)),
       el('td', {}, unit(call.source)), el('td', {}, formatDuration(call.endMs - call.startMs)),
-      el('td', { class: 'actions' }, call.encrypted ? el('span', { class: 'no-audio' }, 'encrypted') : replayButton));
+      el('td', { class: 'actions' }, ...(call.encrypted
+        ? [el('span', { class: 'no-audio' }, 'encrypted')]
+        : [replayButton, investigateButton])));
     row.replayButton = replayButton;
+    row.investigateButton = investigateButton;
     return row;
   }, (row, call) => {
     row.replayButton.disabled = !player.running || !store.has(call.key);
+    if (!call.encrypted) renderInvestigate(row.investigateButton, call);
   });
 }
 
@@ -489,6 +548,7 @@ function bindControls() {
     if (talkgroup !== null) replay(store.lastOfTalkgroup(talkgroup, REPLAY_TAIL_BLOCKS), `last 10 s of ${scanner.label(talkgroup)}`);
   });
   $('replay-stop').addEventListener('click', () => player.stopClip());
+  $('investigate-now').addEventListener('click', () => investigate(nowInvestigateCall()));
   $('emergency-ack').addEventListener('click', () => act(() => scanner.acknowledge()));
   $('continue-seconds').addEventListener('change', () => act(() => scanner.setContinueSeconds($('continue-seconds').value)));
   $('delay-seconds').addEventListener('change', () => act((x) => scanner.setDelaySeconds($('delay-seconds').value, x)));

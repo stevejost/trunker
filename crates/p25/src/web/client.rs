@@ -4,7 +4,8 @@
 //! so one thread does both. It blocks on the client's queue for at most
 //! [`POLL_INTERVAL`], writes what arrives, and between messages reads
 //! whatever the browser sent without waiting: pongs, a close, or text
-//! frames, which protocol v1 ignores. Reading lets tungstenite answer the
+//! frames, which go to the caller's request handler; a reply it returns
+//! goes to this client alone. Reading lets tungstenite answer the
 //! browser's pings and close handshake.
 //!
 //! The server pings every [`PING_INTERVAL`]; a peer that sends nothing at
@@ -61,12 +62,18 @@ enum Input {
     Closed,
 }
 
-/// Run one client until its queue closes or its connection ends.
+/// Answers a text message from the page: the reply to send it, if any.
+pub type RequestHandler<'a> = &'a mut dyn FnMut(&str) -> Option<Message>;
+
+/// Run one client until its queue closes or its connection ends. Text
+/// messages from the page go to `requests`, and its replies back to the
+/// page.
 pub fn run(
     mut socket: WebSocket<TcpStream>,
     queue: &Receiver<Message>,
     peer: &str,
     keepalive: Keepalive,
+    requests: RequestHandler<'_>,
 ) {
     let now = Instant::now();
     let (mut last_ping, mut last_heard, mut last_poll) = (now, now, now);
@@ -92,10 +99,14 @@ pub fn run(
         let now = Instant::now();
         if now.duration_since(last_poll) >= POLL_INTERVAL {
             last_poll = now;
-            match poll_input(&mut socket) {
+            let mut replies = Vec::new();
+            match poll_input(&mut socket, requests, &mut replies) {
                 Input::Heard => last_heard = now,
                 Input::Quiet => {}
                 Input::Closed => break,
+            }
+            if replies.into_iter().any(|reply| socket.send(reply).is_err()) {
+                break;
             }
         }
         if now.duration_since(last_heard) >= keepalive.silence_limit {
@@ -112,8 +123,13 @@ pub fn run(
     let _ = socket.get_ref().shutdown(Shutdown::Both);
 }
 
-/// Read everything the peer has sent so far without blocking.
-fn poll_input(socket: &mut WebSocket<TcpStream>) -> Input {
+/// Read everything the peer has sent so far without blocking, handing
+/// text messages to `requests` and collecting its replies in `replies`.
+fn poll_input(
+    socket: &mut WebSocket<TcpStream>,
+    requests: RequestHandler<'_>,
+    replies: &mut Vec<Message>,
+) -> Input {
     if socket.get_ref().set_nonblocking(true).is_err() {
         return Input::Closed;
     }
@@ -124,7 +140,11 @@ fn poll_input(socket: &mut WebSocket<TcpStream>) -> Input {
                 input = Input::Closed;
                 break;
             }
-            // Pongs, pings (answered by tungstenite) and ignored text.
+            Ok(Message::Text(text)) => {
+                input = Input::Heard;
+                replies.extend(requests(&text));
+            }
+            // Pongs, pings (answered by tungstenite) and binary frames.
             Ok(_) => input = Input::Heard,
             Err(tungstenite::Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
                 break;
@@ -166,7 +186,9 @@ mod tests {
         let (done_sender, done) = bounded(1);
         thread::spawn(move || {
             let socket = WebSocket::from_raw_socket(server, Role::Server, None);
-            run(socket, &queue, "test", keepalive);
+            run(socket, &queue, "test", keepalive, &mut |text: &str| {
+                Some(Message::text(format!("echo {text}")))
+            });
             let _ = done_sender.send(());
         });
         let browser = WebSocket::from_raw_socket(browser, Role::Client, None);
@@ -189,6 +211,22 @@ mod tests {
         };
         assert_eq!(close.map(|frame| frame.code), Some(CloseCode::Away));
         done.recv_timeout(TEST_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn a_text_request_is_answered_to_its_sender() {
+        let (mut browser, _sender, _done) = connect(Keepalive {
+            ping_interval: TEST_TIMEOUT,
+            silence_limit: TEST_TIMEOUT,
+        });
+        browser.send(Message::text("hi")).unwrap();
+        let reply = loop {
+            match browser.read().unwrap() {
+                Message::Text(text) => break text,
+                _ => continue,
+            }
+        };
+        assert_eq!(reply.as_str(), "echo hi");
     }
 
     #[test]

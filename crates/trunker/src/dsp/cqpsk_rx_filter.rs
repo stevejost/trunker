@@ -93,8 +93,10 @@ pub const TX_ROLLOFF: f32 = 0.2;
 /// and its limit is used instead.
 const SINGULARITY_TOLERANCE: f32 = 1e-4;
 
-/// Receive filter of the CQPSK demodulator.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Receive filter of the CQPSK demodulator. Serialized as `spec` or
+/// `rrc` (investigation manifests).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CqpskRxFilter {
     /// Raised cosine shape, flat to [`RX_PASSBAND_EDGE_HZ`] and zero from
     /// [`RX_STOPBAND_EDGE_HZ`]: flat over the measured on-air pulse

@@ -48,6 +48,8 @@ use crate::decode::quality::{EventQuality, VoiceQualityTap};
 use crate::dsp::afc::LoError;
 use crate::dsp::channelizer::{ChannelTap, Channelizer};
 use crate::dsp::quality::PowerMeter;
+use crate::investigate::ring::FrameRecord;
+use crate::investigate::{ChannelRecorder, InvestigateHandle};
 use crate::output::playback;
 use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::receiver::ReceiverEvent;
@@ -119,6 +121,9 @@ struct VoiceChannel {
     carrier_acquired: bool,
     /// Frame classification and lost-frame counting for this channel.
     quality: VoiceQualityTap,
+    /// Keeps the channel's IF and frames for the investigate buffer
+    /// (`--web` with `--investigate-buffer`).
+    recorder: Option<ChannelRecorder>,
 }
 
 /// Handle to a voice channel thread.
@@ -443,12 +448,33 @@ impl VoiceChannel {
             if let Some(event) = self.pipeline.process_sample(sample) {
                 let sample_index = batch.sample_index(offset);
                 let event = self.with_context(event, sample_index);
+                self.record_frame(&event, sample_index);
                 let _ = sender.send(VoiceThreadMessage::Event {
                     sample_index,
                     event,
                 });
             }
         }
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.record_block(batch.first_sample, &batch.samples);
+        }
+    }
+
+    /// Hold a voice frame for the investigate buffer, which stores it with
+    /// the batch's IF.
+    fn record_frame(&mut self, event: &VoiceChannelEvent, sample_index: u64) {
+        let (Some(recorder), ReceiverEvent::VoiceFrame(frame)) =
+            (self.recorder.as_mut(), &event.event)
+        else {
+            return;
+        };
+        recorder.note_frame(FrameRecord {
+            sample: sample_index,
+            talkgroup: event.talkgroup,
+            nac: event.nac,
+            frame: frame.clone(),
+            quality: event.quality.and_then(|quality| quality.frame),
+        });
     }
 
     /// Attach call context, quality, and decoded audio once carrier is
@@ -583,6 +609,43 @@ fn voice_thread_main(
     }
 }
 
+/// The pipeline configuration of a voice channel of a wideband input at
+/// `sample_rate` hertz.
+pub(crate) fn voice_pipeline_config(
+    sample_rate: u32,
+    modulation: Modulation,
+    nid_integrity: NidIntegrityPolicy,
+) -> PipelineConfig {
+    PipelineConfig {
+        sample_rate,
+        modulation,
+        nid_integrity,
+        // Reset a demodulator that has not found frame sync in 0.5 s, so a
+        // failed initial acquisition can retry.
+        sync_timeout_samples: Some(VOICE_SYNC_TIMEOUT_SAMPLES),
+    }
+}
+
+/// A voice channel's decode pipeline for the channel at `frequency`, fed
+/// its IF by the channelizer, seeded with `lo_error` when it is known:
+/// the pipeline every voice thread starts with, and the one `p25 debug
+/// replay` starts each saved receiver run with.
+///
+/// Its tracking loops are the voice channel's, slower than the control
+/// channel's (#201), so a replay tracks as the live decode did.
+pub(crate) fn voice_pipeline(
+    config: PipelineConfig,
+    frequency: Frequency,
+    lo_error: Option<LoError>,
+) -> Result<ChannelPipeline, DecimationError> {
+    let mut pipeline = ChannelPipeline::for_voice_channelizer(config)?;
+    pipeline.set_voice_frequency(frequency);
+    if let Some(lo_error) = lo_error {
+        pipeline.seed_lo_error(lo_error);
+    }
+    Ok(pipeline)
+}
+
 /// Configuration for the channel manager.
 #[derive(Debug, Clone)]
 pub struct ChannelManagerConfig {
@@ -673,6 +736,8 @@ pub struct ChannelManager {
     /// Threads of expired channels, not yet joined, keyed by their
     /// channel's frequency ([`IqDelivery::DropWhenLagging`] only).
     stopping_threads: Vec<(Frequency, thread::JoinHandle<()>)>,
+    /// The investigate buffer each new voice thread records into, if on.
+    investigate: Option<InvestigateHandle>,
     /// Idle power reported by exited voice threads, per frequency.
     idle_power: BTreeMap<Frequency, PowerMeter>,
 }
@@ -857,14 +922,11 @@ impl ChannelManager {
             call_timeout_samples: timeout_samples,
             acquisition_timeout_samples: (ACQUISITION_TIMEOUT_SECONDS * sample_rate) as u64,
             active_channels: HashMap::new(),
-            pipeline_config: PipelineConfig {
-                sample_rate: config.sample_rate,
-                modulation: config.modulation,
-                nid_integrity: config.nid_integrity,
-                // Reset a demodulator that has not found frame sync in
-                // 0.5 s, so a failed initial acquisition can retry.
-                sync_timeout_samples: Some(VOICE_SYNC_TIMEOUT_SAMPLES),
-            },
+            pipeline_config: voice_pipeline_config(
+                config.sample_rate,
+                config.modulation,
+                config.nid_integrity,
+            ),
             decode_audio: config.decode_audio,
             sample_count: 0,
             lo_error: None,
@@ -886,8 +948,15 @@ impl ChannelManager {
             iq_delivery: config.iq_delivery,
             dropped_iq_batches: 0,
             stopping_threads: Vec::new(),
+            investigate: None,
             idle_power: BTreeMap::new(),
         })
+    }
+
+    /// Record every voice thread started from now on into the
+    /// investigate buffer `investigate`.
+    pub fn set_investigate(&mut self, investigate: InvestigateHandle) {
+        self.investigate = Some(investigate);
     }
 
     /// The channelizer, when the sample just fed completed a block: the
@@ -1377,6 +1446,13 @@ impl ChannelManager {
             decoder: self.decode_audio.then(ImbeDecoder::new),
             carrier_acquired: false,
             quality: VoiceQualityTap::new(self.pipeline_config.sample_rate),
+            recorder: self.investigate.as_ref().map(|investigate| {
+                investigate.voice_recorder(
+                    frequency,
+                    self.sample_count,
+                    self.lo_error.map(LoError::ppm),
+                )
+            }),
         };
         let (iq_sender, iq_receiver) = crossbeam_channel::bounded(self.iq_channel_capacity());
         let message_sender = self.message_sender.clone();
@@ -1423,12 +1499,7 @@ impl ChannelManager {
     /// implies (#163). Its tracking loops are the voice channel's, slower
     /// than the control channel's (#201).
     fn new_voice_pipeline(&self, frequency: Frequency) -> Result<ChannelPipeline, DecimationError> {
-        let mut pipeline = ChannelPipeline::for_voice_channelizer(self.pipeline_config)?;
-        pipeline.set_voice_frequency(frequency);
-        if let Some(lo_error) = self.lo_error {
-            pipeline.seed_lo_error(lo_error);
-        }
-        Ok(pipeline)
+        voice_pipeline(self.pipeline_config, frequency, self.lo_error)
     }
 
     /// Whether the whole channel at `frequency` lies inside the usable
@@ -2755,6 +2826,7 @@ mod tests {
             decoder: None,
             carrier_acquired: false,
             quality: VoiceQualityTap::new(config.sample_rate),
+            recorder: None,
         }
     }
 

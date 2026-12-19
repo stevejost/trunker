@@ -191,6 +191,12 @@ impl LoError {
         })
     }
 
+    /// The error of `ppm` parts per million, as [`ppm`](Self::ppm)
+    /// reports it: for an error saved and read back (`p25 debug replay`).
+    pub fn from_ppm(ppm: f64) -> Self {
+        Self { ppm }
+    }
+
     /// The error in parts per million.
     pub fn ppm(self) -> f64 {
         self.ppm

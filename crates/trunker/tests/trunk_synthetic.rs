@@ -28,6 +28,10 @@ use trunker::call_stream::CallEvent;
 use trunker::decode::trunked::{self, TrunkedDecoderConfig};
 use trunker::decode::{DecoderEvent, EventSink};
 use trunker::dsp::cqpsk_mod::cqpsk_modulate;
+use trunker::investigate::bundle::{self, RunSettings};
+use trunker::investigate::{
+    InvestigateConfig, InvestigateHandle, Investigation, SaveAccepted, SaveRefusal,
+};
 use trunker::output::call_writer::AudioFormat;
 use trunker::p25::nid::NidIntegrityPolicy;
 use trunker::p25::types::Dibit;
@@ -361,6 +365,18 @@ fn voice_data(json: &str) -> Vec<String> {
 /// Decode `signal` with the trunked decoder, following [`CONTROL_HZ`]:
 /// the events it reported and its JSON output.
 fn decode(signal: &[Complex<f32>]) -> (Decoded, String) {
+    let mut decoded = Decoded::default();
+    let json = decode_into(signal, None, &mut decoded);
+    (decoded, json)
+}
+
+/// Decode `signal` into `sink`, keeping the channels in `investigate` if
+/// given; return the JSON output.
+fn decode_into(
+    signal: &[Complex<f32>],
+    investigate: Option<InvestigateHandle>,
+    sink: &mut dyn EventSink,
+) -> String {
     let file = cf32_file(signal);
     let config = TrunkedDecoderConfig {
         sample_rate: SAMPLE_RATE,
@@ -377,22 +393,15 @@ fn decode(signal: &[Complex<f32>]) -> (Decoded, String) {
         heartbeat_seconds: 0,
         control_channels: vec![CONTROL_HZ],
         realtime: false,
+        investigate,
     };
     let reader = Cf32Reader::open(file.path(), SAMPLE_RATE).expect("open the capture");
     let mut source = SampleSource::Cf32(reader);
     let running = Arc::new(AtomicBool::new(true));
-    let mut decoded = Decoded::default();
     let mut json = Vec::new();
-    trunked::decode_trunked_to(
-        &mut source,
-        &config,
-        false,
-        &running,
-        Some(&mut decoded),
-        &mut json,
-    )
-    .expect("the decode finishes cleanly");
-    (decoded, String::from_utf8(json).expect("UTF-8 JSON"))
+    trunked::decode_trunked_to(&mut source, &config, false, &running, Some(sink), &mut json)
+        .expect("the decode finishes cleanly");
+    String::from_utf8(json).expect("UTF-8 JSON")
 }
 
 #[test]
@@ -462,4 +471,104 @@ fn synthetic_call_is_decoded_end_to_end() {
             .zip(&expected)
             .position(|(got, want)| got.to_bits() != want.to_bits())
     );
+}
+
+// ---------------------------------------------------------------------------
+// The investigate buffer (#236)
+// ---------------------------------------------------------------------------
+
+/// A sink that asks for a save of the first call as soon as it starts.
+struct Investigating {
+    decoded: Decoded,
+    investigate: InvestigateHandle,
+    answer: Option<Result<SaveAccepted, SaveRefusal>>,
+}
+
+impl EventSink for Investigating {
+    fn handle(&mut self, event: DecoderEvent) -> bool {
+        if let DecoderEvent::Call(CallEvent::Started(start)) = &event
+            && self.answer.is_none()
+        {
+            self.answer = Some(self.investigate.request_save(start.id));
+        }
+        self.decoded.handle(event)
+    }
+}
+
+#[test]
+fn a_saved_call_replays_to_the_frames_the_decoder_decoded() {
+    let frames = imbe_frames();
+    let signal = wideband_signal(&frames);
+    let (plain, plain_json) = decode(&signal);
+
+    let root = tempfile::tempdir().expect("a temporary folder");
+    let settings = RunSettings {
+        sample_rate: SAMPLE_RATE,
+        center_frequency_hz: CENTER_HZ,
+        modulation: Modulation::Cqpsk,
+        nid_integrity: NidIntegrityPolicy::Strict,
+        cqpsk_rx_filter: trunker::dsp::cqpsk_rx_filter::CqpskRxFilter::Spec,
+        call_timeout_s: 3.0,
+        window_s: 120,
+        binary_version: "test".into(),
+        git_sha: None,
+    };
+    let config = InvestigateConfig::new(120, root.path().join("saves"), settings);
+    let investigation = Investigation::start(config).expect("the buffer starts");
+    let mut sink = Investigating {
+        decoded: Decoded::default(),
+        investigate: investigation.handle(),
+        answer: None,
+    };
+    let json = decode_into(&signal, Some(investigation.handle()), &mut sink);
+    investigation.finish();
+
+    // The buffer changes nothing the decoder outputs.
+    assert_eq!(json, plain_json, "JSON output with the buffer on");
+    assert_eq!(sink.decoded.calls, plain.calls, "call events");
+    assert!(
+        sink.decoded.voice_frames == plain.voice_frames,
+        "voice frames"
+    );
+
+    let accepted = sink
+        .answer
+        .expect("a save was asked for")
+        .expect("the save is accepted");
+    let bundle_dir = root.path().join("saves").join(&accepted.bundle);
+    let manifest = bundle::read_manifest(&bundle_dir).expect("a manifest");
+    assert_eq!(manifest.status, "complete", "{manifest:?}");
+    assert_eq!(manifest.talkgroup, TALKGROUP);
+    let roles: Vec<(&str, u64)> = manifest
+        .channels
+        .iter()
+        .map(|channel| (channel.role.as_str(), channel.frequency_hz))
+        .collect();
+    assert_eq!(roles, [("voice", VOICE_HZ), ("control", CONTROL_HZ)]);
+    assert_eq!(manifest.frames as usize, FRAMES, "frames saved");
+    assert!(manifest.cc_lines > 0, "control channel lines saved");
+
+    // The saved IF decodes again to exactly the frames decoded live.
+    let args = trunker::debug::replay::ReplayArgs {
+        bundle: bundle_dir.clone(),
+        out: None,
+    };
+    let mut report = Vec::new();
+    trunker::debug::replay::run(&args, &mut report).expect("the replay runs");
+    let summary: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(bundle_dir.join("replay/replay.json")).expect("a replay summary"),
+    )
+    .expect("JSON");
+    let channel = &summary[0];
+    assert_eq!(channel["frequency_hz"], VOICE_HZ, "{summary}");
+    assert_eq!(channel["partial_runs"], 0, "{summary}");
+    assert_eq!(channel["saved_frames"], FRAMES, "{summary}");
+    assert_eq!(channel["matching"], FRAMES, "{summary}");
+    assert_eq!(channel["replayed_frames"], FRAMES, "{summary}");
+    let replayed =
+        std::fs::read_to_string(bundle_dir.join("replay/frames.jsonl")).expect("replayed frames");
+    assert_eq!(replayed.lines().count(), FRAMES);
+    let wav = std::fs::metadata(bundle_dir.join(format!("replay/{VOICE_HZ}.wav")))
+        .expect("the replayed audio");
+    assert_eq!(wav.len() as usize, 44 + FRAMES * SAMPLES_PER_FRAME * 2);
 }

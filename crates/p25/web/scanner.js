@@ -159,6 +159,29 @@ export function parseAudioFrame(data) {
 }
 
 /**
+ * The server's investigate buffer as its `hello` advertises it (#236):
+ * { enabled, windowSeconds }. Anything but `investigate.enabled === true`
+ * with a positive whole `window_s` is off, so an older server, or one run
+ * with `--investigate-buffer 0`, disables the feature.
+ */
+export function parseInvestigate(hello) {
+  const info = hello && typeof hello === 'object' ? hello.investigate : null;
+  const window = info && Number.isInteger(info.window_s) ? info.window_s : 0;
+  const enabled = Boolean(info) && info.enabled === true && window > 0;
+  return { enabled, windowSeconds: enabled ? window : 0 };
+}
+
+/**
+ * The text frame asking the server to save the conversation of call
+ * `callId`, or null when its buffer is off or the id is not a call id.
+ * The server answers this client alone with an `investigate_reply`.
+ */
+export function investigateRequest(investigate, callId) {
+  if (!investigate?.enabled || !isId(callId)) return null;
+  return JSON.stringify({ type: 'investigate', call_id: callId });
+}
+
+/**
  * A call's identity on the page: its server call id and start time. Call ids
  * restart at 1 when the decoder restarts, so the id alone would mix up calls
  * kept across a reconnect (Recent, Replay, alerts); a snapshot replays the
@@ -192,6 +215,64 @@ export class Scanner {
     this.alerts = new Map();
     this.acknowledged = new Set();
     this.serverOffset = null;
+    /** The server's investigate buffer (see parseInvestigate); off until a hello says otherwise. */
+    this.investigate = parseInvestigate(null);
+    /**
+     * Saves asked for on this connection, by call id: { state, reason }, where
+     * state is 'asking' (no reply yet), 'saved' or 'refused'.
+     */
+    this.investigations = new Map();
+  }
+
+  /**
+   * Take the investigate buffer from a `hello` frame; null (disconnected)
+   * turns it off. Either way the saves asked for so far are forgotten: call
+   * ids restart with the decoder, and a reply never comes on a new socket.
+   */
+  setInvestigate(hello) {
+    this.investigate = parseInvestigate(hello);
+    this.investigations.clear();
+  }
+
+  /** Whether the server can save a conversation now. */
+  investigateAvailable() {
+    return this.investigate.enabled;
+  }
+
+  /** The save asked for call `callId` on this connection, or null. */
+  investigation(callId) {
+    return this.investigations.get(callId) ?? null;
+  }
+
+  /**
+   * Whether the Investigate button of `call` can be pressed: the buffer is
+   * on, the call is not encrypted (never saved), and no save of it was asked
+   * for yet or the last one was refused.
+   */
+  canInvestigate(call) {
+    if (!call || !this.investigateAvailable() || call.encrypted) return false;
+    const asked = this.investigation(call.id);
+    return asked === null || asked.state === 'refused';
+  }
+
+  /**
+   * Ask to save the conversation of `call`: the text frame to send, or null
+   * when it cannot be asked (see canInvestigate).
+   */
+  askInvestigate(call) {
+    if (!this.canInvestigate(call)) return null;
+    const request = investigateRequest(this.investigate, call.id);
+    if (request) this.investigations.set(call.id, { state: 'asking', reason: null });
+    return request;
+  }
+
+  /** Apply an `investigate_reply`; false if it answers nothing asked for. */
+  handleInvestigateReply(message) {
+    if (!this.investigations.has(message.call_id)) return false;
+    const accepted = message.accepted === true;
+    const reason = !accepted && typeof message.reason === 'string' ? message.reason : null;
+    this.investigations.set(message.call_id, { state: accepted ? 'saved' : 'refused', reason });
+    return true;
   }
 
   /** Replace the talkgroup table from a `talkgroups` frame. */

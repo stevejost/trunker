@@ -1061,3 +1061,80 @@ on voice channels only.
 
 Never expose a swept parameter as a user option: the sweep's product is
 a constant in the code.
+
+## Investigations: replaying a saved conversation (#236)
+
+With `p25 trunk --web`, the server keeps the last `--investigate-buffer`
+seconds (120 by default; 0 turns it off) of every channel's 24 kHz IF,
+the voice frames, the control channel's TSBKs and the audio the page
+received. A page that sends `{"type":"investigate","call_id":N}` saves
+the conversation of that call's talkgroup: every call of the talkgroup
+in the window, on any channel, and the control channel over the same
+span, gathered forward until the talkgroup has been idle 10 s or 5
+minutes have passed. Encrypted calls are never saved.
+
+Saves go to `$XDG_DATA_HOME/trunker/investigations` (else
+`~/.local/share/trunker/investigations`; `%LOCALAPPDATA%\trunker\investigations`
+on Windows), one directory per save, named from the UTC time of the
+press and the talkgroup:
+
+| File | Contents |
+|---|---|
+| `manifest.json` | talkgroup, calls, channels, time range (wideband sample indices and UTC), binary version, decoder settings, status (`recording`, `complete`, `incomplete`) |
+| `heard.wav` | the 8 kHz PCM the page received for the calls, back to back |
+| `frames.jsonl` | every voice frame on the saved channels: sample, codewords (`imbe`), per-chunk FEC errors, class; never a frame its voice thread labelled encrypted |
+| `cc.jsonl` | the control channel's TSBK lines, as `--json-output` prints them, each with its `sample` |
+| `if/<hz>.cs16` | a channel's IF: little-endian i16 I/Q, block floating point |
+| `if/<hz>.json` | its sidecar (compact JSON): `sample_rate` 24000, `stride` (wideband samples per IF sample), `start_sample`, the receiver runs (`epochs`: start sample, LO error seed in ppm) and one `[first_sample, samples, exponent, epoch]` per block; a sample is `(i, q) × 2^exponent` |
+
+The buffer holds at most 256 MB of IF (quiet channels are freed
+first); the folder is capped at 2 GB (further saves are refused, none
+is deleted to make room; each save in progress holds 64 KB back for its
+final manifest and sidecars) and saves older than 14 days (by their
+manifest's time) are deleted. At the cap, a request counts the folder
+again first, so bundles deleted by hand free room. A bundle name taken
+already (a second save of the talkgroup in the same second, as a fast
+file decode can make) gets a `-2`, `-3`, ... suffix.
+
+The writer takes data 2 s behind the decoder. Every encrypted call on a
+saved channel, of any talkgroup, is cut out of that channel's IF and
+frames, from 1 s before its start (it is announced at its first voice
+frame, after its header) to its end; a save whose channel carried a
+call that was labelled encrypted only after the save took part of it is
+dropped and its bundle deleted (logged as a warning).
+
+`p25 debug replay <BUNDLE> [--out DIR]` decodes each saved voice
+channel again with the current voice pipeline and vocoder: a fresh
+pipeline per receiver run, seeded as the decoder seeded it, with the
+CQPSK receive filter the manifest records. Encrypted transmissions stay
+silent as in the decoder: their frames and audio are left out
+(`encrypted_frames` counts them), and the frames of a transmission whose
+encryption never became known are written without audio. It writes,
+into `<BUNDLE>/replay` by default:
+
+- `<hz>.wav`: the channel's replayed audio, leveled as the servers level
+  a call: a fresh leveler per transmission, reset at each terminator. A
+  call the servers ended without a terminator (a timeout or the next
+  grant) is leveled on into the next one here, so compare `gain_db`
+  with `heard.wav` only for calls that ended with a terminator;
+- `frames.jsonl`: per replayed frame, its `sample`, codewords, `class`,
+  `pitch_hz` (from the IMBE fundamental, BABA-A Eq 46) and `gain_db`
+  (the leveler's gain at the end of the frame's block): the series for
+  the low-voice investigation;
+- `replay.json`: per channel, frames saved, replayed, matching (same
+  sample, codewords and errors), differing, missing and extra; the runs
+  the window cut off (`partial_runs`), whose first frames can differ
+  because the live pipeline had already settled; and the holes in the
+  saved IF inside a run (`gaps`: blocks the live decoder dropped, or
+  that left the buffer before the save took them), after which frames
+  can differ too.
+
+A saved channel's IF covers each receiver run whole from the
+talkgroup's first call in it to its last, other talkgroups' clear calls
+in between included, so the replay is not spliced; an encrypted call cut
+out leaves a gap.
+
+A run saved whole replays to the live decode's frames: the stored IF is
+the voice thread's input, quantized to 16 bits per block. Use replay to
+try a receiver or vocoder change on the exact signal a listener
+flagged, then compare its `frames.jsonl` with the bundle's.

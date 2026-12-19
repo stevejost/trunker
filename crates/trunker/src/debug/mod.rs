@@ -8,6 +8,7 @@ pub mod clip_set;
 pub mod filter;
 mod info;
 pub mod probe;
+pub mod replay;
 pub mod sweep;
 
 use std::io::Write;
@@ -115,6 +116,10 @@ pub enum DebugAction {
     /// Developer bench: run a parameter sweep over IF clips (see
     /// docs/TUNING.md).
     Sweep(sweep::SweepArgs),
+
+    /// Developer bench: decode a saved investigation's channel IF again
+    /// and compare it with the frames it saved (see docs/TUNING.md).
+    Replay(replay::ReplayArgs),
 }
 
 /// Shared file input arguments for debug actions.
@@ -416,6 +421,7 @@ pub fn run(action: DebugAction) -> Result<()> {
             let mut stdout = std::io::LineWriter::new(std::io::stdout().lock());
             sweep::run(&args, &mut stdout, &mut std::io::stderr())
         }
+        DebugAction::Replay(args) => replay::run(&args, &mut std::io::stdout()),
     }
 }
 

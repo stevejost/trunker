@@ -11,6 +11,8 @@ use trunker::decode::control_channel;
 use trunker::decode::heartbeat;
 use trunker::decode::trunked;
 use trunker::dsp::cqpsk_rx_filter::{self, CqpskRxFilter};
+use trunker::investigate::bundle::{self as investigate_bundle, RunSettings};
+use trunker::investigate::{self, InvestigateConfig, Investigation};
 use trunker::output::call_writer::AudioFormat;
 use trunker::p25::nid::NidIntegrityPolicy;
 use trunker::p25::types::Frequency;
@@ -438,6 +440,20 @@ enum Command {
         #[arg(long, value_name = "FILE", requires = "web")]
         talkgroups: Option<String>,
 
+        /// Seconds of recent signal kept so the web page can save a
+        /// conversation for investigation; 0 turns the buffer off and the
+        /// page disables the feature. Saves go to
+        /// $XDG_DATA_HOME/trunker/investigations (Windows:
+        /// %LOCALAPPDATA%\trunker\investigations). Needs --web.
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            requires = "web",
+            default_value_t = investigate::DEFAULT_WINDOW_SECONDS,
+            value_parser = clap::value_parser!(u32).range(0..=i64::from(MAX_INVESTIGATE_SECONDS)),
+        )]
+        investigate_buffer: u32,
+
         /// System name used in served events and subscriptions.
         #[arg(long, default_value = "p25", requires = "server")]
         system: String,
@@ -683,6 +699,7 @@ fn run() -> Result<()> {
             serve,
             web,
             talkgroups,
+            investigate_buffer,
             system,
             quality,
             cqpsk_rx_filter,
@@ -728,12 +745,30 @@ fn run() -> Result<()> {
                 .map(|path| talkgroups::TalkgroupTable::load(Path::new(&path)))
                 .transpose()?
                 .unwrap_or_default();
+            let investigation = if web.is_some() {
+                start_investigation(RunSettings {
+                    sample_rate,
+                    center_frequency_hz: center_freq,
+                    modulation: modulation.into(),
+                    nid_integrity: nid_integrity.into(),
+                    cqpsk_rx_filter: cqpsk_rx_filter::process_rx_filter(),
+                    call_timeout_s: call_timeout,
+                    window_s: investigate_buffer,
+                    binary_version: env!("CARGO_PKG_VERSION").into(),
+                    git_sha: option_env!("TRUNKER_GIT_SHA").map(Into::into),
+                })
+            } else {
+                None
+            };
+            let investigate = investigation.as_ref().map(Investigation::handle);
             let mut servers = feed::Servers {
                 wire: serve
                     .map(|address| serve::start(&address, system.clone()))
                     .transpose()?,
                 web: web
-                    .map(|address| web::start(&address, system, &talkgroup_table))
+                    .map(|address| {
+                        web::start(&address, system, &talkgroup_table, investigate.clone())
+                    })
                     .transpose()?,
             };
 
@@ -776,6 +811,7 @@ fn run() -> Result<()> {
                 heartbeat_seconds,
                 control_channels: frequency,
                 realtime,
+                investigate,
             };
             let event_sink = (!servers.is_empty())
                 .then_some(&mut servers as &mut dyn trunker::decode::EventSink);
@@ -788,6 +824,10 @@ fn run() -> Result<()> {
                 event_sink,
                 &mut std::io::LineWriter::new(std::io::stdout().lock()),
             );
+            // Saves in progress end with the decode, before the page goes.
+            if let Some(investigation) = investigation {
+                investigation.finish();
+            }
             servers.shutdown();
             result?;
             check_device_error(&sample_source);
@@ -824,6 +864,30 @@ fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Longest `--investigate-buffer`, seconds: ten minutes of every channel
+/// already approaches the memory cap.
+const MAX_INVESTIGATE_SECONDS: u32 = 600;
+
+/// Start the investigate buffer for `--web` with the window in
+/// `settings`, or `None` when it is off (`--investigate-buffer 0`) or
+/// cannot run (no save folder, or one that cannot be written), which is
+/// logged: the page then disables the feature.
+fn start_investigation(settings: RunSettings) -> Option<Investigation> {
+    if settings.window_s == 0 {
+        return None;
+    }
+    let Some(save_dir) = investigate_bundle::default_save_dir() else {
+        tracing::warn!(
+            "investigate buffer off: no XDG_DATA_HOME, HOME or LOCALAPPDATA to save under"
+        );
+        return None;
+    };
+    let config = InvestigateConfig::new(settings.window_s, save_dir, settings);
+    Investigation::start(config)
+        .inspect_err(|error| tracing::warn!(%error, "investigate buffer off"))
+        .ok()
 }
 
 /// Whether `p25 trunk` paces its input at real time.
@@ -2199,6 +2263,36 @@ mod tests {
         ];
         args.extend_from_slice(extra);
         args
+    }
+
+    /// The `--investigate-buffer` a trunk command line parses to.
+    fn investigate_buffer(extra: &[&str]) -> Result<u32, clap::Error> {
+        match Cli::try_parse_from(trunk_file_args(extra))?.command {
+            Command::Trunk {
+                investigate_buffer, ..
+            } => Ok(investigate_buffer),
+            _ => panic!("expected trunk command"),
+        }
+    }
+
+    #[test]
+    fn cli_investigate_buffer_defaults_on_at_120_s_and_0_turns_it_off() {
+        let web = ["--web", "127.0.0.1:0"];
+        assert_eq!(investigate_buffer(&web).unwrap(), 120);
+        let off = investigate_buffer(&[&web[..], &["--investigate-buffer", "0"]].concat());
+        assert_eq!(off.unwrap(), 0);
+        let long = investigate_buffer(&[&web[..], &["--investigate-buffer", "600"]].concat());
+        assert_eq!(long.unwrap(), 600);
+        let too_long = investigate_buffer(&[&web[..], &["--investigate-buffer", "601"]].concat());
+        assert_eq!(
+            too_long.unwrap_err().kind(),
+            clap::error::ErrorKind::ValueValidation
+        );
+        let without_web = investigate_buffer(&["--investigate-buffer", "60"]);
+        assert_eq!(
+            without_web.unwrap_err().kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
     }
 
     #[test]

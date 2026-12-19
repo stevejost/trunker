@@ -110,6 +110,7 @@ fn decoder_config(output_dir: &Path) -> TrunkedDecoderConfig {
         heartbeat_seconds: HEARTBEAT_SECONDS,
         control_channels: Vec::new(),
         realtime: false,
+        investigate: None,
     }
 }
 
