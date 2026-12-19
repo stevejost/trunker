@@ -1231,12 +1231,24 @@ impl TrunkStats {
 
         // Losses, each only once there are any, so a run without them
         // prints the same line as before (#141).
-        let prev = &mut self.prev_dropped_calls;
-        write_count_once_any(out, "dropped_calls", snap.dropped_calls, prev);
-        let prev = &mut self.prev_dropped_iq_batches;
-        write_count_once_any(out, "dropped_iq_batches", snap.dropped_iq_batches, prev);
-        let prev = &mut self.prev_late_voice_events;
-        write_count_once_any(out, "late_voice_events", snap.late_voice_events, prev);
+        write_count_if_any(
+            out,
+            "dropped_calls",
+            snap.dropped_calls,
+            &mut self.prev_dropped_calls,
+        );
+        write_count_if_any(
+            out,
+            "dropped_iq_batches",
+            snap.dropped_iq_batches,
+            &mut self.prev_dropped_iq_batches,
+        );
+        write_count_if_any(
+            out,
+            "late_voice_events",
+            snap.late_voice_events,
+            &mut self.prev_late_voice_events,
+        );
         let _ = writeln!(out, "{}", snap.quality.as_deref().unwrap_or_default());
 
         // Reset interval counters.
@@ -1250,7 +1262,7 @@ impl TrunkStats {
 
 /// Append ` name=total (+delta)` once `total` is above zero, the delta
 /// since `previous`, which becomes `total`.
-fn write_count_once_any(out: &mut impl Write, name: &str, total: u64, previous: &mut u64) {
+fn write_count_if_any(out: &mut impl Write, name: &str, total: u64, previous: &mut u64) {
     if total > 0 {
         let _ = write!(out, " {name}={total} (+{})", total - *previous);
     }
