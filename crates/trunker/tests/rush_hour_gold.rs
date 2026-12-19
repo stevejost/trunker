@@ -83,17 +83,12 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// #224 (source erasures). The default output is unchanged: digest, lines
-// (94,384), voice frames (59,296), calls (331), talkgroups, voice
-// frequencies and all 12,151 TSBKs. Every call_quality and
-// channel_quality line gains `source_erasure`; it is 0 on all but 4 calls
-// and their channels, where 50 FC0 frames that clean speech follows move
-// from `repeated` to it, with their 15 corrected bits each. Per frequency
-// (MHz: frames, channel impaired %): 851.05 13, 0.57 -> 0; 851.325 12,
-// 0.24 -> 0; 851.75 4, 0.18 -> 0; 852.3 21, 0.53 -> 0. Those channels'
-// repeated_pct, corrected_bits_mean and fec_ber_pct fall with it; nothing
-// else changes, mos_estimate included (it still counts the erasures as
-// loss). docs/DECODER.md has the earlier changes.
+// #169 (wideband DC blocker). The default output is unchanged: digest,
+// lines (94,384), voice frames (59,296), calls (331), talkgroups, voice
+// frequencies and all 12,151 TSBKs. One quality figure moves: 853.8 MHz
+// idle_power_dbfs -65.9 -> -65.8, the new f32 rounding of the FFT input
+// across a 0.05 dB rounding edge (the WAV's DC is -85 dBFS, and no
+// decoded channel is on it). docs/DECODER.md has the earlier changes.
 
 /// FNV-1a digest of the default JSON output (every line), on an x86_64
 /// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for

@@ -635,7 +635,7 @@ SoapySDRUtil --probe  # verify your device is detected
 rx_sdr -d "driver=rtlsdr" -f 853450000 -s 2400000 -g 40 -n 57600000 capture_30s.iq
 
 # This gives you 30 seconds of IQ at 2.4 MSPS in u8 format (~144 MB)
-# Note: rx_sdr produces u8 (RTL-SDR native); convert to CF32 for the decoder
+# Note: rx_sdr produces u8 (RTL-SDR native); decode it with --format u8
 ```
 
 ### Project Structure
