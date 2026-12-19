@@ -30,7 +30,10 @@ pub mod standard {
     use super::*;
 
     /// Number of bits in a codeword.
-    const CODEWORD_BITS: usize = 15;
+    pub const CODEWORD_BITS: usize = 15;
+
+    /// Number of parity bits, which is also the syndrome width.
+    const PARITY_BITS: usize = 4;
 
     /// Encode the given 11 data bits into a 15-bit codeword.
     ///
@@ -43,7 +46,7 @@ pub mod standard {
             let bit = ((data & row).count_ones() & 1) as u16;
             parity = (parity << 1) | bit;
         }
-        (data << 4) | parity
+        (data << PARITY_BITS) | parity
     }
 
     /// Decode the given 15-bit word to the nearest codeword.
@@ -53,10 +56,16 @@ pub mod standard {
     /// 15 nonzero syndromes names one bit position, so decoding never
     /// fails. Two or more errors give a wrong codeword.
     pub fn decode(word: u16) -> (u16, usize) {
-        debug_assert!(word >> 15 == 0, "word must be 15 bits, got {word:#X}");
-        // The syndrome has 4 bits, so the index is always in bounds.
-        let location = LOCATIONS[syndrome(word, &PARITY_CHECK)];
-        ((word ^ location) >> 4, location.count_ones() as usize)
+        debug_assert!(
+            word >> CODEWORD_BITS == 0,
+            "word must be 15 bits, got {word:#X}"
+        );
+        // A 15-bit codeword, so the narrowing cast is lossless.
+        let codeword = nearest_codeword(u32::from(word)) as u16;
+        (
+            codeword >> PARITY_BITS,
+            (word ^ codeword).count_ones() as usize,
+        )
     }
 
     /// Soft-decision (Chase-2) decode of a 15-bit word.
@@ -72,11 +81,14 @@ pub mod standard {
     /// the result differs from [`decode`]'s, so the IMBE repeat and mute
     /// rules (TIA-102.BABA) still see every bit that was changed.
     pub fn decode_soft(word: u16, reliabilities: &[f32; CODEWORD_BITS]) -> (u16, usize) {
-        debug_assert!(word >> 15 == 0, "word must be 15 bits, got {word:#X}");
+        debug_assert!(
+            word >> CODEWORD_BITS == 0,
+            "word must be 15 bits, got {word:#X}"
+        );
         let (codeword, error_count) =
             super::super::chase::decode(u32::from(word), reliabilities, nearest_codeword);
         // The chosen codeword is a 15-bit word, so the data fits in 11 bits.
-        ((codeword >> 4) as u16, error_count)
+        ((codeword >> PARITY_BITS) as u16, error_count)
     }
 
     /// The codeword nearest to a 15-bit word (at most 1 bit away).
@@ -85,6 +97,7 @@ pub mod standard {
     /// so the narrowing cast is lossless.
     pub(in crate::p25::coding) fn nearest_codeword(word: u32) -> u32 {
         let word = word as u16;
+        // The syndrome has 4 bits, so the index is always in bounds.
         u32::from(word ^ LOCATIONS[syndrome(word, &PARITY_CHECK)])
     }
 

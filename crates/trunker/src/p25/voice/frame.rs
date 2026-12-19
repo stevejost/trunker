@@ -36,12 +36,6 @@ use crate::p25::coding::{golay, hamming};
 use crate::p25::soft::SoftDibit;
 use crate::p25::types::Dibit;
 
-/// Width of a Golay (23,12) coded chunk, u_0..u_3, in bits.
-const GOLAY_CHUNK_BITS: usize = 23;
-
-/// Width of a Hamming (15,11) coded chunk, u_4..u_6, in bits.
-const HAMMING_CHUNK_BITS: usize = 15;
-
 /// How the voice frame FEC decides each chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VoiceDecoding {
@@ -142,7 +136,10 @@ impl ChunkDecoder<'_> {
         match self.decoding {
             VoiceDecoding::Soft => golay::standard::decode_soft(
                 word,
-                &descramble::reliabilities::<GOLAY_CHUNK_BITS>(self.symbols, index),
+                &descramble::reliabilities::<{ golay::standard::CODEWORD_BITS }>(
+                    self.symbols,
+                    index,
+                ),
             ),
             VoiceDecoding::Hard => golay::standard::decode(word),
         }
@@ -157,7 +154,10 @@ impl ChunkDecoder<'_> {
         match self.decoding {
             VoiceDecoding::Soft => hamming::standard::decode_soft(
                 word,
-                &descramble::reliabilities::<HAMMING_CHUNK_BITS>(self.symbols, index),
+                &descramble::reliabilities::<{ hamming::standard::CODEWORD_BITS }>(
+                    self.symbols,
+                    index,
+                ),
             ),
             VoiceDecoding::Hard => hamming::standard::decode(word),
         }

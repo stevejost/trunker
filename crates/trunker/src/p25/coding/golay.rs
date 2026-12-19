@@ -44,7 +44,7 @@ pub mod standard {
     use super::*;
 
     /// Number of bits in a codeword.
-    const CODEWORD_BITS: u32 = 23;
+    pub const CODEWORD_BITS: usize = 23;
 
     /// Number of parity bits, which is also the syndrome width.
     const PARITY_BITS: u32 = 11;
@@ -76,12 +76,10 @@ pub mod standard {
             word >> CODEWORD_BITS == 0,
             "word must be 23 bits, got {word:#X}"
         );
-        // The syndrome has 11 bits, so the index is always in bounds.
-        let error = COSET_LEADERS[syndrome(word) as usize];
-        let corrected = word ^ error;
+        let codeword = nearest_codeword(word);
         (
-            (corrected >> PARITY_BITS) as u16,
-            error.count_ones() as usize,
+            (codeword >> PARITY_BITS) as u16,
+            (word ^ codeword).count_ones() as usize,
         )
     }
 
@@ -97,7 +95,7 @@ pub mod standard {
     /// never below the hard decoder's count, and it exceeds 3 exactly when
     /// the result differs from [`decode`]'s, so the IMBE repeat and mute
     /// rules (TIA-102.BABA) still see every bit that was changed.
-    pub fn decode_soft(word: u32, reliabilities: &[f32; CODEWORD_BITS as usize]) -> (u16, usize) {
+    pub fn decode_soft(word: u32, reliabilities: &[f32; CODEWORD_BITS]) -> (u16, usize) {
         debug_assert!(
             word >> CODEWORD_BITS == 0,
             "word must be 23 bits, got {word:#X}"
@@ -109,6 +107,7 @@ pub mod standard {
 
     /// The codeword nearest to a 23-bit word (at most 3 bits away).
     pub(in crate::p25::coding) fn nearest_codeword(word: u32) -> u32 {
+        // The syndrome has 11 bits, so the index is always in bounds.
         word ^ COSET_LEADERS[syndrome(word) as usize]
     }
 
@@ -136,7 +135,7 @@ pub mod standard {
             while second < CODEWORD_BITS {
                 let mut third = second;
                 while third < CODEWORD_BITS {
-                    let pattern = (1 << first) | (1 << second) | (1 << third);
+                    let pattern = (1u32 << first) | (1u32 << second) | (1u32 << third);
                     table[syndrome(pattern) as usize] = pattern;
                     third += 1;
                 }
