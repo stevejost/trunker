@@ -169,6 +169,22 @@ p25 listen 127.0.0.1:7355 --system srrcs --talkgroup 3769:L --talkgroup 3773:R \
 call event to stderr. Any player that reads raw PCM works
 (`aplay -f S16_LE -r 8000 -c 2` on Linux).
 
+trunker does not decrypt encrypted traffic; encrypted calls are labelled
+and produce no audio.
+
+### `p25 trunk --web` — Scanner in the Browser
+
+`--web HOST:PORT` serves a scanner page and its live call feed to a browser
+on your LAN; open `http://HOST:PORT/`. `--talkgroups FILE` names the
+talkgroups on the page, from a RadioReference talkgroup CSV export. It runs
+alongside or instead of `--serve`. Like `--serve`, it is plain HTTP with no
+authentication: keep it on your LAN.
+
+```bash
+p25 trunk --input samples/iq/srrcs_wideband_852350000_2400k_cf32.iq \
+  -f 852350000 --modulation cqpsk --web 0.0.0.0:8080 --talkgroups talkgroups.csv
+```
+
 ---
 
 ## Building
