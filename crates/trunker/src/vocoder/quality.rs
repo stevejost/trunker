@@ -2,9 +2,10 @@
 //!
 //! [`FrameClassifier`] applies the TIA-102.BABA §7.6–7.8 frame repeat and
 //! mute rules, with the bootstrap (b0) checks, to every received frame
-//! without synthesizing audio. Unlike [`ImbeDecoder`](super::ImbeDecoder),
-//! which keeps its error rate only across synthesized frames, it updates
-//! the error rate εR on every frame, as Eq 96 specifies.
+//! without synthesizing audio. It updates the error rate εR on every
+//! frame, as Eq 96 specifies. [`ImbeDecoder`](super::ImbeDecoder) decides
+//! each frame with one (#150), so what the quality figures count is what
+//! the vocoder plays.
 
 use super::descramble::Bootstrap;
 use super::enhance::{EnhanceErrors, should_mute, should_repeat};
@@ -50,12 +51,22 @@ impl FrameClassifier {
     /// rules (invalid and silence) are skipped; the FEC-based rules still
     /// apply because the FEC protects the ciphertext.
     pub fn classify(&mut self, frame: &ReceivedFrame, encrypted: bool) -> FrameClass {
+        self.classify_with_errors(frame, encrypted).0
+    }
+
+    /// [`classify`](Self::classify), also returning the frame's error
+    /// parameters (Eqs 95–96), which the vocoder's smoothing uses.
+    pub(crate) fn classify_with_errors(
+        &mut self,
+        frame: &ReceivedFrame,
+        encrypted: bool,
+    ) -> (FrameClass, EnhanceErrors) {
         let errors = EnhanceErrors::new(&frame.errors, self.error_rate);
         self.error_rate = errors.rate;
         let bootstrap = Bootstrap::new(&frame.chunks);
         let invalid = !encrypted && matches!(bootstrap, Bootstrap::Invalid);
         let silence = !encrypted && matches!(bootstrap, Bootstrap::Silence);
-        if invalid || should_repeat(&errors) {
+        let class = if invalid || should_repeat(&errors) {
             FrameClass::Repeated
         } else if should_mute(&errors) {
             FrameClass::Muted
@@ -65,7 +76,8 @@ impl FrameClassifier {
             FrameClass::Clean
         } else {
             FrameClass::Corrected
-        }
+        };
+        (class, errors)
     }
 
     /// The current error rate εR.

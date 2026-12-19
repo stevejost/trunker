@@ -1,8 +1,9 @@
 //! Previous frame saved parameters for inter-frame prediction.
 //!
 //! Various parameters from the previous frame are needed when decoding
-//! the current frame. This struct holds all 10 saved fields required by
-//! the full decode pipeline.
+//! the current frame. This struct holds the 9 saved fields the full
+//! decode pipeline needs; the error rate εR lives in the decoder's
+//! [`FrameClassifier`](super::quality::FrameClassifier).
 
 use super::descramble::VoiceDecisions;
 use super::enhance::{EnhancedSpectrals, FrameEnergy};
@@ -22,8 +23,6 @@ pub(crate) struct PrevFrame {
     pub(crate) enhanced: EnhancedSpectrals,
     /// Per-harmonic voiced/unvoiced decisions from the previous frame.
     pub(crate) voice: VoiceDecisions,
-    /// Error rate EWMA from the previous frame, epsilon_R.
-    pub(crate) error_rate: f32,
     /// Energy values from the previous frame.
     pub(crate) energy: FrameEnergy,
     /// Spectral amplitude threshold tau_M from the previous frame.
@@ -45,7 +44,6 @@ impl Default for PrevFrame {
             spectrals: Spectrals::default(),
             enhanced: EnhancedSpectrals::default(),
             voice: VoiceDecisions::default(),
-            error_rate: 0.0,
             energy: FrameEnergy::default(),
             amplitude_threshold: 0.0,
             unvoiced: UnvoicedDft::default(),

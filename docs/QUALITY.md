@@ -231,6 +231,15 @@ repeated: there the `repeated` count, and so `impaired_pct` and
 plays. Whether mid-transmission runs should instead be held and
 repeated is the maintainer's call (#221).
 
+The vocoder decides each frame with the classifier's own repeat and mute
+rules and updates εR on every received frame, as BABA-A Eq 96 specifies
+(#150), so outside fill runs `repeated` and `muted` are what it plays. A
+substituted silence frame was not received, so it leaves the vocoder's
+εR where it was, as the terminator's proof leaves the classifier's: after
+a proven fill the two agree again. Across a run the proof does not reach,
+the classifier's εR includes the run's corrected bits and the vocoder's
+does not.
+
 **Effect**, on the decodes of round/imbe-tail (2026-12-19) against
 9bfab6f (the decoder on main 09a9ad1). Every other line is
 byte-identical.
