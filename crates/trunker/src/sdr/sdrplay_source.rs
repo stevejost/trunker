@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use num_complex::Complex;
 
 use super::error::SdrError;
+use super::passband::Passband;
 use super::sdrplay_config::{
     AGC_SET_POINT_DBFS, AgcMode, DeviceInfo, SdrplayConfig, choose_device,
 };
@@ -482,6 +483,8 @@ pub struct SdrplaySource {
     stream: Box<StreamingDevice>,
     samples: SampleConsumer,
     shared: Arc<SharedState>,
+    /// The tuner filter's passband.
+    passband: Passband,
 }
 
 impl std::fmt::Debug for SdrplaySource {
@@ -528,6 +531,7 @@ impl SdrplaySource {
             stream,
             samples,
             shared,
+            passband: config.bandwidth.passband(),
         })
     }
 
@@ -549,6 +553,11 @@ impl SdrplaySource {
     /// The error that ended the stream, if it did not end normally.
     pub fn device_error(&self) -> Option<&SdrError> {
         self.samples.device_error()
+    }
+
+    /// The tuner filter's passband.
+    pub fn passband(&self) -> Passband {
+        self.passband
     }
 }
 

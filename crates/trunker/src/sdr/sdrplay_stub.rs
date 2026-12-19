@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use num_complex::Complex;
 
 use super::error::SdrError;
+use super::passband::Passband;
 use super::sdrplay_config::{DeviceInfo, SdrplayConfig};
 use super::sdrplay_stream::SharedState;
 
@@ -43,6 +44,11 @@ impl SdrplaySource {
 
     /// Device error that ended the stream (unreachable).
     pub fn device_error(&self) -> Option<&SdrError> {
+        match *self {}
+    }
+
+    /// The analog passband (unreachable).
+    pub fn passband(&self) -> Passband {
         match *self {}
     }
 }

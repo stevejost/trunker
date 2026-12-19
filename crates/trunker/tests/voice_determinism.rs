@@ -42,6 +42,7 @@ use trunker::p25::tsbk::{Tsbk, TsbkHeader, TsbkOpcode, TsbkPayload};
 use trunker::p25::types::{ChannelNumber, Dibit, Frequency, Nac, SourceId, TalkgroupId};
 use trunker::pipeline::Modulation;
 use trunker::sdr::cf32_reader::Cf32Reader;
+use trunker::sdr::passband::Passband;
 use trunker::sdr::sample_source::SampleSource;
 
 use common::{Sample, require_sample};
@@ -50,11 +51,13 @@ use common::{Sample, require_sample};
 // Synthetic two-channel signal
 // ---------------------------------------------------------------------------
 
-/// Wideband sample rate of the synthetic signal: two 24 kHz channels.
-const SYNTHETIC_RATE: u32 = 48_000;
+/// Wideband sample rate of the synthetic signal: wide enough that both
+/// channels, 12.5 kHz either side of the centre, lie inside the usable
+/// band, 25 kHz inside Nyquist (see `trunker::sdr::passband`).
+const SYNTHETIC_RATE: u32 = 96_000;
 
 /// Samples per symbol at the synthetic rate (4800 baud).
-const SAMPLES_PER_SYMBOL: usize = 10;
+const SAMPLES_PER_SYMBOL: usize = 20;
 
 /// Raised cosine roll-off of the CQPSK transmit filter (TIA-102.BAAA-B §8.3).
 const EXCESS_BANDWIDTH: f32 = 0.2;
@@ -209,6 +212,7 @@ fn decode_synthetic(signal: &[Complex<f32>], front_end: FrontEnd) -> Vec<String>
         decode_audio: false,
         max_channels: None,
         iq_delivery: IqDelivery::Lossless,
+        passband: Passband::Flat,
     };
     let mut manager = ChannelManager::with_front_end(config, front_end).unwrap();
     let table = ident_table();

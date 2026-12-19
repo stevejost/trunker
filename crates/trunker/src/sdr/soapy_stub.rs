@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use num_complex::Complex;
 
 use super::error::SdrError;
+use super::passband::Passband;
 
 /// A SoapySDR device stream; uninhabited in builds without SDR support.
 #[derive(Debug)]
@@ -55,6 +56,11 @@ impl SoapySource {
 
     /// Device error that ended the stream (unreachable).
     pub fn device_error(&self) -> Option<&SdrError> {
+        match *self {}
+    }
+
+    /// The analog passband (unreachable).
+    pub fn passband(&self) -> Passband {
         match *self {}
     }
 }

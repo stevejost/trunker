@@ -38,7 +38,7 @@
 //! [`ChannelManager::late_voice_events`]), so a grant is never applied
 //! before earlier voice.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -59,6 +59,7 @@ use crate::params::ReceiverParams;
 use crate::pipeline::{
     ChannelPipeline, DecimationError, Modulation, PipelineConfig, VOICE_SYNC_TIMEOUT_SAMPLES,
 };
+use crate::sdr::passband::{Passband, UsableBand};
 use crate::vocoder::{AudioBuffer, ImbeDecoder, ReceivedFrame, SAMPLES_PER_FRAME};
 
 /// A voice channel event with call context.
@@ -601,6 +602,9 @@ pub struct ChannelManagerConfig {
     /// What to do when a voice thread falls behind: wait (file input) or
     /// drop IQ batches (live SDR input).
     pub iq_delivery: IqDelivery,
+    /// The source's analog passband: with the sample rate, it bounds the
+    /// band voice channels are spawned in (#168).
+    pub passband: Passband,
 }
 
 /// Manages voice channel pipelines for wideband trunking.
@@ -611,8 +615,12 @@ pub struct ChannelManagerConfig {
 pub struct ChannelManager {
     center_frequency_hz: f64,
     sample_rate: f64,
-    /// Usable bandwidth: 80% of sample rate to avoid rolloff at edges.
-    usable_bandwidth: f64,
+    /// The offsets from the centre a voice channel may be spawned at.
+    usable_band: UsableBand,
+    /// Frequencies granted outside the usable band, each logged once.
+    out_of_band: BTreeSet<Frequency>,
+    /// See [`ChannelManager::out_of_band_grants`].
+    out_of_band_grants: u64,
     /// Timeout in samples (converted from seconds).
     call_timeout_samples: u64,
     /// Carrier acquisition timeout in samples.
@@ -840,12 +848,6 @@ impl DropWarnings {
 /// integrity-OK NID, or be torn down as having no carrier.
 const ACQUISITION_TIMEOUT_SECONDS: f64 = 1.0;
 
-/// Fraction of sample rate considered usable bandwidth.
-/// Signals near the edges of the capture bandwidth are attenuated
-/// by the anti-aliasing filter, so we only accept channels within
-/// 80% of the Nyquist bandwidth.
-const USABLE_BANDWIDTH_FRACTION: f64 = 0.8;
-
 impl ChannelManager {
     /// A channel manager whose voice channels each run their own NCO and
     /// decimation cascade on the wideband samples: the per-channel DDC
@@ -860,7 +862,9 @@ impl ChannelManager {
         Self {
             center_frequency_hz: config.center_frequency.hz() as f64,
             sample_rate,
-            usable_bandwidth: sample_rate * USABLE_BANDWIDTH_FRACTION,
+            usable_band: UsableBand::new(config.sample_rate, config.passband),
+            out_of_band: BTreeSet::new(),
+            out_of_band_grants: 0,
             call_timeout_samples: timeout_samples,
             acquisition_timeout_samples: (ACQUISITION_TIMEOUT_SECONDS * sample_rate) as u64,
             active_channels: HashMap::new(),
@@ -1389,6 +1393,12 @@ impl ChannelManager {
         self.capacity.dropped_grants
     }
 
+    /// Grants not followed because their channel lies outside the usable
+    /// band, grant updates included.
+    pub fn out_of_band_grants(&self) -> u64 {
+        self.out_of_band_grants
+    }
+
     /// Most voice channels wanted at once: active channels plus calls
     /// refused at the cap and still being granted. The cap that would
     /// have dropped nothing.
@@ -1463,10 +1473,7 @@ impl ChannelManager {
         source: Option<SourceId>,
     ) {
         if !self.is_in_band(frequency) {
-            tracing::debug!(
-                frequency = %frequency,
-                "grant frequency out of capture bandwidth, skipping"
-            );
+            self.note_out_of_band(frequency);
             return;
         }
 
@@ -1593,10 +1600,26 @@ impl ChannelManager {
         Ok(pipeline)
     }
 
-    /// Check whether a frequency falls within the usable capture bandwidth.
+    /// Whether the whole channel at `frequency` lies inside the usable
+    /// band: the source's passband and the Nyquist band, less their
+    /// guards (see [`UsableBand`]).
     pub fn is_in_band(&self, frequency: Frequency) -> bool {
-        let offset = (frequency.hz() as f64 - self.center_frequency_hz).abs();
-        offset <= self.usable_bandwidth / 2.0
+        self.usable_band
+            .contains(frequency.hz() as f64 - self.center_frequency_hz)
+    }
+
+    /// Count a grant outside the usable band, and log its frequency the
+    /// first time it is granted.
+    fn note_out_of_band(&mut self, frequency: Frequency) {
+        self.out_of_band_grants += 1;
+        if self.out_of_band.insert(frequency) {
+            tracing::info!(
+                frequency = %frequency,
+                offset_hz = frequency.hz() as f64 - self.center_frequency_hz,
+                max_offset_hz = self.usable_band.max_offset_hz(),
+                "voice channel outside the usable band; its grants are skipped"
+            );
+        }
     }
 
     /// Remove channels whose call is over (no grant update and no voice
@@ -1745,6 +1768,7 @@ mod tests {
     /// NAC of the test voice channels.
     const TEST_NAC_VALUE: u16 = 0x5FC;
     use crate::p25::types::ChannelNumber;
+    use crate::sdr::sdrplay_config::TunerBandwidth;
 
     fn make_config() -> ChannelManagerConfig {
         ChannelManagerConfig {
@@ -1756,6 +1780,7 @@ mod tests {
             decode_audio: false,
             max_channels: None,
             iq_delivery: IqDelivery::Lossless,
+            passband: Passband::Flat,
         }
     }
 
@@ -2046,7 +2071,7 @@ mod tests {
         let ident_table = make_ident_table();
 
         // Channel 0x6300: freq = 851006250 + 6250*768 = 855806250
-        // Offset from center (852M) = +3806250, exceeds 2.4M*0.8/2 = 960000
+        // Offset from center (852M) = +3806250, beyond Nyquist (1.2 MHz).
         let grant = make_grant_tsbk(0x6300, 200, 99999);
         manager.handle_grants(&voice_grants(&grant, &ident_table));
 
@@ -2261,14 +2286,45 @@ mod tests {
 
     #[test]
     fn is_in_band_boundary() {
-        let manager = ChannelManager::new(make_config());
-        // Center = 852M, usable = 2.4M * 0.8 = 1.92M
-        // In band: 852M +/- 960kHz = [851040000, 852960000]
-        assert!(manager.is_in_band(Frequency::from_hz(852_000_000))); // center
-        assert!(manager.is_in_band(Frequency::from_hz(851_050_000))); // just inside
-        assert!(manager.is_in_band(Frequency::from_hz(852_950_000))); // just inside
-        assert!(!manager.is_in_band(Frequency::from_hz(850_000_000))); // way out
-        assert!(!manager.is_in_band(Frequency::from_hz(854_000_000))); // way out
+        // Centre 852 MHz at 2.4 MS/s. Flat (a file, an RTL-SDR): channel
+        // edges to 1.2 MHz less the 25 kHz guard, so centres to
+        // ±1.16875 MHz. The SDRplay's 1.536 MHz filter: edges to 768 kHz
+        // less the guard, so centres to ±736.75 kHz.
+        let cases = [
+            (Passband::Flat, 1_168_750),
+            (TunerBandwidth::Khz1536.passband(), 736_750),
+        ];
+        for (passband, max_offset) in cases {
+            let manager = ChannelManager::new(ChannelManagerConfig {
+                passband,
+                ..make_config()
+            });
+            let in_band =
+                |offset: i64| manager.is_in_band(Frequency::from_hz((852_000_000 + offset) as u64));
+            assert!(in_band(0), "{passband:?}");
+            for sign in [1, -1] {
+                assert!(in_band(sign * max_offset), "{passband:?}");
+                assert!(!in_band(sign * (max_offset + 1)), "{passband:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_band_grants_are_counted_and_not_passed_on() {
+        let ident_table = make_ident_table();
+        let mut manager = ChannelManager::new(make_config());
+        // 0x6300 is 855.80625 MHz, out of band; 0x6009 851.0625 MHz, in.
+        let out = make_grant_tsbk(0x6300, 100, 1);
+        let inside = make_grant_tsbk(0x6009, 300, 2);
+        let mut passed = Vec::new();
+        for tsbk in [&out, &out, &inside] {
+            passed.extend(manager.handle_grants(&voice_grants(tsbk, &ident_table)));
+        }
+        let passed: Vec<u64> = passed.iter().map(|grant| grant.frequency.hz()).collect();
+        assert_eq!(passed, [851_062_500]);
+        assert_eq!(manager.out_of_band_grants(), 2);
+        assert_eq!(manager.out_of_band.len(), 1);
+        assert_eq!(manager.active_channel_count(), 1);
     }
 
     #[test]

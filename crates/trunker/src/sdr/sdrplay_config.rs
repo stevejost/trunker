@@ -5,6 +5,10 @@
 //! API 3.15 specification for the RSPdx and RSPdx-R2.
 
 use super::error::SdrError;
+use super::passband::Passband;
+
+/// Hertz in a kilohertz.
+const HZ_PER_KHZ: u64 = 1_000;
 
 /// Lowest sample rate the native source accepts, in hertz.
 ///
@@ -41,10 +45,6 @@ pub const DEFAULT_LNA_STATE: u8 = 5;
 ///
 /// The API allows -72 to -20 dBFS below 8.064 MS/s.
 pub const AGC_SET_POINT_DBFS: i32 = -30;
-
-/// Distance from the tuned centre inside which the zero-IF DC spike
-/// can hurt the control channel, in hertz.
-pub const DC_GUARD_HZ: u64 = 12_500;
 
 /// `hwVer` of the RSPdx (`SDRPLAY_RSPdx_ID`).
 pub const HW_VERSION_RSPDX: u8 = 4;
@@ -113,6 +113,13 @@ impl TunerBandwidth {
             Self::Khz6000 => 6000,
             Self::Khz7000 => 7000,
             Self::Khz8000 => 8000,
+        }
+    }
+
+    /// The analog passband this filter gives the stream.
+    pub fn passband(self) -> Passband {
+        Passband::Analog {
+            bandwidth_hz: u64::from(self.khz()) * HZ_PER_KHZ,
         }
     }
 
@@ -371,12 +378,6 @@ fn validate_sample_rate(sample_rate_hz: u32) -> Result<u32, SdrError> {
             ),
         })
     }
-}
-
-/// Whether a channel at `channel_hz` sits on the zero-IF DC spike of a
-/// radio tuned to `center_hz`.
-pub fn near_dc(center_hz: u64, channel_hz: u64) -> bool {
-    center_hz.abs_diff(channel_hz) < DC_GUARD_HZ
 }
 
 /// SDRplay-only CLI flags, shared by `p25 cc` and `p25 trunk`.
@@ -747,14 +748,6 @@ mod tests {
         .validate()
         .unwrap();
         assert_eq!(config.buffer_ms, 1);
-    }
-
-    #[test]
-    fn near_dc_guard() {
-        assert!(near_dc(852_350_000, 852_350_000));
-        assert!(near_dc(852_350_000, 852_362_499));
-        assert!(!near_dc(852_350_000, 852_362_500));
-        assert!(!near_dc(SRRCS_CENTER_HZ, 852_350_000));
     }
 
     #[test]

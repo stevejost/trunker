@@ -16,6 +16,7 @@ use trunker::p25::service_options::ServiceOptions;
 use trunker::p25::tsbk::{Tsbk, TsbkHeader, TsbkOpcode, TsbkPayload};
 use trunker::p25::types::{ChannelNumber, Frequency, SourceId, TalkgroupId};
 use trunker::pipeline::{ChannelPipeline, Modulation, PipelineConfig};
+use trunker::sdr::passband::Passband;
 
 // -----------------------------------------------------------------------
 // NCO integration tests
@@ -141,6 +142,7 @@ fn channel_manager_tracks_multiple_grants() {
         decode_audio: false,
         max_channels: None,
         iq_delivery: IqDelivery::Lossless,
+        passband: Passband::Flat,
     });
     let ident_table = make_ident_table();
 
@@ -175,13 +177,14 @@ fn channel_manager_rejects_out_of_band() {
         decode_audio: false,
         max_channels: None,
         iq_delivery: IqDelivery::Lossless,
+        passband: Passband::Flat,
     });
     let ident_table = make_ident_table();
 
-    // In-band: 851062500 (offset -937500, within +/-960000)
+    // In-band: 851062500 (offset -937500, within +/-1168750)
     manager.handle_grants(&voice_grants(&make_grant(0x6009, 100, 11111), &ident_table));
 
-    // Out-of-band: 851006250 + 6250*300 = 852881250 (offset +881250, in-band)
+    // 851006250 + 6250*300 = 852881250 (offset +881250, in-band)
     manager.handle_grants(&voice_grants(&make_grant(0x612C, 200, 22222), &ident_table));
 
     // Way out-of-band: 851006250 + 6250*768 = 855806250 (offset +3806250)
@@ -207,6 +210,7 @@ fn channel_manager_timeout_lifecycle() {
         decode_audio: false,
         max_channels: None,
         iq_delivery: IqDelivery::Lossless,
+        passband: Passband::Flat,
     });
     let ident_table = make_ident_table();
 

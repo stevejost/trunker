@@ -7,6 +7,7 @@ use num_complex::Complex;
 
 use super::cf32_reader::Cf32Reader;
 use super::error::SdrError;
+use super::passband::Passband;
 use super::sdrplay_source::SdrplaySource;
 use super::soapy_source::SoapySource;
 use super::u8_reader::U8Reader;
@@ -30,6 +31,17 @@ impl SampleSource {
     /// Whether this is live SDR hardware rather than a file.
     pub fn is_live(&self) -> bool {
         matches!(self, SampleSource::Soapy(_) | SampleSource::Sdrplay(_))
+    }
+
+    /// The analog passband in front of the samples (#168): the tuner
+    /// filter of a live radio, or [`Passband::Flat`] for a file, whose
+    /// filter is not recorded, so its band is used to the digital limit.
+    pub fn passband(&self) -> Passband {
+        match self {
+            SampleSource::Cf32(_) | SampleSource::U8(_) | SampleSource::Wav(_) => Passband::Flat,
+            SampleSource::Soapy(source) => source.passband(),
+            SampleSource::Sdrplay(source) => source.passband(),
+        }
     }
 
     /// Returns shared SDR reader stats handles, or `None` for file-based sources.
@@ -110,6 +122,7 @@ mod tests {
         assert!(!source.is_live());
         assert!(source.sdr_stats_handles().is_none());
         assert!(source.device_error().is_none());
+        assert_eq!(source.passband(), Passband::Flat);
         assert_eq!(source.count(), 2);
     }
 
@@ -125,6 +138,7 @@ mod tests {
         let source = SampleSource::Wav(WavIqReader::open(file.path()).unwrap());
         assert!(!source.is_live());
         assert!(source.sdr_stats_handles().is_none());
+        assert_eq!(source.passband(), Passband::Flat);
         assert_eq!(source.collect::<Vec<_>>(), [Complex::new(0.5, -0.5)]);
     }
 }

@@ -79,8 +79,10 @@ order, locks the first that sends TSBKs, and after 2 s without one probes
 the others (the lost one last). It also learns the alternates the site
 announces (RFSS_STS_BCST, SCCB). After a switch it holds TSBKs back until an
 RFSS_STS_BCST shows the same system, RFSS and site. There is no retuning, so
-every candidate must be inside the usable 80% of the capture; others are
-skipped with a warning. With no `--frequency`, the control channel is
+every candidate must be inside the usable band of the capture (the radio's
+filter passband, or for files and RTL-SDR dongles the whole sampled band,
+less a 25 kHz guard); others are skipped with a warning. Voice channels
+outside it are skipped too. With no `--frequency`, the control channel is
 `--center-freq`. In `--json-output` mode each lock and loss is a line:
 
 ```bash

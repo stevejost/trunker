@@ -30,6 +30,7 @@ use crate::p25::tsbk::{Tsbk, TsbkPayload};
 use crate::p25::types::{Frequency, Nac};
 use crate::pipeline::{self, ChannelPipeline, PipelineConfig};
 use crate::sdr::pacer::Pacer;
+use crate::sdr::passband::{Passband, UsableBand};
 use crate::sdr::sample_source::{SampleSource, SdrStatsHandles};
 
 /// Configuration for the wideband trunked decoder.
@@ -125,6 +126,7 @@ pub fn decode_trunked_to(
     let mut decoder = TrunkedDecoder::new(
         config,
         iq_delivery_for(source),
+        source.passband(),
         source.sdr_stats_handles(),
         out,
     )?;
@@ -300,19 +302,23 @@ struct TrunkedDecoder<'a, W: Write> {
 
 impl<'a, W: Write> TrunkedDecoder<'a, W> {
     /// Set up a decode probing the first control channel candidate.
+    /// Control and voice channels are followed only inside the usable
+    /// band of a source with `passband` (#168).
     fn new(
         config: &'a TrunkedDecoderConfig,
         iq_delivery: IqDelivery,
+        passband: Passband,
         sdr_handles: Option<SdrStatsHandles>,
         out: W,
     ) -> anyhow::Result<Self> {
         let cc_follower = CcFollower::new(
             Frequency::from_hz(config.center_frequency),
             config.sample_rate,
+            UsableBand::new(config.sample_rate, passband),
             &control_channel_candidates(config),
             FollowTimings::at_sample_rate(config.sample_rate),
         )?;
-        let voice = VoiceCalls::new(config, iq_delivery)?;
+        let voice = VoiceCalls::new(config, iq_delivery, passband)?;
         let cc = ControlReceiver::new(
             config,
             cc_follower.frequency(),
@@ -730,6 +736,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             dropped_calls = self.voice.channel_manager.dropped_calls(),
             dropped_grants = self.voice.channel_manager.dropped_grants(),
             peak_demand = self.voice.channel_manager.peak_demand(),
+            out_of_band_grants = self.voice.channel_manager.out_of_band_grants(),
             "trunked decode complete"
         );
         if let Some(warning) = dropped_calls_summary(
@@ -948,7 +955,11 @@ impl VoiceCalls {
     /// Build the channel manager, with the channelizer unless the config
     /// asks for the per-channel DDC, and the recorder from the decoder
     /// config. Fails when the sample rate is not a multiple of the IF.
-    fn new(config: &TrunkedDecoderConfig, iq_delivery: IqDelivery) -> anyhow::Result<Self> {
+    fn new(
+        config: &TrunkedDecoderConfig,
+        iq_delivery: IqDelivery,
+        passband: Passband,
+    ) -> anyhow::Result<Self> {
         let manager_config = ChannelManagerConfig {
             center_frequency: Frequency::from_hz(config.center_frequency),
             sample_rate: config.sample_rate,
@@ -958,6 +969,7 @@ impl VoiceCalls {
             decode_audio: config.decode_audio,
             max_channels: config.max_voices,
             iq_delivery,
+            passband,
         };
         let channel_manager = ChannelManager::with_front_end(manager_config, config.front_end)?;
         let recorder = config
@@ -1310,6 +1322,7 @@ mod tests {
             decode_audio: false,
             max_channels: None,
             iq_delivery: IqDelivery::Lossless,
+            passband: Passband::Flat,
         }
     }
 
@@ -1763,8 +1776,14 @@ mod tests {
     /// A decoder writing to a buffer, with one call announced on the
     /// in-band channel and its first audio pending delivery.
     fn decoder_with_call(config: &TrunkedDecoderConfig) -> TrunkedDecoder<'_, Vec<u8>> {
-        let mut decoder =
-            TrunkedDecoder::new(config, IqDelivery::Lossless, None, Vec::new()).unwrap();
+        let mut decoder = TrunkedDecoder::new(
+            config,
+            IqDelivery::Lossless,
+            Passband::Flat,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
         decoder
             .voice
             .handle_grants(&grant(0x6009, 100, 4242), &ident_table());
@@ -1815,6 +1834,7 @@ mod tests {
         decoder.cc_follower = CcFollower::new(
             Frequency::from_hz(config.center_frequency),
             config.sample_rate,
+            UsableBand::new(config.sample_rate, Passband::Flat),
             &control_channel_candidates(&config),
             SHORT_TIMINGS,
         )
@@ -1945,6 +1965,7 @@ mod tests {
         decoder.cc_follower = CcFollower::new(
             Frequency::from_hz(config.center_frequency),
             config.sample_rate,
+            UsableBand::new(config.sample_rate, Passband::Flat),
             &[Frequency::from_hz(ALTERNATE_CC_HZ)],
             FollowTimings::at_sample_rate(config.sample_rate),
         )
@@ -2070,9 +2091,15 @@ mod tests {
         let mut config = decoder_config(None);
         config.control_channels = vec![860_000_000];
 
-        let error = TrunkedDecoder::new(&config, IqDelivery::Lossless, None, Vec::new())
-            .err()
-            .expect("an out-of-window control channel is an error");
+        let error = TrunkedDecoder::new(
+            &config,
+            IqDelivery::Lossless,
+            Passband::Flat,
+            None,
+            Vec::new(),
+        )
+        .err()
+        .expect("an out-of-window control channel is an error");
 
         assert!(error.to_string().contains("usable window"), "{error}");
         assert!(error.to_string().contains("860000000"), "{error}");
@@ -2276,8 +2303,14 @@ mod tests {
     /// A JSON-mode decoder capped at one voice channel, which knows the
     /// test channels.
     fn capped_decoder(config: &TrunkedDecoderConfig) -> TrunkedDecoder<'_, Vec<u8>> {
-        let mut decoder =
-            TrunkedDecoder::new(config, IqDelivery::Lossless, None, Vec::new()).unwrap();
+        let mut decoder = TrunkedDecoder::new(
+            config,
+            IqDelivery::Lossless,
+            Passband::Flat,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
         decoder.ident_table = ident_table();
         decoder
     }
