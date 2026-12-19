@@ -29,14 +29,17 @@ use num_complex::Complex;
 /// equal within the noise (2.8 to 3.0%), and the #172 RUSH1M clips
 /// ranked 0.001 and 0.002 above 0.005.
 ///
-/// The cost is a keyup: after a step up from noise the output is too
-/// loud until the estimate catches up, within 2x of the reference after
-/// ln(0.75)/ln(1 - alpha) = 288 samples (60 symbols, 12 ms), against 57
-/// at 0.005. A voice pipeline starts a median 447 ms before the first
-/// header data unit's NID (#201), so it is in the EMA by then; the
-/// Gardner error is normalised and the Costas detector clipped
-/// ([`CostasParams::error_clip`](crate::params::CostasParams::error_clip)),
-/// so the overshoot cannot kick either loop far.
+/// The cost is in steps of level. After a step up from noise (a keyup)
+/// the output is too loud until the estimate catches up, within 2x of
+/// the reference after ln(0.75)/ln(1 - alpha) = 288 samples (60 symbols,
+/// 12 ms), against 57 at 0.005. A voice pipeline starts a median 447 ms
+/// before the first header data unit's NID (#201), so it is in the EMA
+/// by then; the Gardner error is normalised and the Costas detector
+/// clipped ([`CostasParams::error_clip`](crate::params::CostasParams::error_clip)),
+/// so the overshoot cannot kick either loop far. After a step down the
+/// output is too quiet for longer: a control channel at 0 Hz under a DC
+/// 20 dB above it gets its first TSBK two TSDUs later once the DC
+/// blocker switches on (`tests/dc_start_synthetic.rs`).
 pub const DEFAULT_ALPHA: f32 = 0.001;
 
 /// Default target RMS amplitude after normalization (full scale 1.0).
@@ -53,9 +56,8 @@ const MIN_POWER: f32 = 1e-12;
 /// A fixed seed is wrong by orders of magnitude on a real channel (about
 /// -44 dBFS against a seed of 0 dB), and an EMA of alpha 0.005 needs
 /// about 2000 samples (81 ms at the 24 kHz IF) to forget it (#116), and
-/// one of 0.001 five times as long; the
-/// running mean is right from the first sample and as smooth as the EMA
-/// after 1/alpha samples.
+/// one of 0.001 five times as long; the running mean is right from the
+/// first sample and as smooth as the EMA after 1/alpha samples.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WarmStartPower {
     /// Smoothing factor of the EMA, per sample (0..1].
