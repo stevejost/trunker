@@ -20,6 +20,7 @@ use crate::decode::heartbeat::HeartbeatState;
 use crate::decode::quality::QualityTally;
 use crate::dsp::afc::LoError;
 use crate::dsp::channelizer::{ChannelTap, Channelizer};
+use crate::investigate::{ChannelRecorder, InvestigateHandle};
 use crate::output::call_recorder::{CallRecorder, CompletedRecording};
 use crate::output::call_writer::AudioFormat;
 use crate::output::json;
@@ -73,6 +74,10 @@ pub struct TrunkedDecoderConfig {
     /// For streaming a recorded file to live listeners. Live SDR input is
     /// already real time and should leave this off.
     pub realtime: bool,
+    /// The investigate buffer to keep every channel's recent IF, frames,
+    /// TSBKs and calls in (#236); `None` keeps nothing. It never changes
+    /// what the decoder outputs.
+    pub investigate: Option<InvestigateHandle>,
 }
 
 /// Seconds of signal between stats lines in stats mode.
@@ -156,6 +161,8 @@ struct ControlReceiver {
     /// Hertz the tap adds to the nominal offset to correct the LO error
     /// known when it was tuned; the pipeline's AFC removes the rest.
     lo_correction_hz: f64,
+    /// Keeps the channel's IF for the investigate buffer, if on.
+    recorder: Option<ChannelRecorder>,
 }
 
 impl ControlReceiver {
@@ -182,11 +189,19 @@ impl ControlReceiver {
             pipeline.seed_lo_error(lo_error);
         }
         let offset_hz = frequency.hz() as f64 - config.center_frequency as f64 + lo_correction_hz;
+        let recorder = config.investigate.as_ref().map(|investigate| {
+            investigate.control_recorder(
+                frequency,
+                channelizer.block_start() + 1,
+                lo_error.map(LoError::ppm),
+            )
+        });
         Ok(Self {
             pipeline,
             frequency,
             tap: channelizer.tap(offset_hz),
             lo_correction_hz,
+            recorder,
         })
     }
 
@@ -407,6 +422,13 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         let mut if_samples = std::mem::take(&mut self.cc_if);
         if_samples.clear();
         self.cc.extract(channelizer, &mut if_samples);
+        if let Some(investigate) = &self.config.investigate {
+            // IF sample m of the block is at sample count block_start + m·D + 1.
+            if let Some(recorder) = self.cc.recorder.as_mut() {
+                recorder.record_block(channelizer.block_start() + 1, &if_samples);
+            }
+            investigate.set_now(self.voice.channel_manager.sample_count());
+        }
         let tunes = self.cc_tunes;
         let mut accepting = true;
         for &sample in &if_samples {
@@ -608,9 +630,16 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
                     &mut self.voice,
                     &tsbk,
                 );
-                if self.config.json_output {
+                let keep = self.config.investigate.as_ref();
+                if self.config.json_output || keep.is_some() {
                     let line = json::to_json_line(nac, &tsbk, &self.ident_table);
-                    let _ = writeln!(self.out, "{line}");
+                    if self.config.json_output {
+                        let _ = writeln!(self.out, "{line}");
+                    }
+                    if let Some(investigate) = keep {
+                        let sample = self.voice.channel_manager.sample_count();
+                        investigate.note_cc_line(sample, &line);
+                    }
                 }
                 let now = self.stream_time();
                 self.voice
@@ -954,6 +983,8 @@ struct VoiceCalls {
     /// Active supergroup patches, which label the calls on a supergroup
     /// (#174).
     patches: PatchTable,
+    /// The investigate buffer, told of every call event, if on.
+    investigate: Option<InvestigateHandle>,
 }
 
 impl VoiceCalls {
@@ -975,12 +1006,17 @@ impl VoiceCalls {
             iq_delivery,
             passband,
         };
-        let channel_manager = ChannelManager::new(manager_config)?;
+        let mut channel_manager = ChannelManager::new(manager_config)?;
+        if let Some(investigate) = &config.investigate {
+            channel_manager.set_investigate(investigate.clone());
+        }
         let recorder = config
             .output_dir
             .as_deref()
             .map(|dir| CallRecorder::new(dir, config.audio_format));
-        Ok(Self::with_parts(channel_manager, recorder))
+        let mut voice = Self::with_parts(channel_manager, recorder);
+        voice.investigate = config.investigate.clone();
+        Ok(voice)
     }
 
     /// Assemble from an existing channel manager and recorder.
@@ -991,6 +1027,7 @@ impl VoiceCalls {
             call_stream: CallStream::new(),
             call_events: Vec::new(),
             patches: PatchTable::new(),
+            investigate: None,
         }
     }
 
@@ -1042,6 +1079,9 @@ impl VoiceCalls {
                 && let Some(completed) = recorder.handle_event(&event)
             {
                 log_completed_recording(&completed);
+            }
+            if let Some(investigate) = &self.investigate {
+                investigate.note_call(&event, self.channel_manager.sample_count());
             }
             if accepting && let Some(sink) = sink.as_deref_mut() {
                 accepting = sink.handle(DecoderEvent::Call(event));
@@ -1826,6 +1866,7 @@ mod tests {
             heartbeat_seconds: 0,
             control_channels: Vec::new(),
             realtime: false,
+            investigate: None,
         }
     }
 
@@ -2200,6 +2241,7 @@ mod tests {
             heartbeat_seconds: 10,
             control_channels: vec![],
             realtime: false,
+            investigate: None,
         };
         assert_eq!(config.sample_rate, 2_400_000);
         assert_eq!(config.center_frequency, 852_350_000);

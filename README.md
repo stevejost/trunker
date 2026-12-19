@@ -254,6 +254,18 @@ if any of its talkgroups is avoided, the patched call is not played and
 raises no emergency alert. Avoid on a patched call avoids the supergroup
 only, so the other members' own calls still play.
 
+With `--web`, `p25 trunk` keeps the last stretch of every channel it
+follows in memory, so a conversation can be saved for investigation after
+you hear something odd. `--investigate-buffer SECONDS` sets how far back
+it reaches: 120 by default, at most 600, and 0 turns it off. The buffer
+holds at most 256 MB of memory. Saves go to
+`$XDG_DATA_HOME/trunker/investigations` (`~/.local/share/trunker/investigations`
+without it; `%LOCALAPPDATA%\trunker\investigations` on Windows), a folder
+capped at 2 GB: once it is full, new saves are refused and nothing is
+deleted to make room. Saves older than 14 days are deleted. Encrypted
+calls are never saved. The page offers the feature only while the buffer
+is on.
+
 With `--web` or `--serve`, `p25 trunk` always logs to stderr (its
 listening address, warnings and errors), so run it under systemd or with
 `2>scanner.log` to keep them.

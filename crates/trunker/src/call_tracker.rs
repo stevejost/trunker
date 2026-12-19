@@ -33,7 +33,7 @@ pub enum EndReason {
 }
 
 /// Identifier for one call, unique within a [`CallTracker`]'s lifetime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CallId(u64);
 
 impl CallId {

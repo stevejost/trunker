@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AudioStore, DEFAULT_DELAY_SECONDS, OTHER_LIST, RECENT_LIMIT, Scanner, avoidExpiry, callTalkgroups, defaultSettings,
-  formatDuration, formatMHz, nextMorning, parseAudioFrame, parseSettings,
+  formatDuration, formatMHz, investigateRequest, nextMorning, parseAudioFrame, parseInvestigate, parseSettings,
 } from '../scanner.js';
 
 const T0 = Date.UTC(2026, 0, 15, 12, 0, 0);
@@ -924,4 +924,33 @@ test('patch: patch events are ignored; Recent keeps the call\'s talkgroups', () 
   patched(s, 1, T0);
   end(s, 1, T0 + 1000);
   assert.deepEqual(s.recent[0].talkgroups, MEMBERS);
+});
+
+test('investigate: the hello turns the feature on only when the server says so', () => {
+  const s = scanner();
+  assert.equal(s.investigateAvailable(), false, 'off before any hello');
+  s.setInvestigate({ type: 'hello', investigate: { enabled: true, window_s: 120 } });
+  assert.equal(s.investigateAvailable(), true);
+  assert.deepEqual(s.investigate, { enabled: true, windowSeconds: 120 });
+  s.setInvestigate(null);
+  assert.equal(s.investigateAvailable(), false, 'off while disconnected');
+  for (const hello of [
+    { type: 'hello' },
+    { type: 'hello', investigate: { enabled: false, window_s: 0 } },
+    { type: 'hello', investigate: { enabled: false, window_s: 120 } },
+    { type: 'hello', investigate: { enabled: true, window_s: 0 } },
+    { type: 'hello', investigate: { enabled: 'yes', window_s: 120 } },
+    { type: 'hello', investigate: { enabled: true, window_s: 1.5 } },
+    { type: 'hello', investigate: null },
+  ]) {
+    assert.deepEqual(parseInvestigate(hello), { enabled: false, windowSeconds: 0 }, JSON.stringify(hello));
+  }
+});
+
+test('investigate: a request is built only when the server can save', () => {
+  const on = parseInvestigate({ investigate: { enabled: true, window_s: 60 } });
+  assert.deepEqual(JSON.parse(investigateRequest(on, 7)), { type: 'investigate', call_id: 7 });
+  assert.equal(investigateRequest(parseInvestigate({}), 7), null);
+  assert.equal(investigateRequest(on, -1), null);
+  assert.equal(investigateRequest(on, '7'), null);
 });

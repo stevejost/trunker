@@ -295,8 +295,10 @@ fn factor_into_stages(total: usize, max_stage: usize) -> Result<Vec<usize>, Deci
     Err(DecimationError::NoValidFactoring { total, max_stage })
 }
 
-/// Modulation type for demodulation path selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Modulation type for demodulation path selection. Serialized as
+/// `c4fm` or `cqpsk` (investigation manifests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Modulation {
     /// C4FM (continuous 4-level FM) -- standard P25 modulation.
     C4fm,

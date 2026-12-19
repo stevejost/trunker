@@ -11,8 +11,10 @@ use super::descramble::Bootstrap;
 use super::enhance::{EnhanceErrors, should_mute, should_repeat};
 use super::frame::ReceivedFrame;
 
-/// What the vocoder does with a received frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the vocoder does with a received frame. Serialized in lower
+/// case (`clean`, `corrected`, ...) for investigation bundles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FrameClass {
     /// No bit errors corrected.
     Clean,

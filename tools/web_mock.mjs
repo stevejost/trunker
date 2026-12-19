@@ -106,7 +106,8 @@ server.on('upgrade', (req, socket) => {
   socket.on('close', () => clients.delete(socket));
   socket.on('error', () => clients.delete(socket));
   sendJson(socket, { type: 'hello', protocol: 'trunker-web', version: 1, system: SYSTEM,
-    audio: { codec: 'pcm_s16le', sample_rate: 8000, channels: 1, frame_ms: 20 } });
+    audio: { codec: 'pcm_s16le', sample_rate: 8000, channels: 1, frame_ms: 20 },
+    investigate: { enabled: false, window_s: 0 } });
   sendJson(socket, { type: 'talkgroups', talkgroups: TALKGROUPS });
   sendJson(socket, PATCH);
   for (const call of active.values()) sendJson(socket, call.start);

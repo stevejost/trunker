@@ -122,12 +122,27 @@ impl Leveler {
     /// Write the held block into `out`, at the end of a call. Returns
     /// whether there was one. The leveler is then ready for a new call.
     pub fn flush(&mut self, out: &mut Vec<i16>) -> bool {
+        self.flush_with_gain(out).is_some()
+    }
+
+    /// [`flush`](Leveler::flush), returning the gain at the last sample
+    /// of the block written (what [`end_gain`](Leveler::end_gain) gave
+    /// before the reset), or `None` when no block was held.
+    pub fn flush_with_gain(&mut self, out: &mut Vec<i16>) -> Option<f32> {
         // No block follows, so the look-ahead sees the block's own target.
         let written = self
             .held_target
             .is_some_and(|target| self.write_held(target, out));
+        let gain = if written { self.end_gain } else { None };
         self.discard();
-        written
+        gain
+    }
+
+    /// The linear gain at the last sample of the block written last
+    /// (1.0 is unity; [`VOCODER_GAIN`] when the limiter is not acting);
+    /// `None` before a block is written.
+    pub fn end_gain(&self) -> Option<f32> {
+        self.end_gain
     }
 
     /// Drop the held block unwritten, for a call cut off (for example once

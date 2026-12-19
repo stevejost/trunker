@@ -63,7 +63,9 @@ pub const CANDIDATE_MARGIN: u32 = 4;
 ///
 /// Controls whether the receiver accepts or rejects NIDs that fail
 /// integrity checks: BCH, the candidate match, or the channel's NAC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Serialized as `strict` or `permissive` (investigation manifests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum NidIntegrityPolicy {
     /// Reject NIDs that fail integrity checks. The receiver skips the
     /// data unit and waits for the next frame sync.
