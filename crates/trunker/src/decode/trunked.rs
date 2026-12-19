@@ -2503,6 +2503,25 @@ mod tests {
         }
     }
 
+    /// A MOT_GRG_CN_GRANT of `channel` to `supergroup`.
+    fn supergroup_grant(channel: u16, supergroup: u16, source: u32) -> Tsbk {
+        Tsbk {
+            header: TsbkHeader {
+                last_block: true,
+                protected: false,
+                // Raw opcode 0x02; under MFID $90 it is MOT_GRG_CN_GRANT.
+                opcode: TsbkOpcode::GroupVoiceChannelGrantUpdate,
+                manufacturer_id: crate::p25::consts::MFID_MOTOROLA,
+            },
+            payload: TsbkPayload::MotorolaGroupRegroupChannelGrant {
+                service_options: 0,
+                channel: ChannelNumber::new(channel),
+                supergroup: TalkgroupId::new(supergroup),
+                source: SourceId::new(source),
+            },
+        }
+    }
+
     /// A sink that keeps patch events and call starts.
     #[derive(Default)]
     struct PatchSink {
@@ -2536,7 +2555,10 @@ mod tests {
             ReceiverEvent::Tsbk(patch_announcement(100, [100, 100, 300])),
         );
         assert!(decoder.report_patch_events(Some(&mut sink)));
-        decoder.handle_cc_event(nac, ReceiverEvent::Tsbk(grant(0x6009, 100, 4242)));
+        decoder.handle_cc_event(
+            nac,
+            ReceiverEvent::Tsbk(supergroup_grant(0x6009, 100, 4242)),
+        );
         decoder.voice_events = vec![frame_with_quality(), terminator()];
         decoder.dispatch_voice_events(Some(&mut sink));
         decoder.finish(Some(&mut sink));
@@ -2559,7 +2581,7 @@ mod tests {
             [
                 "MOT_GRG_ADD_CMD",
                 "patch_started",
-                "GRP_V_CH_GRANT",
+                "MOT_GRG_CN_GRANT",
                 "voice_frame",
                 "call_quality",
                 "patch_ended",
@@ -2608,6 +2630,35 @@ mod tests {
         assert!(sink.starts[0].patched_talkgroups.is_empty());
         let out = String::from_utf8(decoder.out.clone()).unwrap();
         assert!(!out.contains("patched_talkgroups"), "{out}");
+    }
+
+    #[test]
+    fn a_standard_grant_of_a_supergroup_ends_its_patch_before_the_call() {
+        let mut config = decoder_config(None);
+        config.json_output = true;
+        let mut decoder = capped_decoder(&config);
+        decoder.quality = Some(QualityTally::new(config.modulation));
+        let mut sink = PatchSink::default();
+        let nac = Nac::new(0x5FC);
+
+        // 100 is patched with 300, then granted as a plain talkgroup: the
+        // patch was torn down, and the call is not a supergroup call.
+        decoder.handle_cc_event(
+            nac,
+            ReceiverEvent::Tsbk(patch_announcement(100, [100, 100, 300])),
+        );
+        decoder.handle_cc_event(nac, ReceiverEvent::Tsbk(grant(0x6009, 100, 4242)));
+        assert!(decoder.report_patch_events(Some(&mut sink)));
+        decoder.voice_events = vec![frame_with_quality(), terminator()];
+        decoder.dispatch_voice_events(Some(&mut sink));
+
+        let names: Vec<&str> = sink.patches.iter().map(PatchEvent::name).collect();
+        assert_eq!(names, ["patch_started", "patch_ended"]);
+        assert!(sink.starts[0].patched_talkgroups.is_empty());
+        let out = String::from_utf8(decoder.out.clone()).unwrap();
+        assert!(!out.contains("patched_talkgroups"), "{out}");
+        assert!(out.contains("\"call_quality\""), "{out}");
+        assert!(decoder.voice.patches.is_empty());
     }
 
     #[test]

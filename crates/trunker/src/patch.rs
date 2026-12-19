@@ -12,13 +12,23 @@
 //!   missing from any single announcement;
 //! - the supergroup ID is one of the members.
 //!
+//! - while a patch is announced, calls on its supergroup are granted with
+//!   the Motorola supergroup grants (MOT_GRG_CN_GRANT, _UPDT); after it
+//!   is torn down, the supergroup ID is granted with the standard group
+//!   grants again.
+//!
 //! A patch's members are therefore the union of the talkgroups announced
 //! within [`PATCH_EXPIRY`]. A patch not re-announced for that long ends
 //! ([`PatchEvent::Ended`]) with the members it had. A member drops out
 //! ([`PatchEvent::Updated`]) when the patch is re-announced without it for
 //! that long, so a patch that goes silent ends whole instead of shedding
-//! members first. The delete command (MOT_GRG_DEL_CMD) is not parsed, as
-//! its layout is not known, so expiry is the only end.
+//! members first.
+//!
+//! A patch also ends at once when its supergroup ID is granted with a
+//! standard group grant (GRP_V_CH_GRANT, _UPDT or _UPDT_EXP, MFID $00):
+//! that is a plain call on the talkgroup, so the patch is gone, and
+//! labelling the call with the old members would be wrong. The delete
+//! command (MOT_GRG_DEL_CMD) is not parsed, as its layout is not known.
 //!
 //! Time is the stream's own clock (seconds of signal since the decode
 //! began), never the wall clock, so a file decodes to the same events
@@ -37,10 +47,15 @@ use crate::p25::types::TalkgroupId;
 ///
 /// Measured on SRRCS (#174): over a 2 h control channel capture each
 /// active patch was re-announced about 1.4 times a second, with a median
-/// gap of 1 s and a longest gap of 9 s, and no delete command was seen. On
-/// the gold recordings the longest gap between announcements of a member
-/// is 2.2 s. 30 s is over three times the longest gap, so a patch outlives
-/// a burst of lost TSBKs, yet one that has gone ends within half a minute.
+/// gap of 1 s and a longest gap of 9 s. The longest gap between
+/// announcements of one member was measured on the gold recordings only:
+/// 2.2 s. 30 s is over three times the longest gap, so a patch outlives a
+/// burst of lost TSBKs, yet one that has gone ends within half a minute.
+///
+/// The 2 h capture held no delete command, but RUSH holds probable ones:
+/// unparsed 0x01/$90 TSBKs naming supergroup 4013 just after its last
+/// announcement, each followed by standard grants of 4013. Those grants
+/// end the patch (see the module docs); expiry ends the rest.
 pub const PATCH_EXPIRY: Duration = Duration::from_secs(30);
 
 /// The null talkgroup address, "no group", which is never a patch member
@@ -54,8 +69,9 @@ pub enum PatchEvent {
     Started(PatchChange),
     /// An active patch gained or lost members.
     Updated(PatchChange),
-    /// A patch was not re-announced within [`PATCH_EXPIRY`], or the
-    /// decoder stopped. Carries the members it last had.
+    /// A patch was not re-announced within [`PATCH_EXPIRY`], its
+    /// supergroup was granted with a standard group grant, or the decoder
+    /// stopped. Carries the members it last had.
     Ended(PatchChange),
 }
 
@@ -91,7 +107,7 @@ pub struct PatchChange {
 }
 
 /// One active patch.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ActivePatch {
     /// Each member and when it was last announced.
     members: BTreeMap<TalkgroupId, Duration>,
@@ -123,15 +139,46 @@ impl PatchTable {
 
     /// Take a control channel TSBK decoded at `now`: first expire what has
     /// not been re-announced, then apply the TSBK if it is a
-    /// MOT_GRG_ADD_CMD. Changes are pushed to `out` in that order.
+    /// MOT_GRG_ADD_CMD or a standard group grant. Changes are pushed to
+    /// `out` in that order.
     pub fn on_tsbk(&mut self, tsbk: &Tsbk, now: Duration, out: &mut Vec<PatchEvent>) {
         self.expire(now, out);
-        if let TsbkPayload::MotorolaGroupRegroupAdd {
-            supergroup,
-            talkgroups,
-        } = tsbk.payload
-        {
-            self.announce(supergroup, &talkgroups, now, out);
+        match tsbk.payload {
+            TsbkPayload::MotorolaGroupRegroupAdd {
+                supergroup,
+                talkgroups,
+            } => self.announce(supergroup, &talkgroups, now, out),
+            TsbkPayload::GroupVoiceChannelGrant { talkgroup, .. }
+            | TsbkPayload::GroupVoiceChannelGrantUpdateExplicit { talkgroup, .. } => {
+                self.standard_grant(talkgroup, now, out);
+            }
+            TsbkPayload::GroupVoiceChannelGrantUpdate {
+                talkgroup_a,
+                talkgroup_b,
+                ..
+            } => {
+                self.standard_grant(talkgroup_a, now, out);
+                self.standard_grant(talkgroup_b, now, out);
+            }
+            _ => {}
+        }
+    }
+
+    /// Apply a standard group grant (MFID $00) of `talkgroup` at `now`:
+    /// if `talkgroup` is an active supergroup, the system is granting it
+    /// as a plain talkgroup again, so its patch ends.
+    pub fn standard_grant(
+        &mut self,
+        talkgroup: TalkgroupId,
+        now: Duration,
+        out: &mut Vec<PatchEvent>,
+    ) {
+        if let Some(patch) = self.patches.remove(&talkgroup) {
+            out.push(PatchEvent::Ended(PatchChange {
+                supergroup: talkgroup,
+                members: patch.member_list(),
+                stream_time: now,
+            }));
         }
     }
 
@@ -150,20 +197,15 @@ impl PatchTable {
         now: Duration,
         out: &mut Vec<PatchEvent>,
     ) {
-        let announced = talkgroups
-            .iter()
-            .filter(|talkgroup| talkgroup.value() != NULL_TALKGROUP);
-        if supergroup.value() == NULL_TALKGROUP || announced.clone().next().is_none() {
+        let is_member = |talkgroup: &&TalkgroupId| talkgroup.value() != NULL_TALKGROUP;
+        if supergroup.value() == NULL_TALKGROUP || !talkgroups.iter().any(|tg| is_member(&tg)) {
             return;
         }
         let started = !self.patches.contains_key(&supergroup);
-        let patch = self.patches.entry(supergroup).or_insert(ActivePatch {
-            members: BTreeMap::new(),
-            last_announced: now,
-        });
+        let patch = self.patches.entry(supergroup).or_default();
         patch.last_announced = now;
         let before = patch.member_list();
-        for &talkgroup in announced {
+        for &talkgroup in talkgroups.iter().filter(is_member) {
             patch.members.insert(talkgroup, now);
         }
         patch.members.retain(|_, &mut seen| !is_stale(seen, now));
@@ -251,8 +293,10 @@ fn is_stale(seen: Duration, now: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::p25::consts::MFID_MOTOROLA;
+    use crate::p25::consts::{MFID_MOTOROLA, MFID_STANDARD};
+    use crate::p25::service_options::ServiceOptions;
     use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
+    use crate::p25::types::{ChannelNumber, SourceId};
 
     fn tg(id: u16) -> TalkgroupId {
         TalkgroupId::new(id)
@@ -322,6 +366,111 @@ mod tests {
                 talkgroups: slots.map(tg),
             },
         }
+    }
+
+    /// Take a TSBK with `payload` and `manufacturer_id` at `seconds`.
+    fn take(
+        table: &mut PatchTable,
+        manufacturer_id: u8,
+        payload: TsbkPayload,
+        seconds: f64,
+    ) -> Vec<PatchEvent> {
+        let tsbk = Tsbk {
+            header: TsbkHeader {
+                last_block: true,
+                protected: false,
+                opcode: TsbkOpcode::GroupVoiceChannelGrant,
+                manufacturer_id,
+            },
+            payload,
+        };
+        let mut out = Vec::new();
+        table.on_tsbk(&tsbk, at(seconds), &mut out);
+        out
+    }
+
+    /// A standard GRP_V_CH_GRANT of `talkgroup`, with a synthetic source.
+    fn standard_grant(talkgroup: u16) -> TsbkPayload {
+        TsbkPayload::GroupVoiceChannelGrant {
+            service_options: ServiceOptions::new(0),
+            channel: ChannelNumber::new(0x1001),
+            talkgroup: tg(talkgroup),
+            source: SourceId::new(1_000_001),
+        }
+    }
+
+    #[test]
+    fn a_standard_grant_of_the_supergroup_ends_the_patch() {
+        let mut table = PatchTable::new();
+        announce(&mut table, 3571, [3565, 3565, 3571], 0.0);
+        announce(&mut table, 3705, [3707, 3707, 3705], 0.0);
+        // A standard grant of a member, not a supergroup: no change.
+        assert!(take(&mut table, MFID_STANDARD, standard_grant(3565), 1.0).is_empty());
+        let ended = take(&mut table, MFID_STANDARD, standard_grant(3571), 2.0);
+        assert_eq!(
+            ended,
+            [PatchEvent::Ended(change(3571, &[3565, 3571], 2.0))]
+        );
+        assert!(table.members(tg(3571)).is_empty());
+        assert_eq!(table.members(tg(3705)), tgs(&[3705, 3707]));
+        // Announced again: a new patch.
+        let events = announce(&mut table, 3571, [3565, 3565, 3571], 3.0);
+        assert_eq!(
+            events,
+            [PatchEvent::Started(change(3571, &[3565, 3571], 3.0))]
+        );
+    }
+
+    #[test]
+    fn standard_grant_updates_end_the_patches_they_name() {
+        let mut table = PatchTable::new();
+        announce(&mut table, 3327, [3327, 3327, 3329], 0.0);
+        announce(&mut table, 3705, [3707, 3707, 3705], 0.0);
+        announce(&mut table, 4013, [4013, 4013, 4013], 0.0);
+        let update = TsbkPayload::GroupVoiceChannelGrantUpdate {
+            channel_a: ChannelNumber::new(0x1001),
+            talkgroup_a: tg(3705),
+            channel_b: ChannelNumber::new(0x1002),
+            talkgroup_b: tg(3327),
+        };
+        let ended = take(&mut table, MFID_STANDARD, update, 1.0);
+        assert_eq!(
+            ended,
+            [
+                PatchEvent::Ended(change(3705, &[3705, 3707], 1.0)),
+                PatchEvent::Ended(change(3327, &[3327, 3329], 1.0)),
+            ]
+        );
+        let explicit = TsbkPayload::GroupVoiceChannelGrantUpdateExplicit {
+            service_options: ServiceOptions::new(0),
+            transmit_channel: ChannelNumber::new(0x1001),
+            receive_channel: ChannelNumber::new(0xFFFF),
+            talkgroup: tg(4013),
+        };
+        let ended = take(&mut table, MFID_STANDARD, explicit, 2.0);
+        assert_eq!(ended, [PatchEvent::Ended(change(4013, &[4013], 2.0))]);
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn supergroup_grants_keep_the_patch() {
+        let mut table = PatchTable::new();
+        announce(&mut table, 3571, [3565, 3565, 3571], 0.0);
+        let grant = TsbkPayload::MotorolaGroupRegroupChannelGrant {
+            service_options: 0,
+            channel: ChannelNumber::new(0x1001),
+            supergroup: tg(3571),
+            source: SourceId::new(1_000_001),
+        };
+        assert!(take(&mut table, MFID_MOTOROLA, grant, 1.0).is_empty());
+        let update = TsbkPayload::MotorolaGroupRegroupChannelGrantUpdate {
+            channel_a: ChannelNumber::new(0x1001),
+            supergroup_a: tg(3571),
+            channel_b: ChannelNumber::new(0x1002),
+            supergroup_b: tg(3571),
+        };
+        assert!(take(&mut table, MFID_MOTOROLA, update, 2.0).is_empty());
+        assert_eq!(table.members(tg(3571)), tgs(&[3565, 3571]));
     }
 
     #[test]
