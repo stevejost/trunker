@@ -131,6 +131,8 @@ fn errata_locator<P: PolynomialCoefs>(
 mod tests {
     use super::*;
     use crate::p25::coding::galois::impl_polynomial_coefs;
+    use rand::rngs::SmallRng;
+    use rand::{Rng, SeedableRng};
 
     // A (24, 16, 9) code's storage: 2t = 8 syndromes, 24 symbols.
     impl_polynomial_coefs!(TestCoefs, 9, 24);
@@ -138,6 +140,9 @@ mod tests {
 
     /// Word length of the test code.
     const LENGTH: usize = 24;
+
+    /// Random words decoded in the codeword check.
+    const RANDOM_WORDS: usize = 20_000;
 
     /// The zero codeword with `value` added at each `(position, value)`.
     fn received(errata: &[(usize, Codeword)]) -> TestPoly {
@@ -218,6 +223,35 @@ mod tests {
         } else {
             assert!(!is_zero(&word), "decoded to the sent codeword");
         }
+    }
+
+    #[test]
+    fn every_correction_is_a_codeword() {
+        // Uniformly random words with random erasures are mostly beyond
+        // the radius. Whatever is accepted must have zero syndromes: the
+        // decoder before #170 returned some corrections that were not
+        // codewords. Without the final checks, the root count and the
+        // syndromes, this fails. Either check alone suffices here: with
+        // the root count kept, 3 million such words gave no non-codeword,
+        // so the syndrome check guards against a locator bug, not RF.
+        let mut rng = SmallRng::seed_from_u64(170);
+        let mut accepted = 0;
+        for _ in 0..RANDOM_WORDS {
+            let symbols: [u8; LENGTH] = std::array::from_fn(|_| rng.random_range(0..64));
+            let erased = rng.random_range(0..=TestCoefs::syndromes());
+            let erasures = rand::seq::index::sample(&mut rng, LENGTH, erased).into_vec();
+            let original = TestPoly::new(symbols.into_iter().map(Codeword::new));
+            let mut word = original;
+            match correct(&mut word, LENGTH, &erasures) {
+                Some(_) => {
+                    let syndromes = syndrome_polynomial(&word);
+                    assert!(is_zero(&syndromes), "{symbols:?}, erasures {erasures:?}");
+                    accepted += 1;
+                }
+                None => assert_eq!(word[..], original[..]),
+            }
+        }
+        assert!(accepted > 0, "no word decoded");
     }
 
     #[test]
