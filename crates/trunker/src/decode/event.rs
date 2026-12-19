@@ -15,6 +15,7 @@ use crate::p25::voice::control::LinkControlFields;
 use crate::p25::voice::crypto::CryptoControlFields;
 use crate::p25::voice::frame::VoiceFrame;
 use crate::p25::voice::header::VoiceHeaderFields;
+use crate::patch::PatchEvent;
 
 /// A decoded event from the P25 pipeline.
 ///
@@ -74,6 +75,10 @@ pub enum DecoderEvent {
 
     /// A call lifecycle event (start, audio, end) from the trunked decoder.
     Call(CallEvent),
+
+    /// A supergroup patch started, changed members or ended (#174), from
+    /// the trunked decoder.
+    Patch(PatchEvent),
 
     /// A periodic heartbeat for health monitoring.
     Heartbeat {

@@ -9,7 +9,8 @@
 //!    audio format (8 kHz mono `pcm_s16le` in 20 ms blocks);
 //! 2. a `talkgroups` text message with the `--talkgroups` table (empty
 //!    without one);
-//! 3. a `call_start` for every call in progress, then live events: the
+//! 3. a `patch_started` for every active supergroup patch (#174) and a
+//!    `call_start` for every call in progress, then live events: the
 //!    trunker-wire [`Event`](trunker_wire::Event) JSON as text messages;
 //! 4. audio as binary messages, one per 20 ms block of one call: call id
 //!    (u64 LE), sequence (u32 LE), then 160 i16 LE samples, levelled like
@@ -30,12 +31,13 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use crossbeam_channel::bounded;
 use serde::Serialize;
 use trunker::call_stream::{CallAudio, CallEvent};
+use trunker::patch::PatchEvent;
 use trunker_wire::{
     AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ, CallId, Event,
 };
@@ -202,6 +204,16 @@ impl WebSink {
         }
     }
 
+    /// Publish one patch change, and keep the patch for late joiners
+    /// while it is active.
+    pub fn handle_patch(&mut self, event: &PatchEvent) {
+        let (supergroup, event, replay) = self.book.patch(event, SystemTime::now());
+        let replay = replay.as_ref().and_then(event_message);
+        if let Some(message) = event_message(&event) {
+            lock(&self.hub).patch_changed(supergroup, replay, message);
+        }
+    }
+
     fn call_audio(&mut self, audio: &CallAudio) {
         if let Some(block) = self.book.level_audio(audio) {
             send_audio(&self.hub, &block);
@@ -212,7 +224,7 @@ impl WebSink {
 /// Send one leveled block of a call's audio to every client.
 fn send_audio(hub: &Mutex<Hub<Message>>, block: &AudioBlock) {
     let message = audio_message(block.call_id, block.sequence, block.pcm);
-    lock(hub).send_audio(block.system, block.talkgroup, &message);
+    lock(hub).send_audio(block.system, block.talkgroups, &message);
 }
 
 /// The `hello` text message.

@@ -87,6 +87,13 @@ def tsbk_times(parts):
     return times
 
 
+def is_patch(line):
+    """A patch event line (#174). It carries no TSBK, voice or call, so
+    it is dropped before timing: line_times places lines by their output
+    position, and a patch line would shift the voice lines around it."""
+    return str(line.get("type", "")).startswith("patch_")
+
+
 def line_times(lines):
     """Seconds from the first TSBK for every line, or None without a clock."""
     tsbk_lines = [n for n, line in enumerate(lines) if is_tsbk(line)]
@@ -211,7 +218,8 @@ def run_line(meta, version=None):
 def normalize(entry, version=None):
     with open(os.path.join(entry, "meta.json")) as f:
         meta = json.load(f)
-    lines = normalized.read_jsonl(os.path.join(entry, "stdout.jsonl"))
+    lines = [line for line in normalized.read_jsonl(os.path.join(entry, "stdout.jsonl"))
+             if not is_patch(line)]
     times = line_times(lines)
     if times is None:
         raise SystemExit(f"{entry}: fewer than two SYNC_BCST, so no clock")

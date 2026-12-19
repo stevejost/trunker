@@ -1124,6 +1124,20 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   matching. A line-by-line diff shows no key removed, no line moved, and
   no value changed other than system_time's "Z" and receive_frequency
   going from null to set.
+- **#174 (supergroup patches):** the decode is unchanged (voice frames,
+  calls, talkgroups, voice frequencies and all 12,151 TSBKs, in place);
+  lines 94,397 → 94,407. With the patch lines and `patched_talkgroups`
+  removed, the output is byte-identical. 10 lines are new: 3571 (3565,
+  3571), 3705 (3705, 3707) and 3327 (3327, 3329) start within 0.6 s and
+  last the whole run; 4013 (alone) runs 19.2–49.4 s and 103.6–110.5 s,
+  each time ended by the first standard GRP_V_CH_GRANT of 4013. That
+  grant follows unparsed 0x01/$90 TSBKs naming 4013 (probably the delete
+  command) a few hundred ms after its last announcement. 6,851 lines of
+  calls granted on an active supergroup gain `patched_talkgroups` (4,878
+  voice_frame, 1,151 link_control, 524 data_fragment, 259 crypto_control,
+  39 voice_header), and so do those calls' 42 call_quality lines.
+  `tools/score.py --extends` against #180: no TSBK missing, moved, extra
+  or changed.
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 

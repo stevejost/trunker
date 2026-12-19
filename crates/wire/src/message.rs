@@ -20,6 +20,11 @@ pub const PROTOCOL_NAME: &str = "trunker";
 /// receivers ignore the new fields. An old receiver rejects a
 /// `call_update` that carries no `source` as malformed, which `p25 listen`
 /// logs and skips; it needs the update for nothing, so it keeps playing.
+///
+/// Still 1 after supergroup patches (#174) added `call_start`'s
+/// `patched_talkgroups` and the `patch_started`, `patch_updated` and
+/// `patch_ended` events: old receivers ignore both, and new receivers
+/// default the field to empty for old senders.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Size of the call id at the start of an audio payload, in bytes.
@@ -63,6 +68,24 @@ pub struct Target {
     pub system: String,
     /// Talkgroup number (protocol-agnostic width).
     pub talkgroup: u32,
+}
+
+/// A supergroup patch (#174): talkgroups the system has patched together,
+/// whose calls it grants to the supergroup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Patch {
+    /// Operator-assigned system name.
+    pub system: String,
+    /// The talkgroup the patch's calls are granted to: their
+    /// `call_start` talkgroup.
+    pub supergroup: u32,
+    /// The patched talkgroups, ascending. On SRRCS the supergroup is one
+    /// of them. In `patch_ended`, those the patch last had.
+    pub members: Vec<u32>,
+    /// Wall-clock time of the change in milliseconds since the Unix
+    /// epoch. A `patch_started` replayed to a client that joins later
+    /// keeps the time the patch started, with its current members.
+    pub timestamp_ms: u64,
 }
 
 /// Audio encoding used by every [`AudioPacket`] on a connection.
@@ -187,6 +210,12 @@ pub enum Event {
         /// Service priority, 1 (lowest) to 7 (highest), when known.
         #[serde(default)]
         priority: Option<u8>,
+        /// When `talkgroup` is the supergroup of an active patch, the
+        /// patched talkgroups as the call started, ascending (#174).
+        /// Absent (empty) otherwise, and from older servers. A client
+        /// following a member talkgroup should take the call.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        patched_talkgroups: Vec<u32>,
     },
     /// Something about a started call changed. Only the changed fields
     /// are present.
@@ -220,6 +249,15 @@ pub enum Event {
         /// Wall-clock end time in milliseconds since the Unix epoch.
         timestamp_ms: u64,
     },
+    /// The system patched talkgroups into a supergroup (#174). Sent when
+    /// the patch is first heard, and replayed, with its current members,
+    /// to clients that join while it is active.
+    PatchStarted(Patch),
+    /// An active patch gained or lost members.
+    PatchUpdated(Patch),
+    /// A patch ended: it was not re-announced for a while, or the server
+    /// is stopping.
+    PatchEnded(Patch),
     /// An event type this version does not know; its fields are dropped.
     /// Servers never send it.
     #[serde(other)]
@@ -309,6 +347,16 @@ mod tests {
             encrypted: false,
             emergency: true,
             priority: Some(4),
+            patched_talkgroups: Vec::new(),
+        }
+    }
+
+    fn patch() -> Patch {
+        Patch {
+            system: "srrcs".into(),
+            supergroup: 3571,
+            members: vec![3565, 3571],
+            timestamp_ms: 1_700_000_000_000,
         }
     }
 
@@ -345,6 +393,60 @@ mod tests {
     }
 
     #[test]
+    fn call_start_lists_patched_talkgroups_only_when_patched() {
+        let json = serde_json::to_value(call_start()).unwrap();
+        assert!(json.get("patched_talkgroups").is_none());
+        let mut patched = call_start();
+        if let Event::CallStart {
+            patched_talkgroups, ..
+        } = &mut patched
+        {
+            *patched_talkgroups = vec![1234, 1240];
+        }
+        let json = serde_json::to_value(&patched).unwrap();
+        assert_eq!(json["patched_talkgroups"], serde_json::json!([1234, 1240]));
+        assert_eq!(serde_json::from_value::<Event>(json).unwrap(), patched);
+    }
+
+    #[test]
+    fn call_start_from_an_older_server_is_not_patched() {
+        let json = r#"{"type":"call_start","call_id":7,"system":"srrcs","talkgroup":1234,
+                       "source":null,"frequency_hz":851062500,"slot":null,
+                       "timestamp_ms":0}"#;
+        let Event::CallStart {
+            patched_talkgroups, ..
+        } = serde_json::from_str(json).unwrap()
+        else {
+            panic!("not a call_start");
+        };
+        assert!(patched_talkgroups.is_empty());
+    }
+
+    #[test]
+    fn patch_event_json_shape_is_stable() {
+        let json = serde_json::to_value(Event::PatchStarted(patch())).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "patch_started", "system": "srrcs", "supergroup": 3571,
+                "members": [3565, 3571], "timestamp_ms": 1_700_000_000_000u64
+            })
+        );
+        let updated = serde_json::to_value(Event::PatchUpdated(patch())).unwrap();
+        assert_eq!(updated["type"], "patch_updated");
+        let ended = serde_json::to_value(Event::PatchEnded(patch())).unwrap();
+        assert_eq!(ended["type"], "patch_ended");
+    }
+
+    #[test]
+    fn a_client_without_patches_ignores_patch_events() {
+        // What a receiver that predates patches does with one: the type is
+        // unknown to it, so it is skipped like any other.
+        let json = r#"{"type":"patch_merged","system":"srrcs","supergroup":1}"#;
+        assert_eq!(serde_json::from_str::<Event>(json).unwrap(), Event::Unknown);
+    }
+
+    #[test]
     fn events_round_trip() {
         let end = Event::CallEnd {
             call_id: CallId(7),
@@ -358,7 +460,14 @@ mod tests {
             emergency: None,
             encrypted: Some(true),
         };
-        for event in [call_start(), update, end] {
+        for event in [
+            call_start(),
+            update,
+            end,
+            Event::PatchStarted(patch()),
+            Event::PatchUpdated(patch()),
+            Event::PatchEnded(patch()),
+        ] {
             let json = serde_json::to_vec(&event).unwrap();
             assert_eq!(serde_json::from_slice::<Event>(&json).unwrap(), event);
         }

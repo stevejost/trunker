@@ -192,7 +192,7 @@ function badges(call) {
   const list = [];
   if (call.emergency) list.push(['EMERGENCY', 'emergency-b']);
   if (call.encrypted) list.push(['ENCRYPTED', 'encrypted']);
-  const level = scanner.priority(call.talkgroup);
+  const level = scanner.callPriority(call.talkgroups);
   if (level) list.push([`P${level}`, 'prio']);
   return list;
 }
@@ -204,12 +204,17 @@ function fillBadges(node, call) {
   node.replaceChildren(...badges(call).map(([text, cls]) => el('span', { class: `badge ${cls}` }, text)));
 }
 
-function talkgroupCell(talkgroup) {
+/** Tooltip of a call's talkgroups: names and numbers of a patch (#174), else none. */
+function patchTitle(talkgroups) {
+  return talkgroups.length > 1 ? `Patched: ${scanner.callDetail(talkgroups)}` : '';
+}
+
+function talkgroupCell(talkgroups) {
   const name = el('span', { class: 'tg-name' });
   const number = el('span', { class: 'tg-num' });
-  name.textContent = scanner.label(talkgroup);
-  number.textContent = String(talkgroup);
-  return el('span', {}, name, number);
+  name.textContent = scanner.callLabel(talkgroups);
+  number.textContent = talkgroups.join(' + ');
+  return el('span', { title: patchTitle(talkgroups) }, name, number);
 }
 
 function prioritySelect(talkgroup) {
@@ -265,7 +270,7 @@ function renderEmergency() {
   const first = alerts[0];
   const who = first.source === null ? '' : `, unit ${first.source}`;
   const more = alerts.length > 1 ? ` (+${alerts.length - 1} more)` : '';
-  setText($('emergency-text'), `EMERGENCY: ${scanner.label(first.talkgroup)} (TG ${first.talkgroup})${who}${more}`);
+  setText($('emergency-text'), `EMERGENCY: ${scanner.callDetail(first.talkgroups)}${who}${more}`);
 }
 
 function modeNote(wait, t) {
@@ -282,10 +287,12 @@ function renderNowPlaying(t) {
   setText(note, modeNote(wait, t));
   note.classList.toggle('holding', scanner.mode !== 'scan');
   $('now-live').classList.toggle('on', call !== null);
-  setText($('now-name'), call ? scanner.label(call.talkgroup) : (wait ? scanner.label(wait.talkgroup) : 'Waiting for calls'));
+  const talkgroups = call?.talkgroups ?? wait?.talkgroups ?? null;
+  setText($('now-name'), talkgroups ? scanner.callLabel(talkgroups) : 'Waiting for calls');
+  $('now-name').title = talkgroups ? patchTitle(talkgroups) : '';
   if (call) fillBadges($('now-badges'), call);
   else $('now-badges').replaceChildren();
-  setText($('now-tg'), call ? String(call.talkgroup) : '—');
+  setText($('now-tg'), call ? call.talkgroups.join(' + ') : '—');
   setText($('now-unit'), call ? unit(call.source) : '—');
   setText($('now-freq'), call ? `${formatMHz(call.frequencyHz)} MHz` : '—');
   setText($('now-dur'), call ? formatDuration(scanner.duration(call, t)) : '—');
@@ -293,7 +300,7 @@ function renderNowPlaying(t) {
   $('continue').disabled = call === null && wait === null;
   const select = $('now-priority');
   if (call && document.activeElement !== select) select.value = String(scanner.priority(call.talkgroup));
-  const lastTg = call?.talkgroup ?? scanner.lastTalkgroup;
+  const lastTg = scanner.holdCandidate();
   $('replay10').disabled = !player.running || lastTg === null;
   $('replay-note').hidden = player.clip === null;
 }
@@ -304,9 +311,9 @@ function renderActive(t) {
   $('active-empty').hidden = calls.length > 0;
   syncRows($('active-body'), calls, (c) => c.key, (call) => {
     const listen = el('button', { type: 'button', class: 'small', onclick: () => act((x) => scanner.listen(call.id, x)) }, 'Listen');
-    listen.setAttribute('aria-label', `Listen to ${scanner.label(call.talkgroup)}`);
+    listen.setAttribute('aria-label', `Listen to ${scanner.callLabel(call.talkgroups)}`);
     const row = el('tr', {},
-      el('td', {}, talkgroupCell(call.talkgroup), el('span', { class: 'badges' })),
+      el('td', {}, talkgroupCell(call.talkgroups), el('span', { class: 'badges' })),
       el('td'), el('td'), el('td'), el('td', {}, prioritySelect(call.talkgroup)),
       el('td', { class: 'actions' }, listen, el('span', { class: 'no-audio' }, 'no audio')));
     row.parts = { cells: row.children, listen, noAudio: row.querySelector('.no-audio') };
@@ -333,12 +340,12 @@ function renderRecent() {
   const calls = scanner.recent;
   $('recent-empty').hidden = calls.length > 0;
   syncRows($('recent-body'), calls, (c) => c.key, (call) => {
-    const label = scanner.label(call.talkgroup);
+    const label = scanner.callLabel(call.talkgroups);
     const replayButton = el('button', {
       type: 'button', class: 'small', 'aria-label': `Replay ${label} at ${clockTime(call.startMs)}`,
       onclick: () => replay(store.forCall(call.key), label),
     }, 'Replay');
-    const row = el('tr', {}, el('td', {}, clockTime(call.startMs)), el('td', {}, talkgroupCell(call.talkgroup)),
+    const row = el('tr', {}, el('td', {}, clockTime(call.startMs)), el('td', {}, talkgroupCell(call.talkgroups)),
       el('td', {}, unit(call.source)), el('td', {}, formatDuration(call.endMs - call.startMs)),
       el('td', { class: 'actions' }, call.encrypted ? el('span', { class: 'no-audio' }, 'encrypted') : replayButton));
     row.replayButton = replayButton;
@@ -478,7 +485,7 @@ function bindControls() {
     if (call) act((t) => scanner.setPriority(call.talkgroup, Number($('now-priority').value), t));
   });
   $('replay10').addEventListener('click', () => {
-    const talkgroup = scanner.current()?.talkgroup ?? scanner.lastTalkgroup;
+    const talkgroup = scanner.holdCandidate();
     if (talkgroup !== null) replay(store.lastOfTalkgroup(talkgroup, REPLAY_TAIL_BLOCKS), `last 10 s of ${scanner.label(talkgroup)}`);
   });
   $('replay-stop').addEventListener('click', () => player.stopClip());

@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use num_complex::Complex;
 
@@ -27,6 +28,7 @@ use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::tsbk::{Tsbk, TsbkPayload};
 use crate::p25::types::{Frequency, Nac};
+use crate::patch::{PatchEvent, PatchTable};
 use crate::pipeline::{self, ChannelPipeline, PipelineConfig};
 use crate::sdr::pacer::Pacer;
 use crate::sdr::passband::Passband;
@@ -234,8 +236,10 @@ struct TrunkedDecoder<'a, W: Write> {
     ident_table: IdentTable,
     /// TSBKs decoded so far.
     tsbk_count: u64,
-    /// Voice channels, calls and their consumers.
+    /// Voice channels, calls, patches and their consumers.
     voice: VoiceCalls,
+    /// Patch table changes not yet reported (reused buffer).
+    patch_events: Vec<PatchEvent>,
     /// Call stream inputs of the current step: voice events, channel
     /// expiries and held grants, in sample order (reused buffer).
     voice_events: Vec<CallInput>,
@@ -295,6 +299,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             ident_table: IdentTable::new(),
             tsbk_count: 0,
             voice,
+            patch_events: Vec::new(),
             voice_events: Vec::new(),
             pacer: config
                 .realtime
@@ -454,12 +459,32 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             return Ok(false);
         }
         if let ReceiverEvent::Tsbk(ref tsbk) = event
-            && !send(sink, DecoderEvent::Tsbk(tsbk.clone()))
+            && !send(sink.as_deref_mut(), DecoderEvent::Tsbk(tsbk.clone()))
         {
             return Ok(false);
         }
         self.handle_cc_event(nac, event);
-        Ok(true)
+        Ok(self.report_patch_events(sink))
+    }
+
+    /// Time since the decode began, on the stream's sample clock.
+    fn stream_time(&self) -> Duration {
+        let samples = self.cc_follower.samples_seen();
+        Duration::from_secs_f64(samples as f64 / f64::from(self.config.sample_rate))
+    }
+
+    /// Print a JSON line (in JSON mode) and send the sink an event for
+    /// each patch table change since the last report. Returns `false` if
+    /// the sink requested shutdown.
+    fn report_patch_events<S: EventSink + ?Sized>(&mut self, mut sink: Option<&mut S>) -> bool {
+        let mut accepting = true;
+        for event in self.patch_events.drain(..) {
+            if self.config.json_output {
+                let _ = writeln!(self.out, "{}", json::patch_line(&event));
+            }
+            accepting = accepting && send(sink.as_deref_mut(), DecoderEvent::Patch(event));
+        }
+        accepting
     }
 
     /// Before a used TSBK, which may carry a grant: handle every voice
@@ -541,6 +566,10 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
                     self.cc_tunes += 1;
                 }
                 FollowEvent::Acquired(acquired) => {
+                    // No patch could be re-announced while no control
+                    // channel was heard.
+                    let now = self.stream_time();
+                    self.voice.patches.renew(now);
                     if self.config.json_output {
                         let _ = writeln!(self.out, "{}", json::cc_acquired_line(&acquired));
                     }
@@ -560,7 +589,8 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
     }
 
     /// Handle a CC pipeline event: update the ident table, hand grants to
-    /// the voice channels and print the TSBK in JSON mode.
+    /// the voice channels, print the TSBK in JSON mode and update the
+    /// patch table, whose changes wait in `patch_events`.
     fn handle_cc_event(&mut self, nac: Nac, event: ReceiverEvent) {
         match event {
             ReceiverEvent::Nid(nid) => {
@@ -582,6 +612,10 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
                     let line = json::to_json_line(nac, &tsbk, &self.ident_table);
                     let _ = writeln!(self.out, "{line}");
                 }
+                let now = self.stream_time();
+                self.voice
+                    .patches
+                    .on_tsbk(&tsbk, now, &mut self.patch_events);
                 self.report_dropped_calls();
             }
             ReceiverEvent::Error(err) => {
@@ -663,6 +697,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
 
     /// Handle the voice events of samples already fed, then end every open
     /// call, which finalizes its recording, and deliver the end events.
+    /// Then end every active patch, as every call was.
     fn finish<S: EventSink + ?Sized>(&mut self, mut sink: Option<&mut S>) {
         let active_voice_channels = self.voice.channel_manager.active_channel_count();
         self.voice_events.clear();
@@ -671,11 +706,15 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         self.voice.finish();
         report_call_quality(
             &mut self.voice.call_stream,
+            &self.voice.patches,
             self.quality.as_mut(),
             self.config.json_output,
             &mut self.out,
         );
-        self.voice.deliver_call_events(sink);
+        self.voice.deliver_call_events(sink.as_deref_mut());
+        let now = self.stream_time();
+        self.voice.patches.finish(now, &mut self.patch_events);
+        self.report_patch_events(sink);
         self.report_channel_quality();
 
         tracing::info!(
@@ -780,22 +819,30 @@ fn dispatch_voice_events<S: EventSink + ?Sized>(
     mut quality: Option<&mut QualityTally>,
     mut sink: Option<&mut S>,
 ) -> bool {
-    process_voice_events(voice_events, stats, json_output, out);
+    process_voice_events(voice_events, &voice.patches, stats, json_output, out);
     if !json_output && let Some(tally) = quality.as_deref_mut() {
         note_interval_quality(voice_events, tally);
     }
     voice.handle_call_inputs(voice_events);
     if voice.call_stream.has_ended_call_quality() {
-        report_call_quality(&mut voice.call_stream, quality, json_output, out);
+        report_call_quality(
+            &mut voice.call_stream,
+            &voice.patches,
+            quality,
+            json_output,
+            out,
+        );
     }
 
     // Forward voice frames, decoded audio and call events to the sink.
     forward_voice_events(voice_events, sink.as_deref_mut()) && voice.deliver_call_events(sink)
 }
 
-/// Process voice channel events: count frames and emit JSON.
+/// Process voice channel events: count frames and emit JSON, labelled
+/// with `patches`.
 fn process_voice_events(
     voice_events: &[CallInput],
+    patches: &PatchTable,
     stats: &mut TrunkStats,
     json_output: bool,
     out: &mut impl Write,
@@ -805,7 +852,7 @@ fn process_voice_events(
             stats.voice_frames += 1;
         }
         if json_output {
-            emit_voice_event(voice_event, out);
+            emit_voice_event(voice_event, patches, out);
         }
     }
 }
@@ -821,9 +868,10 @@ fn note_interval_quality(voice_events: &[CallInput], tally: &mut QualityTally) {
 
 /// Take the quality of the calls ended so far from the call stream and,
 /// with `--quality`, add it to the tally and print a `call_quality` line
-/// per call in JSON mode.
+/// per call in JSON mode, labelled with `patches`.
 fn report_call_quality(
     call_stream: &mut CallStream,
+    patches: &PatchTable,
     mut quality: Option<&mut QualityTally>,
     json_output: bool,
     out: &mut impl Write,
@@ -834,7 +882,8 @@ fn report_call_quality(
         };
         tally.note_ended_call(&ended);
         if json_output {
-            let line = json::call_quality_line(&ended, tally.modulation());
+            let members = patches.members(ended.talkgroup);
+            let line = json::call_quality_line(&ended, &members, tally.modulation());
             let _ = writeln!(out, "{line}");
         }
     }
@@ -901,6 +950,9 @@ struct VoiceCalls {
     call_stream: CallStream,
     /// Call events not yet delivered (reused to avoid allocation).
     call_events: Vec<CallEvent>,
+    /// Active supergroup patches, which label the calls on a supergroup
+    /// (#174).
+    patches: PatchTable,
 }
 
 impl VoiceCalls {
@@ -937,6 +989,7 @@ impl VoiceCalls {
             recorder,
             call_stream: CallStream::new(),
             call_events: Vec::new(),
+            patches: PatchTable::new(),
         }
     }
 
@@ -971,7 +1024,8 @@ impl VoiceCalls {
     }
 
     /// Hand pending call events to the recorder, then to the event sink,
-    /// emptying the buffer.
+    /// emptying the buffer. A call starting on a patched supergroup gets
+    /// its patch's members.
     ///
     /// The recorder sees every event, so each announced call is recorded
     /// with the boundaries it is served with. The sink gets events until
@@ -979,7 +1033,10 @@ impl VoiceCalls {
     /// sink requested shutdown.
     fn deliver_call_events<S: EventSink + ?Sized>(&mut self, mut sink: Option<&mut S>) -> bool {
         let mut accepting = true;
-        for event in self.call_events.drain(..) {
+        for mut event in self.call_events.drain(..) {
+            if let CallEvent::Started(start) = &mut event {
+                start.patched_talkgroups = self.patches.members(start.talkgroup);
+            }
             if let Some(recorder) = self.recorder.as_mut()
                 && let Some(completed) = recorder.handle_event(&event)
             {
@@ -1070,32 +1127,40 @@ fn log_completed_recording(recording: &CompletedRecording) {
     );
 }
 
-/// Emit a voice channel event as a JSON line with call context.
-fn emit_voice_event(voice_event: &VoiceChannelEvent, out: &mut impl Write) {
+/// Emit a voice channel event as a JSON line with call context, which
+/// lists the members of the channel's patch if its talkgroup is a patched
+/// supergroup.
+fn emit_voice_event(voice_event: &VoiceChannelEvent, patches: &PatchTable, out: &mut impl Write) {
     let nac = voice_event.nac;
-    let freq = voice_event.frequency;
     let tg = voice_event.talkgroup;
-    let src = voice_event.source;
+    let context = || {
+        json::CallContext::new(
+            voice_event.frequency,
+            tg,
+            voice_event.source,
+            &patches.members(tg),
+        )
+    };
 
     match &voice_event.event {
         ReceiverEvent::VoiceFrame(vf) => {
-            let line = json::voice_frame_with_context(nac, vf, freq, tg, src);
+            let line = json::voice_frame_with_context(nac, vf, context());
             let _ = writeln!(out, "{line}");
         }
         ReceiverEvent::LinkControl(lc) => {
-            let line = json::link_control_with_context(nac, lc, freq, tg, src);
+            let line = json::link_control_with_context(nac, lc, context());
             let _ = writeln!(out, "{line}");
         }
         ReceiverEvent::CryptoControl(cc) => {
-            let line = json::crypto_control_with_context(nac, cc, freq, tg, src);
+            let line = json::crypto_control_with_context(nac, cc, context());
             let _ = writeln!(out, "{line}");
         }
         ReceiverEvent::VoiceHeader(hdr) => {
-            let line = json::voice_header_with_context(nac, hdr, freq, tg, src);
+            let line = json::voice_header_with_context(nac, hdr, context());
             let _ = writeln!(out, "{line}");
         }
         ReceiverEvent::DataFragment(frag) => {
-            let line = json::data_fragment_with_context(nac, *frag, freq, tg, src);
+            let line = json::data_fragment_with_context(nac, *frag, context());
             let _ = writeln!(out, "{line}");
         }
         ReceiverEvent::Nid(nid) => {
@@ -1272,7 +1337,9 @@ fn write_count_if_any(out: &mut impl Write, name: &str, total: u64, previous: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::call_stream::CallStart;
     use crate::call_tracker::EndReason;
+    use crate::decode::cc_follow::CcAcquired;
     use crate::decode::quality::{EventQuality, FrameQuality};
     use crate::p25::nid::{DataUnit, NetworkId};
     use crate::p25::service_options::ServiceOptions;
@@ -2418,6 +2485,219 @@ mod tests {
         assert_eq!(decode_lines, without_out.lines().collect::<Vec<_>>());
         assert!(!without_out.is_empty());
     }
+
+    /// A MOT_GRG_ADD_CMD patching `slots` into `supergroup`.
+    fn patch_announcement(supergroup: u16, slots: [u16; 3]) -> Tsbk {
+        Tsbk {
+            header: TsbkHeader {
+                last_block: true,
+                protected: false,
+                // Raw opcode 0x00; under MFID $90 it is MOT_GRG_ADD_CMD.
+                opcode: TsbkOpcode::GroupVoiceChannelGrant,
+                manufacturer_id: crate::p25::consts::MFID_MOTOROLA,
+            },
+            payload: TsbkPayload::MotorolaGroupRegroupAdd {
+                supergroup: TalkgroupId::new(supergroup),
+                talkgroups: slots.map(TalkgroupId::new),
+            },
+        }
+    }
+
+    /// A MOT_GRG_CN_GRANT of `channel` to `supergroup`.
+    fn supergroup_grant(channel: u16, supergroup: u16, source: u32) -> Tsbk {
+        Tsbk {
+            header: TsbkHeader {
+                last_block: true,
+                protected: false,
+                // Raw opcode 0x02; under MFID $90 it is MOT_GRG_CN_GRANT.
+                opcode: TsbkOpcode::GroupVoiceChannelGrantUpdate,
+                manufacturer_id: crate::p25::consts::MFID_MOTOROLA,
+            },
+            payload: TsbkPayload::MotorolaGroupRegroupChannelGrant {
+                service_options: 0,
+                channel: ChannelNumber::new(channel),
+                supergroup: TalkgroupId::new(supergroup),
+                source: SourceId::new(source),
+            },
+        }
+    }
+
+    /// A sink that keeps patch events and call starts.
+    #[derive(Default)]
+    struct PatchSink {
+        patches: Vec<PatchEvent>,
+        starts: Vec<CallStart>,
+    }
+
+    impl EventSink for PatchSink {
+        fn handle(&mut self, event: DecoderEvent) -> bool {
+            match event {
+                DecoderEvent::Patch(patch) => self.patches.push(patch),
+                DecoderEvent::Call(CallEvent::Started(start)) => self.starts.push(start),
+                _ => {}
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn a_call_on_a_patched_supergroup_carries_the_members_everywhere() {
+        let mut config = decoder_config(None);
+        config.json_output = true;
+        let mut decoder = capped_decoder(&config);
+        decoder.quality = Some(QualityTally::new(config.modulation));
+        let mut sink = PatchSink::default();
+        let nac = Nac::new(0x5FC);
+
+        // Talkgroup 100 is patched with 300, then a call on 100.
+        decoder.handle_cc_event(
+            nac,
+            ReceiverEvent::Tsbk(patch_announcement(100, [100, 100, 300])),
+        );
+        assert!(decoder.report_patch_events(Some(&mut sink)));
+        decoder.handle_cc_event(
+            nac,
+            ReceiverEvent::Tsbk(supergroup_grant(0x6009, 100, 4242)),
+        );
+        decoder.voice_events = vec![frame_with_quality(), terminator()];
+        decoder.dispatch_voice_events(Some(&mut sink));
+        decoder.finish(Some(&mut sink));
+
+        let out = String::from_utf8(decoder.out.clone()).unwrap();
+        let lines: Vec<serde_json::Value> = out
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let kind = |line: &serde_json::Value| {
+            line["type"]
+                .as_str()
+                .or(line["name"].as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let kinds: Vec<String> = lines.iter().map(kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                "MOT_GRG_ADD_CMD",
+                "patch_started",
+                "MOT_GRG_CN_GRANT",
+                "voice_frame",
+                "call_quality",
+                "patch_ended",
+                "channel_quality",
+                "channel_quality",
+            ],
+            "{out}"
+        );
+        let members = serde_json::json!([100, 300]);
+        assert_eq!(lines[1]["supergroup"], 100);
+        assert_eq!(lines[1]["members"], members);
+        assert_eq!(lines[3]["patched_talkgroups"], members, "voice context");
+        assert_eq!(lines[4]["patched_talkgroups"], members, "call_quality");
+        assert_eq!(lines[5]["members"], members);
+        assert!(
+            lines[2].get("patched_talkgroups").is_none(),
+            "TSBKs unchanged"
+        );
+
+        let names: Vec<&str> = sink.patches.iter().map(PatchEvent::name).collect();
+        assert_eq!(names, ["patch_started", "patch_ended"]);
+        let [start] = sink.starts.as_slice() else {
+            panic!("one call: {:?}", sink.starts);
+        };
+        let patched = [TalkgroupId::new(100), TalkgroupId::new(300)];
+        assert_eq!(start.patched_talkgroups, patched);
+    }
+
+    #[test]
+    fn calls_on_unpatched_talkgroups_carry_no_members() {
+        let mut config = decoder_config(None);
+        config.json_output = true;
+        let mut decoder = capped_decoder(&config);
+        let mut sink = PatchSink::default();
+        let nac = Nac::new(0x5FC);
+
+        // 100 is a member of supergroup 300, not a supergroup.
+        decoder.handle_cc_event(
+            nac,
+            ReceiverEvent::Tsbk(patch_announcement(300, [300, 300, 100])),
+        );
+        decoder.handle_cc_event(nac, ReceiverEvent::Tsbk(grant(0x6009, 100, 4242)));
+        decoder.voice_events = vec![frame_with_quality(), terminator()];
+        decoder.dispatch_voice_events(Some(&mut sink));
+
+        assert!(sink.starts[0].patched_talkgroups.is_empty());
+        let out = String::from_utf8(decoder.out.clone()).unwrap();
+        assert!(!out.contains("patched_talkgroups"), "{out}");
+    }
+
+    #[test]
+    fn a_standard_grant_of_a_supergroup_ends_its_patch_before_the_call() {
+        let mut config = decoder_config(None);
+        config.json_output = true;
+        let mut decoder = capped_decoder(&config);
+        decoder.quality = Some(QualityTally::new(config.modulation));
+        let mut sink = PatchSink::default();
+        let nac = Nac::new(0x5FC);
+
+        // 100 is patched with 300, then granted as a plain talkgroup: the
+        // patch was torn down, and the call is not a supergroup call.
+        decoder.handle_cc_event(
+            nac,
+            ReceiverEvent::Tsbk(patch_announcement(100, [100, 100, 300])),
+        );
+        decoder.handle_cc_event(nac, ReceiverEvent::Tsbk(grant(0x6009, 100, 4242)));
+        assert!(decoder.report_patch_events(Some(&mut sink)));
+        decoder.voice_events = vec![frame_with_quality(), terminator()];
+        decoder.dispatch_voice_events(Some(&mut sink));
+
+        let names: Vec<&str> = sink.patches.iter().map(PatchEvent::name).collect();
+        assert_eq!(names, ["patch_started", "patch_ended"]);
+        assert!(sink.starts[0].patched_talkgroups.is_empty());
+        let out = String::from_utf8(decoder.out.clone()).unwrap();
+        assert!(!out.contains("patched_talkgroups"), "{out}");
+        assert!(out.contains("\"call_quality\""), "{out}");
+        assert!(decoder.voice.patches.is_empty());
+    }
+
+    #[test]
+    fn reacquiring_the_control_channel_renews_the_patches() {
+        let config = decoder_config(None);
+        let mut decoder = capped_decoder(&config);
+        let nac = Nac::new(0x5FC);
+        decoder.handle_cc_event(
+            nac,
+            ReceiverEvent::Tsbk(patch_announcement(100, [100, 100, 300])),
+        );
+        assert!(decoder.report_patch_events(None::<&mut PatchSink>));
+        // Beyond the expiry, the control channel is acquired again.
+        for _ in 0..=PATCH_EXPIRY_SAMPLES {
+            decoder.cc_follower.tick(&mut Vec::new());
+        }
+        assert!(
+            decoder.stream_time() > crate::patch::PATCH_EXPIRY,
+            "stale by now"
+        );
+        decoder
+            .follow_events
+            .push(FollowEvent::Acquired(CcAcquired {
+                frequency: Frequency::from_hz(config.center_frequency),
+                nac,
+                site: None,
+            }));
+        assert!(
+            decoder
+                .handle_follow_events(None::<&mut PatchSink>)
+                .unwrap()
+        );
+        decoder.handle_cc_event(nac, ReceiverEvent::Tsbk(grant(0x6009, 200, 4242)));
+        assert!(decoder.patch_events.is_empty(), "still active");
+        assert_eq!(decoder.voice.patches.len(), 1);
+    }
+
+    /// Wideband samples in [`PATCH_EXPIRY`] at the test sample rate.
+    const PATCH_EXPIRY_SAMPLES: u64 = crate::patch::PATCH_EXPIRY.as_secs() * 2_400_000;
 
     #[test]
     fn quality_lines_are_not_printed_in_stats_mode() {

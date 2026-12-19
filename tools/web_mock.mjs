@@ -6,6 +6,8 @@
 //   node tools/web_mock.mjs [--host 127.0.0.1] [--port 8089]
 //
 // Mark "Sheriff Dispatch" P1 in the page to see it preempt Fire Dispatch.
+// Sheriff Tac 4 and Fire Tac 5 are patched into a supergroup (#174) for the
+// whole run; one call in the loop is granted on it.
 
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
@@ -26,9 +28,14 @@ const LOOP_MS = 40_000;
 
 const TALKGROUPS = [
   [4101, 'Sheriff Dispatch', 'Law Dispatch', 'Sheriff'], [4102, 'Sheriff Tac 2', 'Law Tac', 'Sheriff'],
-  [4103, 'Sheriff Tac 3', 'Law Tac', 'Sheriff'], [5201, 'Fire Dispatch', 'Fire Dispatch', 'Fire'],
-  [5205, 'Fire Tac 5', 'Fire-Tac', 'Fire'], [6301, 'Public Works 1', 'Public Works', 'County Services'],
+  [4103, 'Sheriff Tac 3', 'Law Tac', 'Sheriff'], [4104, 'Sheriff Tac 4', 'Law Tac', 'Sheriff'],
+  [5201, 'Fire Dispatch', 'Fire Dispatch', 'Fire'], [5205, 'Fire Tac 5', 'Fire-Tac', 'Fire'],
+  [6301, 'Public Works 1', 'Public Works', 'County Services'],
 ].map(([talkgroup, alpha_tag, tag, category]) => ({ talkgroup, alpha_tag, description: `${alpha_tag} (synthetic)`, tag, category, mode: 'D' }));
+
+// A supergroup patch as `p25 trunk --web` announces it: the supergroup is
+// one of its members, as on SRRCS.
+const PATCH = { type: 'patch_started', system: SYSTEM, supergroup: 4104, members: [4104, 5205], timestamp_ms: Date.now() };
 
 // [start ms, duration ms, talkgroup, source, flags]; 7001 is not in the table ("Other").
 const SCRIPT = [
@@ -36,6 +43,7 @@ const SCRIPT = [
   [3000, 8000, 4101, null, { update: 1105 }], [13000, 10000, 5205, 1207, {}],
   [15000, 6000, 4102, 1110, { emergency: true }], [24000, 5000, 7001, 1999, {}],
   [30000, 6000, 4101, 1104, {}], [31000, 5000, 6301, 1401, {}],
+  [33000, 6000, PATCH.supergroup, 1303, { patched: PATCH.members }],
 ];
 
 const clients = new Set();
@@ -100,6 +108,7 @@ server.on('upgrade', (req, socket) => {
   sendJson(socket, { type: 'hello', protocol: 'trunker-web', version: 1, system: SYSTEM,
     audio: { codec: 'pcm_s16le', sample_rate: 8000, channels: 1, frame_ms: 20 } });
   sendJson(socket, { type: 'talkgroups', talkgroups: TALKGROUPS });
+  sendJson(socket, PATCH);
   for (const call of active.values()) sendJson(socket, call.start);
   clients.add(socket);
 });
@@ -122,6 +131,7 @@ const steps = SCRIPT.flatMap(([at, duration, talkgroup, source, flags], index) =
   const list = [{ at, run: () => {
     const start = { type: 'call_start', call_id: nextCallId++, system: SYSTEM, talkgroup, source, frequency_hz: 851_012_500 + 25_000 * index,
       slot: null, timestamp_ms: Date.now(), emergency: !!flags.emergency, encrypted: !!flags.encrypted, priority: null };
+    if (flags.patched) start.patched_talkgroups = flags.patched;
     active.set(index, { start, seq: 0, frames: 0 });
     broadcast(start);
   } }, { at: at + duration, run: () => {

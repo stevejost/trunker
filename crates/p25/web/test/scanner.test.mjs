@@ -4,8 +4,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  AudioStore, DEFAULT_DELAY_SECONDS, OTHER_LIST, RECENT_LIMIT, Scanner, avoidExpiry, defaultSettings, formatDuration,
-  formatMHz, nextMorning, parseAudioFrame, parseSettings,
+  AudioStore, DEFAULT_DELAY_SECONDS, OTHER_LIST, RECENT_LIMIT, Scanner, avoidExpiry, callTalkgroups, defaultSettings,
+  formatDuration, formatMHz, nextMorning, parseAudioFrame, parseSettings,
 } from '../scanner.js';
 
 const T0 = Date.UTC(2026, 0, 15, 12, 0, 0);
@@ -515,7 +515,7 @@ test('delay: after a call ends the scanner waits for a reply on its talkgroup', 
   start(s, 2, 4101, T0 + 100);
   end(s, 1, T0 + 1000);
   assert.equal(s.currentId, null, 'other calls wait during the delay');
-  assert.equal(s.waiting(T0 + 1000).talkgroup, 5201);
+  assert.deepEqual(s.waiting(T0 + 1000).talkgroups, [5201]);
   start(s, 3, 5201, T0 + 2500);
   assert.equal(s.currentId, 3, 'the reply plays');
   assert.equal(s.waiting(T0 + 2500), null);
@@ -697,4 +697,231 @@ test('hold dept.: listen moves the hold to that call\'s department; the reply de
   assert.equal(s.currentId, null, 'delay waits on 4101');
   s.tick(T0 + 2040);
   assert.equal(s.currentId, 3, 'then another sheriff talkgroup, not fire');
+});
+
+// ---------- supergroup patches (#174) ----------
+
+// A synthetic patch: supergroup 4102 (Sheriff Tac 2, Sheriff) with member
+// 5205 (Fire Tac 5, Fire). As on SRRCS, the supergroup is one of the members.
+const SUPERGROUP = 4102;
+const MEMBERS = [4102, 5205];
+
+/** A call granted on the supergroup while the patch is active. */
+function patched(s, callId, at, extra = {}) {
+  return start(s, callId, SUPERGROUP, at, { patched_talkgroups: MEMBERS, ...extra });
+}
+
+test('patch: a call\'s talkgroups are its supergroup, then the other members', () => {
+  assert.deepEqual(callTalkgroups(4102, [4102, 5205]), [4102, 5205]);
+  assert.deepEqual(callTalkgroups(5205, [4102, 5205]), [5205, 4102], 'the granted talkgroup first');
+  assert.deepEqual(callTalkgroups(4102, undefined), [4102], 'unpatched, or an older server');
+  assert.deepEqual(callTalkgroups(4102, []), [4102]);
+  assert.deepEqual(callTalkgroups(4013, [4013]), [4013], 'a one-member patch is a plain call');
+  assert.deepEqual(callTalkgroups(4102, [5205, 'x', -1, 5205, null]), [4102, 5205], 'junk and repeats dropped');
+  assert.deepEqual(callTalkgroups(4102, 'nope'), [4102]);
+  const s = scanner();
+  patched(s, 1, T0);
+  start(s, 2, 4101, T0);
+  assert.deepEqual(s.calls.get(1).talkgroups, [4102, 5205]);
+  assert.deepEqual(s.calls.get(2).talkgroups, [4101]);
+  assert.equal(s.calls.get(1).talkgroup, SUPERGROUP, 'the call keeps its own talkgroup');
+});
+
+test('patch: the label names the supergroup, then the members, falling back to IDs', () => {
+  const s = scanner();
+  assert.equal(s.callLabel([4102, 5205]), 'Sheriff Tac 2 + Fire Tac 5');
+  assert.equal(s.callLabel([4101]), 'Sheriff Dispatch', 'an unpatched call is labelled as before');
+  assert.equal(s.callLabel([7001, 7002]), 'TG 7001 + TG 7002');
+  assert.equal(s.callDetail([4102, 7002]), 'Sheriff Tac 2 (TG 4102) + TG 7002 (TG 7002)');
+  assert.equal(s.callDetail([4101]), 'Sheriff Dispatch (TG 4101)');
+});
+
+test('patch: hold on a member plays the supergroup call, not other talkgroups', () => {
+  const s = scanner();
+  start(s, 1, 5205, T0);
+  s.setMode('hold', T0 + 10);
+  assert.equal(s.holdTalkgroup, 5205);
+  end(s, 1, T0 + 20);
+  start(s, 2, SUPERGROUP, T0 + 30);
+  assert.equal(s.currentId, null, 'the supergroup unpatched is another talkgroup');
+  patched(s, 3, T0 + 40);
+  assert.equal(s.currentId, 3, 'the patched call carries the held member');
+});
+
+test('patch: hold on the supergroup keeps playing its patched calls', () => {
+  const s = scanner();
+  patched(s, 1, T0);
+  s.setMode('hold', T0);
+  assert.equal(s.holdTalkgroup, SUPERGROUP);
+  end(s, 1, T0 + 10);
+  patched(s, 2, T0 + 20);
+  assert.equal(s.currentId, 2);
+});
+
+test('patch: hold dept. plays a patched call when any of its talkgroups is in the department', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0); // Fire Dispatch
+  s.setMode('dept', T0);
+  end(s, 1, T0 + 10);
+  start(s, 2, SUPERGROUP, T0 + 20);
+  assert.equal(s.currentId, null, 'Sheriff Tac 2 alone is not Fire');
+  patched(s, 3, T0 + 30);
+  assert.equal(s.currentId, 3, 'patched with Fire Tac 5');
+});
+
+test('patch: Hold dept. takes the department of the first member that has one', () => {
+  const s = scanner();
+  start(s, 1, 7001, T0, { patched_talkgroups: [7001, 5201] }); // no category, then Fire
+  assert.equal(s.deptCandidate(), 'Fire');
+  assert.ok(s.setMode('dept', T0));
+  assert.equal(s.holdDept, 'Fire');
+  end(s, 1, T0 + 10);
+  assert.equal(s.deptCandidate(), 'Fire', 'from the call that played last');
+  start(s, 2, 4101, T0 + 20);
+  s.listen(2, T0 + 30);
+  assert.equal(s.holdDept, 'Sheriff');
+  start(s, 3, 7001, T0 + 40, { patched_talkgroups: [7001, 5205] });
+  s.listen(3, T0 + 50);
+  assert.equal(s.holdDept, 'Fire', 'listen moves the hold to the patched call\'s department');
+});
+
+test('patch: avoiding any of its talkgroups keeps a patched call silent', () => {
+  const s = scanner();
+  s.avoid(5205, 'always', T0);
+  patched(s, 1, T0);
+  assert.equal(s.currentId, null, 'a member\'s avoid stops the patched call');
+  start(s, 2, 4101, T0 + 10);
+  assert.equal(s.currentId, 2);
+
+  const g = scanner();
+  patched(g, 1, T0);
+  assert.equal(g.currentId, 1);
+  g.avoid(SUPERGROUP, 'always', T0);
+  assert.equal(g.currentId, null, 'avoiding the supergroup stops it');
+  start(g, 2, 5205, T0 + 10);
+  assert.equal(g.currentId, 2, 'the member\'s own calls still play');
+});
+
+test('patch: Avoid on a patched call avoids its supergroup and stops it, even after Listen', () => {
+  const s = scanner();
+  patched(s, 1, T0);
+  start(s, 2, 4101, T0 + 10);
+  s.listen(1, T0 + 20);
+  s.avoid(s.current().talkgroup, '1h', T0 + 30);
+  assert.deepEqual(s.avoidedList(T0 + 30).map((a) => a.talkgroup), [SUPERGROUP]);
+  assert.equal(s.currentId, 2);
+  patched(s, 3, T0 + 40);
+  start(s, 4, 5205, T0 + 50);
+  end(s, 2, T0 + 60);
+  assert.equal(s.currentId, 4, 'the member\'s own calls still play');
+});
+
+test('patch: an unticked list skips the call only when every talkgroup\'s list is unticked', () => {
+  const s = scanner();
+  s.setListEnabled('Sheriff', false, T0);
+  patched(s, 1, T0);
+  assert.equal(s.currentId, 1, 'Fire is ticked');
+  s.setListEnabled('Fire', false, T0 + 10);
+  assert.equal(s.currentId, null);
+});
+
+test('patch: a member\'s priority applies to the patched call', () => {
+  const s = scanner();
+  s.setPriority(5205, 1, T0);
+  start(s, 1, 4101, T0);
+  patched(s, 2, T0 + 10);
+  assert.equal(s.currentId, 2, 'P1 on a member preempts a non-priority call');
+  assert.equal(s.rank(s.calls.get(2)), 1);
+  start(s, 3, SUPERGROUP, T0 + 20);
+  assert.equal(s.rank(s.calls.get(3)), 3, 'the supergroup alone has no priority');
+});
+
+test('patch: the best priority among the talkgroups counts, for preempting and being preempted', () => {
+  const s = scanner();
+  s.setPriority(SUPERGROUP, 2, T0);
+  s.setPriority(5205, 1, T0);
+  assert.equal(s.callPriority(MEMBERS), 1);
+  assert.equal(s.callPriority([4101]), 0);
+  s.setPriority(5205, 0, T0);
+  assert.equal(s.callPriority(MEMBERS), 2);
+
+  const p = scanner();
+  p.setPriority(5205, 2, T0);
+  p.setPriority(4101, 1, T0);
+  patched(p, 1, T0);
+  start(p, 2, 4101, T0 + 10);
+  assert.equal(p.currentId, 1, 'P1 does not preempt a call with a P2 member');
+});
+
+test('patch: emergency alerts unless one of its talkgroups is avoided; it busts a hold as before', () => {
+  const s = scanner();
+  patched(s, 1, T0, { emergency: true });
+  assert.equal(s.alerts.size, 1);
+  assert.deepEqual(s.alerts.get(s.calls.get(1).key).talkgroups, MEMBERS);
+  const m = scanner();
+  m.avoid(5205, 'always', T0);
+  patched(m, 1, T0, { emergency: true });
+  assert.equal(m.alerts.size, 0, 'a member\'s avoid silences the patched emergency');
+  assert.equal(m.currentId, null);
+  const a = scanner();
+  a.avoid(SUPERGROUP, 'always', T0);
+  patched(a, 1, T0, { emergency: true });
+  assert.equal(a.alerts.size, 0);
+  assert.equal(a.currentId, null);
+
+  const h = scanner();
+  start(h, 1, 5201, T0);
+  h.setMode('hold', T0);
+  patched(h, 2, T0 + 10, { emergency: true });
+  assert.equal(h.currentId, 2);
+});
+
+test('patch: Continue skips every talkgroup of the patched call', () => {
+  const s = scanner();
+  patched(s, 1, T0);
+  s.continueScan(T0 + 100);
+  assert.ok(s.isSkipped(SUPERGROUP, T0 + 200));
+  assert.ok(s.isSkipped(5205, T0 + 200));
+  patched(s, 2, T0 + 300);
+  assert.equal(s.currentId, null, 'the next transmission of the patch is skipped');
+  s.tick(T0 + 5100);
+  assert.equal(s.currentId, 2);
+});
+
+test('patch: during the delay a reply on any of the call\'s talkgroups plays', () => {
+  const s = delayed();
+  patched(s, 1, T0);
+  start(s, 2, 4101, T0 + 100);
+  end(s, 1, T0 + 1000);
+  assert.deepEqual(s.waiting(T0 + 1000).talkgroups, MEMBERS);
+  start(s, 3, 5205, T0 + 1500); // the patch has ended; the member replies on its own
+  assert.equal(s.currentId, 3);
+
+  const u = delayed();
+  start(u, 1, 5205, T0);
+  start(u, 2, 4101, T0 + 100);
+  end(u, 1, T0 + 1000);
+  patched(u, 3, T0 + 1500);
+  assert.equal(u.currentId, 3, 'a patched call carrying the waited-on talkgroup is a reply');
+});
+
+test('patch: avoiding any of its talkgroups ends the delay', () => {
+  const s = delayed();
+  patched(s, 1, T0);
+  start(s, 2, 4101, T0 + 100);
+  end(s, 1, T0 + 1000);
+  assert.notEqual(s.waiting(T0 + 1000), null);
+  s.avoid(5205, '15m', T0 + 1100);
+  assert.equal(s.currentId, 2, 'avoiding a member ends the delay');
+});
+
+test('patch: patch events are ignored; Recent keeps the call\'s talkgroups', () => {
+  const s = scanner();
+  const event = { type: 'patch_started', system: 'Synthetic', supergroup: SUPERGROUP, members: MEMBERS, timestamp_ms: T0 };
+  assert.equal(s.handleEvent(event, T0), false);
+  assert.equal(s.handleEvent({ ...event, type: 'patch_ended' }, T0), false);
+  assert.equal(s.calls.size, 0);
+  patched(s, 1, T0);
+  end(s, 1, T0 + 1000);
+  assert.deepEqual(s.recent[0].talkgroups, MEMBERS);
 });

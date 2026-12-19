@@ -174,5 +174,144 @@ class ScoreTest(unittest.TestCase):
             self.assertEqual(score.main([str(a)]), 0)
 
 
+
+SYNC = tsbk("SYNC_BCST", system_time="2026-12-17T18:02:24.225")
+PATCH = {"type": "patch_started", "supergroup": 3571, "talkgroups": [3565, 3571]}
+
+
+class ExtendsTest(unittest.TestCase):
+    """--extends: B's TSBKs matched to A's on A's keys only."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.directory)
+
+    def read(self, name, lines):
+        path = self.directory / name
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        return score.read_run(path)
+
+    def compare(self, lines_a, lines_b, extends=True):
+        return score.compare(self.read("a.jsonl", lines_a), self.read("b.jsonl", lines_b),
+                             (), extends)
+
+    def test_added_keys_match_and_are_reported_per_message_name(self):
+        lines_a = [STATUS, SYNC, STATUS]
+        lines_b = [{**STATUS, "flags": 1}, {**SYNC, "system_time_unreliable": True},
+                   {**STATUS, "flags": 2}]
+        result = self.compare(lines_a, lines_b)
+        check = result["tsbk"]
+        self.assertTrue(check["superset"])
+        self.assertEqual((check["matched"], check["changed"], check["changed_values"]),
+                         (3, [], {}))
+        self.assertEqual(result["added_keys"], {
+            "RFSS_STS_BCST": {"flags": {"lines": 2, "examples": [1, 2]}},
+            "SYNC_BCST": {"system_time_unreliable": {"lines": 1, "examples": [True]}},
+        })
+        self.assertFalse(self.compare(lines_a, lines_b, extends=False)["tsbk"]["superset"])
+
+    def test_changed_values_are_reported_per_key(self):
+        changed = {**SYNC, "system_time": SYNC["system_time"] + "Z"}
+        check = self.compare([STATUS, SYNC, NETWORK], [STATUS, changed, NETWORK])["tsbk"]
+        self.assertFalse(check["superset"])
+        self.assertEqual((check["missing"], check["extra"], check["changed"]), ([], [], [(2, 2)]))
+        self.assertEqual(check["changed_values"], {"SYNC_BCST": {"system_time": {
+            "lines": 1, "examples": [[SYNC["system_time"], changed["system_time"]]]}}})
+
+    def test_a_dropped_key_is_a_changed_value(self):
+        dropped = {key: value for key, value in STATUS.items() if key != "site_id"}
+        check = self.compare([STATUS], [dropped])["tsbk"]
+        self.assertFalse(check["superset"])
+        self.assertEqual(check["changed_values"]["RFSS_STS_BCST"]["site_id"]["examples"],
+                         [[12, "(absent)"]])
+
+    def test_missing_moved_and_filled_still_count(self):
+        check = self.compare([STATUS, GRANT, NETWORK], [STATUS, NETWORK])["tsbk"]
+        self.assertEqual(check["missing"], [2])
+        check = self.compare([STATUS, GRANT, NETWORK], [GRANT, STATUS, NETWORK])["tsbk"]
+        self.assertFalse(check["superset"])
+        self.assertEqual((check["missing"], len(check["moved"])), ([], 1))
+        check = self.compare([GRANT], [{**GRANT, "frequency": 851.625, "slot": 0}])["tsbk"]
+        self.assertTrue(check["superset"])
+        self.assertEqual(check["filled"], 1)
+
+    def test_new_line_kinds_are_reported_not_missing(self):
+        for extends in (False, True):
+            result = self.compare([STATUS, voice_frame(853.9)], [STATUS, PATCH, PATCH], extends)
+            self.assertTrue(result["tsbk"]["superset"])
+            self.assertEqual(result["tsbk"]["extra"], [])
+            self.assertEqual(result["kinds"],
+                             {"added": {"patch_started": 2}, "removed": {"voice_frame": 1}})
+
+    def test_unit_values_are_never_kept(self):
+        grant_a = {**GRANT, "source": 1}
+        result = self.compare([grant_a], [{**grant_a, "source": 2, "source_address": 9}])
+        self.assertEqual(result["tsbk"]["changed_values"]["GRP_V_CH_GRANT"]["source"],
+                         {"lines": 1, "examples": []})
+        self.assertEqual(result["added_keys"]["GRP_V_CH_GRANT"]["source_address"]["examples"], [])
+        self.assertEqual(score.examples_text("source", [], str), "(values not shown)")
+
+    def test_payloads_and_unknown_keys_are_never_kept(self):
+        # Synthetic values; the names are where unit addresses can hide.
+        unknown_a = tsbk("UNKNOWN", data="00AAAAAA00BBBBBB")
+        deny_a = tsbk("DENY_RSP", reason=0x77, additional=1111111)
+        lines_a = [STATUS, unknown_a, deny_a, NETWORK]
+        lines_b = [STATUS, {**unknown_a, "data": "00CCCCCC00DDDDDD"},
+                   {**deny_a, "additional": 2222222, "requester": 3333333}, NETWORK]
+        result = self.compare(lines_a, lines_b)
+        changed = result["tsbk"]["changed_values"]
+        self.assertEqual(changed["UNKNOWN"]["data"], {"lines": 1, "examples": []})
+        self.assertEqual(changed["DENY_RSP"]["additional"], {"lines": 1, "examples": []})
+        self.assertEqual(result["added_keys"],
+                         {"DENY_RSP": {"requester": {"lines": 1, "examples": []}}})
+        a = self.directory / "a.jsonl"
+        b = self.directory / "b.jsonl"
+        a.write_text("".join(json.dumps(line) + "\n" for line in lines_a))
+        b.write_text("".join(json.dumps(line) + "\n" for line in lines_b))
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            score.main([str(a), str(b), "--extends"])
+            score.main([str(a), str(b), "--extends", "--json"])
+        text = printed.getvalue()
+        for value in ("AAAAAA", "CCCCCC", "1111111", "2222222", "3333333"):
+            self.assertNotIn(value, text)
+        self.assertIn("UNKNOWN.data", text)
+        self.assertIn("(values not shown)", text)
+
+    def test_a_key_b_adds_shows_values_only_if_safe(self):
+        status_b = {**STATUS, "requester": 3333333, "talkgroup": 7}
+        added = self.compare([STATUS], [status_b])["added_keys"]["RFSS_STS_BCST"]
+        self.assertEqual(added["requester"]["examples"], [])
+        self.assertEqual(added["talkgroup"]["examples"], [7])
+
+    def test_a_moved_line_takes_its_b_line_from_another_gap(self):
+        # A's first grant is in B after STATUS and NETWORK, in the gap of
+        # A's second grant: it is moved, and the second grant is missing,
+        # not paired with it as a changed line.
+        grant_two = {**GRANT, "talkgroup": 8}
+        check = self.compare([GRANT, STATUS, NETWORK, grant_two],
+                             [STATUS, NETWORK, GRANT])["tsbk"]
+        self.assertFalse(check["superset"])
+        self.assertEqual((check["moved"], check["missing"], check["extra"]), ([1], [4], []))
+        self.assertEqual((check["changed"], check["changed_values"]), ([], {}))
+
+    def test_main_takes_extends_for_two_runs_only(self):
+        a = self.directory / "a.jsonl"
+        b = self.directory / "b.jsonl"
+        a.write_text(json.dumps(STATUS) + "\n")
+        b.write_text(json.dumps({**STATUS, "flags": 1}) + "\n" + json.dumps(PATCH) + "\n")
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.assertEqual(score.main([str(a), str(b), "--extends"]), 0)
+            self.assertEqual(score.main([str(a), str(b)]), 2)
+        text = printed.getvalue()
+        self.assertIn("RFSS_STS_BCST.flags", text)
+        self.assertIn("line kinds only in B: patch_started 1", text)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            score.main([str(a), "--extends"])
+
+
 if __name__ == "__main__":
     unittest.main()

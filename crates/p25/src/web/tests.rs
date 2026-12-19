@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use trunker::call_stream::{CallAudio, CallEnd, CallStart, CallUpdate};
 use trunker::call_tracker::{CallId as EngineCallId, EndReason};
 use trunker::p25::types::{Frequency, SourceId, TalkgroupId};
+use trunker::patch::PatchChange;
 use tungstenite::Message;
 
 use super::*;
@@ -104,6 +105,7 @@ fn start(id: u64, encrypted: bool) -> CallEvent {
         encrypted,
         emergency: false,
         priority: Some(4),
+        patched_talkgroups: Vec::new(),
     })
 }
 
@@ -194,6 +196,54 @@ fn feed_sends_hello_talkgroups_snapshot_then_live_events_and_audio() {
         json!({"type": "call_end", "call_id": 1, "reason": "terminator",
                "frame_count": 2, "timestamp_ms": STARTED_MS + 1000})
     );
+    sink.shutdown();
+}
+
+/// The next message, which must be `patch_started` of 4101 with 4101 and
+/// 4102; its `timestamp_ms` is the server's clock.
+fn expect_patch_started(client: &mut Client) {
+    let mut patch = next_json(client);
+    assert!(patch["timestamp_ms"].is_u64(), "{patch}");
+    patch.as_object_mut().unwrap().remove("timestamp_ms");
+    assert_eq!(
+        patch,
+        json!({"type": "patch_started", "system": SYSTEM, "supergroup": 4101,
+               "members": [4101, 4102]})
+    );
+}
+
+#[test]
+fn patches_go_live_and_are_replayed_before_calls_to_late_joiners() {
+    let (mut sink, address) = start_server();
+    let mut live = connect(address);
+    expect_greeting(&mut live);
+    wait_for_clients(&sink, 1);
+
+    let members = vec![TalkgroupId::new(4101), TalkgroupId::new(4102)];
+    sink.handle_patch(&PatchEvent::Started(PatchChange {
+        supergroup: TalkgroupId::new(4101),
+        members: members.clone(),
+        stream_time: Duration::from_secs(1),
+    }));
+    let CallEvent::Started(mut patched) = start(1, false) else {
+        unreachable!("start() is a call start")
+    };
+    patched.patched_talkgroups = members;
+    sink.handle_call(&CallEvent::Started(patched));
+
+    let call_start = json!({
+        "type": "call_start", "call_id": 1, "system": SYSTEM, "talkgroup": 4101,
+        "source": 1001, "frequency_hz": FREQUENCY_HZ, "slot": null,
+        "timestamp_ms": STARTED_MS, "encrypted": false, "emergency": false, "priority": 4,
+        "patched_talkgroups": [4101, 4102]
+    });
+    expect_patch_started(&mut live);
+    assert_eq!(next_json(&mut live), call_start);
+
+    let mut late = connect(address);
+    expect_greeting(&mut late);
+    expect_patch_started(&mut late);
+    assert_eq!(next_json(&mut late), call_start, "the patch comes first");
     sink.shutdown();
 }
 
