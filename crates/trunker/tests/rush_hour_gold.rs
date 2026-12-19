@@ -83,30 +83,17 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// #170 (Reed-Solomon erasure decoding of LC, ESS, HDU and TDULC). Voice
-// frames (59,296), calls (331), talkgroups, voice frequencies and all
-// 12,151 TSBKs are unchanged and in place (tools/score.py: no TSBK
-// missing, moved, extra or changed), and so is every --quality line.
-// Lines 94,407 -> 94,384; only link_control and crypto_control lines
-// change:
-// - 27 crypto_control lines are gone, each an all-zero ESS (algorithm ID
-//   0x00, key 0, MI 0): LDU2s whose 8 parity hexbits (12), 19 or 20 of 24
-//   hexbits (14) or 7 hexbits (1) failed their Hamming words. Read as 0,
-//   those words lay a few hexbits from the all-zero codeword, and the
-//   errors-only decoder emitted it: a miscorrection, and an encrypted
-//   vote on a clear call (no call's verdict changed). Now they fail.
-// - 13 link_control lines are gone, each an all-zero LC (GRP_V_CH_USR,
-//   talkgroup 0, not the grant's): LDU1s with 20 of 24 hexbits erased.
-// - 17 link_control lines are new: LDU1s with their last 8 hexbits
-//   erased and no other error (16), and one with 4 erased. Each of the 8
-//   GRP_V_CH_USR names its grant's talkgroup; 4 are GRP_V_CH_UPDT and 5
-//   adjacent-site broadcasts.
-// Per frequency (MHz: ESS gone / LC gone / LC new): 851.05 1/0/1,
-// 851.2625 3/0/0, 851.325 1/0/0, 851.3875 2/3/1, 851.4375 0/1/1,
-// 851.65 0/0/1, 851.8 1/2/3, 851.825 7/0/1, 852.25 0/0/1, 852.3 2/0/0,
-// 852.4625 0/0/1, 852.575 3/0/1, 852.6875 2/1/1, 852.7375 1/1/1,
-// 853.1625 1/0/0, 853.6125 2/2/2, 853.7125 0/2/0, 853.8 0/1/1,
-// 853.9 1/0/1. docs/DECODER.md has the earlier changes.
+// #224 (source erasures). The default output is unchanged: digest, lines
+// (94,384), voice frames (59,296), calls (331), talkgroups, voice
+// frequencies and all 12,151 TSBKs. Every call_quality and
+// channel_quality line gains `source_erasure`; it is 0 on all but 4 calls
+// and their channels, where 50 FC0 frames that clean speech follows move
+// from `repeated` to it, with their 15 corrected bits each. Per frequency
+// (MHz: frames, channel impaired %): 851.05 13, 0.57 -> 0; 851.325 12,
+// 0.24 -> 0; 851.75 4, 0.18 -> 0; 852.3 21, 0.53 -> 0. Those channels'
+// repeated_pct, corrected_bits_mean and fec_ber_pct fall with it; nothing
+// else changes, mos_estimate included (it still counts the erasures as
+// loss). docs/DECODER.md has the earlier changes.
 
 /// FNV-1a digest of the default JSON output (every line), on an x86_64
 /// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for
@@ -130,6 +117,13 @@ const EXPECTED_CALLS: usize = 331;
 /// None is in an encrypted call. Fewer means the rule stopped matching;
 /// more, that it may be taking real RF repeats out of the loss figures.
 const EXPECTED_FILL_FRAMES: u64 = 302;
+/// Voice frames proven to be source erasures (#224), summed over the
+/// call_quality lines and over the voice channel_quality lines: `FC0`
+/// runs with clean speech after them, all counted repeated before, in 4
+/// calls (851.05 13, 851.325 12, 851.75 4, 852.3 21). None is in an
+/// encrypted call. Fewer means the rule stopped matching; more, that it
+/// may be taking real RF repeats out of the loss figures.
+const EXPECTED_SOURCE_ERASURE_FRAMES: u64 = 50;
 /// Calls whose start named a non-zero source unit. A call started from a
 /// grant update or from voice on a known channel has no source yet.
 const EXPECTED_SOURCED_CALLS: usize = 320;
@@ -150,15 +144,15 @@ const GOOD_CHANNELS_MHZ: [f64; 3] = [851.05, 853.9, 853.2625];
 // Quality thresholds sit in the gaps between the two groups, with margin
 // on both sides. Measured on the current decode: the weak channels
 // 7.2-11.0 degrees, 15.1-18.8 dB, 0.99-3.12 % impaired; the good ones
-// 1.8-3.2 degrees, 26.5-32.9 dB, 0.0-0.57 % impaired. (#221 took the
-// end-of-transmission fill out of the impaired share: the weak channels
-// were 0.99-3.2 %, the good ones 0.0-0.96 %. #165 moved both
-// groups: the weak channels from 11.3-13.4 degrees and 5.1-9.2 %, the good
-// ones from 4.1-6.3 degrees.) The receiver round decodes 851.625 with
-// only 0.99 % impaired, as clean as 851.05, so the impaired share no
-// longer tells the groups apart: the weak channels are told by phase error
-// and SNR, which measure the signal, and the good channels must still stay
-// under GOOD_MAX_IMPAIRED_PCT.
+// 1.8-3.2 degrees, 26.5-32.9 dB, 0.0 % impaired. (#224 took 851.05's
+// source erasures out of the impaired share: it was 0.57 %. #221 took the
+// end-of-transmission fill out: the weak channels were 0.99-3.2 %, the
+// good ones 0.0-0.96 %. #165 moved both groups: the weak channels from
+// 11.3-13.4 degrees and 5.1-9.2 %, the good ones from 4.1-6.3 degrees.)
+// The receiver round decodes 851.625 with only 0.99 % impaired, so the
+// impaired share alone is a thin margin between the groups: the weak
+// channels are told by phase error and SNR, which measure the signal, and
+// the good channels must still stay under GOOD_MAX_IMPAIRED_PCT.
 
 /// A weak channel's RMS phase error is at least this, in degrees.
 const WEAK_MIN_PHASE_ERROR_DEG: f64 = 6.0;
@@ -415,17 +409,36 @@ struct QualityLines {
     call_decoded_frames: BTreeMap<u64, u64>,
     /// Decoded frames summed over the voice `channel_quality` lines.
     channel_decoded_frames: u64,
-    /// Fill frames summed over the `call_quality` lines.
-    call_fill: u64,
-    /// Fill frames summed over the encrypted `call_quality` lines.
-    encrypted_call_fill: u64,
-    /// Fill frames summed over the voice `channel_quality` lines.
-    channel_fill: u64,
+    /// The end-of-transmission fill (#221).
+    fill: VectorFrames,
+    /// The source erasures (#224).
+    source_erasure: VectorFrames,
 }
 
-/// Counts that make up a line's voice frames: its frame classes and the
-/// end-of-transmission fill (#221), which is in no class.
-const DECODED_CLASSES: [&str; 6] = ["clean", "corrected", "repeated", "muted", "silence", "fill"];
+/// Frames of the transmitter's fill vectors counted apart, as `fill` or
+/// `source_erasure`, summed over the quality lines.
+#[derive(Debug, Default)]
+struct VectorFrames {
+    /// Summed over the `call_quality` lines.
+    calls: u64,
+    /// Summed over the encrypted `call_quality` lines.
+    encrypted_calls: u64,
+    /// Summed over the voice `channel_quality` lines.
+    channels: u64,
+}
+
+/// Counts that make up a line's voice frames: its frame classes, the
+/// end-of-transmission fill (#221) and the source erasures (#224), which
+/// are in no class.
+const DECODED_CLASSES: [&str; 7] = [
+    "clean",
+    "corrected",
+    "repeated",
+    "muted",
+    "silence",
+    "fill",
+    "source_erasure",
+];
 
 /// Voice frames of a quality line: the sum of its frame classes and fill.
 fn decoded_frames(value: &serde_json::Value) -> u64 {
@@ -437,11 +450,11 @@ fn decoded_frames(value: &serde_json::Value) -> u64 {
     DECODED_CLASSES.into_iter().map(count).sum()
 }
 
-/// Fill frames of a quality line.
-fn fill_frames(value: &serde_json::Value) -> u64 {
-    value["fill"]
+/// The `name` count of a quality line.
+fn count(value: &serde_json::Value, name: &str) -> u64 {
+    value[name]
         .as_u64()
-        .unwrap_or_else(|| panic!("fill missing in {value}"))
+        .unwrap_or_else(|| panic!("{name} missing in {value}"))
 }
 
 fn quality_figures(lines: &str) -> QualityLines {
@@ -455,17 +468,24 @@ fn quality_figures(lines: &str) -> QualityLines {
                     .call_decoded_frames
                     .insert(id, decoded_frames(&value));
                 assert_eq!(previous, None, "two call_quality lines for call {id}");
-                let fill = fill_frames(&value);
-                quality.call_fill += fill;
-                if value["encrypted"] == true {
-                    quality.encrypted_call_fill += fill;
+                let encrypted = value["encrypted"] == true;
+                for (frames, name) in [
+                    (&mut quality.fill, "fill"),
+                    (&mut quality.source_erasure, "source_erasure"),
+                ] {
+                    let counted = count(&value, name);
+                    frames.calls += counted;
+                    if encrypted {
+                        frames.encrypted_calls += counted;
+                    }
                 }
             }
             Some("channel_quality") if value["role"] == "voice" => {
                 let frequency = hertz(value["frequency"].as_f64().expect("a frequency"));
                 quality.channels.insert(frequency, channel_figures(&value));
                 quality.channel_decoded_frames += decoded_frames(&value);
-                quality.channel_fill += fill_frames(&value);
+                quality.fill.channels += count(&value, "fill");
+                quality.source_erasure.channels += count(&value, "source_erasure");
             }
             _ => {}
         }
@@ -607,16 +627,22 @@ fn check_frame_totals(lines: &QualityLines) {
     );
 }
 
-/// Check the end-of-transmission fill (#221) against the gold count, in
-/// the call lines and the channel lines, and that no encrypted call has
-/// any (its b0 is ciphertext).
+/// Check the end-of-transmission fill (#221) and the source erasures
+/// (#224) against their gold counts, in the call lines and the channel
+/// lines, and that no encrypted call has any (its b0 is ciphertext).
 fn check_fill(lines: &QualityLines) {
-    assert_eq!(lines.call_fill, EXPECTED_FILL_FRAMES, "call_quality fill");
-    assert_eq!(
-        lines.channel_fill, EXPECTED_FILL_FRAMES,
-        "voice channel_quality fill"
-    );
-    assert_eq!(lines.encrypted_call_fill, 0, "fill in encrypted calls");
+    for (frames, name, gold) in [
+        (&lines.fill, "fill", EXPECTED_FILL_FRAMES),
+        (
+            &lines.source_erasure,
+            "source_erasure",
+            EXPECTED_SOURCE_ERASURE_FRAMES,
+        ),
+    ] {
+        assert_eq!(frames.calls, gold, "call_quality {name}");
+        assert_eq!(frames.channels, gold, "voice channel_quality {name}");
+        assert_eq!(frames.encrypted_calls, 0, "{name} in encrypted calls");
+    }
 }
 
 /// Check that the quality lines count every voice frame exactly once:
@@ -800,7 +826,8 @@ fn cached_output_needs_quality_lines_and_gold_counts() {
     let quality = format!(
         "{plain}{{\"type\":\"channel_quality\",\"role\":\"voice\",\"frequency\":851.05,\
          \"impaired_pct\":0.0,\"phase_error_rms_deg\":4.0,\"snr_est_db\":30.0,\
-         \"clean\":1,\"corrected\":0,\"repeated\":0,\"muted\":0,\"silence\":0,\"fill\":0}}\n"
+         \"clean\":1,\"corrected\":0,\"repeated\":0,\"muted\":0,\"silence\":0,\"fill\":0,\
+         \"source_erasure\":0}}\n"
     );
     let failure = std::panic::catch_unwind(|| check_cached_output(&quality));
     let message = failure.expect_err("one voice frame is not the gold count");
@@ -808,68 +835,88 @@ fn cached_output_needs_quality_lines_and_gold_counts() {
     assert!(message.contains("voice frames"), "{message}");
 }
 
-/// The fill check reads the call and channel lines' `fill`, and fails on
-/// a count off the gold value and on fill in an encrypted call.
+/// The fill check reads the call and channel lines' `fill` and
+/// `source_erasure`, and fails on a count off its gold value and on any
+/// in an encrypted call.
 #[test]
 fn fill_is_checked_against_the_gold_count() {
-    let call = |id: u64, fill: u64, encrypted: bool| {
+    let call = |id: u64, (fill, erasure): (u64, u64), encrypted: bool| {
         format!(
             "{{\"type\":\"call_quality\",\"call_id\":{id},\"encrypted\":{encrypted},\
              \"clean\":0,\"corrected\":0,\"repeated\":0,\"muted\":0,\"silence\":0,\
-             \"fill\":{fill}}}\n"
+             \"fill\":{fill},\"source_erasure\":{erasure}}}\n"
         )
     };
-    let channel = |fill: u64| {
+    let channel = |(fill, erasure): (u64, u64)| {
         format!(
             "{{\"type\":\"channel_quality\",\"role\":\"voice\",\"frequency\":851.05,\
              \"impaired_pct\":0.0,\"phase_error_rms_deg\":4.0,\"snr_est_db\":30.0,\
              \"clean\":0,\"corrected\":0,\"repeated\":0,\"muted\":0,\"silence\":0,\
-             \"fill\":{fill}}}\n"
+             \"fill\":{fill},\"source_erasure\":{erasure}}}\n"
         )
     };
-    let gold = EXPECTED_FILL_FRAMES;
+    let (fill, erasure) = (EXPECTED_FILL_FRAMES, EXPECTED_SOURCE_ERASURE_FRAMES);
+    let gold = (fill, erasure);
     let lines = format!(
         "{}{}{}",
-        call(1, gold - 2, false),
-        call(2, 2, false),
+        call(1, (fill - 2, erasure - 1), false),
+        call(2, (2, 1), false),
         channel(gold)
     );
     check_fill(&quality_figures(&lines));
 
     for (lines, expected) in [
         (
-            format!("{}{}", call(1, gold - 1, false), channel(gold)),
+            format!("{}{}", call(1, (fill - 1, erasure), false), channel(gold)),
             "call_quality fill",
         ),
         (
-            format!("{}{}", call(1, gold, false), channel(gold + 1)),
+            format!("{}{}", call(1, gold, false), channel((fill + 1, erasure))),
             "channel_quality fill",
         ),
         (
             format!(
                 "{}{}{}",
-                call(1, gold - 1, false),
-                call(2, 1, true),
+                call(1, (fill - 1, erasure), false),
+                call(2, (1, 0), true),
                 channel(gold)
             ),
-            "encrypted",
+            "fill in encrypted",
+        ),
+        (
+            format!("{}{}", call(1, (fill, erasure + 1), false), channel(gold)),
+            "call_quality source_erasure",
+        ),
+        (
+            format!("{}{}", call(1, gold, false), channel((fill, erasure - 1))),
+            "channel_quality source_erasure",
+        ),
+        (
+            format!(
+                "{}{}{}",
+                call(1, (fill, erasure - 1), false),
+                call(2, (0, 1), true),
+                channel(gold)
+            ),
+            "source_erasure in encrypted",
         ),
     ] {
         let failure = std::panic::catch_unwind(|| check_fill(&quality_figures(&lines)));
-        let message = failure.expect_err("a fill off the gold value must fail");
+        let message = failure.expect_err("a count off the gold value must fail");
         let message = message.downcast_ref::<String>().expect("a formatted panic");
         assert!(message.contains(expected), "{message}");
     }
 }
 
-/// Voice frames sum the five frame classes and the fill, not lost frames.
+/// Voice frames sum the five frame classes, the fill and the source
+/// erasures, not lost frames.
 #[test]
 fn decoded_frames_sum_the_classes() {
     let value = serde_json::json!({
         "clean": 1, "corrected": 2, "repeated": 3, "muted": 4, "silence": 5, "fill": 6,
-        "lost": 100
+        "source_erasure": 7, "lost": 100
     });
-    assert_eq!(decoded_frames(&value), 21);
+    assert_eq!(decoded_frames(&value), 28);
 }
 
 /// The sink flags a call ended twice, one never ended, and one whose
