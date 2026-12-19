@@ -178,19 +178,16 @@ fn feed_sends_hello_talkgroups_snapshot_then_live_events_and_audio() {
     sink.handle_call(&audio(1, 1));
     sink.handle_call(&end(1));
 
-    let (call_id, sequence, samples) = next_audio(&mut client);
-    assert_eq!((call_id, sequence), (1, 0));
-    assert_eq!(samples.len(), AUDIO_FRAME_SAMPLES);
-    let mut levelled = Vec::new();
-    level_vocoder_block(
-        &(0..160).map(|i| i as f32).collect::<Vec<_>>(),
-        &mut levelled,
-    );
-    assert_eq!(samples, levelled, "levelled like the wire stream");
+    // Audio is levelled one block behind: block 0 is sent when block 1
+    // arrives, after the update, and block 1 just before the call's end.
     assert_eq!(
         next_json(&mut client),
         json!({"type": "call_update", "call_id": 1, "source": 1002})
     );
+    let (call_id, sequence, samples) = next_audio(&mut client);
+    assert_eq!((call_id, sequence), (1, 0));
+    let levelled: Vec<i16> = (0..160).map(|i| i * 16).collect();
+    assert_eq!(samples, levelled, "the fixed vocoder gain, as on the wire");
     assert_eq!(next_audio(&mut client).1, 1);
     assert_eq!(
         next_json(&mut client),
@@ -211,11 +208,12 @@ fn encrypted_calls_carry_no_audio() {
     sink.handle_call(&audio(1, 0));
     sink.handle_call(&start(2, false));
     sink.handle_call(&audio(2, 0));
+    sink.handle_call(&audio(2, 1));
     sink.handle_call(&CallEvent::Updated(CallUpdate {
         encrypted: Some(true),
         ..CallUpdate::new(EngineCallId::new(2))
     }));
-    sink.handle_call(&audio(2, 1));
+    sink.handle_call(&audio(2, 2));
     sink.handle_call(&end(1));
     sink.handle_call(&end(2));
 
@@ -225,7 +223,8 @@ fn encrypted_calls_carry_no_audio() {
         (&json!(1), &json!(true))
     );
     assert_eq!(next_json(&mut client)["call_id"], 2);
-    assert_eq!(next_audio(&mut client).0, 2, "clear until labelled");
+    let (call_id, sequence, _) = next_audio(&mut client);
+    assert_eq!((call_id, sequence), (2, 0), "clear until labelled");
     assert_eq!(
         next_json(&mut client),
         json!({"type": "call_update", "call_id": 2, "encrypted": true})
@@ -234,7 +233,7 @@ fn encrypted_calls_carry_no_audio() {
     assert_eq!(
         next_json(&mut client)["type"],
         "call_end",
-        "no audio between"
+        "no audio between: block 1, held when the label came, is dropped"
     );
     sink.shutdown();
 }

@@ -15,13 +15,12 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use trunker::call_stream::{CallAudio, CallEnd, CallEvent, CallStart, CallUpdate};
 use trunker::decode::{DecoderEvent, EventSink};
-use trunker::output::level::level_vocoder_block;
 use trunker_wire::{
-    AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ, AudioFormat, AudioPacket, CallId, FrameKind, Hello,
-    PROTOCOL_NAME, PROTOCOL_VERSION, write_frame,
+    AUDIO_SAMPLE_RATE_HZ, AudioFormat, AudioPacket, CallId, FrameKind, Hello, PROTOCOL_NAME,
+    PROTOCOL_VERSION, write_frame,
 };
 
-use crate::feed::CallBook;
+use crate::feed::{AudioBlock, CallBook};
 use crate::hub::{self, Hub, SharedFrame};
 use crate::lock;
 
@@ -69,7 +68,6 @@ fn serve(listener: TcpListener, system: String) -> Result<WireSink> {
         accept,
         listener,
         encoders: HashMap::new(),
-        pcm: Vec::with_capacity(AUDIO_FRAME_SAMPLES),
         packet: vec![0; MAX_PACKET_BYTES],
     })
 }
@@ -87,8 +85,6 @@ pub struct WireSink {
     /// Each open call's Opus encoder, created on its first audio; `None`
     /// if it could not be created, in which case the call has no audio.
     encoders: HashMap<CallId, Option<opus::Encoder>>,
-    /// Reused buffer for leveled i16 samples.
-    pcm: Vec<i16>,
     /// Reused buffer for one encoded Opus packet.
     packet: Vec<u8>,
 }
@@ -137,52 +133,57 @@ impl WireSink {
     }
 
     fn call_audio(&mut self, audio: &CallAudio) {
-        let Some((call_id, talkgroup)) = self.book.audio_target(audio.id) else {
+        let Some(block) = self.book.level_audio(audio) else {
             return;
         };
-        if audio.samples.len() != AUDIO_FRAME_SAMPLES {
-            tracing::warn!(
-                ?call_id,
-                samples = audio.samples.len(),
-                "skipping audio block that is not 20 ms"
-            );
-            return;
-        }
-        let encoder = self.encoders.entry(call_id).or_insert_with(|| {
-            create_call_encoder()
-                .inspect_err(|error| {
-                    tracing::warn!(?call_id, %error, "cannot create Opus encoder; call has no audio");
-                })
-                .ok()
-        });
-        let Some(encoder) = encoder.as_mut() else {
-            return;
-        };
-        level_vocoder_block(&audio.samples, &mut self.pcm);
-        let length = match encoder.encode(&self.pcm, &mut self.packet) {
-            Ok(length) => length,
-            Err(error) => {
-                tracing::warn!(?call_id, sequence = audio.sequence, %error, "Opus encode failed");
-                return;
-            }
-        };
-        let packet = AudioPacket {
-            call_id,
-            sequence: audio.sequence,
-            data: self.packet[..length].to_vec(),
-        };
-        if let Some(frame) = raw_frame(FrameKind::Audio, &packet.to_payload()) {
-            lock(&self.hub).send_audio(self.book.system(), talkgroup, &frame);
+        if let Some(frame) = audio_frame(&mut self.encoders, &mut self.packet, &block) {
+            lock(&self.hub).send_audio(block.system, block.talkgroup, &frame);
         }
     }
 
     fn call_ended(&mut self, end: &CallEnd) {
-        let (call_id, event) = self.book.end(end);
+        let (call_id, event, last_block) = self.book.end(end);
+        if let Some(block) = last_block
+            && let Some(frame) = audio_frame(&mut self.encoders, &mut self.packet, &block)
+        {
+            lock(&self.hub).send_audio(block.system, block.talkgroup, &frame);
+        }
         self.encoders.remove(&call_id);
         if let Some(frame) = json_frame(FrameKind::Event, &event) {
             lock(&self.hub).call_ended(call_id, frame);
         }
     }
+}
+
+/// Encode one leveled block with its call's Opus encoder, created on the
+/// call's first block, as a complete audio frame. `None` if the call has
+/// no encoder or the block cannot be encoded.
+fn audio_frame(
+    encoders: &mut HashMap<CallId, Option<opus::Encoder>>,
+    packet: &mut [u8],
+    block: &AudioBlock,
+) -> Option<SharedFrame> {
+    let call_id = block.call_id;
+    let encoder = encoders.entry(call_id).or_insert_with(|| {
+        create_call_encoder()
+            .inspect_err(|error| {
+                tracing::warn!(?call_id, %error, "cannot create Opus encoder; call has no audio");
+            })
+            .ok()
+    });
+    let length = match encoder.as_mut()?.encode(block.pcm, packet) {
+        Ok(length) => length,
+        Err(error) => {
+            tracing::warn!(?call_id, sequence = block.sequence, %error, "Opus encode failed");
+            return None;
+        }
+    };
+    let audio = AudioPacket {
+        call_id,
+        sequence: block.sequence,
+        data: packet[..length].to_vec(),
+    };
+    raw_frame(FrameKind::Audio, &audio.to_payload())
 }
 
 impl EventSink for WireSink {
@@ -255,7 +256,7 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime};
     use trunker::call_tracker::{CallId as EngineCallId, EndReason};
     use trunker::p25::types::{Frequency, SourceId, TalkgroupId};
-    use trunker_wire::{CallEndReason, Command, Event, Target, read_frame};
+    use trunker_wire::{AUDIO_FRAME_SAMPLES, CallEndReason, Command, Event, Target, read_frame};
 
     const SYSTEM: &str = "srrcs";
     const FREQUENCY_HZ: u64 = 851_062_500;
@@ -414,16 +415,21 @@ mod tests {
         expect_start(&mut client, 2);
         let mut decoders =
             [1, 2].map(|_| opus::Decoder::new(AUDIO_SAMPLE_RATE_HZ, opus::Channels::Mono).unwrap());
-        for sequence in 0..3 {
-            for (index, decoder) in decoders.iter_mut().enumerate() {
-                let packet = read_audio(&mut client);
-                assert_eq!(packet.call_id, CallId(index as u64 + 1));
-                assert_eq!(packet.sequence, sequence);
-                let mut pcm = [0_i16; AUDIO_FRAME_SAMPLES];
-                let decoded = decoder.decode(&packet.data, &mut pcm, false).unwrap();
-                assert_eq!(decoded, AUDIO_FRAME_SAMPLES, "one packet per 20 ms input");
+        let mut decode = |packet: AudioPacket, call: u64, sequence: u32| {
+            assert_eq!((packet.call_id, packet.sequence), (CallId(call), sequence));
+            let mut pcm = [0_i16; AUDIO_FRAME_SAMPLES];
+            let decoder = &mut decoders[usize::try_from(call - 1).unwrap()];
+            let decoded = decoder.decode(&packet.data, &mut pcm, false).unwrap();
+            assert_eq!(decoded, AUDIO_FRAME_SAMPLES, "one packet per 20 ms input");
+        };
+        // Leveled one block behind: each block is sent when the next
+        // arrives, and call 1's last on its end.
+        for sequence in 0..2 {
+            for call in [1, 2] {
+                decode(read_audio(&mut client), call, sequence);
             }
         }
+        decode(read_audio(&mut client), 1, 2);
         expect_end(&mut client, 1, CallEndReason::Terminator);
         sink.shutdown();
     }
@@ -538,6 +544,8 @@ mod tests {
         ));
         sink.handle(audio(2, 1));
         sink.handle(ended(2, EndReason::Displaced));
+        // Block 0 was held for leveling until block 1 arrived.
+        assert_eq!(read_audio(&mut late).sequence, 0);
         assert_eq!(read_audio(&mut late).sequence, 1);
         expect_end(&mut late, 2, CallEndReason::Displaced);
         sink.shutdown();
@@ -556,7 +564,6 @@ mod tests {
         );
 
         expect_start(&mut early, 1);
-        assert_eq!(read_audio(&mut early).sequence, 0);
         assert_eq!(
             read_event(&mut early),
             Event::CallUpdate {
@@ -580,7 +587,10 @@ mod tests {
             "late joiner's start carries the latest source: {replayed:?}"
         );
         sink.handle(ended(1, EndReason::SimpleTerminator));
+        // The one block, held for leveling, is sent just before the end.
+        assert_eq!(read_audio(&mut early).sequence, 0);
         expect_end(&mut early, 1, CallEndReason::Terminator);
+        assert_eq!(read_audio(&mut late).sequence, 0);
         expect_end(&mut late, 1, CallEndReason::Terminator);
         assert_eq!(sink.book.len(), 0, "start forgotten when the call ends");
         sink.shutdown();
@@ -594,12 +604,14 @@ mod tests {
         sink.handle(audio(1, 0));
         sink.handle(started(2, 200, None));
         sink.handle(audio(2, 0));
+        sink.handle(audio(2, 1));
         sink.handle(DecoderEvent::Call(CallEvent::Updated(CallUpdate {
             encrypted: Some(true),
             ..CallUpdate::new(EngineCallId::new(2))
         })));
-        sink.handle(audio(2, 1));
+        sink.handle(audio(2, 2));
         sink.handle(ended(1, EndReason::LcTerminator));
+        sink.handle(ended(2, EndReason::LcTerminator));
 
         let start = expect_start(&mut client, 1);
         assert!(matches!(
@@ -610,7 +622,8 @@ mod tests {
             }
         ));
         expect_start(&mut client, 2);
-        assert_eq!(read_audio(&mut client).call_id, CallId(2));
+        let packet = read_audio(&mut client);
+        assert_eq!((packet.call_id, packet.sequence), (CallId(2), 0));
         assert!(matches!(
             read_event(&mut client),
             Event::CallUpdate {
@@ -618,8 +631,10 @@ mod tests {
                 ..
             }
         ));
-        // No audio for call 1, nor for call 2 once encrypted.
+        // No audio for call 1, nor for call 2 once encrypted: block 1,
+        // held for leveling when the label came, is dropped.
         expect_end(&mut client, 1, CallEndReason::Terminator);
+        expect_end(&mut client, 2, CallEndReason::Terminator);
         sink.shutdown();
     }
 
@@ -745,6 +760,8 @@ mod tests {
         for sequence in 0..FRAMES {
             sink.handle(audio(1, sequence));
         }
+        // The last block, held for leveling, is sent on the call's end.
+        sink.handle(ended(1, EndReason::Timeout));
 
         expect_start(&mut client, 1);
         let mut decoder = opus::Decoder::new(AUDIO_SAMPLE_RATE_HZ, opus::Channels::Mono).unwrap();

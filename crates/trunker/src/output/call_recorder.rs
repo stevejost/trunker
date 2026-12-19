@@ -10,12 +10,13 @@
 //! An encrypted call (#161) carries no audio, so it leaves no file; its
 //! [`CompletedRecording`] is metadata only, labelled `encrypted`. The
 //! recorder also refuses audio for a call labelled encrypted, should any
-//! arrive.
+//! arrive, and drops the block its writer holds back for leveling when a
+//! call is labelled encrypted mid-call.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::call_stream::{CallAudio, CallEnd, CallEvent, CallStart};
+use crate::call_stream::{CallAudio, CallEnd, CallEvent, CallStart, CallUpdate};
 use crate::call_tracker::{CallId, EndReason};
 use crate::output::call_audio;
 use crate::output::call_writer::{AudioFormat, AudioWriter};
@@ -46,8 +47,9 @@ pub struct CompletedRecording {
 enum AudioFile {
     /// No audio has arrived yet, so no file exists.
     Unopened,
-    /// The file is open and being written.
-    Open(PathBuf, AudioWriter),
+    /// The file is open and being written. The writer is boxed: it is far
+    /// larger than the other variants.
+    Open(PathBuf, Box<AudioWriter>),
     /// The file could not be created; the call's audio is dropped.
     Failed,
 }
@@ -59,6 +61,21 @@ struct Recording {
     frequency: Frequency,
     encrypted: bool,
     file: AudioFile,
+}
+
+impl Recording {
+    /// Apply an update. A call labelled encrypted is cut off: the block
+    /// its writer holds for leveling is dropped, not written, so the file
+    /// ends with the last block written before the label.
+    fn update(&mut self, update: &CallUpdate) {
+        self.source = update.source.or(self.source);
+        if update.encrypted == Some(true)
+            && let AudioFile::Open(_, writer) = &mut self.file
+        {
+            writer.discard_held();
+        }
+        self.encrypted = update.encrypted.unwrap_or(self.encrypted);
+    }
 }
 
 /// Records each announced call to its own audio file.
@@ -95,8 +112,7 @@ impl CallRecorder {
             CallEvent::Audio(audio) => self.write_audio(audio),
             CallEvent::Updated(update) => {
                 if let Some(recording) = self.recordings.get_mut(&update.id) {
-                    recording.source = update.source.or(recording.source);
-                    recording.encrypted = update.encrypted.unwrap_or(recording.encrypted);
+                    recording.update(update);
                 }
             }
             CallEvent::Ended(end) => return self.finish(end),
@@ -186,7 +202,7 @@ fn open_file(
                 ?format,
                 "recording started"
             );
-            AudioFile::Open(path, writer)
+            AudioFile::Open(path, Box::new(writer))
         }
         Err(error) => {
             tracing::warn!(
@@ -204,7 +220,6 @@ fn open_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::call_stream::CallUpdate;
     use crate::vocoder::{AudioBuffer, ImbeDecoder, ReceivedFrame, SAMPLES_PER_FRAME};
     use std::time::SystemTime;
 
@@ -454,15 +469,17 @@ mod tests {
             &[
                 started(1, 100, Some(1001)),
                 audio(1, 0),
-                encrypted,
                 audio(1, 1),
-                ended(1, EndReason::Timeout, 2),
+                encrypted,
+                audio(1, 2),
+                ended(1, EndReason::Timeout, 3),
             ],
         );
 
         assert!(done[0].encrypted);
         assert_eq!(done[0].source, Some(SourceId::new(1001)), "source kept");
         let path = done[0].audio_file.as_ref().unwrap();
+        // Block 1 was still held for leveling when the label came: dropped.
         assert_eq!(pcm_samples(path).len(), SAMPLES_PER_FRAME);
     }
 
@@ -556,20 +573,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut recorder = wav_recorder(dir.path());
 
-        // A quiet frame gets the fixed gain; a loud one is limited.
+        // Quiet frames get the fixed gain; loud ones are limited, and the
+        // gain ramps down over the quiet frame before them.
         let done = run(
             &mut recorder,
             &[
                 started(1, 100, None),
                 audio_of(1, 0, vec![500.0; SAMPLES_PER_FRAME]),
-                audio_of(1, 1, vec![4000.0; SAMPLES_PER_FRAME]),
-                ended(1, EndReason::Timeout, 2),
+                audio_of(1, 1, vec![500.0; SAMPLES_PER_FRAME]),
+                audio_of(1, 2, vec![4000.0; SAMPLES_PER_FRAME]),
+                audio_of(1, 3, vec![4000.0; SAMPLES_PER_FRAME]),
+                ended(1, EndReason::Timeout, 4),
             ],
         );
 
         let samples = pcm_samples(done[0].audio_file.as_ref().unwrap());
-        let (quiet, loud) = samples.split_at(SAMPLES_PER_FRAME);
+        assert_eq!(samples.len(), 4 * SAMPLES_PER_FRAME, "last block flushed");
+        let (quiet, rest) = samples.split_at(SAMPLES_PER_FRAME);
+        let (ramp, loud) = rest.split_at(SAMPLES_PER_FRAME);
         assert!(quiet.iter().all(|&s| f32::from(s) == 500.0 * VOCODER_GAIN));
+        assert!(ramp.windows(2).all(|pair| pair[1] <= pair[0]), "ramps down");
+        assert_eq!(ramp[SAMPLES_PER_FRAME - 1], (LIMIT_PEAK / 8.0) as i16);
         assert!(loud.iter().all(|&s| f32::from(s) == LIMIT_PEAK));
     }
 

@@ -12,7 +12,7 @@ use std::path::Path;
 
 use ogg::writing::{PacketWriteEndInfo, PacketWriter};
 
-use super::level::level_vocoder_block;
+use super::level::Leveler;
 
 /// Sample rate for IMBE decoded audio in hertz.
 const SAMPLE_RATE: u32 = 8000;
@@ -33,7 +33,7 @@ const OPUS_INTERNAL_RATE: u64 = 48000;
 /// Granule position increment per frame (960 at 48 kHz for 20 ms).
 const GRANULE_INCREMENT: u64 = (FRAME_SIZE as u64) * OPUS_INTERNAL_RATE / (SAMPLE_RATE as u64);
 /// OpusHead output gain in Q7.8 dB: 0, because samples are already leveled
-/// by [`level_vocoder_block`] before encoding.
+/// by a [`Leveler`] before encoding.
 const OUTPUT_GAIN_Q7_8: i16 = 0;
 /// Vendor string for the OpusTags header.
 const VENDOR: &[u8] = b"trunker";
@@ -41,9 +41,10 @@ const VENDOR: &[u8] = b"trunker";
 /// OGG/Opus file writer that streams IMBE vocoder output to disk.
 ///
 /// Encodes 8 kHz mono f32 samples at 16 kbps using the Opus VOIP
-/// application mode. Samples are leveled and converted to i16 with
-/// [`level_vocoder_block`], the same path [`WavWriter`](super::wav::WavWriter)
-/// and `p25 trunk --serve` use.
+/// application mode. Samples are leveled and converted to i16 by one
+/// [`Leveler`] for the file, the same path [`WavWriter`](super::wav::WavWriter)
+/// and `p25 trunk --serve` use; it holds one block back until the next
+/// arrives or the file is finalized.
 ///
 /// Call [`finalize`](OpusWriter::finalize) when done to write the
 /// end-of-stream marker and flush the OGG container.
@@ -54,6 +55,8 @@ pub struct OpusWriter {
     granule_position: u64,
     /// Reusable buffer for encoded Opus packets.
     encode_buffer: Vec<u8>,
+    /// Levels the file's audio, holding one block back.
+    leveler: Leveler,
     /// Reusable buffer for one leveled block of i16 samples.
     i16_buffer: Vec<i16>,
     /// Whether any audio frames have been written.
@@ -80,6 +83,7 @@ impl OpusWriter {
             packet_writer,
             granule_position: 0,
             encode_buffer: vec![0u8; MAX_PACKET_SIZE],
+            leveler: Leveler::new(),
             i16_buffer: Vec::with_capacity(FRAME_SIZE),
             has_audio: false,
         })
@@ -87,13 +91,47 @@ impl OpusWriter {
 
     /// Write one block of raw vocoder output as an Opus packet.
     ///
-    /// The block is leveled with [`level_vocoder_block`] (fixed gain and a
-    /// per-block peak limiter) before encoding.
+    /// The block is leveled by the file's [`Leveler`] (fixed gain and a
+    /// smooth look-ahead limiter) and encoded once the next block arrives,
+    /// or on [`finalize`](OpusWriter::finalize).
     ///
     /// Input should contain exactly 160 samples (one IMBE frame) per call.
     pub fn write_samples(&mut self, samples: &[f32]) -> std::io::Result<()> {
-        level_vocoder_block(samples, &mut self.i16_buffer);
+        if self.leveler.push(samples, &mut self.i16_buffer) {
+            self.write_packet(PacketWriteEndInfo::NormalPacket)?;
+            self.has_audio = true;
+        }
+        Ok(())
+    }
 
+    /// Drop the block held for leveling, unwritten: for a call cut off
+    /// when it is labelled encrypted.
+    pub fn discard_held(&mut self) {
+        self.leveler.discard();
+    }
+
+    /// Finalize the OGG/Opus file by marking the end of stream.
+    ///
+    /// Writes the held block, then a final silent frame with the EndStream
+    /// flag, and flushes the underlying writer. Consumes the writer.
+    pub fn finalize(mut self) -> std::io::Result<()> {
+        if self.leveler.flush(&mut self.i16_buffer) {
+            self.write_packet(PacketWriteEndInfo::NormalPacket)?;
+            self.has_audio = true;
+        }
+        if self.has_audio {
+            // Encode a silent frame for proper stream termination.
+            self.i16_buffer.clear();
+            self.i16_buffer.resize(FRAME_SIZE, 0);
+            self.write_packet(PacketWriteEndInfo::EndStream)?;
+        }
+
+        self.packet_writer.inner_mut().flush()?;
+        Ok(())
+    }
+
+    /// Encode the samples in `i16_buffer` as the next Opus packet.
+    fn write_packet(&mut self, end_info: PacketWriteEndInfo) -> std::io::Result<()> {
         let encoded_len = self
             .encoder
             .encode(&self.i16_buffer, &mut self.encode_buffer)
@@ -104,38 +142,9 @@ impl OpusWriter {
         self.packet_writer.write_packet(
             self.encode_buffer[..encoded_len].to_vec(),
             STREAM_SERIAL,
-            PacketWriteEndInfo::NormalPacket,
+            end_info,
             self.granule_position,
         )?;
-
-        self.has_audio = true;
-        Ok(())
-    }
-
-    /// Finalize the OGG/Opus file by marking the end of stream.
-    ///
-    /// Writes a final silent frame with the EndStream flag and flushes
-    /// the underlying writer. Consumes the writer.
-    pub fn finalize(mut self) -> std::io::Result<()> {
-        if self.has_audio {
-            // Encode a silent frame for proper stream termination.
-            let silence = vec![0_i16; FRAME_SIZE];
-            let encoded_len = self
-                .encoder
-                .encode(&silence, &mut self.encode_buffer)
-                .map_err(std::io::Error::other)?;
-
-            self.granule_position += GRANULE_INCREMENT;
-
-            self.packet_writer.write_packet(
-                self.encode_buffer[..encoded_len].to_vec(),
-                STREAM_SERIAL,
-                PacketWriteEndInfo::EndStream,
-                self.granule_position,
-            )?;
-        }
-
-        self.packet_writer.inner_mut().flush()?;
         Ok(())
     }
 }
@@ -305,6 +314,8 @@ mod tests {
         // Encode a 300 Hz sine wave (50 frames = 1 second).
         let num_frames = 50;
         let mut all_i16 = Vec::with_capacity(num_frames * FRAME_SIZE);
+        let mut leveler = Leveler::new();
+        let mut leveled = Vec::new();
         {
             let mut writer = OpusWriter::create(&path).unwrap();
             for frame_idx in 0..num_frames {
@@ -313,12 +324,14 @@ mod tests {
                     let t = (frame_idx * FRAME_SIZE + i) as f32 / SAMPLE_RATE as f32;
                     *sample = (2.0 * std::f32::consts::PI * 300.0 * t).sin() * 500.0;
                 }
-                let mut leveled = Vec::new();
-                level_vocoder_block(&samples, &mut leveled);
-                all_i16.extend(leveled);
+                if leveler.push(&samples, &mut leveled) {
+                    all_i16.extend(&leveled);
+                }
                 writer.write_samples(&samples).unwrap();
             }
             writer.finalize().unwrap();
+            assert!(leveler.flush(&mut leveled));
+            all_i16.extend(&leveled);
         }
 
         let decoded = decode_file(&path);

@@ -4,16 +4,18 @@
 //! [`Event`]s and replay the calls in progress to clients that join late.
 //! [`CallBook`] does that bookkeeping once for each server: it maps engine
 //! events to wire events, keeps each open call's `call_start` current with
-//! its updates, and says which calls may carry audio. [`Servers`] hands
-//! the decoder's call events to whichever servers are running.
+//! its updates, decides which calls may carry audio, and levels each
+//! call's audio with its own [`Leveler`]. [`Servers`] hands the decoder's
+//! call events to whichever servers are running.
 
 use std::collections::HashMap;
 use std::time::SystemTime;
 
-use trunker::call_stream::{CallEnd, CallStart, CallUpdate};
+use trunker::call_stream::{CallAudio, CallEnd, CallStart, CallUpdate};
 use trunker::call_tracker::{CallId as EngineCallId, EndReason};
 use trunker::decode::{DecoderEvent, EventSink};
-use trunker_wire::{CallEndReason, CallId, Event};
+use trunker::output::level::Leveler;
+use trunker_wire::{AUDIO_FRAME_SAMPLES, CallEndReason, CallId, Event};
 
 use crate::serve::WireSink;
 use crate::web::WebSink;
@@ -28,6 +30,24 @@ struct OpenCall {
     /// Whether the call is labelled encrypted; encrypted calls never carry
     /// audio (#161).
     encrypted: bool,
+    /// Levels the call's audio, holding one block back.
+    leveler: Leveler,
+    /// Sequence number of the block the leveler holds.
+    held_sequence: u32,
+}
+
+/// One leveled 20 ms block of a call's audio, ready to send.
+pub struct AudioBlock<'a> {
+    /// The call the block belongs to.
+    pub call_id: CallId,
+    /// The system the call is on, for audio subscriptions.
+    pub system: &'a str,
+    /// The call's talkgroup, for audio subscriptions.
+    pub talkgroup: u32,
+    /// The block's sequence number within its call.
+    pub sequence: u32,
+    /// 160 leveled 16-bit samples at 8 kHz.
+    pub pcm: &'a [i16],
 }
 
 /// The open calls of one server, as wire events.
@@ -35,6 +55,8 @@ pub struct CallBook {
     /// Operator-assigned system name sent in every `call_start`.
     system: String,
     calls: HashMap<CallId, OpenCall>,
+    /// Reused buffer for the leveled block last released.
+    pcm: Vec<i16>,
 }
 
 impl CallBook {
@@ -43,12 +65,8 @@ impl CallBook {
         Self {
             system,
             calls: HashMap::new(),
+            pcm: Vec::with_capacity(AUDIO_FRAME_SAMPLES),
         }
-    }
-
-    /// The system name.
-    pub fn system(&self) -> &str {
-        &self.system
     }
 
     /// Record a started call and return its `call_start` event.
@@ -72,6 +90,8 @@ impl CallBook {
             start: event.clone(),
             talkgroup,
             encrypted: start.encrypted,
+            leveler: Leveler::new(),
+            held_sequence: 0,
         };
         self.calls.insert(call_id, call);
         (call_id, event)
@@ -95,6 +115,10 @@ impl CallBook {
             *current_emergency = update.emergency.unwrap_or(*current_emergency);
             *current_encrypted = update.encrypted.unwrap_or(*current_encrypted);
         }
+        if update.encrypted == Some(true) {
+            // Cut off: the block held for leveling is never sent.
+            call.leveler.discard();
+        }
         call.encrypted = update.encrypted.unwrap_or(call.encrypted);
         let event = Event::CallUpdate {
             call_id,
@@ -105,26 +129,62 @@ impl CallBook {
         Some((call_id, call.start.clone(), event))
     }
 
-    /// Forget an ended call and return its `call_end` event.
-    pub fn end(&mut self, end: &CallEnd) -> (CallId, Event) {
+    /// Forget an ended call and return its `call_end` event, with the
+    /// call's last block of audio, which its leveler held back, if any.
+    /// Send the block before the event.
+    pub fn end(&mut self, end: &CallEnd) -> (CallId, Event, Option<AudioBlock<'_>>) {
         let call_id = wire_call_id(end.id);
-        self.calls.remove(&call_id);
+        let last_block = self.calls.remove(&call_id).and_then(|mut call| {
+            let flushed = !call.encrypted && call.leveler.flush(&mut self.pcm);
+            flushed.then_some(AudioBlock {
+                call_id,
+                system: &self.system,
+                talkgroup: call.talkgroup,
+                sequence: call.held_sequence,
+                pcm: &self.pcm,
+            })
+        });
         let event = Event::CallEnd {
             call_id,
             reason: end_reason(end.reason),
             frame_count: end.frame_count,
             timestamp_ms: unix_millis(end.timestamp),
         };
-        (call_id, event)
+        (call_id, event, last_block)
     }
 
-    /// The wire id and talkgroup of a call whose audio may be sent: one
-    /// that is open and not labelled encrypted. The engine sends no audio
-    /// for encrypted calls; this keeps the servers silent even if it did.
-    pub fn audio_target(&self, id: EngineCallId) -> Option<(CallId, u32)> {
-        let call_id = wire_call_id(id);
-        let call = self.calls.get(&call_id)?;
-        (!call.encrypted).then_some((call_id, call.talkgroup))
+    /// Level a block of a call's audio and return the block it releases.
+    ///
+    /// Each call's audio is leveled one block behind (see [`Leveler`]), so
+    /// this returns the call's previous block, or `None` for its first;
+    /// [`end`](CallBook::end) returns the last. Audio is dropped for a
+    /// call that is not open or is labelled encrypted (the engine sends
+    /// none for encrypted calls; this keeps the servers silent even if it
+    /// did), and for a block that is not 20 ms.
+    pub fn level_audio(&mut self, audio: &CallAudio) -> Option<AudioBlock<'_>> {
+        let call_id = wire_call_id(audio.id);
+        let call = self
+            .calls
+            .get_mut(&call_id)
+            .filter(|call| !call.encrypted)?;
+        if audio.samples.len() != AUDIO_FRAME_SAMPLES {
+            tracing::warn!(
+                ?call_id,
+                samples = audio.samples.len(),
+                "skipping audio block that is not 20 ms"
+            );
+            return None;
+        }
+        let sequence = std::mem::replace(&mut call.held_sequence, audio.sequence);
+        call.leveler
+            .push(&audio.samples, &mut self.pcm)
+            .then_some(AudioBlock {
+                call_id,
+                system: &self.system,
+                talkgroup: call.talkgroup,
+                sequence,
+                pcm: &self.pcm,
+            })
     }
 
     /// Number of open calls.
@@ -220,6 +280,37 @@ mod tests {
         CallUpdate::new(EngineCallId::new(id))
     }
 
+    fn audio(id: u64, sequence: u32) -> CallAudio {
+        CallAudio {
+            id: EngineCallId::new(id),
+            sequence,
+            samples: vec![100.0; AUDIO_FRAME_SAMPLES],
+        }
+    }
+
+    fn call_end(id: u64) -> CallEnd {
+        CallEnd {
+            id: EngineCallId::new(id),
+            reason: EndReason::LcTerminator,
+            frame_count: 12,
+            timestamp: SystemTime::UNIX_EPOCH,
+            encrypted: false,
+        }
+    }
+
+    /// The (call id, sequence) of the block `level_audio` releases.
+    fn released(book: &mut CallBook, id: u64, sequence: u32) -> Option<(u64, u32)> {
+        book.level_audio(&audio(id, sequence))
+            .map(|block| (block.call_id.0, block.sequence))
+    }
+
+    /// The (call id, sequence) of the last block a call's end releases.
+    fn ended_with(book: &mut CallBook, id: u64) -> Option<(u64, u32)> {
+        book.end(&call_end(id))
+            .2
+            .map(|block| (block.call_id.0, block.sequence))
+    }
+
     #[test]
     fn start_maps_every_field() {
         let mut book = CallBook::new("srrcs".into());
@@ -234,10 +325,46 @@ mod tests {
                 "emergency": false, "priority": 4
             })
         );
+    }
+
+    #[test]
+    fn audio_is_leveled_one_block_behind_and_flushed_at_the_end() {
+        let mut book = CallBook::new("srrcs".into());
+        book.start(&start(7, false));
+        assert!(book.level_audio(&audio(7, 0)).is_none(), "first block held");
+        let block = book.level_audio(&audio(7, 1)).unwrap();
         assert_eq!(
-            book.audio_target(EngineCallId::new(7)),
-            Some((CallId(7), 4101))
+            (block.call_id, block.system, block.talkgroup, block.sequence),
+            (CallId(7), "srrcs", 4101, 0)
         );
+        assert_eq!(block.pcm, [1600; AUDIO_FRAME_SAMPLES], "fixed gain");
+        assert_eq!(released(&mut book, 7, 2), Some((7, 1)));
+        assert_eq!(ended_with(&mut book, 7), Some((7, 2)), "last block");
+    }
+
+    #[test]
+    fn calls_are_leveled_separately() {
+        let mut book = CallBook::new("srrcs".into());
+        book.start(&start(1, false));
+        book.start(&start(2, false));
+        assert_eq!(released(&mut book, 1, 0), None);
+        assert_eq!(released(&mut book, 2, 0), None);
+        assert_eq!(released(&mut book, 1, 1), Some((1, 0)));
+        assert_eq!(released(&mut book, 2, 1), Some((2, 0)));
+        assert_eq!(ended_with(&mut book, 1), Some((1, 1)));
+        assert_eq!(ended_with(&mut book, 2), Some((2, 1)));
+    }
+
+    #[test]
+    fn block_that_is_not_20_ms_is_dropped() {
+        let mut book = CallBook::new("srrcs".into());
+        book.start(&start(1, false));
+        let short = CallAudio {
+            samples: vec![0.0; AUDIO_FRAME_SAMPLES / 2],
+            ..audio(1, 0)
+        };
+        assert!(book.level_audio(&short).is_none());
+        assert_eq!(ended_with(&mut book, 1), None, "nothing was held");
     }
 
     #[test]
@@ -270,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_calls_have_no_audio_target() {
+    fn encrypted_calls_carry_no_audio() {
         let mut book = CallBook::new("srrcs".into());
         book.start(&start(1, true));
         book.start(&start(2, false));
@@ -278,26 +405,29 @@ mod tests {
             encrypted: Some(true),
             ..update(2)
         };
-        assert_eq!(book.audio_target(EngineCallId::new(1)), None);
-        assert!(book.audio_target(EngineCallId::new(2)).is_some());
+        assert_eq!(released(&mut book, 1, 0), None);
+        assert_eq!(released(&mut book, 1, 1), None);
+        assert_eq!(released(&mut book, 2, 0), None);
+        assert_eq!(
+            released(&mut book, 2, 1),
+            Some((2, 0)),
+            "clear until labelled"
+        );
         book.update(&encrypted).unwrap();
-        assert_eq!(book.audio_target(EngineCallId::new(2)), None);
+        assert_eq!(released(&mut book, 2, 2), None);
+        assert_eq!(ended_with(&mut book, 1), None);
+        assert_eq!(ended_with(&mut book, 2), None, "held block 1 is dropped");
     }
 
     #[test]
     fn unknown_calls_are_ignored_and_ended_calls_forgotten() {
         let mut book = CallBook::new("srrcs".into());
         assert!(book.update(&update(9)).is_none());
-        assert_eq!(book.audio_target(EngineCallId::new(9)), None);
+        assert_eq!(released(&mut book, 9, 0), None);
+        assert_eq!(ended_with(&mut book, 9), None);
         book.start(&start(1, false));
-        let end = CallEnd {
-            id: EngineCallId::new(1),
-            reason: EndReason::LcTerminator,
-            frame_count: 12,
-            timestamp: SystemTime::UNIX_EPOCH,
-            encrypted: false,
-        };
-        let (_, event) = book.end(&end);
+        let (_, event, last_block) = book.end(&call_end(1));
+        assert!(last_block.is_none(), "no audio");
         assert_eq!(book.len(), 0);
         assert!(matches!(
             event,
@@ -307,6 +437,7 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(released(&mut book, 1, 0), None, "ended call is closed");
     }
 
     #[test]

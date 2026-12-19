@@ -13,7 +13,8 @@
 //!    trunker-wire [`Event`](trunker_wire::Event) JSON as text messages;
 //! 4. audio as binary messages, one per 20 ms block of one call: call id
 //!    (u64 LE), sequence (u32 LE), then 160 i16 LE samples, levelled like
-//!    the wire stream. Every call's audio goes to every client; the page
+//!    the wire stream (one block behind, so a call's last block comes
+//!    just before its `call_end`). Every call's audio goes to every client; the page
 //!    chooses what to play. Encrypted calls never carry audio (#161).
 //!
 //! Clients send nothing in v1. Each client has a bounded queue, as in
@@ -34,14 +35,13 @@ use anyhow::{Context, Result};
 use crossbeam_channel::bounded;
 use serde::Serialize;
 use trunker::call_stream::{CallAudio, CallEvent};
-use trunker::output::level::level_vocoder_block;
 use trunker_wire::{
     AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ, CallId, Event,
 };
 use tungstenite::protocol::{Role, WebSocketConfig};
 use tungstenite::{Message, WebSocket};
 
-use crate::feed::CallBook;
+use crate::feed::{AudioBlock, CallBook};
 use crate::hub::{self, CLIENT_QUEUE_FRAMES, Client, Hub};
 use crate::lock;
 use crate::talkgroups::{Talkgroup, TalkgroupTable};
@@ -146,7 +146,6 @@ fn serve(listener: TcpListener, system: String, talkgroups: &TalkgroupTable) -> 
         hub,
         accept,
         listener,
-        pcm: Vec::with_capacity(AUDIO_FRAME_SAMPLES),
     })
 }
 
@@ -160,8 +159,6 @@ pub struct WebSink {
     /// The accept thread's listener, held open until shutdown so the
     /// accept thread can always be woken.
     listener: TcpListener,
-    /// Reused buffer for levelled samples.
-    pcm: Vec<i16>,
 }
 
 impl WebSink {
@@ -193,7 +190,10 @@ impl WebSink {
                 }
             }
             CallEvent::Ended(end) => {
-                let (call_id, event) = self.book.end(end);
+                let (call_id, event, last_block) = self.book.end(end);
+                if let Some(block) = last_block {
+                    send_audio(&self.hub, &block);
+                }
                 if let Some(message) = event_message(&event) {
                     lock(&self.hub).call_ended(call_id, message);
                 }
@@ -202,21 +202,16 @@ impl WebSink {
     }
 
     fn call_audio(&mut self, audio: &CallAudio) {
-        let Some((call_id, talkgroup)) = self.book.audio_target(audio.id) else {
-            return;
-        };
-        if audio.samples.len() != AUDIO_FRAME_SAMPLES {
-            tracing::warn!(
-                ?call_id,
-                samples = audio.samples.len(),
-                "skipping audio block that is not 20 ms"
-            );
-            return;
+        if let Some(block) = self.book.level_audio(audio) {
+            send_audio(&self.hub, &block);
         }
-        level_vocoder_block(&audio.samples, &mut self.pcm);
-        let message = audio_message(call_id, audio.sequence, &self.pcm);
-        lock(&self.hub).send_audio(self.book.system(), talkgroup, &message);
     }
+}
+
+/// Send one leveled block of a call's audio to every client.
+fn send_audio(hub: &Mutex<Hub<Message>>, block: &AudioBlock) {
+    let message = audio_message(block.call_id, block.sequence, block.pcm);
+    lock(hub).send_audio(block.system, block.talkgroup, &message);
 }
 
 /// The `hello` text message.
