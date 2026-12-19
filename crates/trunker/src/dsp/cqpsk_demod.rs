@@ -18,10 +18,10 @@ use super::agc::Agc;
 use super::costas::CostasLoop;
 use super::cqpsk_rx_filter::{CqpskRxFilter, nominal_symbol_power, rx_filter_coefficients};
 use super::diff_decoder::DifferentialDecoder;
+use super::fir_filter::ComplexFirFilter;
 use super::gardner::GardnerTed;
 use super::probe::{NoProbe, Probe};
 use super::quality::level_error;
-use super::rrc_filter::ComplexRrcFilter;
 use super::slicer::DibitSlicer;
 use super::sync::{
     LDU_SYMBOLS, QuadrantRotation, SYNC_DIBITS, SyncDetector, outer_levels_from_sync,
@@ -94,7 +94,7 @@ pub struct CqpskDemodulator {
     /// by [`set_in_data_unit`](Self::set_in_data_unit)).
     in_data_unit: bool,
     agc: Agc,
-    rx_filter: ComplexRrcFilter,
+    rx_filter: ComplexFirFilter,
     /// Group delay of the receive filter, in IF samples.
     rx_filter_delay: f32,
     gardner: GardnerTed,
@@ -150,7 +150,7 @@ impl CqpskDemodulator {
             in_data_unit: false,
             agc: Agc::new(params.agc.alpha, params.agc.reference),
             rx_filter_delay: (coefficients.len() - 1) as f32 / 2.0,
-            rx_filter: ComplexRrcFilter::from_coefficients(coefficients),
+            rx_filter: ComplexFirFilter::from_coefficients(coefficients),
             gardner: GardnerTed::with_params(&params.gardner),
             diff_decoder: DifferentialDecoder::new(),
             costas: CostasLoop::with_params(&params.costas, nominal_power),

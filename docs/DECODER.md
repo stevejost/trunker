@@ -252,7 +252,7 @@ After decimation, the signal is at 24 kHz — 5 samples per P25 symbol (4800 bau
 
 #### 3a. C4FM Path
 
-**Files:** `dsp/fm_demod.rs`, `dsp/dc_block.rs`, `dsp/rrc_filter.rs`, `dsp/timing.rs`, `dsp/slicer.rs`
+**Files:** `dsp/fm_demod.rs`, `dsp/dc_block.rs`, `dsp/fir_filter.rs`, `dsp/timing.rs`, `dsp/slicer.rs`
 
 ```
 IQ @ 24 kHz
@@ -279,7 +279,7 @@ Frame Sync ────────► Compares the 48-bit sync word bit by bit
 
 #### 3b. CQPSK Path
 
-**Files:** `dsp/cqpsk_demod.rs`, `dsp/afc.rs`, `dsp/agc.rs`, `dsp/cqpsk_rx_filter.rs`, `dsp/rrc_filter.rs`, `dsp/gardner.rs`, `dsp/costas.rs`, `dsp/diff_decoder.rs`, `dsp/interpolator.rs`, `dsp/slicer.rs`
+**Files:** `dsp/cqpsk_demod.rs`, `dsp/afc.rs`, `dsp/agc.rs`, `dsp/cqpsk_rx_filter.rs`, `dsp/fir_filter.rs`, `dsp/gardner.rs`, `dsp/costas.rs`, `dsp/diff_decoder.rs`, `dsp/interpolator.rs`, `dsp/slicer.rs`
 
 ```
 IQ @ 24 kHz

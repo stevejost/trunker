@@ -635,7 +635,7 @@ trunker/
 │   │   ├── timing.rs            # Symbol timing recovery (C4FM path)
 │   │   ├── slicer.rs            # Dibit decision slicer
 │   │   ├── filter.rs            # FIR decimating low-pass filter
-│   │   ├── rrc_filter.rs        # Root raised cosine matched filter (C4FM)
+│   │   ├── fir_filter.rs        # Real-coefficient FIR filters (C4FM RRC, CQPSK receive filter)
 │   │   ├── cqpsk_rx_filter.rs   # CQPSK receive filter (BAAA-B §8.3)
 │   │   ├── dc_block.rs          # DC offset removal
 │   │   ├── agc.rs               # Automatic gain control

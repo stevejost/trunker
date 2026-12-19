@@ -13,10 +13,10 @@ use crate::dsp::channelizer::FrontEnd;
 use crate::dsp::cqpsk_demod::CqpskDemodulator;
 use crate::dsp::dc_block::DcBlocker;
 use crate::dsp::filter::{self, DecimatingFilter};
+use crate::dsp::fir_filter::FirFilter;
 use crate::dsp::fm_demod::FmDemodulator;
 use crate::dsp::probe::{NoProbe, Probe, SyncTap};
 use crate::dsp::quality::{PowerMeter, SymbolQuality, level_error};
-use crate::dsp::rrc_filter::RrcFilter;
 use crate::dsp::sync::{HDU_SYMBOLS, LDU_SYMBOLS, SyncFlywheel};
 use crate::dsp::timing::{SymbolEvent, SymbolTiming};
 use crate::p25::consts::SYMBOL_RATE;
@@ -314,11 +314,11 @@ pub enum Modulation {
               boxing the CQPSK variant would add a pointer chase per sample"
 )]
 enum DemodPath {
-    /// C4FM: FM discriminator -> DC block -> RRC matched filter -> symbol timing.
+    /// C4FM: FM discriminator -> DC block -> RRC receive filter -> symbol timing.
     C4fm {
         demod: FmDemodulator,
         dc_block: DcBlocker,
-        rrc: RrcFilter,
+        rrc: FirFilter,
         timing: SymbolTiming,
     },
     /// CQPSK: coherent demodulation (AGC, receive filter, Gardner, diff decoder).
@@ -339,7 +339,7 @@ impl DemodPath {
                 Self::C4fm {
                     demod: FmDemodulator::new(),
                     dc_block: DcBlocker::new(c4fm.dc_block_alpha),
-                    rrc: RrcFilter::new(
+                    rrc: FirFilter::rrc(
                         SYMBOL_RATE as f32,
                         output_rate,
                         c4fm.rrc_rolloff,
@@ -1429,7 +1429,7 @@ mod tests {
     /// level (01 → +3, 00 → +1, 10 → -1, 11 → -3) as an RRC-shaped
     /// frequency, with the outer levels near ±1800 Hz.
     fn synthetic_c4fm_frames() -> Vec<Complex<f32>> {
-        let mut shaping = RrcFilter::new(4800.0, TEST_RATE as f32, 0.2, 5);
+        let mut shaping = FirFilter::rrc(4800.0, TEST_RATE as f32, 0.2, 5);
         let levels = synthetic_dibits(WARMUP_SYMBOLS)
             .into_iter()
             .flat_map(|dibit| {
