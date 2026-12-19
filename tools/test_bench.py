@@ -107,6 +107,82 @@ class TsbkKeyTest(unittest.TestCase):
         protected = bytes([0x40]) + GRANT[1:10]
         self.assertIn("data", normalized.tsbk_from_octets(protected.hex())[3])
 
+    def test_withheld_messages_keep_no_argument_octets(self):
+        for opcode in (0x18, 0x1C, 0x2B):
+            octets = tsbk_octets(opcode, 0x00, [0x12, 0x34, 0x56, 0x78, 0x9A, 0x0B, 0x0C, 0x0D])
+            self.assertEqual(normalized.tsbk_from_octets(octets[:10].hex())[3], {})
+            line = {"opcode": "0x%02X" % opcode, "manufacturer_id": 0, "last_block": False}
+            self.assertEqual(normalized.tsbk_from_trunker(line)[3], {})
+
+    def assert_octets_match_line(self, opcode, args, line):
+        """The octet parse of `args` gives the same fields as trunker's `line`."""
+        octets = tsbk_octets(opcode, 0x00, args)
+        line = dict(line, opcode="0x%02X" % opcode, manufacturer_id=0, last_block=False)
+        self.assertEqual(normalized.tsbk_from_octets(octets[:10].hex()), normalized.tsbk_from_trunker(line))
+
+    def test_deny_rsp_additional_information_follows_the_service_type(self):
+        empty = {"call_options": None, "talkgroup": None, "call_target": None, "additional": None}
+        group = dict(empty, additional_info_valid=True, service_type=0, reason=0x77, call_options=0,
+                     talkgroup=3773, target=0x56789A)
+        self.assertEqual(normalized.tsbk_from_octets(
+            tsbk_octets(0x27, 0x00, [0x80, 0x77, 0x00, 0x0E, 0xBD, 0x56, 0x78, 0x9A])[:10].hex())[3], group)
+        self.assert_octets_match_line(0x27, [0x80, 0x77, 0x00, 0x0E, 0xBD, 0x56, 0x78, 0x9A], group)
+        unit = dict(empty, additional_info_valid=True, service_type=4, reason=0x66, call_target=0x123456,
+                    target=0x56789A)
+        self.assert_octets_match_line(0x27, [0x84, 0x66, 0x12, 0x34, 0x56, 0x56, 0x78, 0x9A], unit)
+        invalid = dict(empty, additional_info_valid=False, service_type=4, reason=0x66, target=0x56789A)
+        self.assert_octets_match_line(0x27, [0x04, 0x66, 0x12, 0x34, 0x56, 0x56, 0x78, 0x9A], invalid)
+        raw = dict(empty, additional_info_valid=True, service_type=8, reason=0x66, additional="00000C",
+                   target=0x56789A)
+        self.assert_octets_match_line(0x27, [0x88, 0x66, 0x00, 0x00, 0x0C, 0x56, 0x78, 0x9A], raw)
+
+    def test_ack_rsp_fne_without_aiv_has_no_address(self):
+        line = {"additional_info_valid": False, "service_type": 0x23, "source": None, "wacn": None,
+                "system_id": None, "target": 0x345678}
+        self.assert_octets_match_line(0x20, [0x23, 0x00, 0xFF, 0xFF, 0xFD, 0x34, 0x56, 0x78], line)
+
+    def test_status_broadcasts_carry_the_flags(self):
+        adjacent = {"lra": 1, "conventional": True, "failure": True, "valid": False, "network_active": False,
+                    "system_id": "0x5F2", "rfss_id": 1, "site_id": 3, "channel": 0x01C3, "service_class": "0x70"}
+        self.assert_octets_match_line(0x3C, [0x01, 0xC5, 0xF2, 0x01, 0x03, 0x01, 0xC3, 0x70], adjacent)
+        rfss = {"lra": 0xCC, "roamer_reaccess_control": False, "network_active": True, "system_id": "0x0AA",
+                "rfss_id": 0xE7, "site_id": 0x18, "channel": 0xD573, "service_class": "0x51"}
+        self.assert_octets_match_line(0x3A, [0xCC, 0x10, 0xAA, 0xE7, 0x18, 0xD5, 0x73, 0x51], rfss)
+
+    def test_telephone_grant_without_call_timer(self):
+        line = {"service_options": 0, "channel": 7, "call_timer_ms": None, "unit": 0x345678}
+        self.assert_octets_match_line(0x09, [0x00, 0x00, 0x07, 0x00, 0x00, 0x34, 0x56, 0x78], line)
+
+    def test_new_opcodes_match_trunker_lines(self):
+        """The #182 messages: octets 2-9 and the line the Rust JSON tests check."""
+        cases = [
+            (0x04, [0x01, 0xCB, 0x00, 0x07, 0xD1, 0x00, 0x07, 0xD2],
+             {"channel": 0x01CB, "frequency": 853.875, "target": 2001, "source": 2002}),
+            (0x08, [0x04, 0x01, 0xCB, 0x02, 0x58, 0x00, 0x07, 0xD3],
+             {"service_options": 4, "channel": 0x01CB, "call_timer_ms": 60_000, "unit": 2003}),
+            (0x15, [0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x07, 0xD4],
+             {"service_options": 1, "nsapi": 1, "data_access_control": 1, "target": 2004}),
+            (0x1D, [0x0A, 0x83, 0x00, 0x07, 0xD5, 0x00, 0x07, 0xD6],
+             {"transmit_time_s": 10, "silent": True, "transmit_multiplier": 3, "source": 2005, "target": 2006}),
+            (0x1F, [0x00, 0x00, 0x00, 0x07, 0xD7, 0x00, 0x07, 0xD8], {"target": 2007, "source": 2008}),
+            (0x21, [0x88, 0x2F, 0x00, 0x00, 0x0C, 0x00, 0x07, 0xD9],
+             {"additional_info_valid": True, "service_type": 8, "reason": 0x2F, "call_options": None,
+              "talkgroup": None, "call_target": None, "additional": None, "target": 2009, "queue_time_s": 60}),
+            (0x24, [0x00, 0x7F, 0x00, 0x07, 0xDB, 0x00, 0x07, 0xDC],
+             {"class": 0, "operand": 0x7F, "function": "RADIO_INHIBIT", "arguments": 2011, "target": 2012}),
+            (0x29, [0x01, 0x0C, 0x01, 0xCB, 0x00, 0xFF, 0xFF, 0x04],
+             {"rfss_id": 1, "site_id": 12, "transmit_channel": 0x01CB, "receive_channel": 0xFFFF,
+              "service_class": "0x04"}),
+            (0x2A, [0x00, 0x00, 0x00, 0x07, 0xD7, 0x00, 0x07, 0xD8], {"target": 2007, "source": 2008}),
+            (0x38, [0x02, 0x3F, 0x05, 0x40, 0x3F, 0xFF, 0xFF, 0x03],
+             {"wuid_validity": 2, "wuid_validity_minutes": 300, "services_available": "0x3F0540",
+              "services_supported": "0x3FFFFF", "request_priority_level": 3}),
+        ]
+        for opcode, args, line in cases:
+            with self.subTest(opcode=hex(opcode)):
+                self.assert_octets_match_line(opcode, args, line)
+                self.assertNotEqual(normalized.message_name(0, opcode)[:4], "MFID")
+
     def test_sync_bcst_matches_trunker_and_gives_system_seconds(self):
         octets = tsbk_octets(0x30, 0x00, sync_args(2, 3230), last=True)
         from_octets = normalized.tsbk_from_octets(octets[:10].hex())

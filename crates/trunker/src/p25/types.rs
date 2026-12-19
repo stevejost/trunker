@@ -262,6 +262,26 @@ impl fmt::Display for SiteId {
     }
 }
 
+/// A Location Registration Area (8 bits): the group of sites a subscriber
+/// may roam among without a full registration (TIA-102.AABC-E §2.3.20).
+/// A property of the site that broadcasts it; its numbering is up to the
+/// system designer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct LocationRegistrationArea(u8);
+
+impl LocationRegistrationArea {
+    /// Create an LRA from its octet.
+    pub fn new(value: u8) -> Self {
+        Self(value)
+    }
+
+    /// Return the raw octet.
+    pub fn value(self) -> u8 {
+        self.0
+    }
+}
+
 /// A System Service Class (8-bit bitmap): the services a control channel
 /// offers.
 ///
