@@ -31,16 +31,32 @@
 //! Each call also sums the quality its voice events carry (#135); see
 //! [`CallStream::drain_call_quality`].
 //!
+//! Encrypted calls (#161) are labelled and silent; trunker never decrypts.
+//! Each channel keeps the encryption votes of its current transmission
+//! ([`EncryptionVotes`]: header and ESS algorithm IDs, link control's
+//! protected option), and the call's latest grant adds one vote from its
+//! protected service option. The majority labels the call, so one
+//! garbled ALGID does not flip it. Audio is emitted only while the
+//! majority says clear; before the first vote (late entry on a call whose
+//! grant carried no service options) it is held, up to
+//! [`MAX_HELD_AUDIO_FRAMES`], and released once the call proves clear or
+//! dropped if it proves encrypted or ends first. An encrypted call
+//! therefore never produces a [`CallEvent::Audio`].
+//!
+//! Emergency and priority come from the service options of the call's
+//! latest grant and of its group voice link control; a change of the
+//! emergency or encryption label is reported with [`CallEvent::Updated`].
+//!
 //! Inputs must be applied in sample order: every voice event earlier than
 //! a grant must be handled before that grant. The channel manager releases
 //! [`CallInput`]s in that order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::SystemTime;
 
 use crate::call_tracker::{Call, CallId, CallState, CallTracker, EndReason};
 use crate::channel_manager::VoiceChannelEvent;
-use crate::decode::quality::CallQuality;
+use crate::decode::quality::{CallQuality, EncryptionVotes, FRAMES_PER_LDU};
 use crate::p25::ident::IdentTable;
 use crate::p25::nid::DataUnit;
 use crate::p25::receiver::ReceiverEvent;
@@ -78,6 +94,17 @@ pub struct VoiceGrant {
     /// `None` for the grant updates that carry none.
     pub service_options: Option<ServiceOptions>,
 }
+
+/// Most audio blocks held for a call whose encryption is not known yet:
+/// two superframes (LDU1 + LDU2, twice), 720 ms. On late entry the first
+/// vote is the LDU1's link control or, failing that, the LDU2's ESS, both
+/// decoded at the end of their LDU; a second superframe covers one that
+/// failed to decode. Older blocks are dropped first.
+pub const MAX_HELD_AUDIO_FRAMES: usize = 4 * FRAMES_PER_LDU as usize;
+
+/// Priority level that TIA-102.AABC-E Table 2.3.24-1 reserves; reported
+/// as no priority.
+const RESERVED_PRIORITY: u8 = 0;
 
 /// One input to the [`CallStream`], as released by the channel manager in
 /// sample order.
@@ -123,6 +150,14 @@ pub struct CallStart {
     pub frequency: Frequency,
     /// Wall-clock time of the first voice frame.
     pub timestamp: SystemTime,
+    /// Whether the call is labelled encrypted. Encrypted calls carry no
+    /// audio; the label can change later with [`CallEvent::Updated`].
+    pub encrypted: bool,
+    /// Whether a grant or link control declared an emergency.
+    pub emergency: bool,
+    /// Service priority, 1 (lowest) to 7 (highest), when a grant or link
+    /// control carried one (TIA-102.AABC-E §2.3.24).
+    pub priority: Option<u8>,
 }
 
 /// One 20 ms block of decoded call audio.
@@ -140,16 +175,32 @@ pub struct CallAudio {
     pub samples: Vec<f32>,
 }
 
-/// The transmitting unit of an announced call became known or changed.
+/// Something about an announced call changed: its transmitting unit, or
+/// its emergency or encryption label. Only the changed fields are set.
 ///
-/// A call keeps one talkgroup for its whole life, so only the source can
-/// change.
+/// A call keeps one talkgroup for its whole life, so that never changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallUpdate {
     /// The call that changed.
     pub id: CallId,
-    /// Transmitting unit; always an assignable unit address.
-    pub source: SourceId,
+    /// New transmitting unit; always an assignable unit address.
+    pub source: Option<SourceId>,
+    /// New emergency label.
+    pub emergency: Option<bool>,
+    /// New encryption label.
+    pub encrypted: Option<bool>,
+}
+
+impl CallUpdate {
+    /// An update of `id` that changes nothing yet; set the changed field.
+    pub fn new(id: CallId) -> Self {
+        Self {
+            id,
+            source: None,
+            emergency: None,
+            encrypted: None,
+        }
+    }
 }
 
 /// A call that carried voice has ended.
@@ -164,6 +215,8 @@ pub struct CallEnd {
     pub frame_count: u32,
     /// Wall-clock time the end was detected.
     pub timestamp: SystemTime,
+    /// Whether the call was labelled encrypted when it ended.
+    pub encrypted: bool,
 }
 
 /// The quality of an announced call, reported when it ends.
@@ -210,6 +263,11 @@ pub struct CallStream {
     call_quality: HashMap<Frequency, CallQuality>,
     /// Quality of the announced calls ended since the last drain.
     ended_quality: Vec<EndedCallQuality>,
+    /// Encryption votes of each channel's current transmission.
+    encryption_votes: HashMap<Frequency, EncryptionVotes>,
+    /// Audio of each channel's announced call, held while its encryption
+    /// is unknown.
+    held_audio: HashMap<Frequency, VecDeque<Vec<f32>>>,
 }
 
 impl CallStream {
@@ -254,6 +312,7 @@ impl CallStream {
             }
             _ => self.replace_call(grant, out),
         }
+        self.refresh_labels(grant.frequency, out);
     }
 
     /// Handle an event from a voice channel pipeline.
@@ -261,15 +320,23 @@ impl CallStream {
     /// The event's quality counts against the call on its channel before
     /// the event is applied, so a terminator's quality belongs to the call
     /// it ends; voice that starts a call counts against the new call.
+    ///
+    /// The event's encryption vote, if any, counts before the event is
+    /// applied, and the call's labels are brought up to date after it.
     pub fn handle_voice_event(&mut self, event: &VoiceChannelEvent, out: &mut Vec<CallEvent>) {
         let had_call = self.call_quality.contains_key(&event.frequency);
         if had_call {
             self.count_quality(event);
         }
+        self.encryption_votes
+            .entry(event.frequency)
+            .or_default()
+            .observe(&event.event);
         self.apply_voice_event(event, out);
         if !had_call {
             self.count_quality(event);
         }
+        self.refresh_labels(event.frequency, out);
     }
 
     /// Add a voice event's quality, if it carries any, to the call on its
@@ -296,6 +363,7 @@ impl CallStream {
             ReceiverEvent::LinkControl(lc) => {
                 if let Some(user) = GroupVoiceTraffic::from_link_control(*lc) {
                     self.handle_link_control(event.frequency, user, out);
+                    self.set_link_control_options(event.frequency, user);
                 }
             }
             _ => {}
@@ -309,6 +377,7 @@ impl CallStream {
     pub fn handle_channel_expired(&mut self, frequency: Frequency, out: &mut Vec<CallEvent>) {
         self.end_call(frequency, EndReason::Timeout, out);
         self.last_talkgroup.remove(&frequency);
+        self.encryption_votes.remove(&frequency);
     }
 
     /// End every open call, for when the decoder stops.
@@ -331,6 +400,7 @@ impl CallStream {
             self.end_call(frequency, EndReason::Timeout, out);
         }
         self.last_talkgroup.clear();
+        self.encryption_votes.clear();
     }
 
     /// Number of calls currently tracked (pending or active).
@@ -461,8 +531,8 @@ impl CallStream {
         if let Some(call) = self.tracker.get_call_mut(&frequency) {
             call.source = source;
             out.push(CallEvent::Updated(CallUpdate {
-                id: call.id,
-                source,
+                source: Some(source),
+                ..CallUpdate::new(call.id)
             }));
         }
     }
@@ -474,6 +544,18 @@ impl CallStream {
             && let Some(call) = self.tracker.get_call_mut(&grant.frequency)
         {
             call.service_options = Some(options);
+        }
+    }
+
+    /// Give an active call of the link control's talkgroup the link
+    /// control's service options. Pending calls ignore link control, as
+    /// in [`Self::handle_link_control`].
+    fn set_link_control_options(&mut self, frequency: Frequency, user: GroupVoiceTraffic) {
+        if let Some(call) = self.tracker.get_call_mut(&frequency)
+            && call.state == CallState::Active
+            && call.talkgroup == user.talkgroup()
+        {
+            call.link_control_options = Some(user.service_options());
         }
     }
 
@@ -490,8 +572,13 @@ impl CallStream {
 
     /// End whatever is on the grant's channel and start a pending call
     /// for the grant.
+    ///
+    /// A grant for a new call means a new transmission, so the channel's
+    /// encryption votes, which may still hold the old one's terminator
+    /// link control, start afresh.
     fn replace_call(&mut self, grant: VoiceGrant, out: &mut Vec<CallEvent>) {
         self.end_call(grant.frequency, EndReason::Displaced, out);
+        self.encryption_votes.remove(&grant.frequency);
         self.start_call(grant.frequency, grant.talkgroup, grant.source);
         if let Some(source) = grant.source {
             self.set_granted_source(grant.frequency, source);
@@ -538,13 +625,105 @@ impl CallStream {
             self.announce(frequency, out);
         }
         self.tracker.count_frame(frequency);
-        if let Some(samples) = audio
-            && let Some((id, sequence)) = self.tracker.next_audio_sequence(frequency)
-        {
+        if let Some(samples) = audio {
+            self.route_audio(frequency, samples, out);
+        }
+    }
+
+    /// Emit, hold or drop a voice frame's audio by the call's encryption
+    /// verdict: clear emits, encrypted drops, unknown holds (bounded).
+    fn route_audio(&mut self, frequency: Frequency, samples: &[f32], out: &mut Vec<CallEvent>) {
+        match self.encryption_verdict(frequency) {
+            Some(false) => self.emit_audio(frequency, samples.to_vec(), out),
+            Some(true) => {}
+            None => {
+                let held = self.held_audio.entry(frequency).or_default();
+                if held.len() == MAX_HELD_AUDIO_FRAMES {
+                    held.pop_front();
+                }
+                held.push_back(samples.to_vec());
+            }
+        }
+    }
+
+    /// Emit one audio block for the call on a channel, numbering it.
+    fn emit_audio(&mut self, frequency: Frequency, samples: Vec<f32>, out: &mut Vec<CallEvent>) {
+        if let Some((id, sequence)) = self.tracker.next_audio_sequence(frequency) {
             out.push(CallEvent::Audio(CallAudio {
                 id,
                 sequence,
-                samples: samples.clone(),
+                samples,
+            }));
+        }
+    }
+
+    /// The encryption verdict for the call on a channel: the channel's
+    /// transmission votes plus one vote from the protected option of the
+    /// call's latest grant. `None` before any vote.
+    fn encryption_verdict(&self, frequency: Frequency) -> Option<bool> {
+        let mut votes = self
+            .encryption_votes
+            .get(&frequency)
+            .copied()
+            .unwrap_or_default();
+        if let Some(options) = self
+            .tracker
+            .get_call(&frequency)
+            .and_then(|call| call.service_options)
+        {
+            votes.vote(options.protected());
+        }
+        votes.verdict()
+    }
+
+    /// Bring an announced call's encryption and emergency labels up to
+    /// date, emitting [`CallEvent::Updated`] for each that changed, and
+    /// release or drop its held audio once its encryption is known.
+    fn refresh_labels(&mut self, frequency: Frequency, out: &mut Vec<CallEvent>) {
+        if !self.is_active(frequency) {
+            return;
+        }
+        if let Some(encrypted) = self.encryption_verdict(frequency) {
+            self.set_encrypted(frequency, encrypted, out);
+            if let Some(held) = self.held_audio.remove(&frequency)
+                && !encrypted
+            {
+                for samples in held {
+                    self.emit_audio(frequency, samples, out);
+                }
+            }
+        }
+        let emergency = self
+            .tracker
+            .get_call(&frequency)
+            .is_some_and(|call| call_flags(call).0);
+        self.set_emergency(frequency, emergency, out);
+    }
+
+    /// Set an announced call's encryption label, emitting an update if it
+    /// changed.
+    fn set_encrypted(&mut self, frequency: Frequency, encrypted: bool, out: &mut Vec<CallEvent>) {
+        if let Some(call) = self.tracker.get_call_mut(&frequency)
+            && call.encrypted != encrypted
+        {
+            call.encrypted = encrypted;
+            out.push(CallEvent::Updated(CallUpdate {
+                encrypted: Some(encrypted),
+                ..CallUpdate::new(call.id)
+            }));
+        }
+    }
+
+    /// Set an announced call's emergency label, emitting an update if it
+    /// changed.
+    fn set_emergency(&mut self, frequency: Frequency, emergency: bool, out: &mut Vec<CallEvent>) {
+        if let Some(call) = self.tracker.get_call_mut(&frequency)
+            && call.emergency != emergency
+        {
+            call.emergency = emergency;
+            out.push(CallEvent::Updated(CallUpdate {
+                emergency: Some(emergency),
+                ..CallUpdate::new(call.id)
             }));
         }
     }
@@ -565,9 +744,15 @@ impl CallStream {
     }
 
     /// Mark the call on a channel active and emit its start event.
+    ///
+    /// The start carries the labels known now: encrypted only if the votes
+    /// already say so (otherwise audio waits, see [`Self::route_audio`]).
     fn announce(&mut self, frequency: Frequency, out: &mut Vec<CallEvent>) {
+        let encrypted = self.encryption_verdict(frequency) == Some(true);
         if let Some(call) = self.tracker.get_call_mut(&frequency) {
             call.state = CallState::Active;
+            call.encrypted = encrypted;
+            call.emergency = call_flags(call).0;
             out.push(CallEvent::Started(call_start(call)));
         }
     }
@@ -577,6 +762,8 @@ impl CallStream {
     fn end_call(&mut self, frequency: Frequency, reason: EndReason, out: &mut Vec<CallEvent>) {
         let announced = self.is_active(frequency);
         let quality = self.call_quality.remove(&frequency).unwrap_or_default();
+        // Audio still held has no known encryption: it is never released.
+        self.held_audio.remove(&frequency);
         if let Some(call) = self.tracker.remove_call(frequency)
             && announced
         {
@@ -593,6 +780,7 @@ impl CallStream {
                 reason,
                 frame_count: call.frame_count,
                 timestamp: SystemTime::now(),
+                encrypted: call.encrypted,
             }));
         }
     }
@@ -728,7 +916,8 @@ fn terminator_reason(data_unit: DataUnit) -> Option<EndReason> {
     }
 }
 
-/// Build the start event for a call that just became active.
+/// Build the start event for a call that just became active, with the
+/// labels already set on it.
 fn call_start(call: &Call) -> CallStart {
     CallStart {
         id: call.id,
@@ -736,7 +925,28 @@ fn call_start(call: &Call) -> CallStart {
         source: call.source.assignable(),
         frequency: call.frequency,
         timestamp: SystemTime::now(),
+        encrypted: call.encrypted,
+        emergency: call.emergency,
+        priority: call_flags(call).1,
     }
+}
+
+/// A call's emergency flag and priority from the service options of its
+/// latest grant and link control (TIA-102.AABC-E §2.3.24).
+///
+/// Either one declaring an emergency makes the call one. The grant's
+/// priority wins over the link control's; the reserved priority 0 and no
+/// options at all give `None`.
+fn call_flags(call: &Call) -> (bool, Option<u8>) {
+    let options = [call.service_options, call.link_control_options];
+    let emergency = options.iter().flatten().any(|options| options.emergency());
+    let priority = options
+        .iter()
+        .flatten()
+        .map(|options| options.priority())
+        .next()
+        .filter(|&priority| priority != RESERVED_PRIORITY);
+    (emergency, priority)
 }
 
 #[cfg(test)]
@@ -748,7 +958,9 @@ mod tests {
     use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
     use crate::p25::types::Nac;
     use crate::p25::voice::control::LinkControlFields;
+    use crate::p25::voice::crypto::CryptoControlFields;
     use crate::p25::voice::frame::VoiceFrame;
+    use crate::p25::voice::header::VoiceHeaderFields;
     use crate::vocoder::FrameClass;
 
     const FREQUENCY_HZ: u64 = 851_062_500;
@@ -757,21 +969,28 @@ mod tests {
         Frequency::from_hz(FREQUENCY_HZ)
     }
 
-    /// An explicit grant on the test frequency; source 0 means none.
+    /// Service options of a clear, non-emergency call at the default
+    /// priority 4, as GRP_V_CH_GRANT carries them.
+    const CLEAR_OPTIONS: u8 = 0x04;
+
+    /// An explicit grant on the test frequency for a clear call; source 0
+    /// means none.
     fn grant(talkgroup: u16, source: u32) -> VoiceGrant {
         VoiceGrant {
             frequency: frequency(),
             talkgroup: TalkgroupId::new(talkgroup),
             source: SourceId::new(source).assignable(),
             kind: GrantKind::Explicit,
-            service_options: None,
+            service_options: Some(ServiceOptions::new(CLEAR_OPTIONS)),
         }
     }
 
-    /// A grant update on the test frequency.
+    /// A grant update on the test frequency: no source, no service
+    /// options.
     fn update(talkgroup: u16) -> VoiceGrant {
         VoiceGrant {
             kind: GrantKind::Update,
+            service_options: None,
             ..grant(talkgroup, 0)
         }
     }
@@ -816,6 +1035,37 @@ mod tests {
         nid(DataUnit::VoiceSimpleTerminator)
     }
 
+    /// ALGID of a clear transmission (TIA-102.AABF).
+    const ALGID_CLEAR: u8 = 0x80;
+    /// ALGID of AES-256 (TIA-102.AABF).
+    const ALGID_AES: u8 = 0x84;
+
+    /// A voice header (HDU) naming `algorithm`.
+    fn header(algorithm: u8) -> VoiceChannelEvent {
+        let mut bytes = [0u8; 15];
+        bytes[10] = algorithm;
+        voice_event(
+            ReceiverEvent::VoiceHeader(VoiceHeaderFields::new(bytes)),
+            None,
+        )
+    }
+
+    /// The header of a clear transmission: its encryption vote lets a
+    /// call with no grant options carry audio at once.
+    fn clear_header() -> VoiceChannelEvent {
+        header(ALGID_CLEAR)
+    }
+
+    /// An LDU2 encryption sync naming `algorithm`.
+    fn crypto(algorithm: u8) -> VoiceChannelEvent {
+        let mut bytes = [0u8; 12];
+        bytes[9] = algorithm;
+        voice_event(
+            ReceiverEvent::CryptoControl(CryptoControlFields::new(bytes)),
+            None,
+        )
+    }
+
     /// A link control word with the given octet 0 and MFID.
     fn raw_link_control(
         octet_0: u8,
@@ -853,16 +1103,28 @@ mod tests {
             .iter()
             .map(|event| match event {
                 CallEvent::Started(start) => format!(
-                    "start {} tg{} src{}",
+                    "start {} tg{} src{}{}{}",
                     start.id.value(),
                     start.talkgroup.value(),
-                    start.source.map_or("-".into(), |s| s.value().to_string())
+                    start.source.map_or("-".into(), |s| s.value().to_string()),
+                    if start.encrypted { " encrypted" } else { "" },
+                    if start.emergency { " emergency" } else { "" },
                 ),
                 CallEvent::Audio(audio) => {
                     format!("audio {} #{}", audio.id.value(), audio.sequence)
                 }
                 CallEvent::Updated(update) => {
-                    format!("update {} src{}", update.id.value(), update.source.value())
+                    let mut line = format!("update {}", update.id.value());
+                    if let Some(source) = update.source {
+                        line += &format!(" src{}", source.value());
+                    }
+                    if let Some(emergency) = update.emergency {
+                        line += &format!(" emergency={emergency}");
+                    }
+                    if let Some(encrypted) = update.encrypted {
+                        line += &format!(" encrypted={encrypted}");
+                    }
+                    line
                 }
                 CallEvent::Ended(end) => format!(
                     "end {} {:?} frames{}",
@@ -961,6 +1223,7 @@ mod tests {
         let mut out = Vec::new();
         stream.handle_grant(update(100), &mut out);
         assert!(out.is_empty());
+        stream.handle_voice_event(&clear_header(), &mut out);
         stream.handle_voice_event(&frame_with_audio(), &mut out);
         assert_eq!(describe(&out), ["start 1 tg100 src-", "audio 1 #0"]);
     }
@@ -987,6 +1250,7 @@ mod tests {
             let mut out = Vec::new();
             stream.handle_grant(grant(100, 4242), &mut out);
             stream.handle_grant(replacement, &mut out);
+            stream.handle_voice_event(&clear_header(), &mut out);
             stream.handle_voice_event(&frame_with_audio(), &mut out);
             let source = if replacement.kind == GrantKind::Explicit {
                 "7"
@@ -1029,6 +1293,7 @@ mod tests {
 
         // The stale update did not relabel the channel either.
         stream.handle_voice_event(&terminator(), &mut out);
+        stream.handle_voice_event(&clear_header(), &mut out);
         stream.handle_voice_event(&frame_with_audio(), &mut out);
         assert_eq!(
             describe(&out)[1..],
@@ -1058,6 +1323,7 @@ mod tests {
         let mut stream = CallStream::new();
         let mut out = Vec::new();
         stream.handle_grant(update(100), &mut out);
+        stream.handle_voice_event(&clear_header(), &mut out);
         stream.handle_voice_event(&frame_with_audio(), &mut out);
         stream.handle_grant(grant(100, 4242), &mut out);
         stream.handle_grant(grant(100, 4242), &mut out); // no change, no update
@@ -1231,6 +1497,7 @@ mod tests {
         let mut out = active_call(&mut stream, 1);
         stream.handle_voice_event(&terminator(), &mut out);
         out.clear();
+        stream.handle_voice_event(&clear_header(), &mut out);
         stream.handle_voice_event(&frame_with_audio(), &mut out);
         stream.handle_voice_event(&frame_with_audio(), &mut out);
         assert_eq!(
@@ -1332,6 +1599,7 @@ mod tests {
         let mut stream = CallStream::new();
         let mut out = Vec::new();
         stream.handle_grant(update(100), &mut out);
+        stream.handle_voice_event(&clear_header(), &mut out);
         stream.handle_voice_event(&frame_with_audio(), &mut out);
         stream.handle_voice_event(&link_control(100, 55), &mut out);
         stream.handle_voice_event(&link_control(100, 55), &mut out); // repeat
@@ -1437,7 +1705,8 @@ mod tests {
         stream.handle_grant(update(100), &mut out); // stale, ignored
         stream.handle_voice_event(&link_control(200, 9), &mut out); // confirms
         stream.handle_voice_event(&terminator(), &mut out);
-        stream.handle_voice_event(&frame_with_audio(), &mut out); // hang time
+        stream.handle_voice_event(&clear_header(), &mut out); // hang time
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
         assert_eq!(
             describe(&out),
             [
@@ -1754,7 +2023,257 @@ mod tests {
         let mut out = active_call(&mut stream, 1);
         stream.handle_grant(grant_with_options(200, 7, 0x44), &mut out);
         stream.handle_voice_event(&frame_with_audio(), &mut out);
-        assert_eq!(ended_options(&mut stream), [None, Some(0x44)]);
+        assert_eq!(
+            ended_options(&mut stream),
+            [Some(CLEAR_OPTIONS), Some(0x44)]
+        );
+    }
+
+    // -- Encrypted calls (#161): labelled, silent, never decrypted --
+
+    /// Service options of an encrypted (protected) call at priority 4.
+    const ENCRYPTED_OPTIONS: u8 = 0x44;
+    /// Service options of an emergency call at priority 4.
+    const EMERGENCY_OPTIONS: u8 = 0x84;
+
+    /// Audio events among `events`.
+    fn audio_count(events: &[CallEvent]) -> usize {
+        events
+            .iter()
+            .filter(|event| matches!(event, CallEvent::Audio(_)))
+            .count()
+    }
+
+    #[test]
+    fn encrypted_call_is_labelled_and_carries_no_audio() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant_with_options(100, 1001, ENCRYPTED_OPTIONS), &mut out);
+        stream.handle_voice_event(&header(ALGID_AES), &mut out);
+        for _ in 0..FRAMES_PER_LDU {
+            stream.handle_voice_event(&frame_with_audio(), &mut out);
+        }
+        stream.handle_voice_event(&crypto(ALGID_AES), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&terminator(), &mut out);
+
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg100 src1001 encrypted",
+                "end 1 SimpleTerminator frames10"
+            ]
+        );
+        let Some(CallEvent::Ended(end)) = out.last() else {
+            panic!("{out:?}");
+        };
+        assert!(end.encrypted);
+    }
+
+    #[test]
+    fn encrypted_grant_silences_late_entry_before_any_in_band_vote() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant_with_options(100, 1001, ENCRYPTED_OPTIONS), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&crypto(ALGID_AES), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(describe(&out), ["start 1 tg100 src1001 encrypted"]);
+    }
+
+    #[test]
+    fn clear_call_is_unchanged() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant(100, 1001), &mut out);
+        stream.handle_voice_event(&clear_header(), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&crypto(ALGID_CLEAR), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&terminator(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg100 src1001",
+                "audio 1 #0",
+                "audio 1 #1",
+                "end 1 SimpleTerminator frames2"
+            ]
+        );
+    }
+
+    #[test]
+    fn one_flipped_algid_in_an_ldu2_does_not_mute_a_clear_call() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant(100, 1001), &mut out);
+        stream.handle_voice_event(&clear_header(), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&crypto(ALGID_AES), &mut out); // garbled ESS
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            ["start 1 tg100 src1001", "audio 1 #0", "audio 1 #1"]
+        );
+    }
+
+    #[test]
+    fn late_entry_audio_waits_for_the_first_vote_then_flows_in_order() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(update(100), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(describe(&out), ["start 1 tg100 src-"], "held");
+
+        // The LDU1's link control names a clear call.
+        stream.handle_voice_event(&link_control(100, 1001), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg100 src-",
+                "update 1 src1001",
+                "audio 1 #0",
+                "audio 1 #1",
+                "audio 1 #2"
+            ]
+        );
+    }
+
+    #[test]
+    fn late_entry_encrypted_call_drops_its_held_audio() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(update(100), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&crypto(ALGID_AES), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&terminator(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg100 src-",
+                "update 1 encrypted=true",
+                "end 1 SimpleTerminator frames2"
+            ]
+        );
+        assert!(matches!(out.last(), Some(CallEvent::Ended(end)) if end.encrypted));
+    }
+
+    #[test]
+    fn audio_held_past_the_limit_keeps_the_newest_blocks() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(update(100), &mut out);
+        for _ in 0..MAX_HELD_AUDIO_FRAMES + 3 {
+            stream.handle_voice_event(&frame_with_audio(), &mut out);
+        }
+        assert_eq!(audio_count(&out), 0);
+        stream.handle_voice_event(&crypto(ALGID_CLEAR), &mut out);
+        assert_eq!(audio_count(&out), MAX_HELD_AUDIO_FRAMES);
+        let Some(CallEvent::Audio(last)) = out.last() else {
+            panic!("{out:?}");
+        };
+        assert_eq!(last.sequence as usize, MAX_HELD_AUDIO_FRAMES - 1, "gapless");
+    }
+
+    #[test]
+    fn audio_still_held_when_the_call_ends_is_never_released() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(update(100), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&terminator(), &mut out);
+        // The next transmission's clear header must not release it.
+        stream.handle_voice_event(&clear_header(), &mut out);
+        assert_eq!(
+            describe(&out),
+            ["start 1 tg100 src-", "end 1 SimpleTerminator frames1"]
+        );
+    }
+
+    #[test]
+    fn a_new_grant_does_not_inherit_the_old_transmissions_votes() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant_with_options(100, 1001, ENCRYPTED_OPTIONS), &mut out);
+        stream.handle_voice_event(&header(ALGID_AES), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        out.clear();
+        // Missed terminator: a clear call is granted on the channel.
+        stream.handle_grant(grant(200, 1002), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "end 1 Displaced frames1",
+                "start 2 tg200 src1002",
+                "audio 2 #0"
+            ]
+        );
+    }
+
+    // -- Emergency and priority --
+
+    #[test]
+    fn start_carries_the_grant_emergency_and_priority() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant_with_options(100, 1001, EMERGENCY_OPTIONS), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        let Some(CallEvent::Started(start)) = out.first() else {
+            panic!("{out:?}");
+        };
+        assert!(start.emergency);
+        assert!(!start.encrypted);
+        assert_eq!(start.priority, Some(4));
+    }
+
+    #[test]
+    fn reserved_or_missing_priority_is_none() {
+        for options in [None, Some(ServiceOptions::new(0x00))] {
+            let mut stream = CallStream::new();
+            let mut out = Vec::new();
+            let granted = VoiceGrant {
+                service_options: options,
+                ..grant(100, 1001)
+            };
+            stream.handle_grant(granted, &mut out);
+            stream.handle_voice_event(&clear_header(), &mut out);
+            stream.handle_voice_event(&frame_with_audio(), &mut out);
+            let Some(CallEvent::Started(start)) = out.first() else {
+                panic!("{out:?}");
+            };
+            assert_eq!(start.priority, None, "{options:?}");
+        }
+    }
+
+    #[test]
+    fn emergency_declared_mid_call_is_an_update() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        stream.handle_grant(grant_with_options(100, 4242, EMERGENCY_OPTIONS), &mut out);
+        stream.handle_grant(grant_with_options(100, 4242, EMERGENCY_OPTIONS), &mut out);
+        stream.handle_grant(grant(100, 4242), &mut out);
+        assert_eq!(
+            describe(&out),
+            ["update 1 emergency=true", "update 1 emergency=false"],
+            "one update per change"
+        );
+    }
+
+    #[test]
+    fn link_control_emergency_marks_the_call() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        // GRP_V_CH_USR for the call's talkgroup 100 and source 4242
+        // (0x001092), with service options 0x84: emergency, priority 4.
+        let lc = LinkControlFields::new([0x00, 0x00, EMERGENCY_OPTIONS, 0, 0, 100, 0, 0x10, 0x92]);
+        stream.handle_voice_event(&voice_event(ReceiverEvent::LinkControl(lc), None), &mut out);
+        assert_eq!(describe(&out), ["update 1 emergency=true"]);
     }
 
     // -- voice_grants --
@@ -1948,7 +2467,13 @@ mod tests {
             &ident_table(),
         );
         // The vendor octet has no public layout, so the call gets no options.
-        assert_eq!(grants, [grant(100, 4242)]);
+        assert_eq!(
+            grants,
+            [VoiceGrant {
+                service_options: None,
+                ..grant(100, 4242)
+            }]
+        );
     }
 
     #[test]
@@ -1962,7 +2487,13 @@ mod tests {
             }),
             &ident_table(),
         );
-        assert_eq!(grants, [grant(100, 0)]);
+        assert_eq!(
+            grants,
+            [VoiceGrant {
+                service_options: None,
+                ..grant(100, 0)
+            }]
+        );
     }
 
     #[test]

@@ -883,6 +883,13 @@ fn report_call_quality(
 
 /// Forward voice frames and their decoded audio to the event sink.
 ///
+/// A frame of a transmission its voice thread counts as encrypted
+/// ([`FrameQuality::encrypted`](crate::decode::quality::FrameQuality))
+/// forwards no audio (#161). That vote has no grant to go on, so on late
+/// entry the first frames before any vote still forward theirs; the call
+/// stream's [`CallEvent::Audio`], which every server and recorder uses, is
+/// the stream that is silent for every encrypted call.
+///
 /// Returns `false` if the sink requested shutdown.
 fn forward_voice_events<S: EventSink + ?Sized>(
     voice_events: &[CallInput],
@@ -898,7 +905,12 @@ fn forward_voice_events<S: EventSink + ?Sized>(
         if !sink.handle(DecoderEvent::VoiceFrame(vf.clone())) {
             return false;
         }
+        let encrypted = voice_event
+            .quality
+            .and_then(|quality| quality.frame)
+            .is_some_and(|frame| frame.encrypted);
         if let Some(ref samples) = voice_event.audio
+            && !encrypted
             && !sink.handle(DecoderEvent::AudioFrame {
                 frequency: voice_event.frequency.hz(),
                 talkgroup: voice_event.talkgroup.value(),
@@ -1088,6 +1100,7 @@ fn log_completed_recording(recording: &CompletedRecording) {
         frame_count = recording.frame_count,
         end_reason = ?recording.end_reason,
         audio_file = ?recording.audio_file,
+        encrypted = recording.encrypted,
         "call recording completed"
     );
 }
@@ -1273,6 +1286,7 @@ mod tests {
     use crate::p25::types::{ChannelNumber, Nac, SourceId, TalkgroupId};
     use crate::p25::voice::control::LinkControlFields;
     use crate::p25::voice::frame::VoiceFrame;
+    use crate::p25::voice::header::VoiceHeaderFields;
     use crate::params::ReceiverParams;
     use crate::vocoder::FrameClass;
     use num_complex::Complex;
@@ -1391,6 +1405,21 @@ mod tests {
             integrity_ok: true,
         };
         voice_event(ReceiverEvent::Nid(nid), None)
+    }
+
+    /// A voice header (HDU) naming `algorithm`.
+    fn header(algorithm: u8) -> CallInput {
+        let mut bytes = [0u8; 15];
+        bytes[10] = algorithm;
+        voice_event(
+            ReceiverEvent::VoiceHeader(VoiceHeaderFields::new(bytes)),
+            None,
+        )
+    }
+
+    /// The header of a clear transmission (ALGID 0x80, TIA-102.AABF).
+    fn clear_header() -> CallInput {
+        header(0x80)
     }
 
     /// A standard Group Voice Channel User link control.
@@ -1516,7 +1545,7 @@ mod tests {
         };
         assert_eq!(start.source, None, "grant updates carry no source");
         assert_eq!(update.id, start.id);
-        assert_eq!(update.source, SourceId::new(55));
+        assert_eq!(update.source, Some(SourceId::new(55)));
     }
 
     #[test]
@@ -1584,7 +1613,7 @@ mod tests {
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
         voice.handle_call_inputs(&[frame_with_audio(), frame_with_audio(), terminator()]);
         // Hang-time voice on the same talkgroup is a second call.
-        voice.handle_call_inputs(&[frame_with_audio(), terminator()]);
+        voice.handle_call_inputs(&[clear_header(), frame_with_audio(), terminator()]);
 
         let mut sink = CollectingSink::new();
         assert!(voice.deliver_call_events(Some(&mut sink)));
@@ -1600,6 +1629,39 @@ mod tests {
         assert_eq!(served, [(1, 2), (2, 1)]);
         assert_eq!(recording_names(dir.path()), ["100_1.wav", "100_2.wav"]);
         assert_eq!(recorder_of(&voice).active_recording_count(), 0);
+    }
+
+    #[test]
+    fn encrypted_call_is_served_and_recorded_without_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = ident_table();
+        let mut voice = recording_voice(dir.path(), manager_config());
+        let encrypted_grant = tsbk(
+            TsbkOpcode::GroupVoiceChannelGrant,
+            TsbkPayload::GroupVoiceChannelGrant {
+                service_options: ServiceOptions::new(0x44),
+                channel: ChannelNumber::new(0x6009),
+                talkgroup: TalkgroupId::new(100),
+                source: SourceId::new(1001),
+            },
+        );
+        voice.handle_grants(&encrypted_grant, &table);
+        voice.handle_call_inputs(&[
+            header(0x84),
+            frame_with_audio(),
+            frame_with_audio(),
+            terminator(),
+        ]);
+
+        let mut sink = CollectingSink::new();
+        assert!(voice.deliver_call_events(Some(&mut sink)));
+
+        let [CallEvent::Started(start), CallEvent::Ended(end)] = sink.calls.as_slice() else {
+            panic!("expected Started, Ended and no audio: {:?}", sink.calls);
+        };
+        assert!(start.encrypted && end.encrypted);
+        assert_eq!(end.frame_count, 2, "the frames still count");
+        assert!(recording_names(dir.path()).is_empty(), "no audio file");
     }
 
     #[test]

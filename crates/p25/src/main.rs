@@ -24,6 +24,8 @@ use trunker::sdr::soapy_source::{self, SoapySource};
 use trunker::sdr::u8_reader::U8Reader;
 use trunker::sdr::wav_reader::{self, WavIqReader};
 
+mod feed;
+mod hub;
 mod listen;
 mod mixer;
 mod serve;

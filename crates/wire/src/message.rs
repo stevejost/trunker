@@ -13,6 +13,13 @@ pub const PROTOCOL_NAME: &str = "trunker";
 /// types, call end reasons or frame kinds is compatible: receivers ignore
 /// what they do not know ([`Event::Unknown`], [`CallEndReason::Unknown`],
 /// [`FrameKind::Unknown`]).
+///
+/// Still 1 after `call_start` gained `encrypted`, `emergency` and
+/// `priority` and `call_update`'s fields became optional (#161): new
+/// receivers default the missing fields from old senders, and old
+/// receivers ignore the new fields. An old receiver rejects a
+/// `call_update` that carries no `source` as malformed, which `p25 listen`
+/// logs and skips; it needs the update for nothing, so it keeps playing.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Size of the call id at the start of an audio payload, in bytes.
@@ -169,17 +176,38 @@ pub enum Event {
         slot: Option<u8>,
         /// Wall-clock start time in milliseconds since the Unix epoch.
         timestamp_ms: u64,
+        /// Whether the call is encrypted. Encrypted calls carry no audio;
+        /// trunker never decrypts. Absent (false) from older servers.
+        #[serde(default)]
+        encrypted: bool,
+        /// Whether the call is an emergency. Absent (false) from older
+        /// servers.
+        #[serde(default)]
+        emergency: bool,
+        /// Service priority, 1 (lowest) to 7 (highest), when known.
+        #[serde(default)]
+        priority: Option<u8>,
     },
-    /// The transmitting unit of a started call became known or changed.
+    /// Something about a started call changed. Only the changed fields
+    /// are present.
     ///
     /// Sent when voice link control names the talker, typically within
-    /// half a second of [`Event::CallStart`]. A call keeps one talkgroup
-    /// for its whole life, so only the source is updated.
+    /// half a second of [`Event::CallStart`], and when the call's
+    /// encryption or emergency label changes. A call keeps one talkgroup
+    /// for its whole life, so that is never updated.
     CallUpdate {
         /// The call that changed.
         call_id: CallId,
-        /// Transmitting unit; never 0.
-        source: u32,
+        /// New transmitting unit; never 0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<u32>,
+        /// New emergency label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emergency: Option<bool>,
+        /// New encryption label. A call that becomes encrypted sends no
+        /// more audio.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypted: Option<bool>,
     },
     /// A call ended; no more audio will arrive for it.
     CallEnd {
@@ -278,6 +306,9 @@ mod tests {
             frequency_hz: 851_062_500,
             slot: None,
             timestamp_ms: 1_700_000_000_000,
+            encrypted: false,
+            emergency: true,
+            priority: Some(4),
         }
     }
 
@@ -291,6 +322,26 @@ mod tests {
         assert_eq!(json["source"], 5_001_234);
         assert_eq!(json["frequency_hz"], 851_062_500u64);
         assert!(json["slot"].is_null());
+        assert_eq!(json["encrypted"], false);
+        assert_eq!(json["emergency"], true);
+        assert_eq!(json["priority"], 4);
+    }
+
+    #[test]
+    fn call_start_from_an_older_server_defaults_the_labels() {
+        let json = r#"{"type":"call_start","call_id":7,"system":"srrcs","talkgroup":1234,
+                       "source":null,"frequency_hz":851062500,"slot":null,
+                       "timestamp_ms":0}"#;
+        let Event::CallStart {
+            encrypted,
+            emergency,
+            priority,
+            ..
+        } = serde_json::from_str(json).unwrap()
+        else {
+            panic!("not a call_start");
+        };
+        assert_eq!((encrypted, emergency, priority), (false, false, None));
     }
 
     #[test]
@@ -303,7 +354,9 @@ mod tests {
         };
         let update = Event::CallUpdate {
             call_id: CallId(7),
-            source: 42,
+            source: Some(42),
+            emergency: None,
+            encrypted: Some(true),
         };
         for event in [call_start(), update, end] {
             let json = serde_json::to_vec(&event).unwrap();
@@ -315,7 +368,9 @@ mod tests {
     fn call_update_json_shape_is_stable() {
         let update = Event::CallUpdate {
             call_id: CallId(7),
-            source: 5_001_234,
+            source: Some(5_001_234),
+            emergency: None,
+            encrypted: None,
         };
         let json = serde_json::to_value(&update).unwrap();
         assert_eq!(
@@ -327,9 +382,19 @@ mod tests {
     }
 
     #[test]
-    fn call_update_without_source_is_rejected() {
-        let json = r#"{"type":"call_update","call_id":7}"#;
-        assert!(serde_json::from_str::<Event>(json).is_err());
+    fn call_update_carries_only_the_changed_labels() {
+        let update = Event::CallUpdate {
+            call_id: CallId(7),
+            source: None,
+            emergency: None,
+            encrypted: Some(true),
+        };
+        let json = serde_json::to_value(&update).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "call_update", "call_id": 7, "encrypted": true})
+        );
+        assert_eq!(serde_json::from_value::<Event>(json).unwrap(), update);
     }
 
     #[test]

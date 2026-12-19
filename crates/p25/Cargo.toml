@@ -15,7 +15,7 @@ clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5"
 ctrlc = { version = "3", features = ["termination"] }
 opus = "0.3"
-serde = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"

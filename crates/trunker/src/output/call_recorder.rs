@@ -6,6 +6,11 @@
 //! file, named by [`call_audio`] from its talkgroup and call id. Audio is
 //! written at the shared level from [`level`](crate::output::level), the
 //! same as `p25 trunk --serve`.
+//!
+//! An encrypted call (#161) carries no audio, so it leaves no file; its
+//! [`CompletedRecording`] is metadata only, labelled `encrypted`. The
+//! recorder also refuses audio for a call labelled encrypted, should any
+//! arrive.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -33,6 +38,8 @@ pub struct CompletedRecording {
     pub end_reason: EndReason,
     /// Path to the recorded audio file, if audio was captured.
     pub audio_file: Option<PathBuf>,
+    /// Whether the call was labelled encrypted when it ended.
+    pub encrypted: bool,
 }
 
 /// The audio file of a call being recorded.
@@ -50,6 +57,7 @@ struct Recording {
     talkgroup: TalkgroupId,
     source: Option<SourceId>,
     frequency: Frequency,
+    encrypted: bool,
     file: AudioFile,
 }
 
@@ -87,7 +95,8 @@ impl CallRecorder {
             CallEvent::Audio(audio) => self.write_audio(audio),
             CallEvent::Updated(update) => {
                 if let Some(recording) = self.recordings.get_mut(&update.id) {
-                    recording.source = Some(update.source);
+                    recording.source = update.source.or(recording.source);
+                    recording.encrypted = update.encrypted.unwrap_or(recording.encrypted);
                 }
             }
             CallEvent::Ended(end) => return self.finish(end),
@@ -106,6 +115,7 @@ impl CallRecorder {
             talkgroup: start.talkgroup,
             source: start.source,
             frequency: start.frequency,
+            encrypted: start.encrypted,
             file: AudioFile::Unopened,
         };
         self.recordings.insert(start.id, recording);
@@ -116,6 +126,9 @@ impl CallRecorder {
         let Some(recording) = self.recordings.get_mut(&audio.id) else {
             return;
         };
+        if recording.encrypted {
+            return;
+        }
         if let AudioFile::Unopened = recording.file {
             recording.file = open_file(
                 &self.output_dir,
@@ -151,6 +164,7 @@ impl CallRecorder {
             frame_count: end.frame_count,
             end_reason: end.reason,
             audio_file,
+            encrypted: recording.encrypted,
         })
     }
 }
@@ -204,6 +218,9 @@ mod tests {
             source: source.map(SourceId::new),
             frequency: Frequency::from_hz(851_062_500),
             timestamp: SystemTime::UNIX_EPOCH,
+            encrypted: false,
+            emergency: false,
+            priority: None,
         })
     }
 
@@ -221,8 +238,8 @@ mod tests {
 
     fn updated(id: u64, source: u32) -> CallEvent {
         CallEvent::Updated(CallUpdate {
-            id: CallId::new(id),
-            source: SourceId::new(source),
+            source: Some(SourceId::new(source)),
+            ..CallUpdate::new(CallId::new(id))
         })
     }
 
@@ -232,6 +249,7 @@ mod tests {
             reason,
             frame_count,
             timestamp: SystemTime::UNIX_EPOCH,
+            encrypted: false,
         })
     }
 
@@ -390,6 +408,62 @@ mod tests {
         );
 
         assert_eq!(done[0].source, Some(SourceId::new(55)));
+    }
+
+    #[test]
+    fn encrypted_call_is_metadata_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = wav_recorder(dir.path());
+        let CallEvent::Started(start) = started(1, 100, Some(1001)) else {
+            unreachable!()
+        };
+        let encrypted_start = CallEvent::Started(CallStart {
+            encrypted: true,
+            ..start
+        });
+
+        let done = run(
+            &mut recorder,
+            &[
+                encrypted_start,
+                audio(1, 0),
+                ended(1, EndReason::LcTerminator, 9),
+            ],
+        );
+
+        let [recording] = done.as_slice() else {
+            panic!("expected one recording: {done:?}");
+        };
+        assert!(recording.encrypted);
+        assert_eq!(recording.audio_file, None, "audio refused");
+        assert_eq!(recording.frame_count, 9);
+        assert!(file_names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn update_to_encrypted_stops_recording_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut recorder = wav_recorder(dir.path());
+        let encrypted = CallEvent::Updated(CallUpdate {
+            encrypted: Some(true),
+            ..CallUpdate::new(CallId::new(1))
+        });
+
+        let done = run(
+            &mut recorder,
+            &[
+                started(1, 100, Some(1001)),
+                audio(1, 0),
+                encrypted,
+                audio(1, 1),
+                ended(1, EndReason::Timeout, 2),
+            ],
+        );
+
+        assert!(done[0].encrypted);
+        assert_eq!(done[0].source, Some(SourceId::new(1001)), "source kept");
+        let path = done[0].audio_file.as_ref().unwrap();
+        assert_eq!(pcm_samples(path).len(), SAMPLES_PER_FRAME);
     }
 
     #[test]
