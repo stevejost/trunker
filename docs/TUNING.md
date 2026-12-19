@@ -106,8 +106,14 @@ values. Unmatched lines of the same name in the same gap are paired, and
 their differing values (a key B dropped shows as `"(absent)"`) are listed
 per key under `values changed`, so an intended change such as a
 `system_time` format stands out; changed values still fail the check.
-Values of unit address fields (`source`, `target`, `source_*`,
-`target_*`, `*unit*`) are never kept as examples.
+Example values are kept only for keys on the allowlist in `score.py`
+(`SHOWN_KEYS`: talkgroups, channels and frequencies, system and site,
+times, call flags and quality figures). Every other key shows
+`(values not shown)`: unit addresses (`source`, `target`, DENY_RSP's
+`additional`), raw payloads that can embed them (`data`, `lc_data`) and
+any key a round adds that is not on the list. A line of A found
+elsewhere in B is `moved` and takes that B line, so it is neither paired
+nor extra.
 
 `--json` prints the same figures as one JSON object (`channels`, `classes`,
 `totals` for one run; `a`, `b`, `delta`, `kinds` and `tsbk` for two, plus

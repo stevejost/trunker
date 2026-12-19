@@ -70,10 +70,35 @@ def is_frequency_field(name):
     return "frequency" in name and name != "base_frequency"
 
 
-def is_unit_field(name):
-    """True for fields that may carry a unit address; their values are
-    never kept as examples (CLAUDE.md privacy rules)."""
-    return name in ("source", "target") or name.startswith(("source_", "target_")) or "unit" in name
+# Keys whose values may be kept as examples: message identity, system and
+# site, talkgroups, channels and frequencies, times, call flags and
+# quality figures. Any other key may carry a unit address (`source`,
+# `target`, DENY_RSP's `additional`) or a raw payload that can embed one
+# (`data` of UNKNOWN and PROTECTED lines, `lc_data`), so its values are
+# never kept (CLAUDE.md privacy rules). Add a key here only if it can
+# never hold a unit address.
+SHOWN_KEYS = frozenset((
+    "type", "name", "opcode", "manufacturer_id", "last_block", "role",
+    "nac", "wacn", "system_id", "rfss_id", "site_id",
+    "talkgroup", "talkgroup_a", "talkgroup_b", "talkgroups", "group", "announcement_group",
+    "supergroup", "supergroup_a", "supergroup_b", "members", "patched_talkgroups",
+    "channel", "channel_1", "channel_2", "channel_a", "channel_b", "transmit_channel",
+    "receive_channel", "identifier", "channel_type", "slots_per_carrier", "channel_spacing",
+    "transmit_offset", "bandwidth", "service_class", "service_class_1", "service_class_2",
+    "stream_seconds", "system_time", "system_time_unreliable", "flags",
+    "service_options", "grant_options", "emergency", "emergency_alarm", "encrypted",
+    "priority", "algorithm", "service_type", "reason", "response", "lc_opcode",
+    "frames_expected", "lost", "repeated", "muted", "ldus_missed", "symbols", "errors",
+    "corrected", "clean", "silence", "sync_losses", "calls",
+))
+# Suffixes of quality and time figures, whose values may be kept too.
+SHOWN_SUFFIXES = ("_pct", "_db", "_dbfs", "_deg", "_hz", "_ppm", "_us", "_minutes")
+
+
+def shows_values(name):
+    """True for keys whose values may be kept as examples: SHOWN_KEYS,
+    frequencies and figures with a SHOWN_SUFFIXES unit."""
+    return name in SHOWN_KEYS or "frequency" in name or name.endswith(SHOWN_SUFFIXES)
 
 
 def add_example(examples, value):
@@ -95,7 +120,7 @@ def note_kind(kinds, value):
     for name, field in value.items():
         key = entry["keys"].setdefault(name, {"lines": 0, "examples": []})
         key["lines"] += 1
-        if not is_unit_field(name):
+        if shows_values(name):
             add_example(key["examples"], field)
 
 
@@ -290,22 +315,39 @@ def keys_by_name(tsbks):
     return keys
 
 
-def pair_by_name(chunks, key_b, spare):
+def moved_lines(chunks, key_b):
+    """A's unmatched lines whose key is among B's unmatched lines (they
+    are in B, out of order), and the B lines they take, one each."""
+    spare = collections.defaultdict(collections.deque)
+    for _, chunk_b in chunks:
+        for number, value in chunk_b:
+            spare[key_b(value)].append(number)
+    moved, taken = [], set()
+    for chunk_a, _ in chunks:
+        for number, value in chunk_a:
+            if spare[key_b(value)]:
+                taken.add(spare[key_b(value)].popleft())
+                moved.append(number)
+    return moved, taken
+
+
+def pair_by_name(chunks, key_b):
     """Within each unmatched chunk, pair A's lines with B's lines of the
-    same message name, in order. A line whose key is among B's spare
-    lines is `moved`; one with no partner is `missing`; B's lines left
-    are `extra`."""
-    pairs, missing, moved, extra = [], [], [], []
+    same message name, in order. A line whose key is among B's unmatched
+    lines is `moved`, and takes that B line; one with no partner is
+    `missing`; B's lines left are `extra`."""
+    moved, taken = moved_lines(chunks, key_b)
+    moved_set = set(moved)
+    pairs, missing, extra = [], [], []
     for chunk_a, chunk_b in chunks:
         waiting = collections.defaultdict(collections.deque)
         for line in chunk_b:
-            waiting[line[1].get("name")].append(line)
+            if line[0] not in taken:
+                waiting[line[1].get("name")].append(line)
         for number, value in chunk_a:
-            key = key_b(value)
-            if spare[key] > 0:
-                spare[key] -= 1
-                moved.append(number)
-            elif waiting[value.get("name")]:
+            if number in moved_set:
+                continue
+            if waiting[value.get("name")]:
                 pairs.append(((number, value), waiting[value.get("name")].popleft()))
             else:
                 missing.append(number)
@@ -333,7 +375,7 @@ def note_changes(changed_values, name, changed):
     for key, values in changed.items():
         entry = changed_values.setdefault(name, {}).setdefault(key, {"lines": 0, "examples": []})
         entry["lines"] += 1
-        if not is_unit_field(key):
+        if shows_values(key):
             add_example(entry["examples"], values)
 
 
@@ -351,8 +393,7 @@ def extends_check(tsbks_a, tsbks_b):
         return tsbk_match_key(value, keys.get(value.get("name")))
 
     pairs, chunks = matched_chunks(tsbks_a, tsbks_b, key_b)
-    spare = collections.Counter(key_b(value) for _, chunk_b in chunks for _, value in chunk_b)
-    paired, missing, moved, extra = pair_by_name(chunks, key_b, spare)
+    paired, missing, moved, extra = pair_by_name(chunks, key_b)
     changed, changed_values, filled = [], {}, 0
     for (number_a, value_a), (number_b, value_b) in pairs + paired:
         line_changes, line_filled = value_changes(value_a, value_b)
@@ -463,10 +504,10 @@ def example_text(value):
 
 
 def examples_text(key, examples, show):
-    """A key's examples as text, each shown by `show`; unit address
-    values are never kept, so none are shown for them."""
-    if is_unit_field(key):
-        return "(unit IDs not shown)"
+    """A key's examples as text, each shown by `show`; values of keys
+    not in SHOWN_KEYS are never kept, so none are shown for them."""
+    if not shows_values(key):
+        return "(values not shown)"
     return "e.g. " + ", ".join(show(example) for example in examples)
 
 
