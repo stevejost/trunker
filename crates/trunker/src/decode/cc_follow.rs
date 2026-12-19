@@ -220,6 +220,12 @@ impl CcFollower {
         matches!(self.state, State::Locked { .. })
     }
 
+    /// Wideband samples counted by [`tick`](Self::tick) so far: the
+    /// stream's sample clock.
+    pub fn samples_seen(&self) -> u64 {
+        self.now
+    }
+
     /// The candidate frequencies, configured then learned, in probe order.
     pub fn candidates(&self) -> &[Frequency] {
         &self.candidates

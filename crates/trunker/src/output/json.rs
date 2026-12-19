@@ -20,6 +20,7 @@ use crate::p25::voice::control::LinkControlFields;
 use crate::p25::voice::crypto::CryptoControlFields;
 use crate::p25::voice::frame::VoiceFrame;
 use crate::p25::voice::header::VoiceHeaderFields;
+use crate::patch::PatchEvent;
 use crate::pipeline::Modulation;
 
 /// A TSBK serialized as a JSON object.
@@ -895,6 +896,37 @@ pub struct CallContext {
     pub talkgroup: u16,
     /// Source unit ID that initiated the call.
     pub source: u32,
+    /// When the talkgroup is the supergroup of an active patch (#174),
+    /// the patched talkgroups, ascending; absent otherwise.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub patched_talkgroups: Vec<u16>,
+}
+
+impl CallContext {
+    /// The context of a voice channel granted to `talkgroup` and
+    /// `source`, whose patch members are `patched_talkgroups` (empty when
+    /// the talkgroup is not a patched supergroup).
+    pub fn new(
+        frequency: Frequency,
+        talkgroup: TalkgroupId,
+        source: SourceId,
+        patched_talkgroups: &[TalkgroupId],
+    ) -> Self {
+        Self {
+            frequency: format_mhz(frequency.hz()),
+            talkgroup: talkgroup.value(),
+            source: source.value(),
+            patched_talkgroups: talkgroup_values(patched_talkgroups),
+        }
+    }
+}
+
+/// Talkgroup IDs as their raw values, in order.
+fn talkgroup_values(talkgroups: &[TalkgroupId]) -> Vec<u16> {
+    talkgroups
+        .iter()
+        .map(|talkgroup| talkgroup.value())
+        .collect()
 }
 
 /// A voice event serialized as a JSON object.
@@ -1079,31 +1111,12 @@ pub fn data_fragment_json_line(nac: Nac, data: u16) -> String {
     serde_json::to_string(&event).expect("VoiceEventJson serialization should not fail")
 }
 
-/// Build [`CallContext`] from grant metadata.
-fn make_call_context(
-    frequency: Frequency,
-    talkgroup: TalkgroupId,
-    source: SourceId,
-) -> CallContext {
-    CallContext {
-        frequency: format_mhz(frequency.hz()),
-        talkgroup: talkgroup.value(),
-        source: source.value(),
-    }
-}
-
 /// Build a JSON line for a voice frame with call context.
-pub fn voice_frame_with_context(
-    nac: Nac,
-    frame: &VoiceFrame,
-    frequency: Frequency,
-    talkgroup: TalkgroupId,
-    source: SourceId,
-) -> String {
+pub fn voice_frame_with_context(nac: Nac, frame: &VoiceFrame, context: CallContext) -> String {
     let event = VoiceEventJson {
         nac: format!("0x{:03X}", nac.value()),
         event_type: "voice_frame",
-        call_context: Some(make_call_context(frequency, talkgroup, source)),
+        call_context: Some(context),
         fields: VoiceEventFields::VoiceFrame {
             imbe: imbe_to_hex(frame),
             errors: frame.total_errors(),
@@ -1113,13 +1126,7 @@ pub fn voice_frame_with_context(
 }
 
 /// Build a JSON line for a link control event with call context.
-pub fn link_control_with_context(
-    nac: Nac,
-    lc: &LinkControlFields,
-    frequency: Frequency,
-    talkgroup: TalkgroupId,
-    source: SourceId,
-) -> String {
+pub fn link_control_with_context(nac: Nac, lc: &LinkControlFields, context: CallContext) -> String {
     use crate::p25::voice::control::{GroupVoiceTraffic, LinkControlOpcode};
 
     let opcode = lc.opcode();
@@ -1136,7 +1143,7 @@ pub fn link_control_with_context(
     let event = VoiceEventJson {
         nac: format!("0x{:03X}", nac.value()),
         event_type: "link_control",
-        call_context: Some(make_call_context(frequency, talkgroup, source)),
+        call_context: Some(context),
         fields: VoiceEventFields::LinkControl {
             lc_opcode: format!("{opcode}"),
             talkgroup: lc_talkgroup,
@@ -1151,14 +1158,12 @@ pub fn link_control_with_context(
 pub fn crypto_control_with_context(
     nac: Nac,
     cc: &CryptoControlFields,
-    frequency: Frequency,
-    talkgroup: TalkgroupId,
-    source: SourceId,
+    context: CallContext,
 ) -> String {
     let event = VoiceEventJson {
         nac: format!("0x{:03X}", nac.value()),
         event_type: "crypto_control",
-        call_context: Some(make_call_context(frequency, talkgroup, source)),
+        call_context: Some(context),
         fields: VoiceEventFields::CryptoControl {
             algorithm: format!("{}", cc.algorithm()),
             key_id: cc.key_id(),
@@ -1176,14 +1181,12 @@ pub fn crypto_control_with_context(
 pub fn voice_header_with_context(
     nac: Nac,
     hdr: &VoiceHeaderFields,
-    frequency: Frequency,
-    talkgroup: TalkgroupId,
-    source: SourceId,
+    context: CallContext,
 ) -> String {
     let event = VoiceEventJson {
         nac: format!("0x{:03X}", nac.value()),
         event_type: "voice_header",
-        call_context: Some(make_call_context(frequency, talkgroup, source)),
+        call_context: Some(context),
         fields: VoiceEventFields::VoiceHeader {
             algorithm: format!("{}", hdr.algorithm()),
             key_id: hdr.key_id(),
@@ -1200,17 +1203,11 @@ pub fn voice_header_with_context(
 }
 
 /// Build a JSON line for a data fragment event with call context.
-pub fn data_fragment_with_context(
-    nac: Nac,
-    data: u16,
-    frequency: Frequency,
-    talkgroup: TalkgroupId,
-    source: SourceId,
-) -> String {
+pub fn data_fragment_with_context(nac: Nac, data: u16, context: CallContext) -> String {
     let event = VoiceEventJson {
         nac: format!("0x{:03X}", nac.value()),
         event_type: "data_fragment",
-        call_context: Some(make_call_context(frequency, talkgroup, source)),
+        call_context: Some(context),
         fields: VoiceEventFields::DataFragment { data },
     };
     serde_json::to_string(&event).expect("VoiceEventJson serialization should not fail")
@@ -1284,6 +1281,46 @@ pub fn cc_acquired_line(acquired: &CcAcquired) -> String {
 pub fn cc_lost_line(lost: &CcLost) -> String {
     serde_json::to_string(&CcLostJson::from(lost))
         .expect("CcLostJson serialization should not fail")
+}
+
+// ---------------------------------------------------------------------------
+// Patch JSON (#174)
+// ---------------------------------------------------------------------------
+
+/// Milliseconds in a second, for `stream_seconds`.
+const MILLISECONDS_PER_SECOND: f64 = 1_000.0;
+
+/// A `patch_started`, `patch_updated` or `patch_ended` line.
+#[derive(Debug, Serialize)]
+pub struct PatchJson {
+    /// Event type discriminator: the [`PatchEvent`]'s name.
+    #[serde(rename = "type")]
+    pub event_type: &'static str,
+    /// The supergroup the patch's calls are granted to.
+    pub supergroup: u16,
+    /// The patched talkgroups, ascending; for `patch_ended`, those the
+    /// patch last had.
+    pub members: Vec<u16>,
+    /// Seconds of signal since the decode began, to the millisecond.
+    pub stream_seconds: f64,
+}
+
+impl From<&PatchEvent> for PatchJson {
+    fn from(event: &PatchEvent) -> Self {
+        let change = event.change();
+        Self {
+            event_type: event.name(),
+            supergroup: change.supergroup.value(),
+            members: talkgroup_values(&change.members),
+            stream_seconds: change.stream_time.as_millis() as f64 / MILLISECONDS_PER_SECOND,
+        }
+    }
+}
+
+/// Serialize a patch event to a single JSON line.
+pub fn patch_line(event: &PatchEvent) -> String {
+    // Numbers and a static string: serialization cannot fail.
+    serde_json::to_string(&PatchJson::from(event)).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -1415,6 +1452,10 @@ pub struct CallQualityJson {
     pub frequency: f64,
     /// Talkgroup of the call.
     pub talkgroup: u16,
+    /// When the talkgroup is the supergroup of a patch active as the call
+    /// ended (#174), the patched talkgroups, ascending; absent otherwise.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub patched_talkgroups: Vec<u16>,
     /// Transmitting unit, or null if never known.
     pub source: Option<u32>,
     /// Whether most of the call's frames were encrypted.
@@ -1428,12 +1469,19 @@ pub struct CallQualityJson {
 }
 
 /// Serialize an ended call's quality to a single JSON line.
-pub fn call_quality_line(ended: &EndedCallQuality, modulation: Modulation) -> String {
+/// `patched_talkgroups` are the members of the call's patch, empty when
+/// its talkgroup is not a patched supergroup.
+pub fn call_quality_line(
+    ended: &EndedCallQuality,
+    patched_talkgroups: &[TalkgroupId],
+    modulation: Modulation,
+) -> String {
     let line = CallQualityJson {
         event_type: "call_quality",
         call_id: ended.id.value(),
         frequency: ended.frequency.mhz(),
         talkgroup: ended.talkgroup.value(),
+        patched_talkgroups: talkgroup_values(patched_talkgroups),
         source: ended.source.map(SourceId::value),
         encrypted: ended.quality.is_encrypted(),
         grant_options: ended.service_options.map(ServiceOptionsJson::from),
@@ -2333,7 +2381,7 @@ mod tests {
         let tg = TalkgroupId::new(3605);
         let src = SourceId::new(12345);
 
-        let json = voice_frame_with_context(nac, &frame, freq, tg, src);
+        let json = voice_frame_with_context(nac, &frame, CallContext::new(freq, tg, src, &[]));
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
 
         assert_eq!(v["type"], "voice_frame");
@@ -2342,6 +2390,32 @@ mod tests {
         assert_eq!(v["talkgroup"], 3605);
         assert_eq!(v["source"], 12345);
         assert!(v["imbe"].is_string());
+        assert!(
+            v.get("patched_talkgroups").is_none(),
+            "absent when not patched"
+        );
+    }
+
+    #[test]
+    fn voice_frame_on_a_patched_supergroup_lists_the_members() {
+        let frame = VoiceFrame {
+            chunks: [0; 8],
+            errors: [0; 7],
+        };
+        let members = [TalkgroupId::new(3565), TalkgroupId::new(3571)];
+        let context = CallContext::new(
+            Frequency::from_hz(851_062_500),
+            TalkgroupId::new(3571),
+            SourceId::new(12345),
+            &members,
+        );
+        let json = voice_frame_with_context(Nac::new(0x5FC), &frame, context);
+        assert!(
+            json.contains(
+                r#""talkgroup":3571,"source":12345,"patched_talkgroups":[3565,3571],"imbe""#
+            ),
+            "{json}"
+        );
     }
 
     #[test]
@@ -2369,7 +2443,7 @@ mod tests {
         let tg = TalkgroupId::new(200);
         let src = SourceId::new(99999);
 
-        let json = data_fragment_with_context(nac, 0x1234, freq, tg, src);
+        let json = data_fragment_with_context(nac, 0x1234, CallContext::new(freq, tg, src, &[]));
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
 
         assert_eq!(v["type"], "data_fragment");
@@ -2461,7 +2535,7 @@ mod tests {
             service_options: Some(ServiceOptions::new(0x04)),
             quality: sample_call_quality(),
         };
-        let line = call_quality_line(&ended, Modulation::Cqpsk);
+        let line = call_quality_line(&ended, &[], Modulation::Cqpsk);
         assert_eq!(
             line,
             concat!(
@@ -2490,7 +2564,7 @@ mod tests {
             quality: CallQuality::default(),
         };
         let value: serde_json::Value =
-            serde_json::from_str(&call_quality_line(&ended, Modulation::Cqpsk)).unwrap();
+            serde_json::from_str(&call_quality_line(&ended, &[], Modulation::Cqpsk)).unwrap();
         for field in [
             "source",
             "grant_options",
@@ -2506,6 +2580,50 @@ mod tests {
             assert!(value[field].is_null(), "{field} should be null: {value}");
         }
         assert_eq!(value["frames_expected"], 0);
+        assert!(
+            value.get("patched_talkgroups").is_none(),
+            "absent when not patched"
+        );
+    }
+
+    #[test]
+    fn call_quality_line_of_a_patched_call_lists_the_members_after_the_talkgroup() {
+        let ended = EndedCallQuality {
+            id: crate::call_tracker::CallId::new(1),
+            frequency: Frequency::from_hz(851_625_000),
+            talkgroup: TalkgroupId::new(3571),
+            source: None,
+            service_options: None,
+            quality: CallQuality::default(),
+        };
+        let members = [TalkgroupId::new(3565), TalkgroupId::new(3571)];
+        let line = call_quality_line(&ended, &members, Modulation::Cqpsk);
+        assert!(
+            line.contains(r#""talkgroup":3571,"patched_talkgroups":[3565,3571],"source":null"#),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn patch_lines_have_the_documented_fields() {
+        use crate::patch::{PatchChange, PatchEvent};
+        use std::time::Duration;
+        let change = PatchChange {
+            supergroup: TalkgroupId::new(3327),
+            members: vec![TalkgroupId::new(3327), TalkgroupId::new(3329)],
+            stream_time: Duration::from_micros(12_345_678),
+        };
+        assert_eq!(
+            patch_line(&PatchEvent::Started(change.clone())),
+            r#"{"type":"patch_started","supergroup":3327,"members":[3327,3329],"stream_seconds":12.345}"#
+        );
+        let updated = patch_line(&PatchEvent::Updated(change.clone()));
+        assert!(
+            updated.starts_with(r#"{"type":"patch_updated","#),
+            "{updated}"
+        );
+        let ended = patch_line(&PatchEvent::Ended(change));
+        assert!(ended.starts_with(r#"{"type":"patch_ended","#), "{ended}");
     }
 
     #[test]

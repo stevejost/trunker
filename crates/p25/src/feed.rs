@@ -288,6 +288,7 @@ mod tests {
             encrypted,
             emergency: false,
             priority: Some(4),
+            patched_talkgroups: Vec::new(),
         }
     }
 

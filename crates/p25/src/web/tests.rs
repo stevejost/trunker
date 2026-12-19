@@ -104,6 +104,7 @@ fn start(id: u64, encrypted: bool) -> CallEvent {
         encrypted,
         emergency: false,
         priority: Some(4),
+        patched_talkgroups: Vec::new(),
     })
 }
 
