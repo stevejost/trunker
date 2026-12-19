@@ -897,12 +897,12 @@ Wideband IQ @ input sample rate (e.g. 6 MS/s, covering 851.05–853.90 MHz)
                                                                           │
          Each thread gets its IF one block at a time (109 IF samples at   │
          6 MS/s, 121 at 2.4 MS/s); a new channel starts with the block    │
-         its grant was decoded in. File input is lossless (the reader     │
-         waits); live input drops blocks when a thread lags, and counts   │
-         them.                                                            │
+         its grant was decoded in. Regular-file input is lossless (the    │
+         reader waits); live input, a FIFO or a pipe drops blocks when a  │
+         thread lags, and counts them.                                    │
                                                                     ▼
     Events released in sample order (sync watermarks; a bounded reorder
-    buffer in live mode), so output is deterministic for file input
+    buffer otherwise), so output is deterministic for regular-file input
                                     │
                                     ▼
     CallStream: grants + voice → call start · audio · update · end
