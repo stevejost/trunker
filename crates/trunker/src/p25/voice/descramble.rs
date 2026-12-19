@@ -49,26 +49,13 @@ pub fn reliabilities<const N: usize>(
 }
 
 /// The reliability of one bit of `symbol`: the most significant bit if
-/// `high`, else the least significant.
-///
-/// The hard bit is the slicer's, which is calibrated from the frame sync,
-/// while the soft level is measured from the nominal boundaries (0 and ±4
-/// for the most significant bit, ±2 for the least). Near a boundary the
-/// two can disagree; the bit is then undecided, reliability 0.
+/// `high`, else the least significant (0 where the soft level contradicts
+/// the hard decision, see [`SoftDibit`]).
 fn bit_reliability(symbol: SoftDibit, high: bool) -> f32 {
-    let level = symbol.level();
-    let hard = symbol.dibit().bits();
-    // TIA-102.BAAA-B §8.2 Table 20: the most significant bit is 1 for the
-    // negative symbols, the least significant bit is 1 for the outer ones.
-    let (hard_bit, level_bit, reliability) = if high {
-        (hard >> 1, level < 0.0, symbol.msb_reliability())
+    if high {
+        symbol.msb_reliability()
     } else {
-        (hard & 1, level.abs() > 2.0, symbol.lsb_reliability())
-    };
-    if hard_bit == u8::from(level_bit) {
-        reliability
-    } else {
-        0.0
+        symbol.lsb_reliability()
     }
 }
 
@@ -315,22 +302,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_bit_whose_level_contradicts_the_slicer_is_undecided() {
-        // The slicer (calibrated from the sync) says 00, the level says
-        // just below 0: the sign is undecided, the inner decision is not.
-        let symbol = SoftDibit::new(Dibit::new(0b00), -0.2);
-        assert_eq!(bit_reliability(symbol, true), 0.0);
-        assert!((bit_reliability(symbol, false) - 1.8).abs() < 1e-6);
-        // Outer by the slicer, inner by the level.
-        let symbol = SoftDibit::new(Dibit::new(0b01), 1.9);
-        assert_eq!(bit_reliability(symbol, false), 0.0);
-        assert!((bit_reliability(symbol, true) - 1.9).abs() < 1e-6);
-        // Agreeing levels keep their reliability, across ±π too.
-        let symbol = SoftDibit::new(Dibit::new(0b11), -3.8);
-        assert!((bit_reliability(symbol, true) - 0.2).abs() < 1e-6);
-        assert!((bit_reliability(symbol, false) - 1.8).abs() < 1e-6);
     }
 }

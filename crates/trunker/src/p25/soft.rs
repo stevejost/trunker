@@ -27,15 +27,25 @@
 //! On CQPSK the level is the differential phase itself. On C4FM it is the
 //! discriminator's, and the discriminator slips a whole turn (an FM click,
 //! 8 levels) when noise or the CQPSK envelope takes the signal near the
-//! origin. On the SRRCS control channel recording through the C4FM path,
-//! hard decisions decode 785 TSBKs; soft decisions with a line metric
-//! (+3 and −3 six levels apart) decode 221, and on the circle 932, a
-//! strict superset of the 785. On synthetic constant-envelope C4FM the
-//! circle beats the line too.
+//! origin, so a line metric (+3 and −3 six levels apart) reads a slip as
+//! the worst possible error. On the recordings through the C4FM path the
+//! circle decodes far more TSBKs than the line (docs/TUNING.md).
 //!
 //! A C4FM level beyond ±4 (an outer symbol's overshoot, or a slip) cannot
 //! tell an overshooting ±3 from a wrapped ∓3, so it is clamped to ±4,
-//! halfway between them.
+//! halfway between them. A confident overshoot thus gets most significant
+//! bit reliability 0; on a constant-envelope C4FM voice channel this is
+//! not yet measured.
+//!
+//! # Soft level and hard decision
+//!
+//! The two need not agree. On C4FM the level is scaled by the slicer's
+//! calibrated thresholds, so it always lies on the side of each boundary
+//! the dibit says. On CQPSK the level is the raw phase change times 4/π,
+//! measured from the nominal boundaries (0, ±2 and ±4), while the dibit
+//! comes from the slicer calibrated on the frame sync: near a boundary
+//! they can fall on opposite sides. A bit on which they disagree is
+//! undecided: its reliability is 0.
 
 use crate::p25::types::Dibit;
 
@@ -55,7 +65,9 @@ const OUTER_INNER_BOUNDARY: f32 = 2.0;
 /// ±4 is ±π).
 ///
 /// The hard decision is the slicer's, exactly as decoded before soft
-/// decisions existed; the soft level only adds how sure it is.
+/// decisions existed. On CQPSK the soft level is not calibrated as the
+/// slicer is, and can lie across a boundary from it (see the
+/// [module](self) notes); the bit reliabilities read 0 for such a bit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SoftDibit {
     /// The slicer's decision.
@@ -93,16 +105,30 @@ impl SoftDibit {
     /// Reliability of the most significant bit (the sign), in levels: the
     /// distance from the soft level to the nearer level where that bit
     /// flips, 0 or ±4 (where −3 and +3 meet across ±π). 0 means
-    /// undecided, 2 is the most sure.
+    /// undecided, also when the level's sign contradicts the hard
+    /// decision; 2 is the most sure.
     pub fn msb_reliability(self) -> f32 {
+        // TIA-102.BAAA-B §8.2 Table 20: the most significant bit is 1 for
+        // the negative symbols.
+        let level_says_negative = self.level < 0.0;
+        if (self.dibit.bits() >> 1 == 1) != level_says_negative {
+            return 0.0;
+        }
         let magnitude = self.level.abs();
         magnitude.min(HALF_TURN_LEVELS - magnitude)
     }
 
     /// Reliability of the least significant bit (outer or inner), in
     /// levels: the distance from the soft level to the inner/outer
-    /// boundary at ±2. 0 means undecided, 2 is the most sure.
+    /// boundary at ±2. 0 means undecided, also when the level's side
+    /// contradicts the hard decision; 2 is the most sure.
     pub fn lsb_reliability(self) -> f32 {
+        // TIA-102.BAAA-B §8.2 Table 20: the least significant bit is 1 for
+        // the outer symbols.
+        let level_says_outer = self.level.abs() > OUTER_INNER_BOUNDARY;
+        if (self.dibit.bits() & 1 == 1) != level_says_outer {
+            return 0.0;
+        }
         (self.level.abs() - OUTER_INNER_BOUNDARY).abs()
     }
 
@@ -132,8 +158,12 @@ pub const fn ideal_level(dibit: Dibit) -> f32 {
 mod tests {
     use super::*;
 
+    /// A symbol at `level`, decided by the nominal boundaries (0 and ±2),
+    /// so its hard decision agrees with its level.
     fn soft(level: f32) -> SoftDibit {
-        SoftDibit::new(Dibit::new(0), level)
+        let sign = if level < 0.0 { 0b10 } else { 0b00 };
+        let outer = u8::from(level.abs() > OUTER_INNER_BOUNDARY);
+        SoftDibit::new(Dibit::new(sign | outer), level)
     }
 
     fn close(a: f32, b: f32) -> bool {
@@ -204,6 +234,23 @@ mod tests {
         assert!(close(soft(0.0).lsb_reliability(), 2.0));
         assert!(close(soft(-2.5).lsb_reliability(), 0.5));
         assert!(close(soft(4.0).lsb_reliability(), 2.0));
+    }
+
+    #[test]
+    fn a_bit_whose_level_contradicts_the_hard_decision_is_undecided() {
+        // The calibrated slicer says 00, the level says just below 0: the
+        // sign is undecided, the inner decision is not.
+        let symbol = SoftDibit::new(Dibit::new(0b00), -0.2);
+        assert_eq!(symbol.msb_reliability(), 0.0);
+        assert!(close(symbol.lsb_reliability(), 1.8));
+        // Outer by the slicer, inner by the level.
+        let symbol = SoftDibit::new(Dibit::new(0b01), 1.9);
+        assert_eq!(symbol.lsb_reliability(), 0.0);
+        assert!(close(symbol.msb_reliability(), 1.9));
+        // Agreeing levels keep their reliability, across ±π too.
+        let symbol = SoftDibit::new(Dibit::new(0b11), -3.8);
+        assert!(close(symbol.msb_reliability(), 0.2));
+        assert!(close(symbol.lsb_reliability(), 1.8));
     }
 
     #[test]

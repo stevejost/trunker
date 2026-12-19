@@ -306,6 +306,18 @@ Kaiser flat decimator (`TRUNKER_DEC`), an AGC after the receive filter
 receive-filter taps from a file (an MMSE design). They change the structure of the chain, so they stay as
 branches until one wins and becomes the code.
 
+### Soft-decision TSBK trellis (#167)
+
+TSBKs are Viterbi-decoded on the soft levels, with the squared distance
+round the phase circle as branch metric (`p25/trellis.rs`, `p25/soft.rs`);
+a block whose soft decode fails its CRC is decoded again on the hard
+decisions, so soft decoding adds TSBKs and never loses one. On the
+control-channel recording through the C4FM path, hard decisions decoded
+785 TSBKs; soft decisions with a line metric (+3 and −3 six levels apart)
+221, and on the circle 932, a strict superset of the 785. Synthetic
+constant-envelope C4FM favours the circle too. Through the CQPSK path
+the output on the recordings was unchanged.
+
 ### Soft-decision voice FEC (#167)
 
 With `voice.soft_decision=1`, voice frames decode their Golay (23,12)
