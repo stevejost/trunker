@@ -29,6 +29,9 @@ fn syndrome<T: Into<u32> + Copy>(word: T, parity_check: &[u16]) -> usize {
 pub mod standard {
     use super::*;
 
+    /// Number of bits in a codeword.
+    const CODEWORD_BITS: usize = 15;
+
     /// Encode the given 11 data bits into a 15-bit codeword.
     ///
     /// The input must have only the 11 least significant bits set.
@@ -54,6 +57,35 @@ pub mod standard {
         // The syndrome has 4 bits, so the index is always in bounds.
         let location = LOCATIONS[syndrome(word, &PARITY_CHECK)];
         ((word ^ location) >> 4, location.count_ones() as usize)
+    }
+
+    /// Soft-decision (Chase-2) decode of a 15-bit word.
+    ///
+    /// `reliabilities[i]` is the reliability of bit `i` of `word` (bit 0 is
+    /// the least significant, the last parity bit); larger is more
+    /// reliable, on any linear scale such as |soft level|. Negative and
+    /// NaN values count as 0. The search is in the `chase` module.
+    ///
+    /// Returns `(data, error_count)` like [`decode`]. `error_count` is the
+    /// Hamming distance from `word` to the chosen codeword, 0 to 5. It is
+    /// never below the hard decoder's count, and it exceeds 1 exactly when
+    /// the result differs from [`decode`]'s, so the IMBE repeat and mute
+    /// rules (TIA-102.BABA) still see every bit that was changed.
+    pub fn decode_soft(word: u16, reliabilities: &[f32; CODEWORD_BITS]) -> (u16, usize) {
+        debug_assert!(word >> 15 == 0, "word must be 15 bits, got {word:#X}");
+        let (codeword, error_count) =
+            super::super::chase::decode(u32::from(word), reliabilities, nearest_codeword);
+        // The chosen codeword is a 15-bit word, so the data fits in 11 bits.
+        ((codeword >> 4) as u16, error_count)
+    }
+
+    /// The codeword nearest to a 15-bit word (at most 1 bit away).
+    ///
+    /// Takes and returns `u32` for the Chase-2 search; the word is 15 bits,
+    /// so the narrowing cast is lossless.
+    pub(in crate::p25::coding) fn nearest_codeword(word: u32) -> u32 {
+        let word = word as u16;
+        u32::from(word ^ LOCATIONS[syndrome(word, &PARITY_CHECK)])
     }
 
     /// Generator matrix (parity submatrix), without the identity part.
@@ -174,7 +206,10 @@ pub mod shortened {
 #[cfg(test)]
 #[allow(clippy::unusual_byte_groupings)]
 mod tests {
+    use super::super::chase;
     use super::*;
+    use rand::rngs::SmallRng;
+    use rand::{Rng, SeedableRng};
 
     // ---- Standard (15,11,3) tests ----
 
@@ -255,6 +290,65 @@ mod tests {
         let encoded = standard::encode(0b11111111111);
         assert_eq!(encoded, 0b111111111111111);
         assert_eq!(standard::decode(encoded), (0b11111111111, 0));
+    }
+
+    // ---- Standard (15,11,3) soft-decision tests ----
+
+    #[test]
+    fn standard_soft_with_equal_reliabilities_matches_hard() {
+        // Equal reliabilities make the soft metric the Hamming distance, so
+        // the nearest (hard) codeword wins or ties, and ties keep it.
+        let encoded = standard::encode(0b10110011100);
+        for pattern in 0..1u16 << 15 {
+            if pattern.count_ones() > 3 {
+                continue;
+            }
+            let word = encoded ^ pattern;
+            assert_eq!(
+                standard::decode_soft(word, &[1.0; 15]),
+                standard::decode(word),
+                "error pattern {pattern:#017b}"
+            );
+        }
+    }
+
+    #[test]
+    fn standard_soft_corrects_two_errors_in_unreliable_bits() {
+        let data = 0b10101010101u16;
+        let mut reliabilities = [1.0f32; 15];
+        reliabilities[3] = 0.01;
+        reliabilities[11] = 0.01;
+        let word = standard::encode(data) ^ (1 << 3) ^ (1 << 11);
+        assert_ne!(standard::decode(word).0, data);
+        assert_eq!(standard::decode_soft(word, &reliabilities), (data, 2));
+    }
+
+    #[test]
+    fn standard_soft_with_nan_reliabilities_matches_hard() {
+        let word = standard::encode(0b11100011100) ^ 0b100_0000_0000_0001;
+        assert_eq!(
+            standard::decode_soft(word, &[f32::NAN; 15]),
+            standard::decode(word)
+        );
+    }
+
+    #[test]
+    fn standard_soft_error_count_keeps_its_meaning() {
+        // On arbitrary words: the count is the distance to the chosen
+        // codeword, never below the hard count, and above 1 exactly when
+        // the soft decoder overrules the hard one.
+        let mut rng = SmallRng::seed_from_u64(15);
+        for _ in 0..20_000 {
+            let word = rng.random::<u16>() >> 1;
+            let reliabilities: [f32; 15] = std::array::from_fn(|_| rng.random::<f32>());
+            let (hard_data, hard_errors) = standard::decode(word);
+            let (data, errors) = standard::decode_soft(word, &reliabilities);
+            let distance = (word ^ standard::encode(data)).count_ones() as usize;
+            assert_eq!(errors, distance, "word {word:#06X}");
+            assert!(errors >= hard_errors, "word {word:#06X}");
+            assert!(errors <= 1 + chase::LEAST_RELIABLE_BITS, "word {word:#06X}");
+            assert_eq!(data == hard_data, errors <= 1, "word {word:#06X}");
+        }
     }
 
     // ---- Shortened (10,6,3) tests ----
