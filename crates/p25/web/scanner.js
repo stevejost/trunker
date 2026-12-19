@@ -127,6 +127,19 @@ export function formatDuration(ms) {
 const isId = (v) => Number.isSafeInteger(v) && v >= 0;
 
 /**
+ * A call's talkgroups (#174): the talkgroup it is granted on, then the
+ * members of the supergroup patch it belongs to, without repeats. A call
+ * that is not patched has just its own talkgroup.
+ */
+export function callTalkgroups(talkgroup, patched) {
+  const list = [talkgroup];
+  for (const member of Array.isArray(patched) ? patched : []) {
+    if (isId(member) && !list.includes(member)) list.push(member);
+  }
+  return list;
+}
+
+/**
  * Parse a v1 binary audio frame: { callId, sequence, samples (Int16Array) },
  * or null if it is malformed (short, an odd sample byte count, no samples,
  * or a call id beyond what a JS number holds exactly).
@@ -171,6 +184,8 @@ export class Scanner {
     /** Department (talkgroup category) held in 'dept' mode, else null. */
     this.holdDept = null;
     this.lastTalkgroup = null;
+    /** Every talkgroup of the call that last played (see callTalkgroups). */
+    this.lastTalkgroups = [];
     /** Delay after a played call ends: { talkgroup, emergency, until } or null. */
     this.wait = null;
     this.skips = new Map();
@@ -203,6 +218,16 @@ export class Scanner {
     return typeof tag === 'string' && tag.trim() ? tag : `TG ${talkgroup}`;
   }
 
+  /** Display name of a call's talkgroups: "Supergroup + Member" when patched. */
+  callLabel(talkgroups) {
+    return talkgroups.map((talkgroup) => this.label(talkgroup)).join(' + ');
+  }
+
+  /** A call's talkgroups with their numbers: "Name (TG n) + Name (TG m)". */
+  callDetail(talkgroups) {
+    return talkgroups.map((talkgroup) => `${this.label(talkgroup)} (TG ${talkgroup})`).join(' + ');
+  }
+
   /** Scan list a talkgroup belongs to. */
   listOf(talkgroup) {
     const category = this.talkgroups.get(talkgroup)?.category;
@@ -226,6 +251,12 @@ export class Scanner {
     return this.settings.priorities[talkgroup] ?? 0;
   }
 
+  /** Best user priority among a call's talkgroups: 1, 2 or 0 (none). */
+  callPriority(talkgroups) {
+    const levels = talkgroups.map((talkgroup) => this.priority(talkgroup)).filter((level) => level > 0);
+    return levels.length > 0 ? Math.min(...levels) : 0;
+  }
+
   isAvoided(talkgroup, now) {
     if (!(talkgroup in this.settings.avoids)) return false;
     const expiry = this.settings.avoids[talkgroup];
@@ -239,7 +270,7 @@ export class Scanner {
   /** The delay being waited out while nothing plays, or null. No side effects. */
   waiting(now) {
     const wait = this.wait;
-    if (this.current() || !wait || wait.until <= now || !this.isScannable(wait.talkgroup, now)) return null;
+    if (this.current() || !wait || wait.until <= now || !this.isCallScannable(wait.talkgroups, now)) return null;
     return wait;
   }
 
@@ -248,7 +279,11 @@ export class Scanner {
     return this.currentId === null ? null : (this.calls.get(this.currentId) ?? null);
   }
 
-  /** Apply one server event; unknown types and fields are ignored. */
+  /**
+   * Apply one server event; unknown types and fields are ignored. Patch
+   * events (#174) carry no call id and are ignored too: a call's patched
+   * talkgroups come with its call_start.
+   */
   handleEvent(event, now) {
     if (!event || typeof event !== 'object' || !isId(event.call_id)) return false;
     switch (event.type) {
@@ -270,6 +305,7 @@ export class Scanner {
       id: event.call_id,
       key: callKey(event.call_id, startMs),
       talkgroup: event.talkgroup,
+      talkgroups: callTalkgroups(event.talkgroup, event.patched_talkgroups),
       source: isId(event.source) ? event.source : null,
       frequencyHz: Number.isFinite(event.frequency_hz) ? event.frequency_hz : null,
       startMs,
@@ -315,8 +351,8 @@ export class Scanner {
   }
 
   raiseAlert(call, now) {
-    if (this.isAvoided(call.talkgroup, now) || this.acknowledged.has(call.key)) return;
-    this.alerts.set(call.key, { callId: call.id, talkgroup: call.talkgroup, source: call.source });
+    if (this.isCallAvoided(call.talkgroups, now) || this.acknowledged.has(call.key)) return;
+    this.alerts.set(call.key, { callId: call.id, talkgroup: call.talkgroup, talkgroups: call.talkgroups, source: call.source });
   }
 
   /** Dismiss the emergency banner; a reconnect's snapshot does not raise it again. */
@@ -334,11 +370,25 @@ export class Scanner {
   /** Whether a call may be picked by the scanner (not by a manual Listen). */
   isPlayable(call, now) {
     if (call.encrypted || this.dismissed.has(call.id)) return false;
-    if (!this.isScannable(call.talkgroup, now)) return false;
+    if (!this.isCallScannable(call.talkgroups, now)) return false;
     if (call.emergency) return true; // emergencies bust either hold
-    if (this.mode === 'hold') return call.talkgroup === this.holdTalkgroup;
-    if (this.mode === 'dept') return this.listOf(call.talkgroup) === this.holdDept;
+    if (this.mode === 'hold') return call.talkgroups.includes(this.holdTalkgroup);
+    if (this.mode === 'dept') return call.talkgroups.some((talkgroup) => this.listOf(talkgroup) === this.holdDept);
     return true;
+  }
+
+  /**
+   * Whether the scanner may stop on a call: when it may stop on any of the
+   * call's talkgroups, so a patched call plays unless every one of them is
+   * avoided, skipped or in an unticked list.
+   */
+  isCallScannable(talkgroups, now) {
+    return talkgroups.some((talkgroup) => this.isScannable(talkgroup, now));
+  }
+
+  /** Whether every talkgroup of a call is avoided. */
+  isCallAvoided(talkgroups, now) {
+    return talkgroups.every((talkgroup) => this.isAvoided(talkgroup, now));
   }
 
   /** Whether the user's choices let the scanner stop on a talkgroup at all. */
@@ -350,20 +400,22 @@ export class Scanner {
   /** Delay: after a played call ends, wait on its talkgroup for a reply. */
   startWait(call, now) {
     const ms = this.settings.delaySeconds * 1000;
-    this.wait = ms > 0 ? { talkgroup: call.talkgroup, emergency: call.emergency, until: now + ms } : null;
+    this.wait = ms > 0
+      ? { talkgroup: call.talkgroup, talkgroups: call.talkgroups, emergency: call.emergency, until: now + ms }
+      : null;
   }
 
   /** The delay in progress, or null once it has run out or no longer applies. */
   activeWait(now) {
     const wait = this.wait;
-    if (wait && (wait.until <= now || !this.isScannable(wait.talkgroup, now))) this.wait = null;
+    if (wait && (wait.until <= now || !this.isCallScannable(wait.talkgroups, now))) this.wait = null;
     return this.wait;
   }
 
   /** Selection rank: emergency, then P1, then P2, then everything else. */
   rank(call) {
     if (call.emergency) return 0;
-    const level = this.priority(call.talkgroup);
+    const level = this.callPriority(call.talkgroups);
     return level === 0 ? 3 : level;
   }
 
@@ -381,7 +433,7 @@ export class Scanner {
     if (best.id === playing.id) return false;
     if (best.emergency) return !playing.emergency;
     if (this.manual || playing.emergency) return false;
-    return this.priority(best.talkgroup) === 1 && this.priority(playing.talkgroup) === 0;
+    return this.callPriority(best.talkgroups) === 1 && this.callPriority(playing.talkgroups) === 0;
   }
 
   /** Re-decide the playing call after any change. */
@@ -394,9 +446,10 @@ export class Scanner {
     const still = this.current();
     const wait = still ? null : this.activeWait(now);
     if (wait) {
-      // During the delay a reply on the same talkgroup plays; otherwise only a
-      // call that would preempt that talkgroup's call (emergency, P1) cuts in.
-      const reply = playable.find((call) => call.talkgroup === wait.talkgroup);
+      // During the delay a reply on the same talkgroup (any of a patched
+      // call's) plays; otherwise only a call that would preempt that
+      // talkgroup's call (emergency, P1) cuts in.
+      const reply = playable.find((call) => call.talkgroups.some((talkgroup) => wait.talkgroups.includes(talkgroup)));
       const urgent = playable.find((call) => call.emergency || this.preempts(call, { id: null, ...wait }));
       if (reply || urgent) this.play(reply ?? urgent, false);
       return;
@@ -410,6 +463,7 @@ export class Scanner {
     this.currentId = call.id;
     this.manual = manual;
     this.lastTalkgroup = call.talkgroup;
+    this.lastTalkgroups = call.talkgroups;
   }
 
   stop() {
@@ -424,13 +478,14 @@ export class Scanner {
     this.dismissed.delete(callId);
     this.play(call, true);
     if (this.mode === 'hold') this.holdTalkgroup = call.talkgroup;
-    if (this.mode === 'dept' && this.deptOf(call.talkgroup) !== null) this.holdDept = this.deptOf(call.talkgroup);
+    const dept = this.deptOfCall(call.talkgroups);
+    if (this.mode === 'dept' && dept !== null) this.holdDept = dept;
     this.reselect(now);
     return true;
   }
 
   /**
-   * Continue: stop this call, skip its talkgroup for a while, scan on.
+   * Continue: stop this call, skip its talkgroups for a while, scan on.
    * A talkgroup hold ends; a department hold stays, so Continue moves on to
    * the department's other talkgroups.
    */
@@ -439,8 +494,8 @@ export class Scanner {
     const waiting = this.activeWait(now);
     if (this.mode === 'hold') this.setScan();
     this.wait = null;
-    const talkgroup = playing?.talkgroup ?? waiting?.talkgroup;
-    if (talkgroup !== undefined) this.skips.set(talkgroup, now + this.settings.continueSeconds * 1000);
+    const until = now + this.settings.continueSeconds * 1000;
+    for (const talkgroup of playing?.talkgroups ?? waiting?.talkgroups ?? []) this.skips.set(talkgroup, until);
     if (playing) {
       this.dismissed.add(playing.id);
       this.stop();
@@ -489,15 +544,31 @@ export class Scanner {
     return list === OTHER_LIST ? null : list;
   }
 
+  /** The first department among a call's talkgroups, or null when none has one. */
+  deptOfCall(talkgroups) {
+    for (const talkgroup of talkgroups) {
+      const dept = this.deptOf(talkgroup);
+      if (dept !== null) return dept;
+    }
+    return null;
+  }
+
   /** Department Hold dept. would lock to now, or null. */
   deptCandidate() {
-    const talkgroup = this.holdCandidate();
-    return talkgroup === null ? null : this.deptOf(talkgroup);
+    return this.deptOfCall(this.current()?.talkgroups ?? this.lastTalkgroups);
   }
 
   avoid(talkgroup, key, now) {
     this.settings.avoids[talkgroup] = avoidExpiry(key, now);
     if (this.current()?.talkgroup === talkgroup) this.stop();
+    this.reselect(now);
+  }
+
+  /** Avoid every talkgroup of a call, so a patched call stops too. */
+  avoidCall(call, key, now) {
+    const expiry = avoidExpiry(key, now);
+    for (const talkgroup of call.talkgroups) this.settings.avoids[talkgroup] = expiry;
+    if (this.currentId === call.id) this.stop();
     this.reselect(now);
   }
 
