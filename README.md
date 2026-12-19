@@ -483,15 +483,10 @@ Every channel, control or voice, runs the same pipeline:
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│              NCO frequency shift                             │
-│  channel frequency − capture centre → 0 Hz                   │
-└───────────────────────────┬──────────────────────────────────┘
-                            │ Complex<f32> @ input rate
-                            ▼
-┌──────────────────────────────────────────────────────────────┐
-│           Multi-Stage Decimation (≤10x per stage)            │
-│  LPF 6250 Hz ──►  LPF 6250 Hz ──► ··· ──► LPF 6250 Hz        │
-│  e.g. 6M: [5x, 5x, 10x] = 250x total                         │
+│  Channelizer (shared by every channel)                       │
+│  DC blocker (0.5 Hz) → FFT filter bank → channel's bins      │
+│  channel frequency − capture centre → 0 Hz, decimated        │
+│  through the multi-stage cascade, as one filter              │
 └───────────────────────────┬──────────────────────────────────┘
                             │ Complex<f32> @ 24 kHz
                             ▼
@@ -499,9 +494,9 @@ Every channel, control or voice, runs the same pipeline:
               │                            │
       C4FM    ▼                            ▼   CQPSK
 ┌──────────────────────┐    ┌──────────────────────────────┐
-│  FM Discriminator    │    │  AGC → RX filter → Gardner   │
-│  DC Block → RRC      │    │  Diff Decoder → Costas PLL   │
-│  M&M Timing → Slicer │    │  arg() → Rescale → Slicer    │
+│  Integrate-and-Dump  │    │  AFC → AGC → RX filter       │
+│  Sync-led Timing     │    │  Gardner → Diff Decoder      │
+│  4-Level Slicer      │    │  Costas → arg() → Slicer     │
 └──────────┬───────────┘    └──────────────┬───────────────┘
            │                               │
            └───────────┬───────────────────┘
@@ -526,8 +521,7 @@ For a detailed description of every pipeline stage with parameters, see [docs/DE
 | Layer | Input | Output | Testable With |
 |---|---|---|---|
 | SDR Source | Hardware/File | Complex IQ samples | Recorded `.iq`/`.cf32`/`.u8`/`.wav` files |
-| NCO | IQ @ input rate | IQ shifted to the channel | Synthetic tones |
-| Decimation | IQ @ input rate | IQ @ 24 kHz | `DecimationConfig` unit tests |
+| Channelizer | IQ @ input rate | IQ @ 24 kHz per channel | Synthetic tones, DDC equivalence tests |
 | Demodulator (C4FM or CQPSK) | IQ @ 24 kHz | Dibit stream | Synthetic IQ, CQPSK modulator |
 | Frame Sync | Dibit stream | Aligned data units | Recorded dibit streams |
 | NID + BCH | 32 dibits | NAC + DUID (corrected) | BCH encode/decode roundtrips |
@@ -645,7 +639,7 @@ SoapySDRUtil --probe  # verify your device is detected
 rx_sdr -d "driver=rtlsdr" -f 853450000 -s 2400000 -g 40 -n 57600000 capture_30s.iq
 
 # This gives you 30 seconds of IQ at 2.4 MSPS in u8 format (~144 MB)
-# Note: rx_sdr produces u8 (RTL-SDR native); convert to CF32 for the decoder
+# Note: rx_sdr produces u8 (RTL-SDR native); decode it with --format u8
 ```
 
 ### Project Structure
@@ -676,7 +670,8 @@ trunker/
 │   │
 │   ├── dsp/
 │   │   ├── mod.rs
-│   │   ├── fm_demod.rs          # C4FM FM discriminator
+│   │   ├── fm_demod.rs          # C4FM detector + integrate-and-dump (BAAA-B §8.6)
+│   │   ├── c4fm_mod.rs          # C4FM modulator (test signal generation)
 │   │   ├── cqpsk_demod.rs       # CQPSK coherent demodulator (simulcast)
 │   │   ├── cqpsk_mod.rs         # CQPSK modulator (test signal generation)
 │   │   ├── afc.rs               # CQPSK automatic frequency control, LO error (ppm)
@@ -685,9 +680,8 @@ trunker/
 │   │   ├── timing.rs            # Symbol timing recovery (C4FM path)
 │   │   ├── slicer.rs            # Dibit decision slicer
 │   │   ├── filter.rs            # FIR decimating low-pass filter
-│   │   ├── fir_filter.rs        # Real-coefficient FIR filters (C4FM RRC, CQPSK receive filter)
+│   │   ├── fir_filter.rs        # Real and complex FIR filters (CQPSK receive filter)
 │   │   ├── cqpsk_rx_filter.rs   # CQPSK receive filter (BAAA-B §8.3)
-│   │   ├── dc_block.rs          # DC offset removal
 │   │   ├── agc.rs               # Automatic gain control
 │   │   ├── nco.rs               # Numerically controlled oscillator
 │   │   ├── quality.rs           # Symbol quality: EVM, phase error, SNR estimate

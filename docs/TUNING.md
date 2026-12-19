@@ -217,17 +217,11 @@ test fails when it no longer matches the registry.
 | `afc.costas_hold_symbols` | 360 | 0 to 1000000 | Consecutive symbols outside a data unit before a confirmed Costas loop is held; 0 = never |
 | `sync.cqpsk_max_bit_errors` | 6 | 0 to 24 | Most bit errors (of 48) in a CQPSK frame sync |
 | `sync.c4fm_max_bit_errors` | 3 | 0 to 24 | Most bit errors (of 48) in a C4FM frame sync |
-| `sync.calibration_max_bit_errors` | 3 | 0 to 48 | Most bit errors of a CQPSK sync that recalibrates the slicer |
-| `sync.calibrate_slicer` | 1 | 0 or 1 | Recalibrate the CQPSK slicer from sync symbols (0 = fixed +/-2, 0) |
 | `framing.sync_tolerance_symbols` | 1 | 0 to 100 | Symbols a voice frame sync may be late before the flywheel coasts |
 | `framing.max_coasted_syncs` | 2 | 0 to 100 | Most consecutive frame syncs the flywheel coasts through |
 | `framing.cc_sync_timeout_samples` | 24000 | 240 to 2400000 | Bench only: control channel IF samples without frame sync before a restart |
 | `framing.voice_sync_timeout_samples` | 12000 | 240 to 2400000 | Bench only: voice channel IF samples without frame sync before a restart |
-| `c4fm.dc_block_alpha` | 0.999 | 0.9 to 0.99999 | C4FM DC blocker pole |
-| `c4fm.rrc_rolloff` | 0.2 | 0.05 to 1 | C4FM RRC receive filter roll-off |
-| `c4fm.rrc_span_symbols` | 5 | 1 to 20 | C4FM RRC receive filter span each side, symbols |
 | `c4fm.initial_outer_deviation_hz` | 1800 | 100 to 5000 | C4FM slicer's starting outer-symbol deviation, Hz |
-| `c4fm.search_window_symbols` | 96 | 24 to 10000 | C4FM symbols tried at one sampling phase before the next |
 | `voice.soft_decision` | 0 | 0 or 1 | Voice frame Golay/Hamming decoded by Chase-2 on soft levels (0 = hard decisions, #167) |
 
 ### The CQPSK level plan (#163, #116)
@@ -337,7 +331,10 @@ control-channel recording through the C4FM path, hard decisions decoded
 the C4FM path gains 135 TSBKs and, with the hard retry, loses none.
 Synthetic constant-envelope C4FM favours the circle too. Through the
 CQPSK path the output of RUSH, RUSH1M and the control-channel recording
-is byte-identical to hard decoding.
+is byte-identical to hard decoding. (Those C4FM figures are from the old
+receiver: discriminator, RRC filter. The §8.6 integrate-and-dump (#158)
+reads the phase change over a symbol, which lies on the circle by
+construction, and decodes 1,226 TSBKs there.)
 
 ### Soft-decision voice FEC (#167)
 
@@ -346,15 +343,16 @@ chunks u_0..u_3 and Hamming (15,11) chunks u_4..u_6 with Chase-2 on the
 symbols' soft levels (`p25/coding/chase.rs`). Each bit's reliability is
 its symbol's distance from the bit's decision boundary on the phase
 circle (`p25/soft.rs`), taken through the same zigzag as the bit; a bit
-whose level disagrees with the slicer's calibrated decision counts as
-undecided (0). The error count per chunk stays the Hamming distance from
-the received hard word to the chosen codeword, so the BABA repeat and
-mute rules read it as before. Per chunk Chase-2 can only raise it, and a
-chunk received as a codeword decodes the same on both paths. Per frame
-the total can fall: a soft u_0 that differs from the hard one is a
-different PN seed, so u_1..u_6 are descrambled, and counted, against
-other masks. In the round's clip A/B 7 frames went from repeated to played that way,
-about 4 of them probably garbage.
+whose level disagrees with the hard decision would count as undecided
+(0); since #171 that happens on neither path. The error count per chunk
+stays the Hamming distance from the received hard word to the chosen
+codeword, so the BABA repeat and mute rules read it as before. Per chunk
+Chase-2 can only raise it, and a chunk received as a codeword decodes
+the same on both paths. Per frame the total can fall: a soft u_0 that
+differs from the hard one is a different PN seed, so u_1..u_6 are
+descrambled, and counted, against other masks. In the round's clip A/B
+7 frames went from repeated to played that way, about 4 of them
+probably garbage.
 
 **The default is hard (0).** On the recordings soft voice decoding did
 not meet #167's acceptance: weak-four impaired rose 2.84→2.98% on RUSH1M
@@ -372,9 +370,7 @@ sweep (−0.11 to +0.14 dB) and was removed; it is in the history of
 
 Untested cases: C4FM voice on a constant-envelope channel (no
 recording); there a confident outer symbol that overshoots past ±4 is
-clamped to ±4 and gets MSB reliability 0. A soft level referenced to
-the CQPSK slicer's calibrated mid (a pure rotation) would make the hard
-and soft decisions agree on every bit; not yet measured.
+clamped to ±4 and gets MSB reliability 0.
 
 **Benchmark caveat.** Soft decoding reports error counts above the hard
 radius (up to 7 per Golay and 5 per Hamming chunk); hard decoders,
@@ -504,7 +500,7 @@ TP10) write one record per IF sample, so record *n* is `if_index` *n*.
 | TP7 | `slicer` | symbol | Soft `level` (±1, ±3 ideal) and the `dibit` decided (u8) |
 | TP8 | `sync` | event | Every frame sync: `bit_errors`, slicer thresholds `upper`, `mid`, `lower`, `spacing_symbols` since the last, `ignored` (inside an open data unit) |
 | TP9 | `framing` | event | `nid` (NAC, DUID, integrity), `tsbk` (opcode, last block), `voice_frame` (FEC corrections per codeword), `link_control`, `crypto_control`, `voice_header`, `data_fragment`, `error`, and the flywheel's `coast`, `coast_rejected`, `sync_timeout_reset` |
-| TP10 | `c4fm` | 24 kHz | C4FM `discriminator` output and the matched-filtered `baseband` (the eye, at every sampling phase) |
+| TP10 | `c4fm` | 24 kHz | C4FM integrate-and-dump output `baseband`, in levels (the eye, at every sampling phase) |
 
 TP2, TP3, TP4, TP5 and TP6 exist on CQPSK only, TP10 on C4FM only;
 `--tap all` selects the taps of the modulation decoded.

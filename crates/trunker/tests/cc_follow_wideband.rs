@@ -93,17 +93,12 @@ const MAX_TSBKS_LOST: usize = 60;
 /// Voice frames in a single-frequency run of the whole capture, which
 /// agrees with `p25 trunk --json-output`.
 ///
-/// Last changed by #165 (11,601 -> 11,628): the receive filter matched to
-/// the measured on-air pulse recovers frames on the two weak channels
-/// only, 851.85 MHz +18 (impaired 12.48% -> 8.30%, LDUs missed 4 -> 2)
-/// and 853.1625 MHz +9 (one more LDU found; 3.21% -> 1.45%). No other
-/// channel changes, and the single-frequency run keeps all 9,903 TSBKs,
-/// in order and unchanged. The receiver round (#162, #163, #108) leaves
-/// the count unchanged and lowers 851.85 MHz's impaired share to 7.43%.
-/// The channelizer (#145) leaves this count and [`BASELINE_TSBKS`]
-/// unchanged; with the probes this run decodes 9,864 TSBKs.
-/// docs/DECODER.md ("Gold Baseline History") has the earlier changes.
-const BASELINE_VOICE_FRAMES: usize = 11_628;
+/// Last changed by #171 (11,628 -> 11,637): CQPSK decisions at the fixed
+/// boundaries find one more LDU on the weak 851.85 MHz (impaired 7.43% ->
+/// 6.13%, LDUs missed 2 -> 1). No other channel's frames change, and the
+/// run keeps all 9,906 TSBKs, in order and unchanged. docs/DECODER.md
+/// ("Gold Baseline History") has the earlier changes.
+const BASELINE_VOICE_FRAMES: usize = 11_637;
 
 /// Largest fraction of voice frames the probe may cost (one call is
 /// granted in the first 1.25 s).

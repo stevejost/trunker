@@ -94,16 +94,17 @@ fn mos_from_r_factor(r: f64) -> f64 {
 /// Estimated MOS of a call, or `None` with no frames expected, or when
 /// the call was encrypted (no one hears it).
 ///
-/// The loss is the impaired share: repeated, muted and lost frames. A
-/// repeated frame is one the decoder discarded and concealed, a muted one
-/// is replaced by comfort noise, and a lost one never arrived; all three
-/// are the listener not hearing the frame that was sent. Clean, corrected
-/// and silence frames are received.
+/// The loss is the speech loss share: repeated, muted and lost frames,
+/// and source erasures. A repeated frame is one the decoder discarded and
+/// concealed, a muted one is replaced by comfort noise, a lost one never
+/// arrived, and a source erasure (#224) arrived carrying no speech; all
+/// four are the listener not hearing the speech. Clean, corrected and
+/// silence frames are received.
 pub fn mos_estimate(quality: &CallQuality) -> Option<f64> {
     if quality.is_encrypted() {
         return None;
     }
-    let loss_pct = quality.impaired_pct()?;
+    let loss_pct = quality.speech_loss_pct()?;
     Some(mos_from_r_factor(r_factor(loss_pct)))
 }
 
@@ -221,17 +222,21 @@ mod tests {
     }
 
     #[test]
-    fn repeated_muted_and_lost_frames_count_alike() {
+    fn repeated_muted_lost_and_erased_frames_count_alike() {
         let mut repeated = call(FrameClass::Clean, 85, false);
         repeated.merge(&call(FrameClass::Repeated, 5, false));
         let mut muted = call(FrameClass::Clean, 85, false);
         muted.merge(&call(FrameClass::Muted, 5, false));
         let mut lost = call(FrameClass::Clean, 85, false);
         lost.lost = 5;
+        let mut erased = call(FrameClass::Clean, 85, false);
+        erased.source_erasure = 5;
         let mos = mos_estimate(&repeated);
         assert!(mos.unwrap() < 3.0, "{mos:?}");
         assert_eq!(mos_estimate(&muted), mos);
         assert_eq!(mos_estimate(&lost), mos);
+        assert_eq!(mos_estimate(&erased), mos, "no speech for the listener");
+        assert_eq!(erased.impaired_pct(), Some(0.0), "but no RF loss");
     }
 
     #[test]

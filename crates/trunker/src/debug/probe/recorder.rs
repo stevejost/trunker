@@ -341,9 +341,9 @@ impl Probe for Recorder {
         }
     }
 
-    fn c4fm(&mut self, discriminator: f32, baseband: f32) {
+    fn c4fm(&mut self, baseband: f32) {
         if let Some(tap) = self.streams.c4fm.as_mut() {
-            tap.f32(discriminator).f32(baseband).end();
+            tap.f32(baseband).end();
         }
     }
 

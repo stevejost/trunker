@@ -18,6 +18,9 @@ IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
 ┌──────────────────────────────────────────────────────────────────────────┐
 │  Channelizer (dsp/channelizer.rs, #145)                                  │
 │                                                                          │
+│  DC blocker (dsp/dc_block.rs, #169): one pole at 0.5 Hz removes the      │
+│  receiver's own DC from every sample first.                              │
+│                                                                          │
 │  One FFT per block of the wideband stream, shared by every channel.      │
 │  Each channel takes its bins (offset = channel frequency − capture       │
 │  centre + LO correction), weights them with the channel filter, folds    │
@@ -42,10 +45,10 @@ IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
 │  C4FM Demodulation Path       │ │  CQPSK Demodulation Path               │
 │  (fm_demod.rs, timing.rs)     │ │  (cqpsk_demod.rs)                      │
 │                               │ │                                        │
-│  IQ ──► FM Discriminator      │ │  IQ ──► AFC rotator ──► AGC            │
-│     ──► DC Blocker            │ │     ──► Receive Filter (flat to 4000)  │
-│     ──► RRC Matched Filter    │ │     ──► Gardner TED + Interpolator     │
-│     ──► Symbol Timing (M&M)   │ │     ──► Differential Decoder           │
+│  IQ ──► Integrate-and-Dump    │ │  IQ ──► AFC rotator ──► AGC            │
+│         (phase change over    │ │     ──► Receive Filter (flat to 4000)  │
+│          one symbol, §8.6)    │ │     ──► Gardner TED + Interpolator     │
+│     ──► Sync-led Timing       │ │     ──► Differential Decoder           │
 │     ──► 4-Level Slicer        │ │     ──► Costas PLL                     │
 │                               │ │     ──► arg() ──► Rescale              │
 │                               │ │     ──► 4-Level Slicer                 │
@@ -155,11 +158,17 @@ IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
 | SoapySDR (live) | CF32 via driver auto-convert | Direct: `Complex<f32>` pairs |
 | CF32 file | 8 bytes/sample (f32 I, f32 Q) | Direct read as `Complex<f32>` |
 | WAV file (SDRconnect, RIFF / RF64 / BW64) | 16-bit stereo PCM, left = I | `/ 32768` per component; sample rate from the header, centre frequency from a `_<digits>HZ` filename |
-| U8 file (RTL-SDR native) | 2 bytes/sample (u8 I, u8 Q) | `(byte - 127.5) / 127.5` per component |
+| U8 file (RTL-SDR native) | 2 bytes/sample (u8 I, u8 Q) | `(byte - 127.5) / 128` per component (SoapyRTLSDR's step) |
 
 SDRplay RSPdx native format is CS16; RTL-SDR native is CS8. SoapySDR auto-converts both to CF32. Hardware settings (`rfgain_sel`, `biasT_ctrl`, etc.) must be applied **after** `stream.activate()`.
 
 A 200ms settling discard is applied after stream activation to allow the hardware PLL and AGC to converge.
+
+No source removes its DC: the channelizer does, for all of them (next
+section). So the U8 midpoint is the byte range's, 127.5, and not tuned to
+a dongle. An RTL-SDR's zero sits near 127.4 (the project's captures) and
+moves with the dongle and its temperature; before the DC blocker that 0.1
+step cost a channel at the capture's centre about 6 dB of its SNR (#169).
 
 ### 2. Channel Filter and Decimation
 
@@ -203,6 +212,64 @@ runs one FFT per block, and a channel's work is a few hundred complex
 multiplies and a 128-point inverse FFT per block, then its demodulator at
 24 kHz. The global LO correction (#162) is part of each channel's offset,
 as it was of the NCO's.
+
+#### DC blocker (#169)
+
+Before a sample goes into a block, a one-pole complex high-pass removes the
+receiver's own DC (LO leakage, ADC offset, a U8 midpoint that is not the
+dongle's zero): y[n] = x[n] − m[n−1], m[n] = a·m[n−1] + (1 − a)·x[n],
+a = exp(−2π·0.5 Hz / Fs), with m in f64. Only a channel at the capture's
+centre has that DC on it, but `p25 cc` tuned to the channel (live, or a
+capture centred on it) is exactly that case.
+
+The corner (`IQ_DC_BLOCK_CORNER_HZ`, 0.5 Hz) trades two things. A DC step
+decays at 27 dB a second, so one 10 dB under the carrier is under −60 dBc
+in 1.8 s; 0.5 Hz is about the lowest corner that meets #169's 2 s. And the
+notch takes about π·f_c / 4800 of a 4800-baud channel sitting on 0 Hz,
+−35 dB at 0.5 Hz. On the CC capture (centred on the CC, its DC already set
+by hand with the dongle's 127.4) both modulations keep all 1,226 TSBKs, in
+order, at 0.3, 0.5, 1 and 2 Hz, and only the notch shows: CQPSK EVM 8.90%
+without the blocker, then 9.01, 9.10, 9.31 and 9.72%; C4FM 5.86%, then
+5.90, 5.94, 6.03 and 6.23%. Channels off the centre are untouched: the
+blocker's phase shift at 300 Hz is 0.1° and its gain within 0.001 dB.
+
+The estimate is warmed up before it is used (#169 review). For its first
+1 / (1 − a) samples, the pole's time constant (0.32 s), it is the mean of
+every sample so far, and the samples pass unchanged; then the mean is
+subtracted whole and the pole takes over, its gain 1 − a where the mean's
+1 / n ended. Two other starts were measured and rejected:
+
+- **From zero** (the first draft): DC present from the first sample, as on
+  every live start, decays at 27 dB a second. An RTL-SDR's DC can sit well
+  above a weak carrier at the centre, and a synthetic CQPSK control channel
+  under DC 20 dB over its carrier took 1.06 s to its first TSBK.
+- **Subtracting the running mean from the first sample** (the second): DC
+  of any size is gone at once, but on a channel at 0 Hz the early mean is
+  mostly the channel's own signal. Averaged for t seconds, a 4800-baud
+  channel of power P leaves about P / (4800·t) in the mean: on the wideband
+  capture −17 dBc at 20 ms and −31 dBc at 0.1 s, against the receiver's
+  real DC of −39 dBc. That bias cost the capture its first TSDU (0.04 s).
+
+Held for the time constant, the mean's error is about −32 dBc by the same
+formula when it is first used, near the pole's steady state (the notch,
+−35 dB), and until then a centred channel sees its input exactly as with
+no blocker: no gold recording loses a TSBK. On a live RTL-SDR capture
+with the CC at its centre (`samples/iq/srrcs_live.u8`, 64 s) every TSBK is
+kept (2,541) and the CC's EVM falls 6.72 → 4.15%, its SNR 24.6 → 29.4 dB.
+DC of any size is gone 0.32 s after the start: the synthetic control
+channel acquires at 0.364 s under DC as strong as its carrier and at
+0.398 s under DC 20 dB stronger (`tests/dc_start_synthetic.rs`; 0.038 s
+with no DC). At +6 dB the receiver, not the blocker, is the limit (#234):
+frame syncs found under the DC confirm the AFC with the Costas loop pulled
+off by it, and the loop is then held between data units, so it acquires at
+0.99 s (0.86 s from zero, 0.038 s with the mean subtracted from the first
+sample). The test bounds that case at 1.1 s, against regression only.
+
+It costs about 1.4 ns a sample on the main thread (the channelizer's push
+2.43 → 3.9 ns at 6 MS/s, `target-cpu=native`), under 1% of a core live at
+6 MS/s; on the gold decodes the wall and CPU times stay within run-to-run
+noise. The debug bench cuts its clips through the same channelizer
+(`DECIMATOR_REVISION` 5), so its IF is production's.
 
 The per-channel DDC was kept behind a hidden option for A/B comparison
 until a live ABBA comparison on the RSPdx-R2 validated the channelizer
@@ -251,32 +318,67 @@ After decimation, the signal is at 24 kHz — 5 samples per P25 symbol (4800 bau
 
 #### 3a. C4FM Path
 
-**Files:** `dsp/fm_demod.rs`, `dsp/dc_block.rs`, `dsp/fir_filter.rs`, `dsp/timing.rs`, `dsp/slicer.rs`
+**Files:** `dsp/fm_demod.rs`, `dsp/timing.rs`, `dsp/interpolator.rs`, `dsp/slicer.rs`
+
+This is the receiver BAAA-B §8.6 describes: an FM detector, then an
+integrate-and-dump filter over one symbol period, then clock recovery.
+The transmitter (§8.4) shapes the frequency with the §8.3 raised cosine
+(roll-off 0.2) times the shaping filter P(f) = (πf/4800)/sin(πf/4800);
+the integrate-and-dump's response D(f) = sin(πf/4800)/(πf/4800) undoes
+P, so the cascade is the Nyquist raised cosine, free of inter-symbol
+interference at the symbol instants. `dsp/c4fm_mod.rs` is that
+transmitter, for the tests.
 
 ```
 IQ @ 24 kHz
     │
     ▼
-FM Discriminator ──► atan2(cross, dot) between successive samples
-    │                 Output: instantaneous frequency deviation
+Integrate-and-Dump ► arg(z[n]·conj(z[n−5])) × 4/π: the phase change over
+    │                 one symbol, which is the frequency integrated over
+    │                 it, in levels (±1 = ±45° = ±600 Hz). Known modulo
+    │                 a turn (8 levels), like CQPSK's; no FM clicks
     ▼
-DC Blocker ────────► Single-pole IIR high-pass (α = 0.999)
-    │                 Removes DC offset from discriminator output
+Symbol Timing ─────► Before lock: all 5 sampling phases are sliced and
+    │                 searched for the frame sync at once, the slicer mid
+    │                 following the mean level (carrier offset)
+    │                 After lock: one decision per symbol, interpolated
+    │                 (4-point Lagrange) at the decision instant; every
+    │                 frame sync scores the instants within ±2.5 samples
+    │                 (tenth-sample grid) by how tightly its 24 levels
+    │                 sit on ±3, and a second-order loop (gains 0.3 and
+    │                 0.02) moves the instant towards the best
+    │                 Samples are unwrapped against each other before
+    │                 interpolating (the raised cosine overshoots ±4
+    │                 between instants), the result around the slicer mid
     ▼
-RRC Filter ────────► Root raised cosine, α = 0.2, 5 symbols each side
-    │                 Not matched to the BAAA-B pulse (§8.6 specifies
-    │                 integrate-and-dump), so some ISI remains
-    ▼
-Symbol Timing ─────► Fixed sampling phase, no clock recovery loop:
-    │                 tries each of the 5 phases until a frame sync is
-    │                 found there, then keeps it
-    ▼
-4-Level Slicer ────► Maps baseband level to dibit {0, 1, 2, 3}
-    │                 Adaptive thresholds from sync pattern
+4-Level Slicer ────► Maps the level to dibit {0, 1, 2, 3}
+    │                 Thresholds calibrated from each frame sync read
+    │                 with no bit errors, at the new decision instant
     ▼
 Frame Sync ────────► Compares the 48-bit sync word bit by bit
                       Threshold: ≤ 3 of 48 bits differ
 ```
+
+The discriminator's output has no DC blocker: a carrier offset adds the
+same level to every symbol, and the slicer's mid, calibrated from the sync, removes it.
+
+**Capture range.** Before the first sync the slicer mid follows the
+linear mean of the levels, each unwrapped to within half a turn of the
+mid. A carrier offset pushes the outer peaks past ±4 levels, where they
+wrap and pull that mean back towards zero. A circular mean is no cure:
+the four levels are evenly spaced on the circle, and an alternating ±3
+idle with no offset at all has its circular mean at a half turn (2.4
+kHz). No mean of the levels settles the offset; only a sync read at the
+right mid does. Measured on the control channel capture tuned off on
+purpose (`p25 cc --frequency`): 1,226 TSBKs on frequency; tuned 1 kHz
+high 1,223; 1 kHz low, ±1.5 kHz and ±2 kHz 1,214; 2.5 kHz high 929 and
+low 1,214; 3 kHz high 1,175 and low 1,214. The old discriminator path
+decoded 792, 575, 399 and 92 tuned 1.5, 2.5 and 3 kHz high and 3 kHz
+low. On synthetic spec C4FM whose first sync follows 2,000 symbols of
+alternating ±3 idle, every symbol a peak, the range is only ±900 Hz
+(nothing at ±1 kHz): the wrapped peaks hold the mid near zero.
+`c4fm_decodes_carrier_offsets` pins ±700 Hz. A pre-lock offset estimate
+that is not a linear mean is a follow-up.
 
 #### 3b. CQPSK Path
 
@@ -316,9 +418,10 @@ Costas PLL ────────► Carrier recovery loop at symbol rate
 arg() + Rescale ───► Converts complex point to angle (radians)
     │                 Rescale: 1/(π/4) maps ±π/4, ±3π/4 to ±1, ±3
     ▼
-4-Level Slicer ────► Maps to dibit {0, 1, 2, 3}
-    │                 Same adaptive slicer as C4FM path, recalibrated
-    │                 only from syncs with ≤ 3 bit errors
+4-Level Slicer ────► Maps to dibit {0, 1, 2, 3} at the nominal
+    │                 boundaries, 0 and ±2 levels (0°, ±90°), where the
+    │                 Costas loop holds the constellation; never
+    │                 recalibrated (#171)
     ▼
 Frame Sync ────────► Same 48-bit comparison as C4FM
                       Threshold: ≤ 6 of 48 bits differ (#156)
@@ -432,7 +535,8 @@ matches. `dsp/afc.rs` puts an AFC ahead of it:
   kept as the #108 safeguard for long idle gaps, on which an unheld loop
   random-walks.
 
-C4FM has no AFC: its discriminator does not care which quadrant.
+C4FM has no AFC: its integrate-and-dump does not care which quadrant,
+and the slicer mid takes out the carrier offset.
 
 **LO error.** With the tuner and the sample clock on one reference, a
 channel at `f` arrives `ppm × f` off. In `p25 trunk` the control
@@ -557,8 +661,10 @@ errors, one bit each). On random data that is a false sync about once
 every 70 minutes, and a false sync only starts a data unit if its NID
 also decodes. The sync shifted by one or two dibits differs in at least 9
 bits, so it cannot be found at the wrong position. C4FM keeps 3: its
-fixed-phase symbol timing keeps the first of its five sampling phases to
-see a sync, and a looser rule let a neighbouring phase win.
+symbol timing locks the first of its five sampling phases to see a
+sync, and on the old receiver (#156) a looser rule let a neighbouring
+phase win. The timing now moves to the eye's optimum at every sync
+(#158); the limit has not been measured again.
 
 Once a data unit's NID is accepted, a sync detected before the unit ends
 is treated as data. Before that, a new sync replaces the unit (a sync is
@@ -807,29 +913,99 @@ LDU1 and LDU2 each contain 9 IMBE voice frames (88 bits each) plus interleaved l
 ```
 LDU1 (DUID 0x5):
     9 × IMBE frames (each 88 bits = 7 chunks + error bits)
-    + Link Control word (72 bits, Golay + Hamming coded)
+    + Link Control word (72 bits, RS + Hamming coded, 6 extra pieces)
     + Low-speed data (16 bits, cyclic coded)
 
 LDU2 (DUID 0xA):
     9 × IMBE frames (same structure)
-    + Crypto Control word (96 bits, Reed-Solomon coded)
+    + Crypto Control word (96 bits, RS + Hamming coded, 6 extra pieces)
     + Low-speed data (16 bits)
 ```
 
-**Error correction per voice frame:**
+**Error correction:**
 
 | FEC Code | Application |
 |---|---|
-| Golay(24,12) | Link Control bits (LDU1) |
-| Hamming(15,11) | Link Control bits (LDU1) |
-| Reed-Solomon(24,12,13) | Crypto Control (LDU2) |
-| Reed-Solomon(24,16,9) | Voice header (HDU) |
+| Golay(23,12) | IMBE chunks u_0 to u_3 |
+| Hamming(15,11) | IMBE chunks u_4 to u_6 |
+| Hamming(10,6,3) | Each hexbit of the extra pieces (LDU1 and LDU2) |
+| Golay(18,6,8) | Each hexbit of the voice header (HDU) |
+| Reed-Solomon(24,12,13) | Link Control (LDU1) |
+| Reed-Solomon(24,16,9) | Crypto Control (LDU2) |
+| Reed-Solomon(36,20,17) | Voice header (HDU) |
 | Cyclic(16,8,5) | Low-speed data |
 
 The low-speed data between voice frames 8 and 9 is two cyclic code words
 (16 dibits). Both are always read before either is decoded, so a failed
 word cannot leave voice frame 9 eight dibits early (it then decoded, as
 Golay and Hamming are perfect codes, into a frame with 14 or 15 errors).
+
+**The end-of-transmission fill reaches the extra pieces (#227).**
+SRRCS sends the 10-bit word `0x026` in place of a hexbit it marks as
+erased. That word is within one bit of no Hamming (10,6,3) codeword, so
+the decoder erases it too. Most of these words come in an erased tail:
+whole extra pieces of `0x026` from some piece to the end of the LDU.
+Every erased tail was in the last LDU before a terminator, and came with
+the `FC0` fill (#221,
+[QUALITY.md](QUALITY.md#the-end-of-transmission-fill-221)) from the
+voice frame just after the first filled piece. The fill starts at voice
+frame 4 or 7, so the tail is pieces 2 to 6 (20 erasures) or pieces 5
+and 6 (8 erasures, the last 8 parity hexbits). The low-speed data of
+such an LDU fails too. The converse does not hold: `FC0` voice in a
+final LDU does not by itself mean filled pieces. RUSH has two final
+LDUs, both before a TDU, with `FC0` frames and no erased tail.
+
+In LDU1, 8 erasures are the whole RS (24,12,13) erasure budget, so the
+link control decodes only if the other 16 hexbits are error-free; 20
+never decode. In LDU2 the 8 erasures are all of RS (24,16,9)'s parity,
+so the encryption sync is refused: nothing would be left to check it.
+
+The pattern is consistent with how the fixed station interface carries
+these fields (TIA-102.BAHA §8.4.2.1.2 to §8.4.2.1.3). The four hexbits
+of extra piece k − 2 travel with CAI voice frame k (3 to 8), each with
+an error status in which 2 means erasure. The low-speed data travels
+with frame 9, also with an erasure status. A transmitter that fills
+the records from frame k on would send `FC0` voice from frame k, erased
+hexbits in pieces k − 2 to 6, and an erased low-speed data word, which
+is what we see. The same reading explains the single `0x026` words in
+the middle of transmissions (below). That fits the evidence; it is not
+a known fact about SRRCS's equipment.
+
+The erased tails are the transmitter, not a framing or deinterleaving
+loss. Measured with a debug-only trace of every LDU (aggregate counts,
+main d981dc2):
+
+| Recording | LDUs | Erased tail: pieces 5-6 / 2-6 / other | Next unit a terminator | Raw word `0x026` |
+|---|---|---|---|---|
+| RUSH | 6,588 | 28 / 25 / 3 | 56 of 56 (55 TDULC) | 187 of 187 pieces |
+| RUSH1M | 1,777 | 4 / 3 / 0 | 7 of 7 | 23 of 23 |
+| OLD | 1,292 | 9 / 8 / 0 | 17 of 17 | 58 of 58 |
+
+- Every such LDU is complete: its 864 symbols were received and the
+  terminator's frame sync came exactly 864 symbols after its own.
+- Its status symbols are all valid outbound values (1,288 of 1,288 on
+  RUSH).
+- The filled pieces' symbols are as clean as the rest of the LDU (mean
+  squared level error 0.008 on RUSH, against 0.015 on its other pieces).
+  On RUSH and OLD the pieces before a tail from piece 2 or 5 decode with
+  no errors. One RUSH1M LDU1 filled from piece 5 also has an RF erasure
+  in piece 3, so its link control is rightly lost (9 erasures).
+- The three "other" tails on RUSH start at piece 3 or 6: a noise-damaged
+  fill frame or `0x026` word (#225) moved the edge the trace sees.
+- Outside the tails, `0x026` also appears on single hexbits. On RUSH,
+  15 of the 271 scattered erased words are `0x026`, in 8 LDUs, 7 of them
+  in the middle of a transmission and 4 with no fill frame at all. Their
+  pieces' mean squared level error is 0.05: these too are the
+  transmitter's erasures, not RF loss. RUSH1M has one more (level error
+  0.00), OLD none. The other 256 scattered erased words on RUSH are RF
+  errors, in pieces with a mean squared level error of about 0.3.
+- Fill in the middle of a transmission (#224) has no erased tail: of
+  the 10 such LDUs on RUSH, 7 carry no `0x026` word and 3 a few,
+  scattered.
+
+So the decoder is right to erase these words. The 16 link control lines
+that RS erasure decoding (#170) recovered on RUSH are the LDU1s filled
+from piece 5.
 
 ### 8. IMBE Vocoder
 
@@ -1194,6 +1370,97 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   line identical. One figure rises: RUSH1M 853.1625's impaired share
   4.04 → 4.05%, as its only fill frame was a silence frame, so only the
   denominator fell (`fec_ber_pct` 0.73 → 0.74% likewise).
+- **#170 (Reed-Solomon erasure decoding):** voice frames, calls,
+  talkgroups, voice frequencies, every TSBK (in place) and every
+  `--quality` line are unchanged; lines 94,407 → 94,384, all
+  `link_control` and `crypto_control`. 27 ESS lines are gone, each an
+  all-zero ESS (algorithm ID 0x00, an encrypted vote on a clear call)
+  that the errors-only decoder made of an LDU2 whose parity hexbits, or
+  nearly all of whose hexbits, failed their Hamming words and were read
+  as 0; no call's encryption verdict changed. 13 link control lines are
+  gone, each an all-zero LC (talkgroup 0, not the grant's) from an LDU1
+  with 20 of 24 hexbits erased. 17 link control lines are new, from
+  LDU1s with their last 8 hexbits (16) or 4 (1) erased: the 8
+  GRP_V_CH_USR name their grant's talkgroup, 4 are GRP_V_CH_UPDT and 5
+  adjacent-site broadcasts. Per frequency (MHz: ESS gone / LC gone / LC
+  new): 851.05 1/0/1, 851.2625 3/0/0, 851.325 1/0/0, 851.3875 2/3/1,
+  851.4375 0/1/1, 851.65 0/0/1, 851.8 1/2/3, 851.825 7/0/1, 852.25
+  0/0/1, 852.3 2/0/0, 852.4625 0/0/1, 852.575 3/0/1, 852.6875 2/1/1,
+  852.7375 1/1/1, 853.1625 1/0/0, 853.6125 2/2/2, 853.7125 0/2/0, 853.8
+  0/1/1, 853.9 1/0/1. RUSH1M: 4 ESS and 1 LC gone (all zero), 2
+  GRP_V_CH_UPDT new. OLD: 9 ESS and 3 LC gone (all zero), 5 LC new (3
+  GRP_V_CH_USR naming their grant's talkgroup, 2 GRP_V_CH_UPDT), and one
+  right GRP_V_CH_USR on 851.85 is lost: a word beyond both new rules
+  that the old decoder reached by reading its erased hexbits as 0. The
+  CC capture's output is byte-identical.
+- **#224 (source erasures):** the default output is unchanged (digest,
+  lines, voice frames, calls, every TSBK). Every `call_quality` and
+  `channel_quality` line gains `source_erasure` (the CC captures'
+  `channel_quality` line too, at 0). 50 `FC0` frames in 20
+  mid-transmission runs, each directly followed by a clean frame (none
+  of them the IMBE silence frame), move from `repeated` to it, with
+  their 15 corrected bits each, in 4 calls: 851.05 13 frames (channel
+  impaired 0.57 → 0%), 851.325 12 (0.24 → 0), 851.75 4 (0.18 → 0) and
+  852.3 21 (0.53 → 0). In those calls and channels `repeated_pct`,
+  `impaired_pct`, `corrected_bits_mean` and `fec_ber_pct` fall with it;
+  `frames_expected` and `mos_estimate` are unchanged, as the erasures
+  stay expected and still count as loss for the listener. No other count
+  changes (restoring εR after a run reclassified no frame). Clear calls'
+  impaired share 0.534 → 0.445%. Every channel under 5° phase error now
+  reads 0.0% impaired. RUSH1M: 3 frames in 2 calls on 851.2625 (0.48 →
+  0%); OLD: none, and only the new field. The fill (#221) is unchanged
+  on all three: 302, 35 and 98. Limiting the terminator's proof to the
+  run's part in the last LDU (#224 review) changes no output line on the
+  three recordings.
+- **#171 item 3 (CQPSK decisions at the fixed boundaries):** the CQPSK
+  slicer decides at 0 and ±2 levels (0°, ±90°), where the Costas loop
+  holds the constellation, instead of thresholds recalibrated on each
+  frame sync (`sync.calibrate_slicer` and
+  `sync.calibration_max_bit_errors` are gone). Calls (331), talkgroups,
+  voice frequencies and all 12,151 TSBKs (in place) are unchanged. Voice
+  frames 59,296 → 59,305: 851.625 +9, an LDU found mid-call (LDUs
+  missed 1 → 0; lost frames 36 → 27). 474 frames change in place, all
+  on channels with 6° or more of phase error (851.625 93, 851.825 101,
+  851.85 18, 852.7375 128, 853.1625 110, 853.6125 24); the decode's
+  FEC errors 14,496 → 13,985. Lines 94,384 → 94,403: the 9 frames, 3
+  ESS more (4 gained on 851.625, 851.825 and 851.85, 1 lost on
+  853.1625), 5 LSD words more (2 others change in place), one
+  GRP_V_CH_USR naming its grant's talkgroup and one adjacent-site LC
+  gained (852.7375, 853.1625), and one adjacent-site LC on 852.7375 now
+  attributed to another call. The fill rises 302 → 311 in three calls
+  whose last LDU now decodes exactly (851.825 +1 and +3, 852.7375 +5).
+  Weak four impaired 1.88% → 1.62% (851.625 0.99 → 0.80, 851.825 2.06
+  → 1.76, 852.7375 3.12 → 2.77, 853.1625 2.35 → 2.13); good channels
+  unchanged. RUSH1M: the same frames, calls and TSBKs; 232 frames
+  change in place (852.7375 143, 851.675 28, 851.625 15, 853.1625 15,
+  851.825 14, 851.85 9, 853.6125 8); 6 lines more, all gained (2 ESS, 3
+  LSD words, one GRP_V_CH_UPDT; 851.675 and 852.7375); 851.675 4.28% →
+  2.41% and 852.7375 3.33% → 3.05% impaired, 851.625 0.98% → 1.15% (one
+  frame of 610 more impaired); weak 2.84% → 2.69%, good 0.14% → 0.09%.
+  OLD: see the wideband capture below; 12 lines more, all on 851.85 (9
+  frames, an ESS, an LSD word and a GRP_V_CH_USR naming its grant's
+  talkgroup), 199 frames changed in place (851.85 196, 853.1625 3). The
+  control channel capture's output is byte-identical (CQPSK). The C4FM
+  path does not use this slicer; its output is unchanged.
+- **#169 (wideband DC blocker, U8 step 1/128):** the default output is
+  unchanged (digest, lines, voice frames, calls, every TSBK), and with
+  `--quality` one figure moves across a rounding edge: 853.8 MHz
+  `idle_power_dbfs` −65.9 → −65.8 (the blocker's passband power gain 1/a
+  is +2.27e-6 dB at 6 MS/s; the unrounded figure was measured at
+  −65.8500004 dB on the main #169 was first measured against). The WAV's
+  DC is −85 dBFS and no decoded channel sits on it (the nearest, 852.4625
+  MHz, is 9.4 kHz away). Wall and CPU time stay within noise (25.2 s and
+  28.2 s against main's 27.0 s and 30.3 s, one run each). RUSH1M is
+  byte-identical. The wideband capture: see its section below. The
+  control channel capture (centred on the CC) keeps all 1,226 TSBKs in
+  both modulations, in order; only the notch shows on its quality line:
+  CQPSK `evm_pct` 8.90 → 9.10, `phase_error_rms_deg` 5.1 → 5.2,
+  `snr_est_db` 21.9 → 21.7, carrier offset 345.3 → 345.2 Hz; C4FM
+  `evm_pct` 5.86 → 5.94, deviation error 78.6 → 79.7 Hz. That capture
+  re-encoded as its dongle's bytes (DC −21 dBc, #169's acceptance case)
+  keeps all 1,226 TSBKs in both modulations too, at CQPSK EVM 9.21% (main
+  17.79%) and C4FM 6.12% (main 10.39%). U8 now reads about 0.03 dB quieter
+  (a step of 1/128, not 1/127.5), which the AGC absorbs.
 - **#183, #182 (AABC-E field meanings, eleven more TSBKs):** the decode is
   unchanged (voice frames, calls, talkgroups, voice frequencies, all
   12,151 TSBKs in place, 94,407 lines); every `--quality` line is
@@ -1216,6 +1483,11 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   `last_block` false, 38 true) lose `data` and nothing else; no 0x18 or
   0x1C occurs. RUSH1M (28), OLD (54) and the CC recording (48) change the
   same way and only so.
+- **#183 and #182 merged onto main after #169:** the same 3,137 TSBK
+  lines change on RUSH as on the branch's older base, and nothing else
+  (59,305 voice frames, 94,403 lines, all 12,151 TSBKs in place; every
+  non-TSBK line, `--quality` lines included, byte-identical). RUSH1M
+  changes as listed above and only so.
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 
@@ -1232,6 +1504,21 @@ TSBKs:
 - **Receiver round (#162, #163, #108):** 9,903 → 9,906: the capture's
   first TSDU (3 TSBKs), which the cold receiver missed while its AGC and
   timing loop settled. No other TSBK changes.
+- **#169 (wideband DC blocker):** unchanged (9,906, every line
+  identical). The control channel sits on 0 Hz, so its quality line
+  moves with the notch: `evm_pct` 6.02 → 6.18, `phase_error_rms_deg`
+  3.4 → 3.5, `snr_est_db` 25.6 → 25.4. A draft that subtracted the
+  running mean from the first sample lost the capture's first TSDU
+  (MOT_GRG_ADD_CMD, SCCB, MOT_GRG_ADD_CMD at 0.04 s) to the mean's early
+  bias; the mean is now held until its time constant is complete (see
+  the DC blocker above). The 640 cold starts of
+  `tests/cold_start_wideband.rs` are unchanged (median 0.076 to
+  0.086 s, slowest 0.116 to 0.121 s; every acquisition falls inside the
+  0.32 s warm-up). The U8 twin (the same bytes, which the CF32 is with
+  the dongle's 127.4 midpoint) keeps all 9,906 TSBKs and decodes like
+  the CF32 but for the CC's `snr_est_db` 25.3, the dongle's DC in its
+  first 0.32 s; on main it lost a TSDU (3 TSBKs) and its CC read 6.6°
+  and 19.6 dB.
 
 Voice frames:
 
@@ -1255,3 +1542,90 @@ Voice frames:
   acquires (at 1 s, against 3 s).
 - **Receiver round (#162, #163, #108):** unchanged (11,628); 851.85 MHz
   impaired 8.30% → 7.43%.
+- **#171 item 3 (CQPSK decisions at the fixed boundaries):** 11,628 →
+  11,637, all on 851.85 MHz: one more LDU found (LDUs missed 2 → 1,
+  impaired 7.43% → 6.13%). TSBKs unchanged (9,906, every line
+  identical).
+- **#169 (wideband DC blocker):** unchanged (11,637, every line
+  identical).
+
+### C4FM path (`--modulation c4fm`; no gold test)
+
+The default is CQPSK, so these decodes are not gold baselines; they are
+kept so that C4FM changes are explained too.
+
+- **#158 (BAAA-B §8.6 integrate-and-dump, sync-led timing):** the CQPSK
+  output of RUSH, RUSH1M, OLD and the control channel capture is
+  byte-identical. Through the C4FM path:
+  - Control channel capture: 932 → 1,226 TSBKs. All 932 are kept, in
+    order and unchanged (46 now carry the frequency their identifier
+    update gives), and the sequence is the CQPSK decode's, line for
+    line. EVM 24.9% → 5.9%, deviation error 334 → 79 Hz.
+  - RUSH: voice frames 46,786 → 59,287, calls 301 → 331, TSBKs 10,195 →
+    12,151 (none missing, moved or changed; the old run's 2 `cc_lost`
+    lines are gone). The weak four's impaired share 56.05% → 1.60%
+    (LDUs missed 241 → 1), the good channels' 11.13% → 0.02% (251 → 0);
+    every channel gains. Against CQPSK (59,296): the same calls and
+    TSBKs; 851.625 +9 (one LDU found), 852.7375 +9 (one LDU), 853.6125
+    +9 (one LDU), 851.825 −9 and 853.1625 −27 (frames at call edges,
+    fewer expected by as many).
+  - RUSH1M: voice frames 12,182 → 16,036, calls 83 → 89, TSBKs 2,151 →
+    2,418 (none missing or changed); weak 55.00% → 2.81% impaired, good
+    21.06% → 0.18%. Against CQPSK (16,027): 852.7375 +9 (one LDU),
+    852.6875 +9 (at a call edge), 851.675 −9 (one LDU missed mid-call
+    on that weak channel, 11° of CQPSK phase error).
+  - OLD: voice frames 10,242 → 11,628, calls 62 → 63, TSBKs 9,504 →
+    9,906 (none missing or changed); 851.85 69.15% → 9.16% impaired
+    (LDUs missed 26 → 2), 853.1625 47.80% → 0%, every other channel 0%.
+    Against CQPSK: the same frames, calls and TSBKs; 851.85 is 9.16%
+    impaired against 7.43%.
+  - The old receiver's figures depended on where the input began (#145
+    entry above); with all five phases searched and the instant
+    interpolated, synthetic spec C4FM decodes alike from any start
+    sample, with symbol instants on or between IF samples, at ±700 Hz
+    of carrier offset and at ±100 ppm of symbol clock error.
+- **#158 review (slicer calibrated only from error-free syncs):** a sync
+  detected with bit errors has symbols on the wrong level, often an
+  outer one wrapped past ±4, which drag the outer means; the levels are
+  absolute, so the slicer now keeps its thresholds through such a sync.
+  CQPSK output is byte-identical. Through the C4FM path:
+  - Control channel capture: byte-identical on frequency and tuned 1
+    kHz high. Tuned 2.5 and 3 kHz high and 3 kHz low the TSBKs are
+    byte-identical and only the quality line moves (EVM 6.14 → 6.34%,
+    6.24 → 6.34% and unchanged; deviation error +3, +1 and +0.1 Hz):
+    with fewer calibrations the mid trails the offset a little more.
+  - RUSH: voice frames 59,287 → 59,314, frames expected +27 too:
+    851.825 +9 and 853.1625 +18, LDUs at call edges that the CQPSK
+    decode also finds (851.825 now equals CQPSK; 853.1625 is −9 against
+    it, from −27); 851.825 also gains 2 HDUs and 7 LCs. Calls and TSBKs
+    unchanged, in order. 220 frames change in place, all on weak
+    channels (216 on the weak four, 4 on 851.85), and the low-speed
+    data and ESS shift by a few: LSD words +3 on 852.7375 and on
+    853.1625, +2 on 851.825, +1 on 851.625; ESS +1 on 852.7375, 851.625
+    and 853.1625; LCs +1 on 853.1625, −2 on 851.85. The weak four's
+    impaired share 1.60 → 1.49% (851.625 0.43 → 0.39, 851.825 1.73 →
+    1.54, 852.7375 3.52 → 3.25, 853.1625 2.11 → 2.09); the good
+    channels unchanged.
+  - RUSH1M: the same frame count, calls and TSBKs; 113 frames change
+    in place, all on weak channels (852.7375 77, 853.1625 23, 851.825
+    7, 851.675 3, 851.85 2, 851.625 1); 853.1625 5.41 → 5.07% impaired
+    (weak 2.81 → 2.78%); LCs +1 on 852.7375, −1 each on 853.1625 and
+    851.825, one LSD word lost on 852.7375.
+  - OLD: the same frame count, calls and TSBKs; on 851.85 141 frames
+    change in place, 9.16 → 8.95% impaired, 3 LCs gained and 1 lost,
+    one LSD word changed in place and one ESS lost.
+  - Calibrating the mid alone from every sync, the spread fixed at 3
+    levels, was measured too and rejected: RUSH weak 1.60 → 1.47% but
+    851.825 −9 frames, RUSH1M weak 2.81 → 2.84% (851.625 0.98 → 1.15%).
+- **#169 (wideband DC blocker):** every TSBK kept, in order, on all four
+  recordings. Control channel capture: see the rush-hour entry (EVM 5.86
+  → 5.94%). OLD: voice frames (11,628) and calls unchanged; one TSBK
+  (ADJ_STS_BCST) is printed two lines earlier, ahead of a link control
+  and a voice frame from voice channels, the same lines in another
+  interleaving; one call's `deviation_error_rms_hz` 47.0 → 46.9 (851.8);
+  the control channel's EVM 4.31 → 4.37%. RUSH1M: one voice frame on
+  851.85 MHz reads 5 bit errors, not 4 (the same IMBE), and its call's
+  `fec_ber_pct` 0.56 → 0.58. RUSH: one call's `deviation_error_rms_hz`
+  59.3 → 59.4 (852.4625). On OLD's control channel (at 0 Hz) these are
+  the notch; off the centre they are rounding, the blocker's subtraction
+  changing the last bit of some samples.

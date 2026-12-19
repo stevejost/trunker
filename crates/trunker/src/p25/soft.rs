@@ -25,27 +25,27 @@
 //! measured the shorter way round.
 //!
 //! On CQPSK the level is the differential phase itself. On C4FM it is the
-//! discriminator's, and the discriminator slips a whole turn (an FM click,
-//! 8 levels) when noise or the CQPSK envelope takes the signal near the
-//! origin, so a line metric (+3 and −3 six levels apart) reads a slip as
-//! the worst possible error. On the recordings through the C4FM path the
-//! circle decodes far more TSBKs than the line (docs/TUNING.md).
+//! phase change over one symbol period too: the §8.6 integrate-and-dump
+//! of the frequency, taken as the angle between samples a symbol apart
+//! (`fm_demod`), so it is known modulo a turn like CQPSK's, and noise or
+//! the CQPSK envelope near the origin wraps it rather than adding a
+//! click. A line metric (+3 and −3 six levels apart) reads a wrap as the
+//! worst possible error; through the C4FM path the circle decodes far
+//! more TSBKs than the line (#167, docs/TUNING.md).
 //!
-//! A C4FM level beyond ±4 (an outer symbol's overshoot, or a slip) cannot
-//! tell an overshooting ±3 from a wrapped ∓3, so it is clamped to ±4,
-//! halfway between them. A confident overshoot thus gets most significant
-//! bit reliability 0; on a constant-envelope C4FM voice channel this is
-//! not yet measured.
+//! A C4FM level beyond ±4 (an outer symbol read with a calibrated outer
+//! level below 3, or a wrap) cannot tell an overshooting ±3 from a
+//! wrapped ∓3, so it is clamped to ±4, halfway between them.
 //!
 //! # Soft level and hard decision
 //!
-//! The two need not agree. On C4FM the level is scaled by the slicer's
-//! calibrated thresholds, so it always lies on the side of each boundary
-//! the dibit says. On CQPSK the level is the raw phase change times 4/π,
-//! measured from the nominal boundaries (0, ±2 and ±4), while the dibit
-//! comes from the slicer calibrated on the frame sync: near a boundary
-//! they can fall on opposite sides. A bit on which they disagree is
-//! undecided: its reliability is 0.
+//! The two agree. On C4FM the level is scaled by the slicer's calibrated
+//! thresholds, so it always lies on the side of each boundary the dibit
+//! says. On CQPSK the level is the raw phase change times 4/π, and the
+//! dibit is decided at the same nominal boundaries (0, ±2 and ±4; before
+//! #171 the slicer was calibrated on the frame sync, and near a boundary
+//! the two could fall on opposite sides). A bit on which they disagree
+//! would be undecided: its reliability is 0.
 
 use crate::p25::types::Dibit;
 
@@ -65,9 +65,9 @@ const OUTER_INNER_BOUNDARY: f32 = 2.0;
 /// ±4 is ±π).
 ///
 /// The hard decision is the slicer's, exactly as decoded before soft
-/// decisions existed. On CQPSK the soft level is not calibrated as the
-/// slicer is, and can lie across a boundary from it (see the
-/// [module](self) notes); the bit reliabilities read 0 for such a bit.
+/// decisions existed. Should the soft level lie across a boundary from
+/// it (see the [module](self) notes), the bit reliabilities read 0 for
+/// such a bit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SoftDibit {
     /// The slicer's decision.
@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn a_bit_whose_level_contradicts_the_hard_decision_is_undecided() {
-        // The calibrated slicer says 00, the level says just below 0: the
+        // The slicer says 00, the level says just below 0: the
         // sign is undecided, the inner decision is not.
         let symbol = SoftDibit::new(Dibit::new(0b00), -0.2);
         assert_eq!(symbol.msb_reliability(), 0.0);

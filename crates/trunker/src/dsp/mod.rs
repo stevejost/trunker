@@ -2,6 +2,8 @@
 
 pub mod afc;
 pub mod agc;
+#[cfg(test)]
+pub mod c4fm_mod;
 pub mod channelizer;
 pub mod costas;
 pub mod cqpsk_demod;

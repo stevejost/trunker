@@ -14,7 +14,7 @@
 pub mod registry;
 
 use crate::dsp::cqpsk_rx_filter::{self, CqpskRxFilter};
-use crate::dsp::{afc, agc, costas, cqpsk_demod, dc_block, gardner, sync, timing};
+use crate::dsp::{afc, agc, costas, cqpsk_demod, gardner, sync};
 use crate::p25::consts;
 use crate::p25::voice::frame::VoiceDecoding;
 use crate::pipeline;
@@ -237,19 +237,13 @@ impl Default for AfcParams {
     }
 }
 
-/// Frame sync detection, and slicer calibration from the sync symbols.
+/// Frame sync detection.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SyncParams {
     /// Most bit errors (of 48) for a CQPSK frame sync.
     pub cqpsk_max_bit_errors: u32,
     /// Most bit errors (of 48) for a C4FM frame sync.
     pub c4fm_max_bit_errors: u32,
-    /// Most bit errors of a CQPSK sync whose symbols recalibrate the
-    /// slicer.
-    pub calibration_max_bit_errors: u32,
-    /// Recalibrate the CQPSK slicer from sync symbols at all (off: the
-    /// fixed ±2/0 thresholds).
-    pub calibrate_slicer: bool,
 }
 
 impl Default for SyncParams {
@@ -257,8 +251,6 @@ impl Default for SyncParams {
         Self {
             cqpsk_max_bit_errors: sync::CQPSK_MAX_SYNC_BIT_ERRORS,
             c4fm_max_bit_errors: sync::C4FM_MAX_SYNC_BIT_ERRORS,
-            calibration_max_bit_errors: cqpsk_demod::CALIBRATION_MAX_SYNC_BIT_ERRORS,
-            calibrate_slicer: true,
         }
     }
 }
@@ -291,30 +283,18 @@ impl Default for FramingParams {
     }
 }
 
-/// C4FM demodulation: discriminator, DC block, RRC filter, fixed-phase
-/// symbol timing.
+/// C4FM demodulation: frequency detector and integrate-and-dump filter
+/// (BAAA-B §8.6), symbol timing from the frame sync.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct C4fmParams {
-    /// DC blocker pole (closer to 1 is a lower cutoff).
-    pub dc_block_alpha: f32,
-    /// Roll-off of the RRC receive filter.
-    pub rrc_rolloff: f32,
-    /// Span of the RRC receive filter on each side, in symbols.
-    pub rrc_span_symbols: usize,
     /// Deviation of the outer symbols the slicer starts from, in hertz.
     pub initial_outer_deviation_hz: f32,
-    /// Symbols tried at one sampling phase before moving to the next.
-    pub search_window_symbols: usize,
 }
 
 impl Default for C4fmParams {
     fn default() -> Self {
         Self {
-            dc_block_alpha: dc_block::DEFAULT_ALPHA,
-            rrc_rolloff: pipeline::C4FM_RRC_ROLLOFF,
-            rrc_span_symbols: pipeline::C4FM_RRC_SPAN_SYMBOLS,
             initial_outer_deviation_hz: consts::DEVIATION_OUTER_HZ,
-            search_window_symbols: timing::SEARCH_WINDOW_SYMBOLS,
         }
     }
 }
@@ -385,7 +365,6 @@ mod tests {
         assert_eq!(params.sync.c4fm_max_bit_errors, 3);
         assert_eq!(params.framing.cc_sync_timeout_samples, 24_000);
         assert_eq!(params.framing.voice_sync_timeout_samples, 12_000);
-        assert_eq!(params.c4fm.search_window_symbols, 96);
         assert_eq!(params.voice.decoding(), VoiceDecoding::Hard);
         // The receiver's standalone constructor agrees with the params.
         assert_eq!(params.voice.decoding(), VoiceDecoding::default());
@@ -395,7 +374,6 @@ mod tests {
     fn the_experiments_are_off_by_default() {
         let params = ReceiverParams::default();
         assert!(!params.costas.normalize_detector);
-        assert!(params.sync.calibrate_slicer);
     }
 
     #[test]

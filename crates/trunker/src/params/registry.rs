@@ -394,18 +394,6 @@ static REGISTRY: &[ParamSpec] = &[
         "Most bit errors (of 48) in a C4FM frame sync"
     ),
     integer!(
-        "sync.calibration_max_bit_errors",
-        sync.calibration_max_bit_errors,
-        0.0,
-        48.0,
-        "Most bit errors of a CQPSK sync that recalibrates the slicer"
-    ),
-    flag!(
-        "sync.calibrate_slicer",
-        sync.calibrate_slicer,
-        "Recalibrate the CQPSK slicer from sync symbols (0 = fixed +/-2, 0)"
-    ),
-    integer!(
         "framing.sync_tolerance_symbols",
         framing.sync_tolerance_symbols,
         0.0,
@@ -434,39 +422,11 @@ static REGISTRY: &[ParamSpec] = &[
         "Bench only: voice channel IF samples without frame sync before a restart"
     ),
     real!(
-        "c4fm.dc_block_alpha",
-        c4fm.dc_block_alpha,
-        0.9,
-        0.99999,
-        "C4FM DC blocker pole"
-    ),
-    real!(
-        "c4fm.rrc_rolloff",
-        c4fm.rrc_rolloff,
-        0.05,
-        1.0,
-        "C4FM RRC receive filter roll-off"
-    ),
-    integer!(
-        "c4fm.rrc_span_symbols",
-        c4fm.rrc_span_symbols,
-        1.0,
-        20.0,
-        "C4FM RRC receive filter span each side, symbols"
-    ),
-    real!(
         "c4fm.initial_outer_deviation_hz",
         c4fm.initial_outer_deviation_hz,
         100.0,
         5_000.0,
         "C4FM slicer's starting outer-symbol deviation, Hz"
-    ),
-    integer!(
-        "c4fm.search_window_symbols",
-        c4fm.search_window_symbols,
-        24.0,
-        10_000.0,
-        "C4FM symbols tried at one sampling phase before the next"
     ),
     flag!(
         "voice.soft_decision",

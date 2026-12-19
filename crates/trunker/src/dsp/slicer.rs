@@ -58,6 +58,15 @@ impl DibitSlicer {
         self.lower = self.mid + (negative_avg - self.mid) * 2.0 / 3.0;
     }
 
+    /// Move the mid threshold to `mid`, and the outer two with it: the
+    /// spread between the thresholds is kept.
+    pub fn recentre(&mut self, mid: f32) {
+        let shift = mid - self.mid;
+        self.upper += shift;
+        self.mid = mid;
+        self.lower += shift;
+    }
+
     /// Return the current thresholds as (upper, mid, lower).
     pub fn thresholds(&self) -> (f32, f32, f32) {
         (self.upper, self.mid, self.lower)
@@ -129,6 +138,17 @@ mod tests {
         assert!((slicer.upper - 3.0).abs() < 1e-6);
         // lower = 1.0 + (-2.0 - 1.0) * 2/3 = 1.0 - 2.0 = -1.0
         assert!((slicer.lower - (-1.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recentre_moves_all_thresholds_and_keeps_the_spread() {
+        let mut slicer = DibitSlicer::new();
+        slicer.calibrate(3.0, -3.0);
+        slicer.recentre(0.5);
+        let (upper, mid, lower) = slicer.thresholds();
+        assert!((upper - 2.5).abs() < 1e-6);
+        assert!((mid - 0.5).abs() < 1e-6);
+        assert!((lower - (-1.5)).abs() < 1e-6);
     }
 
     #[test]

@@ -3,6 +3,12 @@
 //! Decodes a stream of IMBE voice frames into 8 kHz PCM audio samples.
 //! The decoder maintains inter-frame state for spectral prediction,
 //! phase continuity, and error rate tracking.
+//!
+//! Each frame is decided by a [`FrameClassifier`], the one the quality
+//! figures use (#150): it updates the error rate εR on every received
+//! frame, repeated, muted, invalid and silence frames included, as
+//! TIA-102.BABA-A Eq 96 specifies, and applies the §7.7 repeat and §7.8
+//! mute rules in the same order the quality figures count them.
 
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -14,6 +20,7 @@ use super::frame::{AudioBuffer, ReceivedFrame};
 use super::gain::Gains;
 use super::params::BaseParams;
 use super::prev::PrevFrame;
+use super::quality::{FrameClass, FrameClassifier};
 use super::spectral::Spectrals;
 use super::unvoiced::{Unvoiced, UnvoicedDft};
 use super::voiced::{Phase, PhaseBase, Voiced};
@@ -49,6 +56,8 @@ pub(crate) fn noise_rng() -> SmallRng {
 pub struct ImbeDecoder {
     /// Saved parameters from the previous frame.
     prev: PrevFrame,
+    /// Decides each frame, holding the error rate εR (Eq 96).
+    classifier: FrameClassifier,
     /// Source of randomness for unvoiced noise, phase and comfort noise.
     rng: SmallRng,
 }
@@ -59,6 +68,7 @@ impl Default for ImbeDecoder {
     fn default() -> Self {
         Self {
             prev: PrevFrame::default(),
+            classifier: FrameClassifier::new(),
             rng: noise_rng(),
         }
     }
@@ -72,46 +82,76 @@ impl ImbeDecoder {
 
     /// Decode the given frame into the given audio sample buffer.
     ///
-    /// On success, fills `buffer` with 160 PCM samples. On invalid input
-    /// or high error rates, either repeats the previous frame or outputs
-    /// silence per TIA-102.BABA error handling rules.
-    pub fn decode(&mut self, frame: ReceivedFrame, buffer: &mut AudioBuffer) {
-        let period = match Bootstrap::new(&frame.chunks) {
-            Bootstrap::Period(p) => p,
-            Bootstrap::Invalid => {
-                // Repeat previous frame on invalid period [p46].
-                self.repeat(buffer);
-                return;
+    /// Fills `buffer` with 160 PCM samples and returns what was done with
+    /// the frame: synthesized (clean or corrected), repeated (invalid b0
+    /// or too many errors, TIA-102.BABA-A §7.7), or comfort noise (muted,
+    /// §7.8, or the encoder's silence). The error rate εR is updated
+    /// whatever the outcome (Eq 96).
+    pub fn decode(&mut self, frame: ReceivedFrame, buffer: &mut AudioBuffer) -> FrameClass {
+        // Encryption is the caller's concern: an encrypted frame's b0 is
+        // ciphertext, and its audio is never played.
+        let (class, errors, bootstrap) = self.classifier.classify_with_errors(&frame, false);
+        match class {
+            FrameClass::Repeated => self.repeat(buffer),
+            FrameClass::Muted | FrameClass::Silence => self.silence(buffer),
+            FrameClass::Clean | FrameClass::Corrected => {
+                // A clear frame classed as speech has a pitch period, and
+                // descrambling it fails only on a logic bug. This guard
+                // repeats the previous frame, which the classifier does
+                // not count.
+                let synthesized = match bootstrap {
+                    Bootstrap::Period(period) => self.synthesize(&frame, period, &errors, buffer),
+                    Bootstrap::Silence | Bootstrap::Invalid => false,
+                };
+                if !synthesized {
+                    self.repeat(buffer);
+                    return FrameClass::Repeated;
+                }
             }
-            Bootstrap::Silence => {
-                self.silence(buffer);
-                return;
-            }
-        };
-
-        let errors = EnhanceErrors::new(&frame.errors, self.prev.error_rate);
-
-        if enhance::should_repeat(&errors) {
-            self.repeat(buffer);
-            return;
         }
+        class
+    }
 
-        if enhance::should_mute(&errors) {
-            self.silence(buffer);
-            return;
-        }
+    /// Decode `frame` in place of a received frame that is not speech:
+    /// playback's stand-in for the transmitter's fill (#221).
+    ///
+    /// The frame is decoded as [`decode`](Self::decode) does, but it was
+    /// not received, so it leaves the error rate εR as it was. The quality
+    /// classifier does the same once the fill is proven: it restores εR to
+    /// its value before the fill (`decode/quality.rs`).
+    pub fn decode_substitute(
+        &mut self,
+        frame: ReceivedFrame,
+        buffer: &mut AudioBuffer,
+    ) -> FrameClass {
+        let classifier = self.classifier;
+        let class = self.decode(frame, buffer);
+        self.classifier = classifier;
+        class
+    }
 
+    /// The error rate εR after the last frame (Eq 96).
+    #[cfg(test)]
+    pub(crate) fn error_rate(&self) -> f32 {
+        self.classifier.error_rate()
+    }
+
+    /// Synthesize a frame the classifier passed as speech, with pitch
+    /// period b0 `period` (Sections 8–11), and save its parameters for the
+    /// next frame. Returns `false`, with nothing changed, if descrambling
+    /// ran out of bits (a logic bug, not an RF condition); the caller then
+    /// repeats the previous frame instead.
+    fn synthesize(
+        &mut self,
+        frame: &ReceivedFrame,
+        period: u8,
+        errors: &EnhanceErrors,
+        buffer: &mut AudioBuffer,
+    ) -> bool {
         let params = BaseParams::new(period);
-
         // Descramble chunks into quantized amplitudes, voice decisions, and gain index.
-        // A scan exhaustion error indicates a logic bug, not an RF condition.
-        // Repeat the previous frame rather than panicking on corrupted data.
-        let (amplitudes, mut voice, gain_index) = match descramble(&frame.chunks, &params) {
-            Ok(result) => result,
-            Err(_) => {
-                self.repeat(buffer);
-                return;
-            }
+        let Ok((amplitudes, mut voice, gain_index)) = descramble(&frame.chunks, &params) else {
+            return false;
         };
 
         let gains = Gains::new(gain_index, &amplitudes, &params);
@@ -120,8 +160,8 @@ impl ImbeDecoder {
         let energy = FrameEnergy::new(&spectrals, &self.prev.energy, &params);
 
         let mut enhanced = EnhancedSpectrals::new(&spectrals, &energy, &params);
-        let threshold = enhance::amplitude_threshold(&errors, self.prev.amplitude_threshold);
-        enhance::smooth(&mut enhanced, &mut voice, &errors, &energy, threshold);
+        let threshold = enhance::amplitude_threshold(errors, self.prev.amplitude_threshold);
+        enhance::smooth(&mut enhanced, &mut voice, errors, &energy, threshold);
 
         let unvoiced_dft = UnvoicedDft::new(&params, &voice, &enhanced, &mut self.rng);
         let phase_base = PhaseBase::new(&params, &self.prev);
@@ -141,13 +181,13 @@ impl ImbeDecoder {
             spectrals,
             enhanced,
             voice,
-            error_rate: errors.rate,
             energy,
             amplitude_threshold: threshold,
             unvoiced: unvoiced_dft,
             phase_base,
             phase,
         };
+        true
     }
 
     /// Fill the given audio buffer with comfort noise.
@@ -515,6 +555,106 @@ mod tests {
     fn mixed_frames() -> Vec<ReceivedFrame> {
         let pattern = [test_frame(), invalid_frame(), silence_frame(), test_frame()];
         pattern.iter().cycle().take(40).cloned().collect()
+    }
+
+    /// `test_frame` with `errors` corrected bits per word.
+    fn test_frame_with_errors(errors: [usize; 7]) -> ReceivedFrame {
+        ReceivedFrame {
+            errors,
+            ..test_frame()
+        }
+    }
+
+    #[test]
+    fn error_rate_updates_on_every_frame() {
+        // TIA-102.BABA-A Eq 96 applies to every received frame (#150):
+        // repeated, invalid and silence frames move εR too.
+        let mut decoder = ImbeDecoder::new();
+        let mut buffer = [0.0f32; SAMPLES_PER_FRAME];
+        let repeated = test_frame_with_errors([3, 3, 3, 3, 0, 0, 0]);
+        assert_eq!(decoder.decode(repeated, &mut buffer), FrameClass::Repeated);
+        let after_repeat = 0.000365 * 12.0;
+        assert!((decoder.error_rate() - after_repeat).abs() < 1e-9);
+
+        let invalid = ReceivedFrame {
+            errors: [0, 0, 0, 0, 1, 0, 0],
+            ..invalid_frame()
+        };
+        assert_eq!(decoder.decode(invalid, &mut buffer), FrameClass::Repeated);
+        let after_invalid = 0.95 * after_repeat + 0.000365;
+        assert!((decoder.error_rate() - after_invalid).abs() < 1e-9);
+
+        assert_eq!(
+            decoder.decode(silence_frame(), &mut buffer),
+            FrameClass::Silence
+        );
+        assert!((decoder.error_rate() - 0.95 * after_invalid).abs() < 1e-9);
+    }
+
+    #[test]
+    fn silence_with_errors_in_u0_is_repeated_like_any_frame() {
+        // The repeat rule comes first (§7.7): a damaged u_0 makes b0, and
+        // so the silence code, unreliable.
+        let mut decoder = ImbeDecoder::new();
+        let mut buffer = [0.0f32; SAMPLES_PER_FRAME];
+        let damaged = ReceivedFrame {
+            errors: [3, 3, 3, 3, 0, 0, 0],
+            ..silence_frame()
+        };
+        assert_eq!(decoder.decode(damaged, &mut buffer), FrameClass::Repeated);
+    }
+
+    #[test]
+    fn decoder_plays_what_the_quality_classifier_counts() {
+        // Errors cycling through clean, corrected, repeat-level and
+        // mute-level, over valid, invalid and silence frames.
+        let errors = [
+            [0, 0, 0, 0, 0, 0, 0],
+            [1, 3, 3, 3, 3, 3, 3],
+            [3, 3, 3, 3, 0, 0, 0],
+            [0, 1, 0, 2, 0, 1, 0],
+            [1, 3, 3, 3, 3, 3, 3],
+            [1, 3, 3, 3, 3, 3, 3],
+        ];
+        let frames = [test_frame(), invalid_frame(), silence_frame()];
+        let mut decoder = ImbeDecoder::new();
+        let mut classifier = FrameClassifier::new();
+        let mut buffer = [0.0f32; SAMPLES_PER_FRAME];
+        let mut seen = Vec::new();
+        for n in 0..400 {
+            let frame = ReceivedFrame {
+                errors: errors[n % errors.len()],
+                ..frames[(n / 7) % frames.len()].clone()
+            };
+            let expected = classifier.classify(&frame, false);
+            assert_eq!(decoder.decode(frame, &mut buffer), expected, "frame {n}");
+            assert_eq!(decoder.error_rate(), classifier.error_rate(), "frame {n}");
+            seen.push(expected);
+        }
+        for class in [
+            FrameClass::Clean,
+            FrameClass::Corrected,
+            FrameClass::Repeated,
+            FrameClass::Muted,
+            FrameClass::Silence,
+        ] {
+            assert!(seen.contains(&class), "{class:?} not exercised");
+        }
+    }
+
+    #[test]
+    fn a_substitute_leaves_the_error_rate_as_it_was() {
+        let mut decoder = ImbeDecoder::new();
+        let mut buffer = [0.0f32; SAMPLES_PER_FRAME];
+        decoder.decode(test_frame_with_errors([0, 2, 0, 0, 0, 0, 0]), &mut buffer);
+        let before = decoder.error_rate();
+        let class = decoder.decode_substitute(test_frame(), &mut buffer);
+        assert_eq!(class, FrameClass::Clean);
+        assert_eq!(decoder.error_rate(), before);
+        assert!(
+            buffer.iter().any(|&sample| sample != 0.0),
+            "not synthesized"
+        );
     }
 
     #[test]

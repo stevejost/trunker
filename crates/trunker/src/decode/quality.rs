@@ -27,9 +27,21 @@
 //! tap moves them to a `fill` count, out of every other figure, once they
 //! are proven to be the fill: a run of fill vectors in a clear
 //! transmission that ends at the ninth frame of a complete LDU, directly
-//! followed by a terminator. Until then they count as classified, so a run
-//! the proof does not reach (speech after it, a missed LDU, no terminator)
-//! stays repeated or silence, as before.
+//! followed by a terminator. Only the run's part in that last LDU is the
+//! fill. Until then they count as classified, so a run the proof does not
+//! reach (a missed LDU, no terminator, a part in an earlier LDU) stays
+//! repeated or silence, as before.
+//!
+//! # Source erasures (#224)
+//!
+//! SRRCS also sends the `FC0` vector in the middle of a transmission, in
+//! place of voice frames: single frames and short runs between clean
+//! frames. The receiver got every bit of them, so they are no RF loss,
+//! and the listener gets no voice in their place. A run of `FC0` frames,
+//! in one LDU or across LDUs, that a clean frame with a pitch b0 directly
+//! follows in the same transmission moves from `repeated` to a
+//! `source_erasure` count: out of the RF figures (`impaired_pct`), still
+//! loss in `mos_estimate`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -41,8 +53,9 @@ use crate::p25::receiver::ReceiverEvent;
 use crate::p25::types::Frequency;
 use crate::p25::voice::control::GroupVoiceTraffic;
 use crate::p25::voice::crypto::CryptoAlgorithm;
-use crate::p25::voice::frame::VoiceFrame;
+use crate::p25::voice::frame::{FC0_FILL, VoiceFrame};
 use crate::pipeline::Modulation;
+use crate::vocoder::descramble::Bootstrap;
 use crate::vocoder::{FrameClass, FrameClassifier, ReceivedFrame};
 
 /// IMBE voice frames per LDU1 or LDU2 (TIA-102.BAAA).
@@ -74,8 +87,9 @@ pub struct FrameQuality {
     pub encrypted: bool,
 }
 
-/// Frames already counted that turned out to be the transmitter's
-/// end-of-transmission fill (#221), by the class they were counted in.
+/// Frames already counted that turned out to be the transmitter's fill
+/// vectors, the end-of-transmission fill (#221) or a source erasure
+/// (#224), by the class they were counted in.
 ///
 /// An exact fill vector in a clear transmission can only be classified
 /// repeated (b0 = 252, or too many errors), muted or silence (b0 = 216).
@@ -104,21 +118,66 @@ impl FillFrames {
             FrameClass::Silence => &mut self.silence,
             FrameClass::Clean | FrameClass::Corrected => return false,
         };
-        *count += 1;
-        self.corrected_bits += u16::from(frame.corrected_bits);
+        *count = count.saturating_add(1);
+        self.corrected_bits = self
+            .corrected_bits
+            .saturating_add(u16::from(frame.corrected_bits));
         true
+    }
+
+    /// Add another run's frames. The sums saturate: a run that crosses
+    /// LDUs has no length limit, and a short count only leaves frames
+    /// counted as they were.
+    fn merge(&mut self, other: &Self) {
+        self.repeated = self.repeated.saturating_add(other.repeated);
+        self.muted = self.muted.saturating_add(other.muted);
+        self.silence = self.silence.saturating_add(other.silence);
+        self.corrected_bits = self.corrected_bits.saturating_add(other.corrected_bits);
     }
 }
 
-/// A run of fill vectors at the end of the LDU being received, not yet
-/// proven to be the end-of-transmission fill.
+/// A run of fill vectors ending at the last frame received, in complete
+/// LDUs received back to back, not yet proven to be the
+/// end-of-transmission fill or a source erasure.
 #[derive(Debug, Clone, Copy)]
 struct FillRun {
-    /// The run's frames, as they were counted.
+    /// The run's frames in the LDU being received, as they were counted.
     frames: FillFrames,
-    /// The classifier before the run's first frame: a proven fill does
-    /// not count towards the error rate εR.
+    /// The classifier before the first of `frames`: a proven run does not
+    /// count towards the error rate εR.
     classifier: FrameClassifier,
+    /// Once the run has crossed an LDU NID: its frames in earlier LDUs,
+    /// and the classifier before its first frame. Only a source erasure
+    /// can claim them; the end-of-transmission fill completes the last
+    /// LDU (BAAA-B §7.2.3), so it is `frames` alone.
+    earlier: Option<(FillFrames, FrameClassifier)>,
+    /// Every frame of the run is the `FC0` vector (none is `D80`).
+    fc0_only: bool,
+}
+
+impl FillRun {
+    /// Carry the run on into the next LDU, whose first frame `classifier`
+    /// is before.
+    fn enter_next_ldu(&mut self, classifier: FrameClassifier) {
+        let (earlier, _) = self
+            .earlier
+            .get_or_insert((FillFrames::default(), self.classifier));
+        earlier.merge(&self.frames);
+        self.frames = FillFrames::default();
+        self.classifier = classifier;
+    }
+
+    /// The whole run, through every LDU it crossed, and the classifier
+    /// before its first frame.
+    fn whole(&self) -> (FillFrames, FrameClassifier) {
+        match self.earlier {
+            Some((mut frames, classifier)) => {
+                frames.merge(&self.frames);
+                (frames, classifier)
+            }
+            None => (self.frames, self.classifier),
+        }
+    }
 }
 
 /// Quality measurements a voice thread attaches to a voice frame or NID
@@ -131,6 +190,10 @@ pub struct EventQuality {
     /// be the end-of-transmission fill: they move from their classes to
     /// the fill count.
     pub fill: FillFrames,
+    /// Frames counted earlier that this event (a clean voice frame)
+    /// proved to be a source erasure (#224): they move from their classes
+    /// to the source erasure count.
+    pub source_erasure: FillFrames,
     /// Voice frames expected but never decoded, found since the previous
     /// report: missed LDUs and frames missing from decoded LDUs.
     pub lost_frames: u16,
@@ -383,18 +446,19 @@ impl VoiceQualityTap {
     /// other event.
     pub fn observe(&mut self, event: &ReceiverEvent, sample_index: u64) -> Option<EventQuality> {
         self.votes.observe(event);
-        let (frame, fill) = match event {
+        let (frame, fill, source_erasure) = match event {
             ReceiverEvent::Nid(nid) => {
                 let fill = self.proven_fill(nid, sample_index);
                 self.ldus.on_nid(nid.data_unit, sample_index);
-                (None, fill)
+                (None, fill, FillFrames::default())
             }
             ReceiverEvent::VoiceFrame(voice_frame) => {
                 self.ldus.on_frame();
+                let source_erasure = self.proven_source_erasure(voice_frame);
                 let before = self.classifier;
                 let quality = self.classify(&ReceivedFrame::from(voice_frame));
                 self.track_fill(voice_frame, &quality, before);
-                (Some(quality), FillFrames::default())
+                (Some(quality), FillFrames::default(), source_erasure)
             }
             _ => return None,
         };
@@ -402,6 +466,7 @@ impl VoiceQualityTap {
         Some(EventQuality {
             frame,
             fill,
+            source_erasure,
             lost_frames: losses.lost_frames,
             ldus_missed: losses.ldus_missed,
             sync_losses: losses.sync_losses,
@@ -423,31 +488,69 @@ impl VoiceQualityTap {
         let run = self.fill_run.get_or_insert(FillRun {
             frames: FillFrames::default(),
             classifier: before,
+            earlier: None,
+            fc0_only: true,
         });
+        run.fc0_only &= frame.chunks == FC0_FILL;
         if !run.frames.add(quality) {
             self.fill_run = None;
         }
     }
 
-    /// The fill run ended by `nid`, at wideband sample `sample`, if it is
-    /// proven to be the end-of-transmission fill: the NID is a terminator
-    /// that decoded, and the run's LDU decoded all 9 frames (so the run
-    /// ends at the ninth) and directly precedes it. A proven run leaves
-    /// the error rate where it was before the run. Any other NID ends the
-    /// run as it was counted.
+    /// The fill run before `nid`, at wideband sample `sample`, if `nid`
+    /// proves it the end-of-transmission fill. Every NID that follows a
+    /// run must have decoded, and the run's LDU must have decoded all 9
+    /// frames (so the run reaches the ninth) and directly precede it.
+    /// Then an LDU NID carries the run on into its LDU, for a source
+    /// erasure to claim. A terminator proves the run's part in the last
+    /// LDU the fill and leaves the error rate where it was before that
+    /// part; a part in earlier LDUs stays as counted, as BAAA-B §7.2.3
+    /// fills only the last LDU. Any other NID ends the run as it was
+    /// counted.
     fn proven_fill(&mut self, nid: &NetworkId, sample: u64) -> FillFrames {
+        let Some(mut run) = self.fill_run.take() else {
+            return FillFrames::default();
+        };
+        if !(nid.integrity_ok && self.ldus.ldu_complete_before(sample)) {
+            return FillFrames::default();
+        }
+        match nid.data_unit {
+            DataUnit::VoiceLcFrameGroup | DataUnit::VoiceCcFrameGroup => {
+                run.enter_next_ldu(self.classifier);
+                self.fill_run = Some(run);
+                FillFrames::default()
+            }
+            DataUnit::VoiceSimpleTerminator | DataUnit::VoiceLcTerminator => {
+                self.classifier = run.classifier;
+                run.frames
+            }
+            _ => FillFrames::default(),
+        }
+    }
+
+    /// The fill run before `frame`, if `frame` proves it a source erasure
+    /// (#224): every frame of the run is `FC0`, and `frame` is a clean
+    /// voice frame (a pitch b0, as the IMBE silence frame has too, and no
+    /// corrected bits) in the same clear transmission, so the
+    /// transmission went on after the run. The whole run counts, through
+    /// every LDU it crossed. A proven run leaves the error rate where it
+    /// was before the run, for `frame` to be classified with. Any other
+    /// frame that is not fill ends the run as it was counted.
+    fn proven_source_erasure(&mut self, frame: &VoiceFrame) -> FillFrames {
+        if frame.is_transmitter_fill() {
+            return FillFrames::default();
+        }
         let Some(run) = self.fill_run.take() else {
             return FillFrames::default();
         };
-        let terminator = matches!(
-            nid.data_unit,
-            DataUnit::VoiceSimpleTerminator | DataUnit::VoiceLcTerminator
-        );
-        if !(terminator && nid.integrity_ok && self.ldus.ldu_complete_before(sample)) {
+        let clean_speech = frame.total_errors() == 0
+            && matches!(Bootstrap::new(&frame.chunks), Bootstrap::Period(_));
+        if !(run.fc0_only && clean_speech && !self.votes.is_encrypted()) {
             return FillFrames::default();
         }
-        self.classifier = run.classifier;
-        run.frames
+        let (frames, classifier) = run.whole();
+        self.classifier = classifier;
+        frames
     }
 
     fn classify(&mut self, frame: &ReceivedFrame) -> FrameQuality {
@@ -477,10 +580,15 @@ pub struct CallQuality {
     /// The transmitter's end-of-transmission fill (#221): decoded, but in
     /// no other count, so not in the decoded or expected frames.
     pub fill: u64,
+    /// The transmitter's `FC0` vector in place of voice, with a clean
+    /// voice frame after it (#224): decoded and expected, received as
+    /// sent, but no voice for the listener. In no class, and not impaired.
+    pub source_erasure: u64,
     /// Frames expected but never decoded.
     pub lost: u64,
-    /// FEC bit errors corrected over the decoded frames (Σ eT), fill
-    /// excluded.
+    /// FEC bit errors corrected over the decoded frames (Σ eT), fill and
+    /// source erasures excluded: their corrected bits are the vector's
+    /// own, not channel errors.
     pub corrected_bits: u64,
     /// Decoded frames that arrived while their transmission counted as
     /// encrypted.
@@ -501,7 +609,8 @@ impl CallQuality {
             self.corrected_bits += u64::from(frame.corrected_bits);
             self.encrypted_frames += u64::from(frame.encrypted);
         }
-        self.move_to_fill(&event.fill);
+        self.fill += self.take_counted(&event.fill);
+        self.source_erasure += self.take_counted(&event.source_erasure);
         self.lost += u64::from(event.lost_frames);
         self.ldus_missed += u64::from(event.ldus_missed);
         self.sync_losses += u64::from(event.sync_losses);
@@ -516,6 +625,7 @@ impl CallQuality {
         self.muted += other.muted;
         self.silence += other.silence;
         self.fill += other.fill;
+        self.source_erasure += other.source_erasure;
         self.lost += other.lost;
         self.corrected_bits += other.corrected_bits;
         self.encrypted_frames += other.encrypted_frames;
@@ -524,26 +634,30 @@ impl CallQuality {
         self.symbols.merge(&other.symbols);
     }
 
-    /// Move frames proven to be fill out of the classes they were counted
-    /// in. Only frames these sums hold can move, so the counts never go
-    /// negative. A stats interval (or, in principle, a call) that begins
-    /// inside a run holds only part of it, and then the move can take
-    /// frames of the same class that are not the run's: a real repeat
-    /// counted earlier in the interval. In practice that touches only the
-    /// stats line's `quality:` part, as a call holds its whole run.
-    fn move_to_fill(&mut self, fill: &FillFrames) {
-        for (count, frames) in [
-            (&mut self.repeated, fill.repeated),
-            (&mut self.muted, fill.muted),
-            (&mut self.silence, fill.silence),
+    /// Take frames proven to be fill vectors out of the classes they were
+    /// counted in, and their corrected bits out of `corrected_bits`;
+    /// returns the frames taken. Only frames these sums hold can be
+    /// taken, so the counts never go negative. A stats interval (or, in
+    /// principle, a call) that begins inside a run holds only part of it,
+    /// and then this can take frames of the same class that are not the
+    /// run's: a real repeat counted earlier in the interval. In practice
+    /// that touches only the stats line's `quality:` part, as a call holds
+    /// its whole run.
+    fn take_counted(&mut self, frames: &FillFrames) -> u64 {
+        let mut taken = 0;
+        for (count, run_frames) in [
+            (&mut self.repeated, frames.repeated),
+            (&mut self.muted, frames.muted),
+            (&mut self.silence, frames.silence),
         ] {
-            let moved = u64::from(frames).min(*count);
+            let moved = u64::from(run_frames).min(*count);
             *count -= moved;
-            self.fill += moved;
+            taken += moved;
         }
         self.corrected_bits = self
             .corrected_bits
-            .saturating_sub(u64::from(fill.corrected_bits));
+            .saturating_sub(u64::from(frames.corrected_bits));
+        taken
     }
 
     fn class_count(&mut self, class: FrameClass) -> &mut u64 {
@@ -556,9 +670,15 @@ impl CallQuality {
         }
     }
 
-    /// Frames decoded, whatever their class, except the fill.
+    /// Frames decoded, whatever their class, and source erasures; the
+    /// fill excepted.
     pub fn decoded_frames(&self) -> u64 {
-        self.clean + self.corrected + self.repeated + self.muted + self.silence
+        self.clean
+            + self.corrected
+            + self.repeated
+            + self.muted
+            + self.silence
+            + self.source_erasure
     }
 
     /// Frames expected: decoded plus lost.
@@ -566,7 +686,8 @@ impl CallQuality {
         self.decoded_frames() + self.lost
     }
 
-    /// Frames the listener hears as damage: repeated, muted or lost.
+    /// Frames the receive path damaged or lost: repeated, muted or lost.
+    /// Source erasures arrived as sent, so they are not impaired.
     pub fn impaired_frames(&self) -> u64 {
         self.repeated + self.muted + self.lost
     }
@@ -580,6 +701,16 @@ impl CallQuality {
     /// frames expected.
     pub fn impaired_pct(&self) -> Option<f64> {
         percent(self.impaired_frames(), self.expected_frames())
+    }
+
+    /// Percentage of expected frames whose speech the listener does not
+    /// hear: the impaired frames and the source erasures. `None` with no
+    /// frames expected.
+    pub fn speech_loss_pct(&self) -> Option<f64> {
+        percent(
+            self.impaired_frames() + self.source_erasure,
+            self.expected_frames(),
+        )
     }
 }
 
@@ -1155,6 +1286,39 @@ mod tests {
     }
 
     #[test]
+    fn only_the_last_ldus_part_of_a_fill_run_is_fill() {
+        // BAAA-B §7.2.3 fills the last LDU: the 4 frames ending the LDU
+        // before it stay repeated, and in εR.
+        let (call, tap) = feed_transmission(
+            &[ldu_ending_in_fill(5, 4), ldu_ending_in_fill(0, 9)],
+            DataUnit::VoiceLcTerminator,
+        );
+        assert_eq!((call.fill, call.repeated, call.decoded_frames()), (9, 4, 9));
+        let (_, tail_only) =
+            feed_transmission(&[ldu_ending_in_fill(5, 4)], DataUnit::VoiceCcFrameGroup);
+        assert!(tap.classifier.error_rate() > 0.0);
+        assert_eq!(
+            tap.classifier.error_rate(),
+            tail_only.classifier.error_rate()
+        );
+    }
+
+    #[test]
+    fn a_source_erasure_may_span_ldus() {
+        let (call, tap) = feed_transmission(
+            &[
+                ldu_ending_in_fill(6, 3),
+                ldu_ending_in_fill(0, 9),
+                ldu_ending_in_fill(9, 0),
+            ],
+            DataUnit::VoiceSimpleTerminator,
+        );
+        assert_eq!((call.fill, call.repeated, call.source_erasure), (0, 0, 12));
+        assert_eq!(call.corrected_bits, 0);
+        assert_eq!(tap.classifier.error_rate(), 0.0, "εR as before the run");
+    }
+
+    #[test]
     fn a_proven_fill_leaves_the_error_rate_as_before_the_run() {
         let (_, speech_only) = feed_transmission(
             &[ldu_ending_in_fill(9, 0), ldu_ending_in_fill(5, 0)],
@@ -1194,8 +1358,10 @@ mod tests {
         assert_eq!(tap.classifier.error_rate(), before_run);
     }
 
+    // -- Source erasures (#224) --
+
     #[test]
-    fn fill_followed_by_speech_stays_repeated() {
+    fn fc0_followed_by_clean_speech_is_a_source_erasure() {
         // Mid-LDU, and at an LDU's end with the next LDU's speech after it.
         let mut mid_ldu = ldu_ending_in_fill(3, 3);
         mid_ldu.extend((0..3).map(|_| voice_frame(0)));
@@ -1204,8 +1370,119 @@ mod tests {
             vec![ldu_ending_in_fill(6, 3), ldu_ending_in_fill(9, 0)],
         ] {
             let (call, tap) = feed_transmission(&ldus, DataUnit::VoiceSimpleTerminator);
-            assert_eq!((call.fill, call.repeated), (0, 3));
-            assert!(tap.classifier.error_rate() > 0.0, "the run counted in εR");
+            assert_eq!((call.fill, call.repeated, call.source_erasure), (0, 0, 3));
+            assert_eq!((call.decoded_frames(), call.expected_frames()), (18, 18));
+            assert_eq!(call.impaired_pct(), Some(0.0), "not RF loss");
+            assert_eq!(call.speech_loss_pct(), Some(100.0 * 3.0 / 18.0));
+            assert_eq!(call.corrected_bits, 0, "the vector's 15 bits each go");
+            assert_eq!(tap.classifier.error_rate(), 0.0, "εR as before the run");
+        }
+    }
+
+    /// An LDU of 3 speech frames, 3 `FC0` frames, `next`, then speech.
+    fn fc0_run_then(next: ReceiverEvent) -> Vec<Vec<ReceiverEvent>> {
+        let mut ldu = ldu_ending_in_fill(3, 3);
+        ldu.push(next);
+        ldu.extend((0..2).map(|_| voice_frame(0)));
+        vec![ldu]
+    }
+
+    #[test]
+    fn fc0_before_anything_but_clean_speech_stays_repeated() {
+        // Corrected speech; a silence b0 (217) that is not the D80
+        // vector; an invalid b0, as a fill frame noise turned into
+        // another vector would decode.
+        let silence_217 = ReceiverEvent::VoiceFrame(VoiceFrame {
+            chunks: [0xD80, 0, 0, 0, 0, 0, 0, 0b010],
+            errors: [0; 7],
+        });
+        for (next, name) in [
+            (voice_frame(1), "corrected"),
+            (silence_217, "silence"),
+            (invalid_b0_frame(), "invalid b0"),
+        ] {
+            let (call, tap) =
+                feed_transmission(&fc0_run_then(next), DataUnit::VoiceSimpleTerminator);
+            assert_eq!(call.source_erasure, 0, "{name}");
+            assert!(call.repeated >= 3, "{name}");
+            assert!(
+                tap.classifier.error_rate() > 0.0,
+                "{name}: the run counted in εR"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_with_d80_stays_as_counted_before_speech() {
+        // D80 is a silence frame, not an erasure: its run is not one.
+        let mut ldu = ldu_ending_in_fill(3, 0);
+        ldu.extend([d80_fill(), fc0_fill(), fc0_fill()]);
+        ldu.extend((0..3).map(|_| voice_frame(0)));
+        let (call, _) = feed_transmission(&[ldu], DataUnit::VoiceSimpleTerminator);
+        assert_eq!(
+            (call.source_erasure, call.repeated, call.silence),
+            (0, 2, 1)
+        );
+    }
+
+    #[test]
+    fn fc0_before_a_lost_frame_or_a_missed_ldu_stays_repeated() {
+        // The run's LDU decoded 8 frames: one may sit between run and speech.
+        let (call, _) = feed_transmission(
+            &[ldu_ending_in_fill(4, 4), ldu_ending_in_fill(9, 0)],
+            DataUnit::VoiceSimpleTerminator,
+        );
+        assert_eq!((call.source_erasure, call.repeated), (0, 4));
+
+        // An LDU was missed between the run and the speech.
+        let mut tap = VoiceQualityTap::new(SAMPLE_RATE);
+        let mut qualities = feed_ldu(&mut tap, 0, 6);
+        for _ in 0..3 {
+            qualities.extend(tap.observe(&fc0_fill(), 0));
+        }
+        qualities.extend(feed_ldu(&mut tap, 2 * LDU, 9));
+        let call = total(&qualities);
+        assert_eq!((call.source_erasure, call.repeated, call.lost), (0, 3, 9));
+
+        // A NID between run and speech that did not decode, or that is a
+        // header's: the speech may be another transmission's.
+        let mut garbled_ldu = nid(DataUnit::VoiceLcFrameGroup);
+        if let ReceiverEvent::Nid(nid) = &mut garbled_ldu {
+            nid.integrity_ok = false;
+        }
+        for (next, name) in [
+            (garbled_ldu, "garbled LDU"),
+            (nid(DataUnit::VoiceHeader), "HDU"),
+        ] {
+            let mut tap = VoiceQualityTap::new(SAMPLE_RATE);
+            tap.observe(&header(0x80), 0);
+            let mut qualities = feed_ldu(&mut tap, LDU, 6);
+            for _ in 0..3 {
+                qualities.extend(tap.observe(&fc0_fill(), LDU));
+            }
+            qualities.extend(tap.observe(&next, 2 * LDU));
+            for _ in 0..9 {
+                qualities.extend(tap.observe(&voice_frame(0), 2 * LDU));
+            }
+            let call = total(&qualities);
+            assert_eq!((call.source_erasure, call.repeated), (0, 3), "{name}");
+        }
+    }
+
+    #[test]
+    fn fc0_before_speech_the_votes_call_encrypted_stays_repeated() {
+        // The run forms in a clear transmission; two encrypted ESS votes
+        // after it outvote the header before the next speech frame. The
+        // same with clear votes is a source erasure.
+        for (algorithm, erasures) in [(0x84, 0), (0x80, 3)] {
+            let mut ldu = ldu_ending_in_fill(6, 3);
+            ldu.extend([crypto(algorithm), crypto(algorithm)]);
+            let (call, _) = feed_transmission(
+                &[ldu, ldu_ending_in_fill(9, 0)],
+                DataUnit::VoiceSimpleTerminator,
+            );
+            assert_eq!(call.source_erasure, erasures, "{algorithm:#x}");
+            assert_eq!(call.repeated, 3 - erasures, "{algorithm:#x}");
         }
     }
 
@@ -1276,9 +1553,33 @@ mod tests {
         for _ in 0..4 {
             qualities.extend(tap.observe(&fc0_fill(), LDU));
         }
+        qualities.extend(tap.observe(&voice_frame(0), LDU));
         qualities.extend(tap.observe(&nid(DataUnit::VoiceSimpleTerminator), 2 * LDU));
         let call = total(&qualities);
-        assert_eq!((call.fill, call.encrypted_frames), (0, 9));
+        assert_eq!((call.fill, call.encrypted_frames), (0, 10));
+        assert_eq!(call.source_erasure, 0);
+    }
+
+    #[test]
+    fn a_source_erasure_moves_its_frames_and_bits() {
+        let mut call = CallQuality::default();
+        call.add(&frame_quality(FrameClass::Clean, 0));
+        call.add(&frame_quality(FrameClass::Repeated, 15));
+        call.add(&EventQuality {
+            source_erasure: FillFrames {
+                repeated: 1,
+                corrected_bits: 15,
+                ..FillFrames::default()
+            },
+            ..frame_quality(FrameClass::Clean, 0)
+        });
+        assert_eq!((call.clean, call.repeated, call.source_erasure), (2, 0, 1));
+        assert_eq!((call.decoded_frames(), call.corrected_bits), (3, 0));
+        assert_eq!(call.impaired_pct(), Some(0.0));
+        assert_eq!(call.speech_loss_pct(), Some(100.0 / 3.0));
+        let mut doubled = call;
+        doubled.merge(&call);
+        assert_eq!(doubled.source_erasure, 2);
     }
 
     #[test]

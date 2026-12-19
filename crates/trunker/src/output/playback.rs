@@ -15,36 +15,47 @@
 //! transmissions with. The vocoder then synthesizes the change from the
 //! last speech frame to silence itself, overlapping the two frames as it
 //! does between any two, so the speech fades out within the frame with
-//! no step (no click). The substituted frame has no bit errors, so it
-//! also draws the vocoder's error rate εR towards zero, where an invalid
-//! `FC0` frame would leave it unchanged. The quality classifier instead
-//! counts the `FC0` frame's 15 corrected bits until the run is proven to
-//! be the end-of-transmission fill, so across an unproven run the two
-//! error rates drift apart (by under one bit in the repeat threshold).
+//! no step (no click).
+//!
+//! The substituted frame was not received, so it does not count towards
+//! the vocoder's error rate εR ([`ImbeDecoder::decode_substitute`]): εR
+//! stays at its value before the fill. The quality classifier counts the
+//! fill as received (the `FC0` frame's 15 corrected bits included) until
+//! the run is proven to be the end-of-transmission fill, then restores εR
+//! to its value before the run (`decode/quality.rs`). So a proven fill
+//! leaves the two error rates as they were before it (#150). After a run
+//! the proof does not reach, the classifier's εR stays above the
+//! vocoder's, by a gap that decays by Eq 96's 0.95 per frame. Voice
+//! frames before a channel's carrier acquisition (its first good NID),
+//! which the vocoder never decodes, also move only the classifier's εR.
 //!
 //! Playback cannot look ahead, so it does this wherever a fill vector
-//! arrives. A run in mid-transmission (on SRRCS rare, about 50 frames in
-//! the 5-minute rush-hour capture) is the source sending no voice; it
-//! plays as silence too, where BABA-A §7.7 would repeat the last frame.
-//! The quality figures count such a run as repeated, as the BABA-A
-//! vocoder would play it, not as trunker plays it (`decode/quality.rs`).
+//! arrives. A run in mid-transmission (on SRRCS rare, 50 frames in the
+//! 5-minute rush-hour capture) is the transmitter sending no voice in
+//! place of speech; it plays as silence too, where BABA-A §7.7 would
+//! repeat the last frame. The quality figures count an `FC0` run that a
+//! clean voice frame follows as a source erasure, loss for the listener
+//! but not for the receiver (#224); a run the rule does not reach stays
+//! counted as repeated, as the BABA-A vocoder would play it
+//! (`decode/quality.rs`).
 
 use crate::p25::voice::frame::VoiceFrame;
-use crate::vocoder::ReceivedFrame;
+use crate::vocoder::{AudioBuffer, FrameClass, ImbeDecoder, ReceivedFrame};
 
 /// The IMBE silence frame `040CFD7BFB7DF27B3D9E44`, as chunks u_0..u_7:
 /// a valid voice frame (b0 = 6) at background level. Most SRRCS
 /// transmissions that do not end with the fixed fill end with it.
 const IMBE_SILENCE_FRAME: [u32; 8] = [0x040, 0xCFD, 0x7BF, 0xB7D, 0x793, 0x6CF, 0x33C, 0x44];
 
-/// The frame to feed the vocoder for a received voice frame: the frame
-/// itself, or the IMBE silence frame `040CFD7BFB7DF27B3D9E44` (with no
-/// bit errors) for the transmitter's fill.
-pub fn playback_frame(frame: &VoiceFrame) -> ReceivedFrame {
+/// Decode a received voice frame into `buffer`: the frame itself, or for
+/// the transmitter's fill the IMBE silence frame `040CFD7BFB7DF27B3D9E44`
+/// (with no bit errors), which leaves the error rate εR as it was.
+/// Returns what the vocoder did with the frame.
+pub fn play(decoder: &mut ImbeDecoder, frame: &VoiceFrame, buffer: &mut AudioBuffer) -> FrameClass {
     if frame.is_transmitter_fill() {
-        ReceivedFrame::new(IMBE_SILENCE_FRAME, [0; 7])
+        decoder.decode_substitute(ReceivedFrame::new(IMBE_SILENCE_FRAME, [0; 7]), buffer)
     } else {
-        ReceivedFrame::from(frame)
+        decoder.decode(ReceivedFrame::from(frame), buffer)
     }
 }
 
@@ -52,7 +63,7 @@ pub fn playback_frame(frame: &VoiceFrame) -> ReceivedFrame {
 mod tests {
     use super::*;
     use crate::p25::voice::frame::{D80_FILL, FC0_FILL};
-    use crate::vocoder::{AudioBuffer, ImbeDecoder, SAMPLES_PER_FRAME};
+    use crate::vocoder::SAMPLES_PER_FRAME;
 
     /// A voiced frame (b0 = 32, L = 16), as the vocoder's own tests use.
     fn speech() -> VoiceFrame {
@@ -87,22 +98,37 @@ mod tests {
         }
     }
 
+    /// A way to feed a frame to the vocoder.
+    type Feed = fn(&mut ImbeDecoder, &VoiceFrame, &mut AudioBuffer) -> FrameClass;
+
     /// Decode `frames` with a fresh vocoder, each through `feed`.
-    fn render(frames: &[VoiceFrame], feed: fn(&VoiceFrame) -> ReceivedFrame) -> Vec<AudioBuffer> {
+    fn render(frames: &[VoiceFrame], feed: Feed) -> Vec<AudioBuffer> {
         let mut decoder = ImbeDecoder::new();
         frames
             .iter()
             .map(|frame| {
                 let mut buffer = [0.0; SAMPLES_PER_FRAME];
-                decoder.decode(feed(frame), &mut buffer);
+                feed(&mut decoder, frame, &mut buffer);
                 buffer
             })
             .collect()
     }
 
     /// The frame as received, as playback fed it before #221.
-    fn as_received(frame: &VoiceFrame) -> ReceivedFrame {
-        ReceivedFrame::from(frame)
+    fn as_received(
+        decoder: &mut ImbeDecoder,
+        frame: &VoiceFrame,
+        buffer: &mut AudioBuffer,
+    ) -> FrameClass {
+        decoder.decode(ReceivedFrame::from(frame), buffer)
+    }
+
+    /// `speech` received with `errors` corrected bits in u_1 (never a
+    /// repeat: the repeat rule needs errors in u_0).
+    fn speech_with_errors(errors: usize) -> VoiceFrame {
+        let mut frame = speech();
+        frame.errors[1] = errors;
+        frame
     }
 
     fn rms(samples: &[f32]) -> f32 {
@@ -122,11 +148,40 @@ mod tests {
     }
 
     #[test]
-    fn speech_plays_as_received() {
-        let frame = playback_frame(&speech());
-        assert_eq!(frame.chunks, speech().chunks);
-        let frame = playback_frame(&fc0());
-        assert_eq!((frame.chunks, frame.errors), (IMBE_SILENCE_FRAME, [0; 7]));
+    fn speech_plays_as_received_and_fill_as_the_silence_frame() {
+        let frames = [speech(), speech_with_errors(2), fc0(), d80(), speech()];
+        let silence = VoiceFrame {
+            chunks: IMBE_SILENCE_FRAME,
+            errors: [0; 7],
+        };
+        let substituted = frames.clone().map(|frame| {
+            if frame.is_transmitter_fill() {
+                silence.clone()
+            } else {
+                frame
+            }
+        });
+        assert_eq!(render(&frames, play), render(&substituted, as_received));
+    }
+
+    #[test]
+    fn fill_leaves_the_error_rate_as_it_was() {
+        // Speech with errors raises εR; the fill run that follows neither
+        // adds the FC0 frames' 15 bits nor decays it as clean frames would.
+        let mut decoder = ImbeDecoder::new();
+        let mut buffer = [0.0; SAMPLES_PER_FRAME];
+        for _ in 0..5 {
+            play(&mut decoder, &speech_with_errors(3), &mut buffer);
+        }
+        let before = decoder.error_rate();
+        assert!(before > 0.0);
+        for fill in [d80(), d80(), fc0(), fc0()] {
+            assert_eq!(play(&mut decoder, &fill, &mut buffer), FrameClass::Clean);
+            assert_eq!(decoder.error_rate(), before);
+        }
+        // Received speech counts again.
+        play(&mut decoder, &speech(), &mut buffer);
+        assert_eq!(decoder.error_rate(), 0.95 * before);
     }
 
     #[test]
@@ -136,7 +191,7 @@ mod tests {
         frames.extend([d80(), d80()]);
         frames.extend(std::iter::repeat_n(fc0(), 4));
         let raw = render(&frames, as_received);
-        let played = render(&frames, playback_frame);
+        let played = render(&frames, play);
         let speech_rms = rms(&played[4]);
         assert!(speech_rms > 100.0, "speech at {speech_rms}");
 

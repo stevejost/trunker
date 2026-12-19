@@ -1,22 +1,18 @@
 //! Real-coefficient FIR filters for the IF: [`FirFilter`] for real
 //! samples and [`ComplexFirFilter`] for I/Q.
 //!
-//! The C4FM path uses a root raised cosine ([`FirFilter::rrc`]) as its
-//! receive filter, after the FM discriminator. That is not the receiver
-//! TIA-102.BAAA-B §8.6 describes (an integrate-and-dump filter), and with
-//! the spec's C4FM transmit filter (the §8.3 raised cosine and the §8.4
-//! shaping filter, which the §8.6 integrate-and-dump undoes) it is not a
-//! matched pair: it leaves some inter-symbol interference at the sampling
-//! instants. The CQPSK demodulator's receive filter is designed in
+//! No receive path uses a root raised cosine any more: the C4FM path
+//! integrates and dumps as TIA-102.BAAA-B §8.6 describes (`fm_demod`,
+//! #158), and the CQPSK demodulator's receive filter is designed in
 //! `cqpsk_rx_filter` (#155) and built with
-//! [`ComplexFirFilter::from_coefficients`].
+//! [`ComplexFirFilter::from_coefficients`]. The `rrc` constructors are
+//! test only: the old design that filter's tests compare against.
 
 use std::f32::consts::PI;
 
 use num_complex::Complex;
 
-/// FIR filter for real samples: a root raised cosine from
-/// [`rrc`](Self::rrc), or any design from
+/// FIR filter for real samples, of any design given to
 /// [`from_coefficients`](Self::from_coefficients).
 ///
 /// The delay line is sized to a power of two so that circular buffer
@@ -33,12 +29,14 @@ pub struct FirFilter {
 }
 
 impl FirFilter {
-    /// A root-raised-cosine filter, normalised to unit energy.
+    /// A root-raised-cosine filter, normalised to unit energy (tests
+    /// only: no receive path uses one).
     ///
     /// * `symbol_rate` - Symbol rate in hertz (4800 for P25).
     /// * `sample_rate` - Sample rate in hertz (24000 for our pipeline).
     /// * `excess_bw` - Roll-off factor (0.2 for P25, matching OP25).
     /// * `num_symbols` - Filter span in symbols (each side). Total taps = 2 * num_symbols * sps + 1.
+    #[cfg(test)]
     pub fn rrc(symbol_rate: f32, sample_rate: f32, excess_bw: f32, num_symbols: usize) -> Self {
         let sps = (sample_rate / symbol_rate).round() as usize;
         let num_taps = 2 * num_symbols * sps + 1;
@@ -130,9 +128,8 @@ pub(crate) fn design_rrc(samples_per_symbol: usize, alpha: f32, num_taps: usize)
     coefficients
 }
 
-/// Real-coefficient FIR filter for complex (I/Q) samples: a root raised
-/// cosine from [`rrc`](Self::rrc), or any design from
-/// [`from_coefficients`](Self::from_coefficients).
+/// Real-coefficient FIR filter for complex (I/Q) samples, of any design
+/// given to [`from_coefficients`](Self::from_coefficients).
 ///
 /// Applies the same real-valued coefficients independently to the
 /// in-phase and quadrature channels. This is mathematically equivalent
@@ -145,8 +142,9 @@ pub struct ComplexFirFilter {
 }
 
 impl ComplexFirFilter {
-    /// A root-raised-cosine filter; the parameters are those of
-    /// [`FirFilter::rrc`].
+    /// A root-raised-cosine filter (tests only); the parameters are those
+    /// of `FirFilter::rrc`.
+    #[cfg(test)]
     pub fn rrc(symbol_rate: f32, sample_rate: f32, excess_bw: f32, num_symbols: usize) -> Self {
         Self {
             filter_i: FirFilter::rrc(symbol_rate, sample_rate, excess_bw, num_symbols),

@@ -13,6 +13,7 @@
 //! - Bytes 11..13: Key ID (KID, 16 bits)
 //! - Bytes 13..15: Talkgroup ID (TGID, 16 bits)
 
+use crate::p25::coding::reed_solomon::Erasures;
 use crate::p25::coding::{golay, reed_solomon};
 use crate::p25::consts::{HEADER_BYTES, HEADER_HEXBITS, HEADER_WORD_DIBITS};
 use crate::p25::error::P25Error;
@@ -83,6 +84,8 @@ pub struct VoiceHeaderReceiver {
     hexbits: [Hexbit; HEADER_HEXBITS],
     /// Number of hexbits collected so far.
     hexbit_count: usize,
+    /// Hexbits whose Golay word failed to decode (#170).
+    erasures: Erasures,
     /// Dibit accumulator for the current 9-dibit word.
     word_accumulator: u32,
     /// Number of dibits in the current word.
@@ -95,6 +98,7 @@ impl VoiceHeaderReceiver {
         Self {
             hexbits: [Hexbit::default(); HEADER_HEXBITS],
             hexbit_count: 0,
+            erasures: Erasures::new(),
             word_accumulator: 0,
             word_dibit_count: 0,
         }
@@ -121,14 +125,13 @@ impl VoiceHeaderReceiver {
         self.word_accumulator = 0;
         self.word_dibit_count = 0;
 
-        let hexbit_value = match golay::shortened::decode(word) {
-            Some((data, _errors)) => data,
-            // Let RS attempt to fix this; store 0.
-            None => 0,
-        };
-
+        // A word Golay cannot decode is an erasure for RS to fill in.
+        let hexbit = golay::shortened::decode(word).map(|(data, _errors)| data);
         if self.hexbit_count < HEADER_HEXBITS {
-            self.hexbits[self.hexbit_count] = Hexbit::new(hexbit_value);
+            if hexbit.is_none() {
+                self.erasures.insert(self.hexbit_count);
+            }
+            self.hexbits[self.hexbit_count] = Hexbit::new(hexbit.unwrap_or(0));
             self.hexbit_count += 1;
         }
 
@@ -137,7 +140,7 @@ impl VoiceHeaderReceiver {
         }
 
         // All 36 hexbits collected -- RS long decode.
-        let (_data, _errors) = match reed_solomon::long::decode(&mut self.hexbits) {
+        let (_data, _errors) = match reed_solomon::long::decode(&mut self.hexbits, self.erasures) {
             Some(result) => result,
             None => return Some(Err(P25Error::RsLongUnrecoverable)),
         };
@@ -252,6 +255,43 @@ mod tests {
         assert_eq!(fields.algorithm(), CryptoAlgorithm::Aes);
         assert_eq!(fields.key_id(), 0xDEAD);
         assert_eq!(fields.talkgroup().value(), 256);
+    }
+
+    /// Feed `dibits` to a fresh receiver and return its result.
+    fn receive(dibits: &[Dibit]) -> Option<Result<VoiceHeaderFields, P25Error>> {
+        let mut recv = VoiceHeaderReceiver::new();
+        dibits.iter().filter_map(|dibit| recv.feed(*dibit)).last()
+    }
+
+    /// Flip 4 bits of each listed Golay word: beyond its 3-bit correction,
+    /// so the word is an erasure.
+    fn erase_words(dibits: &mut [Dibit], words: impl Iterator<Item = usize>) {
+        for word in words {
+            for dibit in &mut dibits[word * HEADER_WORD_DIBITS..][..2] {
+                *dibit = Dibit::new(dibit.bits() ^ 0x03);
+            }
+        }
+    }
+
+    #[test]
+    fn erased_golay_words_are_filled_in_by_reed_solomon() {
+        // Ten erasures fit the RS (36,20,17) erasure budget (15 of 16);
+        // read as errors (zeros), ten are beyond its 8.
+        let header_bytes: [u8; HEADER_BYTES] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x00, 0x80, 0x00, 0x00, 0x00,
+            0x42,
+        ];
+        let mut dibits = build_hdu_dibits(&header_bytes);
+        erase_words(&mut dibits, (0..36).step_by(4).chain([35]));
+        let fields = receive(&dibits).expect("complete").expect("decodes");
+        assert_eq!(fields.raw(), &header_bytes);
+
+        // An eleventh is beyond the budget.
+        erase_words(&mut dibits, [1].into_iter());
+        assert!(matches!(
+            receive(&dibits),
+            Some(Err(P25Error::RsLongUnrecoverable))
+        ));
     }
 
     #[test]
