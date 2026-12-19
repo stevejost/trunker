@@ -172,14 +172,24 @@ def git_describe():
 
 
 def run_decode(binary, args, directory):
-    """Run the binary into `directory`; return (exit code, wall s, user CPU s)."""
-    before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
+    """Run the binary into `directory`; return (exit code, resource figures).
+
+    The figures are wall seconds, user and system CPU seconds, and the
+    peak resident set in KiB (the largest of decode.py's children so far,
+    which is the decode: the other children are tiny).
+    """
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.monotonic()
     with open(directory / STDOUT_NAME, "wb") as out, open(directory / STDERR_NAME, "wb") as err:
         code = subprocess.run([str(binary), *args], stdout=out, stderr=err, check=False).returncode
     wall = time.monotonic() - start
-    user = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - before
-    return code, wall, user
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return code, {
+        "wall_seconds": round(wall, 3),
+        "user_cpu_seconds": round(after.ru_utime - before.ru_utime, 3),
+        "system_cpu_seconds": round(after.ru_stime - before.ru_stime, 3),
+        "max_rss_kb": after.ru_maxrss,
+    }
 
 
 def stderr_tail(directory, lines=20):
@@ -193,7 +203,7 @@ def fill_entry(binary, binary_sha256, args, identity, entry):
     temporary = entry.parent / f".tmp-{entry.name}-{os.getpid()}"
     temporary.mkdir(parents=True)
     try:
-        code, wall, user = run_decode(binary, args, temporary)
+        code, usage = run_decode(binary, args, temporary)
         if code != 0:
             raise CacheError(f"decode exited with {code}; nothing cached\n{stderr_tail(temporary)}")
         if file_sha256(binary) != binary_sha256:
@@ -206,8 +216,7 @@ def fill_entry(binary, binary_sha256, args, identity, entry):
             "cwd_git_describe": git_describe(),
             "cwd": os.getcwd(),
             "input": identity,
-            "wall_seconds": round(wall, 3),
-            "user_cpu_seconds": round(user, 3),
+            **usage,
             "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
         (temporary / META_NAME).write_text(json.dumps(meta, indent=2) + "\n")

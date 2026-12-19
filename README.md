@@ -12,6 +12,8 @@ The P25 SDR ecosystem is a mess. Every existing application tries to be a comple
 
 `trunker` fills that gap. Each tool does one thing well, emits structured JSON, and gets out of the way. Pipe the output to `jq`, a database, a web service, Home Assistant, or whatever you want. Your radio infrastructure, your rules.
 
+For how trunker compares with OP25, SDRTrunk and DSD-FME on the same recordings, see [docs/BENCHMARK.md](docs/BENCHMARK.md).
+
 ---
 
 ## Tools

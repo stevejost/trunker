@@ -33,7 +33,7 @@ entry holds:
 |------|----------|
 | `stdout.jsonl` | The decode's JSON lines |
 | `stderr.log` | Its stderr |
-| `meta.json` | Arguments, binary path, SHA-256 and `--version`, `cwd_git_describe` (`git describe` of the directory decode.py ran in, which says nothing about the binary's source), input path/size/mtime, wall and user CPU seconds |
+| `meta.json` | Arguments, binary path, SHA-256 and `--version`, `cwd_git_describe` (`git describe` of the directory decode.py ran in, which says nothing about the binary's source), input path/size/mtime, wall seconds, user and system CPU seconds, peak RSS in KiB (`max_rss_kb`; entries made before #160 have only wall and user CPU) |
 
 The key is a hash over the SHA-256 of the binary, the exact argument list,
 the input file's resolved path, size and modification time, the SHA-256
