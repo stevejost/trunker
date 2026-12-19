@@ -238,10 +238,16 @@ function timeLeft(expiresAt, t) {
 // ---------- rendering ----------
 
 function renderHeader() {
-  const hold = scanner.mode === 'hold';
-  $('mode-scan').setAttribute('aria-pressed', String(!hold));
-  $('mode-hold').setAttribute('aria-pressed', String(hold));
-  $('mode-hold').disabled = !hold && scanner.holdCandidate() === null;
+  const mode = scanner.mode;
+  $('mode-scan').setAttribute('aria-pressed', String(mode === 'scan'));
+  $('mode-hold').setAttribute('aria-pressed', String(mode === 'hold'));
+  $('mode-dept').setAttribute('aria-pressed', String(mode === 'dept'));
+  $('mode-hold').disabled = mode !== 'hold' && scanner.holdCandidate() === null;
+  const dept = scanner.deptCandidate();
+  $('mode-dept').disabled = mode !== 'dept' && dept === null;
+  $('mode-dept').title = dept === null
+    ? 'Hold on a department: needs a talkgroup with a category in the talkgroup file'
+    : `Hold on every talkgroup in ${dept}`;
   const muted = scanner.settings.muted;
   $('mute').setAttribute('aria-pressed', String(muted));
   $('mute').setAttribute('aria-label', muted ? 'Unmute audio' : 'Mute all audio');
@@ -262,8 +268,9 @@ function renderEmergency() {
   setText($('emergency-text'), `EMERGENCY: ${scanner.label(first.talkgroup)} (TG ${first.talkgroup})${who}${more}`);
 }
 
-function modeNote(hold, wait, t) {
-  if (hold) return `Holding on ${scanner.label(scanner.holdTalkgroup)}`;
+function modeNote(wait, t) {
+  if (scanner.mode === 'hold') return `Holding on ${scanner.label(scanner.holdTalkgroup)}`;
+  if (scanner.mode === 'dept') return `Holding on department: ${scanner.holdDept}`;
   if (wait) return `Delay: waiting for a reply, ${Math.ceil((wait.until - t) / 1000)} s`;
   return scanner.manual ? 'Manual pick' : 'Scanning';
 }
@@ -271,10 +278,9 @@ function modeNote(hold, wait, t) {
 function renderNowPlaying(t) {
   const call = scanner.current();
   const wait = scanner.waiting(t);
-  const hold = scanner.mode === 'hold';
   const note = $('mode-note');
-  setText(note, modeNote(hold, wait, t));
-  note.classList.toggle('holding', hold);
+  setText(note, modeNote(wait, t));
+  note.classList.toggle('holding', scanner.mode !== 'scan');
   $('now-live').classList.toggle('on', call !== null);
   setText($('now-name'), call ? scanner.label(call.talkgroup) : (wait ? scanner.label(wait.talkgroup) : 'Waiting for calls'));
   if (call) fillBadges($('now-badges'), call);
@@ -457,6 +463,7 @@ function bindControls() {
   });
   $('mode-scan').addEventListener('click', () => act((t) => scanner.setMode('scan', t)));
   $('mode-hold').addEventListener('click', () => act((t) => scanner.setMode('hold', t)));
+  $('mode-dept').addEventListener('click', () => act((t) => scanner.setMode('dept', t)));
   $('mute').addEventListener('click', () => act(() => {
     scanner.settings.muted = !scanner.settings.muted;
     player.setMuted(scanner.settings.muted);

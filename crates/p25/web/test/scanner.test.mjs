@@ -621,3 +621,80 @@ test('an emptied delay field keeps the setting; Listen during a delay plays at o
   assert.equal(s.currentId, 2);
   assert.equal(s.waiting(T0 + 1100), null);
 });
+
+test('hold dept.: every talkgroup in the department plays, others do not', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0); // Fire Dispatch
+  assert.ok(s.setMode('dept', T0 + 10));
+  assert.equal(s.mode, 'dept');
+  assert.equal(s.holdDept, 'Fire');
+  start(s, 2, 4101, T0 + 20); // Sheriff
+  start(s, 3, 5205, T0 + 30); // Fire Tac 5
+  end(s, 1, T0 + 40);
+  assert.equal(s.currentId, 3, 'the tac channel in the same department plays, the sheriff does not');
+  end(s, 3, T0 + 50);
+  assert.equal(s.currentId, null);
+  s.setMode('scan', T0 + 60);
+  assert.equal(s.currentId, 2, 'scan resumes');
+  assert.equal(s.holdDept, null);
+});
+
+test('hold dept.: refused with nothing heard or for a talkgroup with no category', () => {
+  const s = scanner();
+  assert.equal(s.setMode('dept', T0), false);
+  start(s, 1, 9999, T0);
+  assert.equal(s.deptCandidate(), null);
+  assert.equal(s.setMode('dept', T0), false);
+  assert.equal(s.mode, 'scan');
+});
+
+test('hold dept.: an emergency elsewhere busts it, then the hold resumes', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  s.setMode('dept', T0);
+  start(s, 2, 4102, T0 + 10, { emergency: true });
+  assert.equal(s.currentId, 2);
+  assert.equal(s.mode, 'dept');
+  end(s, 2, T0 + 20);
+  assert.equal(s.currentId, 1);
+});
+
+test('hold dept.: Continue skips the talkgroup but keeps the department hold', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  s.setMode('dept', T0);
+  start(s, 2, 4101, T0 + 10);
+  start(s, 3, 5205, T0 + 20);
+  s.continueScan(T0 + 30);
+  assert.equal(s.mode, 'dept');
+  assert.equal(s.currentId, 3, 'next in the department, not the sheriff');
+  assert.ok(s.isSkipped(5201, T0 + 31));
+});
+
+test('hold dept.: switching between Hold and Hold dept. swaps the hold', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  s.setMode('dept', T0);
+  s.setMode('hold', T0 + 1);
+  assert.equal(s.mode, 'hold');
+  assert.equal(s.holdDept, null);
+  assert.equal(s.holdTalkgroup, 5201);
+  s.setMode('dept', T0 + 2);
+  assert.equal(s.holdTalkgroup, null);
+  assert.equal(s.holdDept, 'Fire');
+});
+
+test('hold dept.: listen moves the hold to that call\'s department; the reply delay stays inside it', () => {
+  const s = new Scanner({ ...defaultSettings(), delaySeconds: 2 });
+  s.setTalkgroups(TABLE);
+  start(s, 1, 5201, T0);
+  s.setMode('dept', T0);
+  start(s, 2, 4101, T0 + 10);
+  s.listen(2, T0 + 20);
+  assert.equal(s.holdDept, 'Sheriff');
+  start(s, 3, 4102, T0 + 30);
+  end(s, 2, T0 + 40);
+  assert.equal(s.currentId, null, 'delay waits on 4101');
+  s.tick(T0 + 2040);
+  assert.equal(s.currentId, 3, 'then another sheriff talkgroup, not fire');
+});
