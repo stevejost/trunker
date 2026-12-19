@@ -9,7 +9,6 @@
 use num_complex::Complex;
 
 use crate::dsp::afc::LoError;
-use crate::dsp::channelizer::FrontEnd;
 use crate::dsp::cqpsk_demod::CqpskDemodulator;
 use crate::dsp::dc_block::DcBlocker;
 use crate::dsp::filter::{self, DecimatingFilter};
@@ -482,24 +481,16 @@ impl ChannelPipeline {
     }
 
     /// Build a pipeline with the production parameters for a channel of
-    /// wideband input at `config.sample_rate` that reaches its IF through
-    /// `front_end`: fed the 24 kHz IF by the channelizer (#145), so with
-    /// no decimation filter, or fed the NCO-shifted wideband samples and
-    /// decimating them itself (the per-channel DDC).
-    pub fn for_front_end(
-        config: PipelineConfig,
-        front_end: FrontEnd,
-    ) -> Result<Self, DecimationError> {
-        match front_end {
-            FrontEnd::Channelizer => Self::with_params_at_if(
-                PipelineConfig {
-                    sample_rate: CHANNEL_RATE,
-                    ..config
-                },
-                &ReceiverParams::production(),
-            ),
-            FrontEnd::Ddc => Self::new(config),
-        }
+    /// wideband input at `config.sample_rate` that the channelizer (#145)
+    /// feeds its 24 kHz IF, so with no decimation filter.
+    pub fn for_channelizer(config: PipelineConfig) -> Result<Self, DecimationError> {
+        Self::with_params_at_if(
+            PipelineConfig {
+                sample_rate: CHANNEL_RATE,
+                ..config
+            },
+            &ReceiverParams::production(),
+        )
     }
 
     /// Build a pipeline for samples already at the 24 kHz IF (an IF clip
@@ -1748,7 +1739,7 @@ mod tests {
             nid_integrity: NidIntegrityPolicy::default(),
             sync_timeout_samples,
         };
-        ChannelPipeline::for_front_end(config, FrontEnd::Channelizer).unwrap()
+        ChannelPipeline::for_channelizer(config).unwrap()
     }
 
     /// The carrier acquisition tests above, behind the channelizer (#145):
@@ -2517,12 +2508,8 @@ mod tests {
         let params = ReceiverParams::default();
         let pipeline = ChannelPipeline::with_params_at_if(config(CHANNEL_RATE), &params).unwrap();
         assert_eq!(pipeline.total_decimation(), 1);
-        let production =
-            ChannelPipeline::for_front_end(config(2_400_000), FrontEnd::Channelizer).unwrap();
+        let production = ChannelPipeline::for_channelizer(config(2_400_000)).unwrap();
         assert_eq!(production.total_decimation(), 1);
-        let ddc = ChannelPipeline::for_front_end(config(2_400_000), FrontEnd::Ddc).unwrap();
-        assert_eq!(ddc.total_decimation(), 100);
-        assert!(ChannelPipeline::for_front_end(config(2_000_000), FrontEnd::Ddc).is_err());
         let error = ChannelPipeline::with_params_at_if(config(48_000), &params).err();
         assert!(
             matches!(

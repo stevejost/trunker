@@ -129,7 +129,7 @@ fn make_grant(channel: u16, talkgroup: u16, source: u32) -> Tsbk {
 }
 
 /// Verify that ChannelManager activates multiple in-band channels
-/// and feeds wideband samples to each with the correct NCO offset.
+/// and feeds each its IF of the wideband samples.
 #[test]
 fn channel_manager_tracks_multiple_grants() {
     let center = 852_000_000_u64;
@@ -143,7 +143,8 @@ fn channel_manager_tracks_multiple_grants() {
         max_channels: None,
         iq_delivery: IqDelivery::Lossless,
         passband: Passband::Flat,
-    });
+    })
+    .expect("2.4 MS/s is a valid rate");
     let ident_table = make_ident_table();
 
     // Grant on channel 0x6009: 851062500 Hz (offset = -937500)
@@ -178,7 +179,8 @@ fn channel_manager_rejects_out_of_band() {
         max_channels: None,
         iq_delivery: IqDelivery::Lossless,
         passband: Passband::Flat,
-    });
+    })
+    .expect("2.4 MS/s is a valid rate");
     let ident_table = make_ident_table();
 
     // In-band: 851062500 (offset -937500, within +/-1168750)
@@ -211,7 +213,8 @@ fn channel_manager_timeout_lifecycle() {
         max_channels: None,
         iq_delivery: IqDelivery::Lossless,
         passband: Passband::Flat,
-    });
+    })
+    .expect("2.4 MS/s is a valid rate");
     let ident_table = make_ident_table();
 
     // Activate two channels.

@@ -95,23 +95,6 @@ const MIN_CHANNEL_BINS: usize = 128;
 /// into a channel's IF: −120 dB.
 const FOLD_FLOOR: f32 = 1e-6;
 
-/// How channels get from the wideband stream to their 24 kHz IF.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FrontEnd {
-    /// This module: one FFT per block shared by every channel (#145).
-    #[default]
-    Channelizer,
-    /// The per-channel NCO and decimation cascade used before #145, kept
-    /// for A/B comparison until the channelizer is validated live (the
-    /// hidden `--front-end ddc`). Once the live ABBA comparison is done,
-    /// this variant, the flag, the NCO paths of the channel manager and
-    /// the trunked and control channel decoders, and the manager's
-    /// wideband batching go, and the bench (`p25 debug filter`, `probe`)
-    /// moves onto [`SingleChannel`] so its clips are bit-exact with
-    /// production again.
-    Ddc,
-}
-
 /// The shared half of the channelizer: the blocks of the wideband stream
 /// and their spectra.
 pub struct Channelizer {

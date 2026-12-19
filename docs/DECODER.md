@@ -28,9 +28,6 @@ IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
 │  │ Stage 1   │────►│ Stage 2   │──── ···──►│ Stage N   │  (pipeline.rs:  │
 │  │ LPF+Dec   │     │ LPF+Dec   │           │ LPF+Dec   │   the cascade,  │
 │  └───────────┘     └───────────┘           └───────────┘   as designed)  │
-│                                                                          │
-│  The A/B alternative (hidden --front-end ddc) runs the cascade as it is  │
-│  drawn, after an NCO (dsp/nco.rs), separately for every channel.         │
 └───────────────────────────────────┬──────────────────────────────────────┘
                                     │
                                     │  Complex<f32> @ 24 kHz
@@ -207,11 +204,12 @@ multiplies and a 128-point inverse FFT per block, then its demodulator at
 24 kHz. The global LO correction (#162) is part of each channel's offset,
 as it was of the NCO's.
 
-The per-channel DDC stays for A/B comparison until the channelizer is
-validated live: the hidden option `--front-end ddc` on `p25 cc` and
-`p25 trunk` (docs/TUNING.md). Its output is byte-identical to main before
-#145. The developer bench (`p25 debug probe`, clip cutting) still uses the
-DDC; its IF differs from production's only as above.
+The per-channel DDC was kept behind a hidden option for A/B comparison
+until a live ABBA comparison on the RSPdx-R2 validated the channelizer
+(zero dropped samples, impaired 0.72 → 0.42%, CPU 29–43 s → 6–7 s per
+minute), then deleted (#194). The developer bench (`p25 debug probe`,
+clip cutting) uses the channelizer too, so its IF is production's, bit for
+bit.
 
 #### The cascade (the channel filter's design)
 
@@ -242,7 +240,7 @@ All stages use a uniform 6250 Hz cutoff — half the 12.5 kHz P25 channel bandwi
 | 6 MHz | 250x | [5, 5, 10] | [503, 305, 51] |
 | 9 MHz | 375x | [3, 5, 5, 5] | [755, 305, 61, 51] |
 
-**File:** `dsp/filter.rs` — `DecimatingFilter` (the DDC, and the stages the channelizer's filter is made of)
+**File:** `dsp/filter.rs` — `DecimatingFilter` (the stages the channelizer's filter is made of)
 
 Each stage is a polyphase FIR low-pass filter. The filter is designed with a Hamming window and processes one input sample per call, producing output only every N-th sample (where N is the decimation factor).
 
@@ -900,8 +898,7 @@ Wideband IQ @ input sample rate (e.g. 6 MS/s, covering 851.05–853.90 MHz)
          6 MS/s, 121 at 2.4 MS/s); a new channel starts with the block    │
          its grant was decoded in. File input is lossless (the reader     │
          waits); live input drops blocks when a thread lags, and counts   │
-         them. (With --front-end ddc the threads get wideband IQ in       │
-         batches of 4096 samples and run their own NCO and cascade.)      │
+         them.                                                            │
                                                                     ▼
     Events released in sample order (sync watermarks; a bounded reorder
     buffer in live mode), so output is deterministic for file input

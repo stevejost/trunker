@@ -28,7 +28,6 @@ use std::sync::atomic::AtomicBool;
 use trunker::call_stream::CallEvent;
 use trunker::decode::trunked::{self, TrunkedDecoderConfig};
 use trunker::decode::{DecoderEvent, EventSink};
-use trunker::dsp::channelizer::FrontEnd;
 use trunker::output::call_writer::AudioFormat;
 use trunker::p25::nid::NidIntegrityPolicy;
 use trunker::pipeline::Modulation;
@@ -111,7 +110,6 @@ fn decoder_config(output_dir: &Path) -> TrunkedDecoderConfig {
         heartbeat_seconds: HEARTBEAT_SECONDS,
         control_channels: Vec::new(),
         realtime: false,
-        front_end: FrontEnd::default(),
     }
 }
 

@@ -10,7 +10,6 @@ use trunker::decode::TrunkedDecoderConfig;
 use trunker::decode::control_channel;
 use trunker::decode::heartbeat;
 use trunker::decode::trunked;
-use trunker::dsp::channelizer::FrontEnd;
 use trunker::dsp::cqpsk_rx_filter::{self, CqpskRxFilter};
 use trunker::output::call_writer::AudioFormat;
 use trunker::p25::nid::NidIntegrityPolicy;
@@ -116,34 +115,6 @@ impl From<CliCqpskRxFilter> for CqpskRxFilter {
             CliCqpskRxFilter::Rrc => Self::Rrc,
         }
     }
-}
-
-/// How channels get to the 24 kHz IF, for CLI argument parsing (#145,
-/// hidden: for A/B comparison of the channelizer with the old DDC only).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum CliFrontEnd {
-    /// The FFT channelizer (the default).
-    Channelizer,
-    /// A per-channel NCO and decimation cascade, as before #145.
-    Ddc,
-}
-
-impl From<CliFrontEnd> for FrontEnd {
-    fn from(front_end: CliFrontEnd) -> Self {
-        match front_end {
-            CliFrontEnd::Channelizer => Self::Channelizer,
-            CliFrontEnd::Ddc => Self::Ddc,
-        }
-    }
-}
-
-/// The front end for this run, logged when it is not the default.
-fn resolve_front_end(front_end: CliFrontEnd) -> FrontEnd {
-    let front_end = FrontEnd::from(front_end);
-    if front_end != FrontEnd::default() {
-        tracing::warn!(?front_end, "front end overridden (A/B testing only)");
-    }
-    front_end
 }
 
 /// Use `filter` for every CQPSK demodulator of this run, and log it when
@@ -317,12 +288,6 @@ enum Command {
         /// SNR estimate assumes the spec filter).
         #[arg(long, value_enum, default_value = "spec", hide = true)]
         cqpsk_rx_filter: CliCqpskRxFilter,
-
-        /// How channels reach the 24 kHz IF: channelizer (default) or
-        /// ddc, the per-channel NCO and decimation used before #145.
-        /// Hidden: for A/B comparison only.
-        #[arg(long, value_enum, default_value = "channelizer", hide = true)]
-        front_end: CliFrontEnd,
     },
 
     /// Decode a wideband P25 trunked system (control + voice channels).
@@ -494,12 +459,6 @@ enum Command {
         /// SNR estimate assumes the spec filter).
         #[arg(long, value_enum, default_value = "spec", hide = true)]
         cqpsk_rx_filter: CliCqpskRxFilter,
-
-        /// How channels reach the 24 kHz IF: channelizer (default) or
-        /// ddc, the per-channel NCO and decimation used before #145.
-        /// Hidden: for A/B comparison only.
-        #[arg(long, value_enum, default_value = "channelizer", hide = true)]
-        front_end: CliFrontEnd,
     },
 
     /// Diagnostic tools for inspecting IQ files and debugging the DSP pipeline.
@@ -621,10 +580,8 @@ fn run() -> Result<()> {
             no_heartbeat,
             quality,
             cqpsk_rx_filter,
-            front_end,
         } => {
             apply_cqpsk_rx_filter(cqpsk_rx_filter)?;
-            let front_end = resolve_front_end(front_end);
             let running = setup_signal_handler()?;
             let settings = parse_settings(&device_settings.settings)?;
             let live = LiveDeviceArgs {
@@ -694,7 +651,6 @@ fn run() -> Result<()> {
                 heartbeat_seconds,
                 quality,
                 channel_frequency: Frequency::from_hz(channel_hz),
-                front_end,
             };
             control_channel::decode_control_channel(&mut sample_source, &cc_config, &running)?;
             check_device_error(&sample_source);
@@ -728,10 +684,8 @@ fn run() -> Result<()> {
             system,
             quality,
             cqpsk_rx_filter,
-            front_end,
         } => {
             apply_cqpsk_rx_filter(cqpsk_rx_filter)?;
-            let front_end = resolve_front_end(front_end);
             let running = setup_signal_handler()?;
             let settings = parse_settings(&device_settings.settings)?;
             let live = LiveDeviceArgs {
@@ -820,7 +774,6 @@ fn run() -> Result<()> {
                 heartbeat_seconds,
                 control_channels: frequency,
                 realtime,
-                front_end,
             };
             let event_sink = (!servers.is_empty())
                 .then_some(&mut servers as &mut dyn trunker::decode::EventSink);
@@ -1366,40 +1319,6 @@ mod tests {
             "boxcar",
         ];
         assert!(Cli::try_parse_from(args).is_err());
-    }
-
-    /// The front end of a parsed `cc` or `trunk` command line.
-    fn parsed_front_end(args: &[&str]) -> CliFrontEnd {
-        match Cli::try_parse_from(args).expect("parses").command {
-            Command::Cc { front_end, .. } | Command::Trunk { front_end, .. } => front_end,
-            _ => panic!("not cc or trunk"),
-        }
-    }
-
-    #[test]
-    fn front_end_defaults_to_the_channelizer_and_ddc_parses() {
-        for command in ["cc", "trunk"] {
-            let default = parsed_front_end(&["p25", command, "--input", "x.iq"]);
-            assert_eq!(FrontEnd::from(default), FrontEnd::Channelizer, "{command}");
-            let args = ["p25", command, "--input", "x.iq", "--front-end", "ddc"];
-            assert_eq!(FrontEnd::from(parsed_front_end(&args)), FrontEnd::Ddc);
-        }
-        let args = ["p25", "cc", "--input", "x.iq", "--front-end", "polyphase"];
-        assert!(Cli::try_parse_from(args).is_err());
-    }
-
-    #[test]
-    fn front_end_is_hidden_from_help() {
-        use clap::CommandFactory;
-        let mut command = Cli::command();
-        for name in ["cc", "trunk"] {
-            let help = command
-                .find_subcommand_mut(name)
-                .expect("subcommand")
-                .render_long_help()
-                .to_string();
-            assert!(!help.contains("front-end"), "{name} help shows it");
-        }
     }
 
     #[test]

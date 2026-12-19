@@ -44,7 +44,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use num_complex::Complex;
-use trunker::dsp::channelizer::{FrontEnd, SingleChannel};
+use trunker::dsp::channelizer::SingleChannel;
 use trunker::p25::nid::NidIntegrityPolicy;
 use trunker::p25::receiver::ReceiverEvent;
 use trunker::params::ReceiverParams;
@@ -91,8 +91,7 @@ fn acquisition_samples(path: &Path, start: u64, limit: u64, added_hz: f64) -> Op
         nid_integrity: NidIntegrityPolicy::Strict,
         sync_timeout_samples: Some(pipeline::CC_SYNC_TIMEOUT_SAMPLES),
     };
-    let mut pipeline = ChannelPipeline::for_front_end(config, FrontEnd::Channelizer)
-        .expect("the IF rate is valid");
+    let mut pipeline = ChannelPipeline::for_channelizer(config).expect("the IF rate is valid");
     let mut file = File::open(path).expect("open the capture");
     file.seek(SeekFrom::Start(start * BYTES_PER_SAMPLE))
         .expect("seek in the capture");
