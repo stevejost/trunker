@@ -1429,3 +1429,36 @@ kept so that C4FM changes are explained too.
     interpolated, synthetic spec C4FM decodes alike from any start
     sample, with symbol instants on or between IF samples, at ±700 Hz
     of carrier offset and at ±100 ppm of symbol clock error.
+- **#158 review (slicer calibrated only from error-free syncs):** a sync
+  detected with bit errors has symbols on the wrong level, often an
+  outer one wrapped past ±4, which drag the outer means; the levels are
+  absolute, so the slicer now keeps its thresholds through such a sync.
+  CQPSK output is byte-identical. Through the C4FM path:
+  - Control channel capture: byte-identical on frequency and tuned 1
+    kHz high. Tuned 2.5 and 3 kHz high and 3 kHz low the TSBKs are
+    byte-identical and only the quality line moves (EVM 6.14 → 6.34%,
+    6.24 → 6.34% and unchanged; deviation error +3, +1 and +0.1 Hz):
+    with fewer calibrations the mid trails the offset a little more.
+  - RUSH: voice frames 59,287 → 59,314, frames expected +27 too:
+    851.825 +9 and 853.1625 +18, LDUs at call edges that the CQPSK
+    decode also finds (851.825 now equals CQPSK; 853.1625 is −9 against
+    it, from −27); 851.825 also gains 2 HDUs and 7 LCs. Calls and TSBKs
+    unchanged, in order. 220 frames change in place, all on weak
+    channels (216 on the weak four, 4 on 851.85), and the low-speed
+    data and ESS shift by a few: LSD words +3 on 852.7375 and on
+    853.1625, +2 on 851.825, +1 on 851.625; ESS +1 on 852.7375, 851.625
+    and 853.1625; LCs +1 on 853.1625, −2 on 851.85. The weak four's
+    impaired share 1.60 → 1.49% (851.625 0.43 → 0.39, 851.825 1.73 →
+    1.54, 852.7375 3.52 → 3.25, 853.1625 2.11 → 2.09); the good
+    channels unchanged.
+  - RUSH1M: the same frame count, calls and TSBKs; 113 frames change
+    in place, all on weak channels (852.7375 77, 853.1625 23, 851.825
+    7, 851.675 3, 851.85 2, 851.625 1); 853.1625 5.41 → 5.07% impaired
+    (weak 2.81 → 2.78%); LCs +1 on 852.7375, −1 each on 853.1625 and
+    851.825, one LSD word lost on 852.7375.
+  - OLD: the same frame count, calls and TSBKs; on 851.85 141 frames
+    change in place, 9.16 → 8.95% impaired, 3 LCs gained and 1 lost,
+    one LSD word changed in place and one ESS lost.
+  - Calibrating the mid alone from every sync, the spread fixed at 3
+    levels, was measured too and rejected: RUSH weak 1.60 → 1.47% but
+    851.825 −9 frames, RUSH1M weak 2.81 → 2.84% (851.625 0.98 → 1.15%).
