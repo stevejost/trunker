@@ -1178,32 +1178,39 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   nearly all of whose hexbits, failed their Hamming words and were read
   as 0; no call's encryption verdict changed. 13 link control lines are
   gone, each an all-zero LC (talkgroup 0, not the grant's) from an LDU1
-  with 20 of 24 hexbits erased. 17 link control lines are new, from LDU1s
-  with their last 8 hexbits (16) or 4 (1) erased: the 8 GRP_V_CH_USR
-  name their grant's talkgroup, 4 are GRP_V_CH_UPDT and 5 adjacent-site
-  broadcasts. The test's comment lists them by channel. RUSH1M: 4 ESS
-  and 1 LC gone (all zero), 2 GRP_V_CH_UPDT new. OLD: 9 ESS and 3 LC
-  gone (all zero), 5 LC new (3 GRP_V_CH_USR naming their grant's
-  talkgroup, 2 GRP_V_CH_UPDT), and one right GRP_V_CH_USR on 851.85 is
-  lost: a word beyond both new rules that the old decoder reached by
-  reading its erased hexbits as 0. The CC capture's output is
-  byte-identical.
+  with 20 of 24 hexbits erased. 17 link control lines are new, from
+  LDU1s with their last 8 hexbits (16) or 4 (1) erased: the 8
+  GRP_V_CH_USR name their grant's talkgroup, 4 are GRP_V_CH_UPDT and 5
+  adjacent-site broadcasts. Per frequency (MHz: ESS gone / LC gone / LC
+  new): 851.05 1/0/1, 851.2625 3/0/0, 851.325 1/0/0, 851.3875 2/3/1,
+  851.4375 0/1/1, 851.65 0/0/1, 851.8 1/2/3, 851.825 7/0/1, 852.25
+  0/0/1, 852.3 2/0/0, 852.4625 0/0/1, 852.575 3/0/1, 852.6875 2/1/1,
+  852.7375 1/1/1, 853.1625 1/0/0, 853.6125 2/2/2, 853.7125 0/2/0, 853.8
+  0/1/1, 853.9 1/0/1. RUSH1M: 4 ESS and 1 LC gone (all zero), 2
+  GRP_V_CH_UPDT new. OLD: 9 ESS and 3 LC gone (all zero), 5 LC new (3
+  GRP_V_CH_USR naming their grant's talkgroup, 2 GRP_V_CH_UPDT), and one
+  right GRP_V_CH_USR on 851.85 is lost: a word beyond both new rules
+  that the old decoder reached by reading its erased hexbits as 0. The
+  CC capture's output is byte-identical.
 - **#224 (source erasures):** the default output is unchanged (digest,
   lines, voice frames, calls, every TSBK). Every `call_quality` and
   `channel_quality` line gains `source_erasure` (the CC captures'
   `channel_quality` line too, at 0). 50 `FC0` frames in 20
-  mid-transmission runs, each directly followed by clean speech, move
-  from `repeated` to it, with their 15 corrected bits each, in 4 calls:
-  851.05 13 frames (channel impaired 0.57 → 0%), 851.325 12 (0.24 →
-  0), 851.75 4 (0.18 → 0) and 852.3 21 (0.53 → 0). In those calls and
-  channels `repeated_pct`, `impaired_pct`, `corrected_bits_mean` and
-  `fec_ber_pct` fall with it; `frames_expected` and `mos_estimate` are
-  unchanged, as the erasures stay expected and still count as loss for
-  the listener. No other count changes (restoring εR after a run
-  reclassified no frame). Clear calls' impaired share 0.534 → 0.445%.
-  Every channel under 5° phase error now reads 0.0% impaired. RUSH1M:
-  3 frames in 2 calls on 851.2625 (0.48 → 0%); OLD: none, and only the
-  new field. The fill (#221) is unchanged on all three: 302, 35 and 98.
+  mid-transmission runs, each directly followed by a clean frame (none
+  of them the IMBE silence frame), move from `repeated` to it, with
+  their 15 corrected bits each, in 4 calls: 851.05 13 frames (channel
+  impaired 0.57 → 0%), 851.325 12 (0.24 → 0), 851.75 4 (0.18 → 0) and
+  852.3 21 (0.53 → 0). In those calls and channels `repeated_pct`,
+  `impaired_pct`, `corrected_bits_mean` and `fec_ber_pct` fall with it;
+  `frames_expected` and `mos_estimate` are unchanged, as the erasures
+  stay expected and still count as loss for the listener. No other count
+  changes (restoring εR after a run reclassified no frame). Clear calls'
+  impaired share 0.534 → 0.445%. Every channel under 5° phase error now
+  reads 0.0% impaired. RUSH1M: 3 frames in 2 calls on 851.2625 (0.48 →
+  0%); OLD: none, and only the new field. The fill (#221) is unchanged
+  on all three: 302, 35 and 98. Limiting the terminator's proof to the
+  run's part in the last LDU (#224 review) changes no output line on the
+  three recordings.
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 

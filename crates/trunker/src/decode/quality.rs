@@ -190,7 +190,7 @@ pub struct EventQuality {
     /// be the end-of-transmission fill: they move from their classes to
     /// the fill count.
     pub fill: FillFrames,
-    /// Frames counted earlier that this event (a clean speech frame)
+    /// Frames counted earlier that this event (a clean voice frame)
     /// proved to be a source erasure (#224): they move from their classes
     /// to the source erasure count.
     pub source_erasure: FillFrames,
@@ -580,9 +580,9 @@ pub struct CallQuality {
     /// The transmitter's end-of-transmission fill (#221): decoded, but in
     /// no other count, so not in the decoded or expected frames.
     pub fill: u64,
-    /// The transmitter's `FC0` vector in place of speech, with clean
-    /// speech after it (#224): decoded and expected, received as sent, but
-    /// no speech for the listener. In no class, and not impaired.
+    /// The transmitter's `FC0` vector in place of voice, with a clean
+    /// voice frame after it (#224): decoded and expected, received as
+    /// sent, but no voice for the listener. In no class, and not impaired.
     pub source_erasure: u64,
     /// Frames expected but never decoded.
     pub lost: u64,

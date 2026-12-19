@@ -1366,8 +1366,9 @@ pub struct QualityFiguresJson {
     /// The transmitter's end-of-transmission fill (#221): decoded, but not
     /// speech, so in no other count or figure.
     pub fill: u64,
-    /// The transmitter's `FC0` vector in place of speech, with clean
-    /// speech after it (#224): expected, but in no class and not impaired.
+    /// The transmitter's `FC0` vector in place of voice, with a clean
+    /// voice frame after it (#224): expected, but in no class and not
+    /// impaired.
     pub source_erasure: u64,
     /// Frames expected but never decoded.
     pub lost: u64,

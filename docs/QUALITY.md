@@ -64,7 +64,7 @@ A dash means there was nothing to measure.
 | `muted` | frames | Muted, because the error rate εR is above 0.0875. |
 | `silence` | frames | Silence frames: b0 is 216 to 219, the values TIA-102.BAAA-B §3 reserves to encode silence. Not damage. |
 | `fill` | frames | The transmitter's end-of-transmission fill (#221): decoded, but not speech, so it is in no other count or figure, including `frames_expected`, the percentages, `corrected_bits_mean`, `fec_ber_pct` and `mos_estimate`. See [below](#the-end-of-transmission-fill-221). |
-| `source_erasure` | frames | The transmitter's `FC0` vector sent in place of speech, with clean speech after it (#224): received as sent, so not in `repeated` or `impaired_pct`, but no speech for the listener, so loss in `mos_estimate`. In `frames_expected`. See [below](#source-erasures-224). |
+| `source_erasure` | frames | The transmitter's `FC0` vector sent in place of voice, with a clean voice frame after it (#224): received as sent, so not in `repeated` or `impaired_pct`, but no speech for the listener, so loss in `mos_estimate`. In `frames_expected`. See [below](#source-erasures-224). |
 | `lost` | frames | Never decoded. A frame is lost when its whole LDU was missed between two LDUs of one transmission. It is also lost when its LDU ended before all 9 frames decoded, through a Golay failure or lost sync. LDUs missed before a transmission's first decoded LDU or after its last one are not counted, nor is a final partial LDU when the call ends by timeout with no terminator or next NID. So `lost` is a lower bound, most of all on weak channels. |
 | `*_pct` | % | Each count above as a share of `frames_expected` (2 decimals). |
 | `impaired_pct` | % | (repeated + muted + lost) / frames_expected: what the receive path damaged or lost. Source erasures arrived as sent, so they are not in it. This is the headline figure. |
@@ -162,8 +162,8 @@ terms:
   Bpl rates.
 - *Muted* frames are lost: the decoder replaced them with comfort noise.
 - *Lost* frames are lost: they never arrived.
-- *Source erasures* are lost: they arrived, but carry no speech where
-  the talker was speaking (see below). They are no fault of the
+- *Source erasures* are lost: they arrived, but carry no voice in the
+  middle of a transmission (see below). They are no fault of the
   receiver, which is why `impaired_pct` leaves them out.
 - *Fill* frames count neither way: they are not part of the speech
   sent (see below).
@@ -212,9 +212,12 @@ only when it is proven to be the end-of-transmission fill:
 - the next NID is a terminator (TDU or TDULC) that decoded, one LDU
   period after that LDU's NID, so no LDU was missed in between.
 
-A run may span LDUs, if each LDU it runs through decoded all 9 frames
-and the next LDU's NID decoded one LDU period later (none of the three
-recordings has such a run to a terminator).
+Only the part of a run in that last LDU is fill: BAAA-B §7.2.3 has the
+transmitter complete the current LDU, so fill vectors in an earlier LDU
+are outside it and unproven. A run that began in an earlier LDU (and
+reached its ninth frame) keeps that part as counted. Only the source
+erasure proof (below) takes a run across LDUs. None of the three
+recordings has a run that crosses an LDU into a terminator.
 
 The frames are counted as usual as they arrive. The terminator moves
 them out of `repeated`, `silence` (and `muted`) and their corrected bits
@@ -239,9 +242,10 @@ decoded as the IMBE silence frame `040CFD7BFB7DF27B3D9E44`, the one
 SRRCS ends most of its other transmissions with, so the vocoder's own
 overlap-add fades the last speech frame out within 20 ms with no step.
 Playback cannot look ahead, so this also applies to the rare runs in
-mid-transmission (50 frames in 4 calls of the rush-hour capture), where the transmitter sent no voice: they play as silence
-where BABA-A §7.7 would repeat (decided on #221). The quality figures
-count those as source erasures (below).
+mid-transmission (50 frames in 4 calls of the rush-hour capture), where
+the transmitter sent no voice: they play as silence where BABA-A §7.7
+would repeat (decided on #221). The quality figures count those as
+source erasures (below).
 
 The vocoder decides each frame with the classifier's own repeat and mute
 rules and updates εR on every frame it decodes, as BABA-A Eq 96
@@ -278,42 +282,50 @@ excluded.
 
 SRRCS also sends the `FC0` vector in the middle of a transmission, in
 place of voice frames: single frames and short runs (1 to 10 frames)
-between clean speech frames. On the rush-hour capture there are 50 such
-frames in 20 runs in 4 clear calls, all on clean channels (851.05,
-851.325, 851.75 and 852.3; 2.0 to 3.9° phase error), and every frame
-next to them decoded with no bit errors. On RUSH1M there are 3 frames
-(851.2625), on OLD none. The speech frames either side often decode to
-nearly the same u_0, which carries the pitch (0x195, then the `FC0`
-frame, then 0x197), so the talker was speaking: the frames were lost
-before the transmitter, on the subscriber's uplink or the
-infrastructure's links, and the transmitter sent the vector in their
-place. The frames are not RF damage: each is the `FC0` pattern,
-received bit for bit. Of the 86,951 voice frames of the three
-recordings, the 399 that decode to the exact vector are all the
-received pattern itself, 0 bits off; 16 more lie 1 to 9 bits off
-(`FC0` frames with bit errors, see #225 below), one 24 bits off, and
-every other frame 48 or more.
+between clean frames. On the rush-hour capture there are 50 such frames
+in 20 runs in 4 clear calls, all on clean channels (851.05, 851.325,
+851.75 and 852.3; 2.0 to 3.9° phase error), and every frame next to them
+decoded with no bit errors. On RUSH1M there are 3 frames in 2 runs
+(851.2625), on OLD none.
+
+What the rule below proves is that the transmission went on after the
+run. It does not prove that the talker was speaking: the IMBE silence
+frame `040CFD7BFB7DF27B3D9E44` (b0 = 6) qualifies as the clean frame
+too. On the rush-hour capture none of the 20 runs is followed by the
+silence frame, and the speech frames either side often decode to nearly
+the same u_0, which carries the pitch (0x195, then the `FC0` frame, then
+0x197): there the talker was speaking, and the frames were most likely
+lost before the transmitter, on the subscriber's uplink or the
+infrastructure's links, with the vector sent in their place. On RUSH1M
+one of the 2 runs (2 frames) is followed by the silence frame. Either
+way the frames are not RF damage: each is the `FC0` pattern, received
+bit for bit. Of the 86,951 voice frames of the three recordings, the 399
+that decode to the exact vector are all the received pattern itself, 0
+bits off; 16 more lie 1 to 9 bits off (`FC0` frames with bit errors,
+see #225 below), one 24 bits off, and every other frame 48 or more.
 
 The spec has no mid-transmission fill. b0 = 252 is reserved (BAAA-B
 §3) and invalid (BABA-A §7.7, which repeats the previous frame for it),
 and BABA-A §17 (Table 21) uses an invalid frame (b0 = 240, the rest
 zero) for the same purpose when it converts a half-rate erasure to full
-rate: a frame the source never had. So these frames are the transmitter's erasures, and
-the listener misses the speech they replace, whatever the receiver.
+rate: a frame the source never had. So these frames are the
+transmitter's erasures, and the listener gets no voice in their place,
+whatever the receiver.
 
 **The rule.** A run of `FC0` frames counts as `source_erasure` when:
 
 - every frame of the run is the exact `FC0` vector after FEC, in a
   clear transmission (a `D80` silence frame in the run makes it not
   one: `D80` is silence, already no loss);
-- the next voice frame is clean speech: a pitch b0 (0 to 207) and no
-  corrected bits. A fill frame damaged by noise keeps most of its words
-  at their correction limit, so it does not decode clean;
+- the next voice frame is clean: a pitch b0 (0 to 207, which the IMBE
+  silence frame's 6 is too) and no corrected bits. A fill frame damaged
+  by noise keeps most of its words at their correction limit, so it does
+  not decode clean;
 - no NID but an LDU's comes between them, and the run's LDUs decoded
   all 9 frames and followed each other one LDU period apart, so the
   speech is the same transmission's and no frame was lost between.
 
-The speech frame moves the run's frames out of `repeated` and their
+The clean frame moves the run's frames out of `repeated` and their
 corrected bits out of `corrected_bits`, and sets εR back to its value
 before the run, as playback, which never fed the run to the vocoder,
 left it. A run that does not qualify (followed by a corrected, silence
@@ -336,7 +348,10 @@ does.
 
 With them out, every rush-hour channel with less than 5° phase error
 reads 0.0% impaired; the impaired share is left on the six channels
-with 6.2 to 11° phase error.
+with 6.2 to 11° phase error. That share is an upper bound on their RF
+loss: the rule needs a clean frame after the run, so on a weak channel
+a source erasure followed by a corrected frame, or itself damaged, stays
+counted as repeated.
 
 ## Tails split by a damaged fill frame (#225)
 
