@@ -27,8 +27,10 @@ before it merges:
   (not over each decoder's own LDUs, which a gain in weak LDUs would lower);
 - transmissions captured, and first LDU lost.
 
-CPU is not gated by these numbers: the competitor runs shared the machine.
-A CPU claim needs its own ABBA measurement (docs/TUNING.md).
+CPU is not gated by these numbers: the scoreboards' CPU columns come from
+single runs that shared the machine. The CPU comparison is the ABBA table
+under [Cost, measured](#cost-measured); a CPU claim for a change needs its
+own ABBA measurement (docs/TUNING.md).
 
 ## Scoreboard
 
@@ -109,11 +111,49 @@ What it shows:
     9 of 72 transmissions (12.5%) against 6 of the 71 SDRTrunk captured
     (8.5%). On RUSH the two are close (2.1% against 2.7%). The
     voice-channel acquisition work in #116 and #162/#163 targets this.
-- **Cost.** trunker uses the least CPU of the three decoders that follow
-  every channel: 0.04 to 0.11 core for the whole band. SDRTrunk uses 0.09
-  to 0.30 core and OP25 1.3 to 5.3 cores. trunker's figure is user time
-  only (see Limits). DSD-FME uses about 0.04 core, but it follows one
-  channel at a time.
+- **Cost.** Measured ABBA on an idle machine (below), trunker uses the
+  least CPU of the three decoders that follow every channel: 0.13 core on
+  RUSH1M and 0.05 core on OLD for the whole band, user plus system.
+  SDRTrunk uses 2.3 to 2.7 times as much (0.30 and 0.13 core) and OP25 26
+  to 38 times as much (5.0 and 1.2 cores). DSD-FME uses about 0.05 core,
+  but it follows one channel at a time.
+
+## Cost, measured
+
+The scoreboards' CPU columns come from the frozen runs, which shared the
+machine with each other, and trunker's there is user time only. This table
+is a separate measurement. Each decoder ran alone on an otherwise idle
+32-thread machine, on RUSH1M and OLD, twice, in ABBA order: trunker, OP25,
+SDRTrunk, DSD-FME, then the reverse. trunker ran through `tools/decode.py`
+with a fresh cache key, so it really decoded; both runs' outputs were
+byte-identical to the cached decodes the scoreboards use. The competitors
+ran through the same harnesses and configurations as the scoreboard runs.
+CPU is user plus system from `/usr/bin/time -v` (trunker: `tools/decode.py`'s
+accounting). User and system are the means of the two runs; cores used and
+"x real time, one core" use the mean total.
+
+| Recording | Decoder | CPU user s | CPU sys s | CPU s, run 1 / run 2 | Cores used | x real time, one core | Wall s, run 1 / run 2 | Max RSS MB |
+|---|---|---|---|---|---|---|---|---|
+| RUSH1M | trunker | 6.41 | 1.49 | 8.05 / 7.76 | 0.131 | 7.7 | 6.0 / 5.7 | 23 |
+| RUSH1M | op25 | 93.31 | 210.43 | 307.36 / 300.11 | 5.020 | 0.2 | 66.0 / 65.9 | 1610 |
+| RUSH1M | sdrtrunk | 16.99 | 0.97 | 17.34 / 18.58 | 0.297 | 3.4 | 60.5 / 60.5 | 596 |
+| RUSH1M | dsd-fme | 2.42 | 0.35 | 2.72 / 2.82 | 0.046 | 21.8 | 60.5 / 60.5 | 22 |
+| OLD | trunker | 9.77 | 1.87 | 12.55 / 10.73 | 0.047 | 21.3 | 11.1 / 9.3 | 23 |
+| OLD | op25 | 101.42 | 202.96 | 304.34 / 304.43 | 1.229 | 0.8 | 253.1 / 253.2 | 218 |
+| OLD | sdrtrunk | 26.80 | 4.57 | 30.08 / 32.64 | 0.127 | 7.9 | 249.8 / 249.9 | 275 |
+| OLD | dsd-fme | 12.11 | 1.78 | 13.84 / 13.94 | 0.056 | 17.8 | 247.7 / 247.7 | 26 |
+
+- The competitors replay at real time, so their wall time is the
+  recording's length. trunker's wall time is its decode time.
+- DSD-FME's figures add its `cc` and `trunk` runs, and leave out the
+  rtl_tcp emulator's CPU, which stands in for the dongle.
+- SDRTrunk's figures include JVM start-up and leave out the harness's
+  CF32-to-int16 conversion on OLD.
+- OP25's system time is two thirds of its CPU. GNU Radio runs a thread per
+  block across its 17 receiver chains. Its RUSH1M memory is the iqsrc
+  reader artefact (see Limits).
+- RUSH and CC were not re-timed; their CPU columns in the scoreboards are
+  the single shared-machine runs.
 
 ## Recordings
 
@@ -453,21 +493,29 @@ uses a frozen competitor set.
 - **Competitors are not deterministic.** OP25 and SDRTrunk replay at real
   time, and their trunking timers run on the wall clock.
   - Repeat runs differ by a few TSBKs (RUSH1M: OP25 2412 every time;
-    SDRTrunk 2412, 2414 and 2413; OLD: SDRTrunk 9891 and 9878) and by a
-    few LDUs (OP25 1611 to 1622).
+    SDRTrunk 2412, 2414, 2413, 2415 and 2415; OLD: SDRTrunk 9891, 9878,
+    9878 and 9878) and by a few LDUs (RUSH1M: OP25 1611 to 1622; OLD:
+    OP25 937 to 941).
   - A competitor's run-to-run change also moves trunker's transmission
     figures: re-scoring RUSH1M with another OP25 run turned 72
     transmissions into 71. Hence the frozen set for the gate.
   - DSD-FME repeats exactly under equal load. Its trunk-following results
-    shift with machine load.
+    shift with machine load: on OLD the frozen run, made with other
+    decoders running, has 634 LDUs, and two runs on an idle machine had
+    567 each. Its control-channel runs did not change (RUSH1M 2393, OLD
+    8863).
+  - trunker's repeat decodes of RUSH1M and OLD were byte-identical.
 - **The scorer is deterministic.** Its outputs are byte-identical for the
   same inputs.
-- **CPU figures are provisional.** The competitor runs shared the machine
-  with each other.
-- **trunker's system time is missing.** The trunker decodes in the cache
-  were made before `tools/decode.py` recorded system CPU and peak memory,
-  so trunker's CPU here is user time only, while the competitors' is user
-  plus system.
+- **The scoreboards' CPU columns are single runs.** The competitor runs
+  there shared the machine with each other. The CPU comparison is the ABBA
+  table under [Cost, measured](#cost-measured), which covers RUSH1M and
+  OLD only.
+- **trunker's system time is missing from the scoreboards.** The trunker
+  decodes in the cache were made before `tools/decode.py` recorded system
+  CPU and peak memory, so trunker's CPU there is user time only, while the
+  competitors' is user plus system. The ABBA table has it: system time is
+  16% to 19% of trunker's CPU.
 - **Audio synthesis differs.** OP25 and DSD-FME decode IMBE to audio;
   SDRTrunk (without JMBE) and trunker (without `--decode-audio`) do not.
   Their CPU figures include or leave out that work accordingly.
