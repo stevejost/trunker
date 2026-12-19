@@ -107,6 +107,13 @@ class TsbkKeyTest(unittest.TestCase):
         protected = bytes([0x40]) + GRANT[1:10]
         self.assertIn("data", normalized.tsbk_from_octets(protected.hex())[3])
 
+    def test_withheld_messages_keep_no_argument_octets(self):
+        for opcode in (0x18, 0x1C, 0x2B):
+            octets = tsbk_octets(opcode, 0x00, [0x12, 0x34, 0x56, 0x78, 0x9A, 0x0B, 0x0C, 0x0D])
+            self.assertEqual(normalized.tsbk_from_octets(octets[:10].hex())[3], {})
+            line = {"opcode": "0x%02X" % opcode, "manufacturer_id": 0, "last_block": False}
+            self.assertEqual(normalized.tsbk_from_trunker(line)[3], {})
+
     def assert_octets_match_line(self, opcode, args, line):
         """The octet parse of `args` gives the same fields as trunker's `line`."""
         octets = tsbk_octets(opcode, 0x00, args)

@@ -343,8 +343,13 @@ MOTOROLA_FIELDS = {
     0x03: lambda b: {"channel_a": _u16(b, 2), "supergroup_a": _u16(b, 4), "channel_b": _u16(b, 6),
                      "supergroup_b": _u16(b, 8)},
 }
-# Messages trunker parses but this module keys by name only.
-NAME_ONLY = {TIME_DATE_ANN}
+# Standard messages whose arguments trunker withholds (STS_UPDT, MSG_UPDT,
+# LOC_REG_RSP: WITHHELD_STANDARD_OPCODES in p25/tsbk.rs), so no decoder's
+# argument octets are kept for them.
+WITHHELD = {0x18, 0x1C, 0x2B}
+# Messages trunker parses but this module keys by name only, and the
+# withheld ones.
+NAME_ONLY = {TIME_DATE_ANN} | WITHHELD
 # trunker's message names (AABC-E), for showing octet-only decoders' TSBKs.
 STANDARD_NAMES = {
     0x00: "GRP_V_CH_GRANT", 0x02: "GRP_V_CH_GRANT_UPDT", 0x03: "GRP_V_CH_GRANT_UPDT_EXP",

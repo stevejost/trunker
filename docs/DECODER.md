@@ -766,7 +766,9 @@ any recording (#182). SCCB_EXP's Channel (T) is a control channel
 candidate, as SCCB's channels are.
 
 Not parsed, by choice: STS_UPDT (0x18), MSG_UPDT (0x1C) and LOC_REG_RSP
-(0x2B) wait for a maintainer decision (CLAUDE.md, sensitive data).
+(0x2B) wait for a maintainer decision (CLAUDE.md, sensitive data). Until
+then their arguments are withheld: each is emitted as UNKNOWN with its
+opcode and no `data` (`WITHHELD_STANDARD_OPCODES` in `p25/tsbk.rs`).
 RAD_MON_ENH_CMD and the extended (MBT) formats have no single-TSBK form.
 
 Under the Motorola MFID ($90), 0x00, 0x02 and 0x03 are MOT_GRG_ADD_CMD,

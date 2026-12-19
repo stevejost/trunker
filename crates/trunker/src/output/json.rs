@@ -665,6 +665,9 @@ pub enum TsbkFields {
         /// Raw payload bytes as hex string.
         data: String,
     },
+    /// An UNKNOWN line with no payload: a standard message whose
+    /// arguments are withheld (`WITHHELD_STANDARD_OPCODES`).
+    Withheld {},
 }
 
 /// The frequency to listen to on a channel, in MHz, or None.
@@ -1128,6 +1131,8 @@ pub fn to_json_value(nac: Nac, tsbk: &Tsbk, ident_table: &IdentTable) -> TsbkJso
         TsbkPayload::Protected { data } => TsbkFields::Protected { data: hex(data) },
 
         TsbkPayload::Unknown { data } => TsbkFields::Unknown { data: hex(data) },
+
+        TsbkPayload::Withheld => TsbkFields::Withheld {},
     };
 
     TsbkJson {
@@ -2076,6 +2081,24 @@ mod tests {
         assert_eq!(v["name"], "UNKNOWN");
         assert_eq!(v["opcode"], "0x0F");
         assert_eq!(v["data"], "1122334455667788");
+    }
+
+    #[test]
+    fn json_withheld_opcode_has_no_payload() {
+        // Standard 0x18, 0x1C and 0x2B: UNKNOWN with the header keys only.
+        for opcode in [0x98, 0x9C, 0xAB] {
+            let data = [opcode, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+            let v = json_value(&data, &IdentTable::new());
+
+            assert_eq!(v["name"], "UNKNOWN", "{v}");
+            assert_eq!(v["opcode"], format!("0x{:02X}", opcode & 0x3F));
+            let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(
+                keys,
+                ["last_block", "manufacturer_id", "nac", "name", "opcode"],
+                "{v}"
+            );
+        }
     }
 
     /// An identifier table with SRRCS identifier 0: base 851.00625 MHz,

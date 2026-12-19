@@ -383,7 +383,7 @@ All messages include fields suitable for filtering with `jq` or any JSON-aware t
 | `emergency_alarm` | `ACK_RSP_FNE` (the acknowledged service is an emergency alarm) |
 | `system_time` | `SYNC_BCST`, in the system's own time base, which need not be UTC, so it carries no zone (e.g. `"2026-02-17T04:17:53.700"`). `system_time_unreliable` is `true` when the system says its time may be wrong. Also `tdma_unsynced`, `microslot_unlocked`, `minute_correction_us`, `local_time_offset_minutes` |
 | `utc_date`, `utc_time`, `local_time_offset_minutes` | `TIME_DATE_ANN`: UTC, each `null` unless the system marks it valid. Prefer it to `SYNC_BCST` when a system sends both |
-| `data` | `PROTECTED` (the name of every protected line): a TSBK whose opcode and arguments are encrypted. Its `opcode` is shown raw; nothing else is decoded. `UNKNOWN` lines also carry the raw `data` |
+| `data` | `PROTECTED` (the name of every protected line): a TSBK whose opcode and arguments are encrypted. Its `opcode` is shown raw; nothing else is decoded. `UNKNOWN` lines also carry the raw `data`, except standard opcodes 0x18, 0x1C and 0x2B, whose arguments are withheld |
 
 **Fields present on every voice event:**
 

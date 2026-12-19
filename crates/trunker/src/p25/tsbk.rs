@@ -702,6 +702,9 @@ pub enum TsbkPayload {
         /// Raw payload bytes (2..10).
         data: [u8; 8],
     },
+    /// An unparsed standard message whose argument bytes are dropped, not
+    /// kept: see [`WITHHELD_STANDARD_OPCODES`]. Its name is UNKNOWN.
+    Withheld,
 }
 
 /// The address in an ACK_RSP_FNE, chosen by its extended address (EX) flag.
@@ -1063,6 +1066,9 @@ fn parse_standard_payload(opcode: TsbkOpcode, data: &[u8; 12]) -> TsbkPayload {
         TsbkOpcode::NetworkStatusBroadcast => parse_network_status_broadcast(data),
         TsbkOpcode::AdjacentStatusBroadcast => parse_adjacent_status_broadcast(data),
         TsbkOpcode::IdentifierUpdate => parse_identifier_update(data),
+        TsbkOpcode::Unknown(opcode) if WITHHELD_STANDARD_OPCODES.contains(&opcode) => {
+            TsbkPayload::Withheld
+        }
         TsbkOpcode::Unknown(_) => parse_unknown(data),
     }
 }
@@ -1705,6 +1711,12 @@ fn parse_motorola_group_regroup_channel_grant_update(data: &[u8; 12]) -> TsbkPay
         supergroup_b: TalkgroupId::new(u16::from_be_bytes([data[8], data[9]])),
     }
 }
+
+/// Standard opcodes whose arguments are withheld: STS_UPDT (0x18),
+/// MSG_UPDT (0x1C) and LOC_REG_RSP (0x2B) are not parsed and their
+/// argument bytes are not emitted, raw or decoded, until the maintainer
+/// decides on them (CLAUDE.md, sensitive data).
+pub const WITHHELD_STANDARD_OPCODES: [u8; 3] = [0x18, 0x1C, 0x2B];
 
 /// Parse an unknown or unhandled (MFID, opcode) pair.
 fn parse_unknown(data: &[u8; 12]) -> TsbkPayload {
@@ -3842,5 +3854,27 @@ mod tests {
             response.additional,
             ResponseInfo::Unknown([0x00, 0x00, 0x0C])
         );
+    }
+
+    #[test]
+    fn withheld_standard_opcodes_keep_no_arguments() {
+        // Standard MFID: no argument byte survives the parse.
+        for opcode in WITHHELD_STANDARD_OPCODES {
+            let parsed = parse(&make_tsbk(0x80 | opcode, MFID_STANDARD, SCCB_EXP_BODY)).unwrap();
+            assert_eq!(parsed.header.opcode, TsbkOpcode::Unknown(opcode));
+            assert_eq!(parsed.header.message_name(), "UNKNOWN", "{opcode:#04X}");
+            assert!(
+                matches!(parsed.payload, TsbkPayload::Withheld),
+                "{opcode:#04X}"
+            );
+        }
+        // A vendor MFID gives the opcodes other meanings: raw as before.
+        for opcode in WITHHELD_STANDARD_OPCODES {
+            let parsed = parse(&make_tsbk(0x80 | opcode, MFID_MOTOROLA, SCCB_EXP_BODY)).unwrap();
+            match parsed.payload {
+                TsbkPayload::Unknown { data } => assert_eq!(data, SCCB_EXP_BODY),
+                other => panic!("expected Unknown for {opcode:#04X}, got {other:?}"),
+            }
+        }
     }
 }
