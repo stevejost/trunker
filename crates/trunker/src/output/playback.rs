@@ -22,9 +22,12 @@
 //! stays at its value before the fill. The quality classifier counts the
 //! fill as received (the `FC0` frame's 15 corrected bits included) until
 //! the run is proven to be the end-of-transmission fill, then restores εR
-//! to its value before the run (`decode/quality.rs`). So after a proven
-//! fill the two error rates agree again (#150); they differ only across a
-//! run the proof does not reach.
+//! to its value before the run (`decode/quality.rs`). So a proven fill
+//! leaves the two error rates as they were before it (#150). After a run
+//! the proof does not reach, the classifier's εR stays above the
+//! vocoder's, by a gap that decays by Eq 96's 0.95 per frame. Voice
+//! frames before a channel's carrier acquisition (its first good NID),
+//! which the vocoder never decodes, also move only the classifier's εR.
 //!
 //! Playback cannot look ahead, so it does this wherever a fill vector
 //! arrives. A run in mid-transmission (on SRRCS rare, about 50 frames in
