@@ -324,6 +324,20 @@ bench (`p25 debug probe --set voice.soft_decision=0`, or a sweep point).
 Production always decodes soft; there is no `p25 trunk` option. For a
 full-recording A/B, compare against a binary built before #167.
 
+Two ignored tests in `crates/trunker/tests/soft_decision.rs` measure it
+(`cargo test --release -p trunker --test soft_decision -- --ignored
+--nocapture`):
+
+- `synthetic_sweep` sends known voice LDUs and TSDUs through the CQPSK
+  modulator, white noise (and a flat 10 Hz two-ray beat) and the real
+  receiver, decodes every frame and TSBK hard and soft from the same
+  received symbols, and prints error rates against the truth and the
+  Es/N0 gain at 1% (about a minute).
+- `clip_frame_pairs` decodes the IF clips named in
+  `TRUNKER_SOFT_AB_CLIPS` (comma-separated) with `voice.soft_decision` 1
+  and 0, and writes one JSON line per voice frame with both decodes and
+  their vocoder classes to `TRUNKER_SOFT_AB_OUT`.
+
 ## The probe
 
 `p25 debug probe` decodes **one** channel with the chosen parameters,
