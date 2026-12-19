@@ -320,21 +320,13 @@ impl Default for C4fmParams {
 }
 
 /// Voice frame FEC decoding (#167).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct VoiceParams {
     /// Decode the IMBE Golay and Hamming chunks with Chase-2 on the soft
-    /// levels; false decodes the hard decisions only, as before #167.
+    /// levels; false (the default) decodes the hard decisions only. Hard
+    /// by default: soft voice decoding has not yet shown, on the
+    /// recordings, that the frames it changes are right (#167).
     pub soft_decision: bool,
-}
-
-impl Default for VoiceParams {
-    fn default() -> Self {
-        Self {
-            // Hard decisions: soft voice decoding has not yet shown, on
-            // the recordings, that the frames it changes are right (#167).
-            soft_decision: false,
-        }
-    }
 }
 
 impl VoiceParams {
