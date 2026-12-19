@@ -61,9 +61,9 @@ pub struct CallBook {
     /// Operator-assigned system name sent in every `call_start`.
     system: String,
     calls: HashMap<CallId, OpenCall>,
-    /// Each active patch's `patch_started`, with its current members, by
-    /// supergroup.
-    patches: BTreeMap<u32, Event>,
+    /// Each active patch as its `patch_started` replay carries it (start
+    /// time, current members), by supergroup.
+    patches: BTreeMap<u32, Patch>,
     /// Reused buffer for the leveled block last released.
     pcm: Vec<i16>,
     /// The talkgroups of the call that ended last, for its last block.
@@ -238,23 +238,18 @@ impl CallBook {
             timestamp_ms: unix_millis(now),
         };
         let (event, replay) = match event {
-            PatchEvent::Started(_) => {
-                let started = Event::PatchStarted(patch);
-                (started.clone(), Some(started))
-            }
+            PatchEvent::Started(_) => (Event::PatchStarted(patch.clone()), Some(patch)),
             PatchEvent::Updated(_) => {
-                let replay = match self.patches.get(&supergroup) {
-                    Some(Event::PatchStarted(started)) => Patch {
+                // Keep the start time; a patch never started here is
+                // replayed from this update.
+                let replay = self.patches.get(&supergroup).map_or_else(
+                    || patch.clone(),
+                    |started| Patch {
                         members: patch.members.clone(),
                         ..started.clone()
                     },
-                    // Never started here: replay it from this update.
-                    _ => patch.clone(),
-                };
-                (
-                    Event::PatchUpdated(patch),
-                    Some(Event::PatchStarted(replay)),
-                )
+                );
+                (Event::PatchUpdated(patch), Some(replay))
             }
             PatchEvent::Ended(_) => (Event::PatchEnded(patch), None),
         };
@@ -262,7 +257,7 @@ impl CallBook {
             Some(started) => self.patches.insert(supergroup, started.clone()),
             None => self.patches.remove(&supergroup),
         };
-        (supergroup, event, replay)
+        (supergroup, event, replay.map(Event::PatchStarted))
     }
 
     /// Number of open calls.
