@@ -1420,9 +1420,10 @@ impl ChannelManager {
     /// starts at the centre of the right quadrant's basin, where a loop
     /// left with the LO error could lock 90 degrees off (#116, #162). Its
     /// timing loop is centred on the sample clock error the same reference
-    /// implies (#163).
+    /// implies (#163). Its tracking loops are the voice channel's, slower
+    /// than the control channel's (#201).
     fn new_voice_pipeline(&self, frequency: Frequency) -> Result<ChannelPipeline, DecimationError> {
-        let mut pipeline = ChannelPipeline::for_channelizer(self.pipeline_config)?;
+        let mut pipeline = ChannelPipeline::for_voice_channelizer(self.pipeline_config)?;
         pipeline.set_voice_frequency(frequency);
         if let Some(lo_error) = self.lo_error {
             pipeline.seed_lo_error(lo_error);
@@ -2732,7 +2733,7 @@ mod tests {
             frequency: Frequency::from_hz(851_062_500),
             talkgroup: TalkgroupId::new(100),
             source: SourceId::new(0),
-            pipeline: ChannelPipeline::for_channelizer(PipelineConfig {
+            pipeline: ChannelPipeline::for_voice_channelizer(PipelineConfig {
                 sample_rate: config.sample_rate,
                 modulation: config.modulation,
                 nid_integrity: config.nid_integrity,

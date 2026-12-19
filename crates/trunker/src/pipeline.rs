@@ -463,17 +463,33 @@ impl ChannelPipeline {
         ))
     }
 
-    /// Build a pipeline with the production parameters for a channel that
-    /// the channelizer (#145) feeds at the 24 kHz IF, so with no decimation
-    /// filter. `config.sample_rate` is ignored: the pipeline always runs at
-    /// the IF.
+    /// Build a pipeline with the production parameters for a control
+    /// channel that the channelizer (#145) feeds at the 24 kHz IF, so with
+    /// no decimation filter. `config.sample_rate` is ignored: the pipeline
+    /// always runs at the IF.
     pub fn for_channelizer(config: PipelineConfig) -> Result<Self, DecimationError> {
+        Self::channelized(config, &ReceiverParams::production())
+    }
+
+    /// [`for_channelizer`](Self::for_channelizer) for a voice channel: the
+    /// production voice parameters, with slower tracking loops
+    /// ([`ReceiverParams::production_voice`], #201).
+    pub fn for_voice_channelizer(config: PipelineConfig) -> Result<Self, DecimationError> {
+        Self::channelized(config, &ReceiverParams::production_voice())
+    }
+
+    /// A pipeline with `params` at the 24 kHz IF, whatever
+    /// `config.sample_rate` says.
+    fn channelized(
+        config: PipelineConfig,
+        params: &ReceiverParams,
+    ) -> Result<Self, DecimationError> {
         Self::with_params_at_if(
             PipelineConfig {
                 sample_rate: CHANNEL_RATE,
                 ..config
             },
-            &ReceiverParams::production(),
+            params,
         )
     }
 

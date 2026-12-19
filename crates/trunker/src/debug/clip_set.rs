@@ -77,6 +77,15 @@ impl ClipRole {
             Self::Voice => "voice",
         }
     }
+
+    /// The parameters production decodes a channel of this role with: a
+    /// voice channel's tracking loops are slower (#201).
+    pub fn production_params(self) -> ReceiverParams {
+        match self {
+            Self::Control => ReceiverParams::production(),
+            Self::Voice => ReceiverParams::production_voice(),
+        }
+    }
 }
 
 /// One clip of a set.

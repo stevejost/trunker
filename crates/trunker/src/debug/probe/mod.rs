@@ -75,7 +75,9 @@ pub struct ProbeArgs {
     /// What the channel carries: control (default) or voice. It sets the
     /// sync timeout as `p25 trunk` does for that channel
     /// (`framing.cc_sync_timeout_samples` or
-    /// `framing.voice_sync_timeout_samples`).
+    /// `framing.voice_sync_timeout_samples`), and the production
+    /// parameters --params and --set apply to: a voice channel's tracking
+    /// loops are slower (#201).
     #[arg(long, default_value = "control")]
     pub role: ClipRole,
 
@@ -133,9 +135,15 @@ pub enum ParamsFormat {
     Markdown,
 }
 
-/// The production parameters, with `file` and then `assignments` applied.
-pub fn load_params(assignments: &[String], file: Option<&Path>) -> Result<ReceiverParams> {
-    let mut params = ReceiverParams::production();
+/// The production parameters of a `role` channel
+/// ([`ClipRole::production_params`]), with `file` and then `assignments`
+/// applied.
+pub fn load_params(
+    role: ClipRole,
+    assignments: &[String],
+    file: Option<&Path>,
+) -> Result<ReceiverParams> {
+    let mut params = role.production_params();
     if let Some(file) = file {
         registry::apply_file(&mut params, file)?;
     }
@@ -357,7 +365,7 @@ pub(crate) fn bench_pipeline(
 /// `p25 debug probe`: decode, record the taps, print events (and, with
 /// `--stats`, statistics) to `output`.
 pub fn run(args: &ProbeArgs, output: &mut impl Write) -> Result<()> {
-    let params = load_params(&args.set, args.params.as_deref())?;
+    let params = load_params(args.role, &args.set, args.params.as_deref())?;
     let modulation = Modulation::from(args.modulation);
     let taps = taps::parse_taps(&args.tap, modulation)?;
     let mut input = open_input(args, &params)?;
@@ -1030,7 +1038,7 @@ pub(crate) mod tests {
 
     #[test]
     fn params_print_as_text_json_and_markdown() {
-        let params = load_params(&["agc.alpha=0.25".to_string()], None).unwrap();
+        let params = load_params(ClipRole::Control, &["agc.alpha=0.25".to_string()], None).unwrap();
         let print = |format| {
             let mut output = Vec::new();
             print_params(&params, format, &mut output).unwrap();

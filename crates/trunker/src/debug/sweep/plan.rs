@@ -189,16 +189,61 @@ pub struct PlanFile {
     pub note: Option<String>,
 }
 
-/// One parameter point of a sweep.
+/// One parameter point of a sweep: the same changes on each role's
+/// production parameters ([`ClipRole::production_params`]). In a plan
+/// whose clips all have one role, both are that role's, so a point is
+/// never split or labelled by a role the plan does not decode.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Point {
-    /// The parameters decoded with.
-    pub params: ReceiverParams,
-    /// The swept keys and their values at this point.
+    /// The parameters control clips are decoded with.
+    pub control: ReceiverParams,
+    /// The parameters voice clips are decoded with.
+    pub voice: ReceiverParams,
+    /// The swept keys and their values at this point, on control clips.
     pub values: Vec<(&'static str, f64)>,
 }
 
 impl Point {
+    /// The point of `control` and `voice`, with the values of `keys` in
+    /// `control`.
+    fn new(control: ReceiverParams, voice: ReceiverParams, keys: &[&'static str]) -> Self {
+        let values = keys
+            .iter()
+            .map(|&key| (key, value_of(&control, key)))
+            .collect();
+        Self {
+            control,
+            voice,
+            values,
+        }
+    }
+
+    /// The parameters clips of `role` are decoded with.
+    pub fn params(&self, role: ClipRole) -> &ReceiverParams {
+        match role {
+            ClipRole::Control => &self.control,
+            ClipRole::Voice => &self.voice,
+        }
+    }
+
+    /// The value of every swept key as the registry prints it, and the
+    /// voice clips' value too where it differs (only a key that the base
+    /// point leaves at a role's production value can differ, #201).
+    pub fn value_texts(&self) -> Vec<String> {
+        self.values
+            .iter()
+            .map(|&(key, value)| {
+                let text = format_value(key, value);
+                let voice = value_of(&self.voice, key);
+                if voice == value {
+                    text
+                } else {
+                    format!("{text}(voice:{})", format_value(key, voice))
+                }
+            })
+            .collect()
+    }
+
     /// `key=value` of every swept key, space-separated; `base` if none.
     pub fn label(&self) -> String {
         if self.values.is_empty() {
@@ -206,7 +251,8 @@ impl Point {
         }
         self.values
             .iter()
-            .map(|(key, value)| format!("{key}={}", format_value(key, *value)))
+            .zip(self.value_texts())
+            .map(|((key, _), text)| format!("{key}={text}"))
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -268,9 +314,10 @@ impl PlanFile {
         })
     }
 
-    /// The base parameters: production with `base` applied.
-    pub fn base_params(&self) -> Result<ReceiverParams, PlanError> {
-        let mut params = ReceiverParams::production();
+    /// The base parameters of `role`: its production parameters with
+    /// `base` applied.
+    pub fn base_params(&self, role: ClipRole) -> Result<ReceiverParams, PlanError> {
+        let mut params = role.production_params();
         if let Some(base) = &self.base {
             registry::apply_json(&mut params, &serde_json::Value::Object(base.clone()))?;
         }
@@ -280,38 +327,35 @@ impl PlanFile {
 
     /// The points: the base first (so never empty), then each grid
     /// combination or listed point that differs from every point before
-    /// it.
-    pub fn expand(&self) -> Result<Vec<Point>, PlanError> {
+    /// it, for a plan whose clips have `roles`.
+    pub fn expand(&self, roles: &[ClipRole]) -> Result<Vec<Point>, PlanError> {
         if !self.grid.is_empty() && !self.points.is_empty() {
             return Err(PlanError::GridAndPoints);
         }
-        let base = self.base_params()?;
         let keys = self.swept_keys()?;
         let assignments = if self.points.is_empty() {
             grid_combinations(&self.grid)?
         } else {
             self.points.clone()
         };
-        let base_point = Point {
-            params: base,
-            values: keys
-                .iter()
-                .map(|&key| (key, value_of(&base, key)))
-                .collect(),
+        let base_role = |role| match roles {
+            [only] => self.base_params(*only),
+            _ => self.base_params(role),
         };
-        let mut points = vec![base_point];
+        let base_control = base_role(ClipRole::Control)?;
+        let base_voice = base_role(ClipRole::Voice)?;
+        let mut points = vec![Point::new(base_control, base_voice, &keys)];
         for assignment in &assignments {
-            let mut params = base;
+            let (mut control, mut voice) = (base_control, base_voice);
             for (key, &value) in assignment {
-                registry::set(&mut params, key, value)?;
+                registry::set(&mut control, key, value)?;
+                registry::set(&mut voice, key, value)?;
             }
-            registry::validate(&params)?;
-            if points.iter().all(|point| point.params != params) {
-                let values = keys
-                    .iter()
-                    .map(|&key| (key, value_of(&params, key)))
-                    .collect();
-                points.push(Point { params, values });
+            registry::validate(&control)?;
+            registry::validate(&voice)?;
+            let point = Point::new(control, voice, &keys);
+            if !points.contains(&point) {
+                points.push(point);
             }
         }
         Ok(points)
@@ -379,7 +423,8 @@ pub struct Plan {
     pub clips: Vec<ClipEntry>,
     /// Modulation the clips are decoded with.
     pub modulation: Modulation,
-    /// The base parameters (the clips are cut with their decimator).
+    /// The base parameters of control clips (the clips are cut with
+    /// their decimator, the same for both roles).
     pub base: ReceiverParams,
     /// The points; the first is the base.
     pub points: Vec<Point>,
@@ -405,9 +450,13 @@ impl Plan {
     /// The plan `file` over `clip_set`, checked.
     pub fn new(file: &PlanFile, clip_set: ClipSet) -> Result<Self, PlanError> {
         let clips = clip_set.select(&file.clips)?;
-        let points = file.expand()?;
+        let roles: Vec<ClipRole> = [ClipRole::Control, ClipRole::Voice]
+            .into_iter()
+            .filter(|&role| clips.iter().any(|clip| clip.role == role))
+            .collect();
+        let points = file.expand(&roles)?;
         let plan = Self {
-            base: points[0].params, // `expand` puts the base first.
+            base: points[0].control, // `expand` puts the base first.
             points,
             clips,
             clip_set,
@@ -521,13 +570,55 @@ mod tests {
     }
 
     #[test]
-    fn a_grid_expands_after_the_base_without_repeating_it() {
-        // The base keeps production's agc.alpha (0.001 since #201), so
-        // the grid's 0.001 is the base and is not run twice.
+    fn a_grid_expands_after_the_base() {
+        // The base is production for each role, and a voice channel's
+        // agc.alpha is not the control channel's (#201), so the grid's
+        // 0.005 is a new point for the voice clips.
         let plan = plan();
         let labels: Vec<String> = plan.points.iter().map(Point::label).collect();
         assert_eq!(
             labels,
+            [
+                "agc.alpha=0.005(voice:0.001)",
+                "agc.alpha=0.001",
+                "agc.alpha=0.002",
+                "agc.alpha=0.005",
+                "agc.alpha=0.05"
+            ]
+        );
+        assert_eq!(plan.points[0].control, plan.base);
+        let mut voice = ReceiverParams::production_voice();
+        voice.costas.alpha = 0.01;
+        assert_eq!(plan.points[0].voice, voice);
+        assert!(plan.points.iter().all(|point| {
+            point.control.costas.alpha == 0.01 && point.voice.costas.alpha == 0.01
+        }));
+        assert_eq!(plan.points[4].params(ClipRole::Control).agc.alpha, 0.05);
+        assert_eq!(plan.points[4].params(ClipRole::Voice).agc.alpha, 0.05);
+        assert_eq!(plan.modulation, Modulation::Cqpsk);
+        assert_eq!(plan.clips.len(), 3);
+    }
+
+    #[test]
+    fn a_plan_of_one_role_starts_from_that_role_alone() {
+        let file = PlanFile::parse(PLAN, Path::new("/plan.json")).unwrap();
+        let labels = |role| -> Vec<String> {
+            let points = file.expand(&[role]).unwrap();
+            assert!(points.iter().all(|point| point.control == point.voice));
+            points.iter().map(Point::label).collect()
+        };
+        // The grid's production value is the base, and not run twice.
+        assert_eq!(
+            labels(ClipRole::Control),
+            [
+                "agc.alpha=0.005",
+                "agc.alpha=0.001",
+                "agc.alpha=0.002",
+                "agc.alpha=0.05"
+            ]
+        );
+        assert_eq!(
+            labels(ClipRole::Voice),
             [
                 "agc.alpha=0.001",
                 "agc.alpha=0.002",
@@ -535,15 +626,17 @@ mod tests {
                 "agc.alpha=0.05"
             ]
         );
-        assert_eq!(plan.points[0].params, plan.base);
-        assert!(
-            plan.points
-                .iter()
-                .all(|point| point.params.costas.alpha == 0.01)
-        );
-        assert_eq!(plan.points[3].params.agc.alpha, 0.05);
-        assert_eq!(plan.modulation, Modulation::Cqpsk);
-        assert_eq!(plan.clips.len(), 3);
+    }
+
+    #[test]
+    fn a_grid_point_equal_to_the_base_is_not_run_twice() {
+        let plan = plan_with(
+            "\"agc.alpha\": [0.001, 0.002, 0.005, 0.05]",
+            "\"costas.alpha\": [0.008, 0.01]",
+        )
+        .unwrap();
+        let labels: Vec<String> = plan.points.iter().map(Point::label).collect();
+        assert_eq!(labels, ["costas.alpha=0.01", "costas.alpha=0.008"]);
     }
 
     #[test]
@@ -567,8 +660,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.points.len(), 3);
-        assert_eq!(plan.points[2].params.gardner.gain_mu, 0.02);
-        assert_eq!(plan.points[2].params.agc.alpha, agc::DEFAULT_ALPHA);
+        // A point changes its keys for both roles; the rest stays each
+        // role's production value.
+        let (control, voice) = (plan.points[2].control, plan.points[2].voice);
+        assert_eq!(
+            (control.gardner.gain_mu, voice.gardner.gain_mu),
+            (0.02, 0.02)
+        );
+        assert_eq!(
+            (control.agc.alpha, voice.agc.alpha),
+            (agc::DEFAULT_ALPHA, agc::VOICE_ALPHA)
+        );
     }
 
     #[test]

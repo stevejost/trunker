@@ -192,13 +192,13 @@ test fails when it no longer matches the registry.
 | `decimation.primary_ref_taps` | 201 | 11 to 4001 | Taps of the first and final stages at 2.4 MS/s input (scaled with the rate) |
 | `decimation.intermediate_ref_taps` | 61 | 11 to 1001 | Taps of intermediate stages at 240 kS/s input (scaled with the rate) |
 | `decimation.min_taps` | 51 | 3 to 1001 | Fewest taps of any decimation stage |
-| `agc.alpha` | 0.001 | 0.000001 to 1 | AGC power smoothing factor, per 24 kHz IF sample |
+| `agc.alpha` | 0.005 | 0.000001 to 1 | AGC power smoothing factor, per 24 kHz IF sample |
 | `agc.reference` | 0.85 | 0.01 to 10 | AGC target RMS amplitude (full scale 1.0) |
 | `rx_filter.rrc` | 0 | 0 or 1 | CQPSK receive filter: 0 the #155 spec filter, 1 the old RRC (alpha 0.2) |
 | `rx_filter.passband_edge_hz` | 4000 | 500 to 6000 | Spec receive filter: end of the flat passband, Hz |
 | `rx_filter.stopband_edge_hz` | 6000 | 600 to 12000 | Spec receive filter: where the cosine taper reaches zero, Hz |
 | `rx_filter.taps` | 51 | 5 to 255 | Receive filter taps at the 24 kHz IF (spec or RRC) |
-| `gardner.gain_mu` | 0.003 | 0 to 1 | Timing loop proportional gain after the first sync, samples per unit of normalised error |
+| `gardner.gain_mu` | 0.012 | 0 to 1 | Timing loop proportional gain after the first sync, samples per unit of normalised error |
 | `gardner.gain_omega` | 0.000002 | 0 to 0.01 | Timing loop integral gain after the first sync, samples/symbol per unit of normalised error |
 | `gardner.omega_limit` | 0.0005 | 0 to 0.5 | Largest deviation of samples per symbol from its centre (5 or the clock seed), samples |
 | `gardner.error_clip` | 1 | 0.01 to 100 | Normalised timing error clipped to +/- this |

@@ -97,6 +97,11 @@ pub enum DebugAction {
         #[arg(long, value_name = "FILE")]
         params: Option<std::path::PathBuf>,
 
+        /// Show the production values of a control (default) or voice
+        /// channel.
+        #[arg(long, default_value = "control")]
+        role: clip_set::ClipRole,
+
         /// Output format: text, json (a --params file) or markdown.
         #[arg(long, default_value = "text")]
         format: probe::ParamsFormat,
@@ -399,8 +404,9 @@ pub fn run(action: DebugAction) -> Result<()> {
             set,
             params,
             format,
+            role,
         } => {
-            let params = probe::load_params(&set, params.as_deref())?;
+            let params = probe::load_params(role, &set, params.as_deref())?;
             probe::print_params(&params, format, &mut std::io::stdout())
         }
         DebugAction::Filter(args) => filter::run(&args, &mut std::io::stderr()),

@@ -814,7 +814,7 @@ mod tests {
         let mut params = ReceiverParams::default();
         apply_json(&mut params, &dump).unwrap();
         assert_eq!(params, ReceiverParams::default());
-        assert_eq!(dump["agc.alpha"], serde_json::json!(0.001));
+        assert_eq!(dump["agc.alpha"], serde_json::json!(0.005));
     }
 
     #[test]
