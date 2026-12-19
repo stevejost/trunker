@@ -183,10 +183,9 @@ export class Scanner {
     this.holdTalkgroup = null;
     /** Department (talkgroup category) held in 'dept' mode, else null. */
     this.holdDept = null;
-    this.lastTalkgroup = null;
     /** Every talkgroup of the call that last played (see callTalkgroups). */
     this.lastTalkgroups = [];
-    /** Delay after a played call ends: { talkgroup, emergency, until } or null. */
+    /** Delay after a played call ends: { talkgroups, emergency, until } or null. */
     this.wait = null;
     this.skips = new Map();
     this.dismissed = new Set();
@@ -351,8 +350,8 @@ export class Scanner {
   }
 
   raiseAlert(call, now) {
-    if (this.isCallAvoided(call.talkgroups, now) || this.acknowledged.has(call.key)) return;
-    this.alerts.set(call.key, { callId: call.id, talkgroup: call.talkgroup, talkgroups: call.talkgroups, source: call.source });
+    if (this.isAvoided(call.talkgroup, now) || this.acknowledged.has(call.key)) return;
+    this.alerts.set(call.key, { callId: call.id, talkgroups: call.talkgroups, source: call.source });
   }
 
   /** Dismiss the emergency banner; a reconnect's snapshot does not raise it again. */
@@ -378,30 +377,23 @@ export class Scanner {
   }
 
   /**
-   * Whether the scanner may stop on a call: when it may stop on any of the
-   * call's talkgroups, so a patched call plays unless every one of them is
-   * avoided, skipped or in an unticked list.
+   * Whether the user's choices let the scanner stop on a call with these
+   * talkgroups (see callTalkgroups). Avoid applies to the granted
+   * talkgroup, the first, only; a patched call is passed over by Continue
+   * or the lists only when every one of its talkgroups is skipped or in
+   * an unticked list.
    */
   isCallScannable(talkgroups, now) {
-    return talkgroups.some((talkgroup) => this.isScannable(talkgroup, now));
+    if (this.isAvoided(talkgroups[0], now)) return false;
+    return talkgroups.some((talkgroup) => !this.isSkipped(talkgroup, now) && this.listEnabled(this.listOf(talkgroup)));
   }
 
-  /** Whether every talkgroup of a call is avoided. */
-  isCallAvoided(talkgroups, now) {
-    return talkgroups.every((talkgroup) => this.isAvoided(talkgroup, now));
-  }
-
-  /** Whether the user's choices let the scanner stop on a talkgroup at all. */
-  isScannable(talkgroup, now) {
-    if (this.isAvoided(talkgroup, now) || this.isSkipped(talkgroup, now)) return false;
-    return this.listEnabled(this.listOf(talkgroup));
-  }
 
   /** Delay: after a played call ends, wait on its talkgroup for a reply. */
   startWait(call, now) {
     const ms = this.settings.delaySeconds * 1000;
     this.wait = ms > 0
-      ? { talkgroup: call.talkgroup, talkgroups: call.talkgroups, emergency: call.emergency, until: now + ms }
+      ? { talkgroups: call.talkgroups, emergency: call.emergency, until: now + ms }
       : null;
   }
 
@@ -462,7 +454,6 @@ export class Scanner {
     this.wait = null;
     this.currentId = call.id;
     this.manual = manual;
-    this.lastTalkgroup = call.talkgroup;
     this.lastTalkgroups = call.talkgroups;
   }
 
@@ -535,7 +526,7 @@ export class Scanner {
 
   /** Talkgroup Hold would lock to now, or null. */
   holdCandidate() {
-    return this.current()?.talkgroup ?? this.lastTalkgroup;
+    return this.current()?.talkgroup ?? this.lastTalkgroups[0] ?? null;
   }
 
   /** A talkgroup's department (its table category), or null when it has none. */
@@ -561,14 +552,6 @@ export class Scanner {
   avoid(talkgroup, key, now) {
     this.settings.avoids[talkgroup] = avoidExpiry(key, now);
     if (this.current()?.talkgroup === talkgroup) this.stop();
-    this.reselect(now);
-  }
-
-  /** Avoid every talkgroup of a call, so a patched call stops too. */
-  avoidCall(call, key, now) {
-    const expiry = avoidExpiry(key, now);
-    for (const talkgroup of call.talkgroups) this.settings.avoids[talkgroup] = expiry;
-    if (this.currentId === call.id) this.stop();
     this.reselect(now);
   }
 

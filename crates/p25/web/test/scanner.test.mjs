@@ -515,7 +515,7 @@ test('delay: after a call ends the scanner waits for a reply on its talkgroup', 
   start(s, 2, 4101, T0 + 100);
   end(s, 1, T0 + 1000);
   assert.equal(s.currentId, null, 'other calls wait during the delay');
-  assert.equal(s.waiting(T0 + 1000).talkgroup, 5201);
+  assert.deepEqual(s.waiting(T0 + 1000).talkgroups, [5201]);
   start(s, 3, 5201, T0 + 2500);
   assert.equal(s.currentId, 3, 'the reply plays');
   assert.equal(s.waiting(T0 + 2500), null);
@@ -785,32 +785,29 @@ test('patch: Hold dept. takes the department of the first member that has one', 
   assert.equal(s.holdDept, 'Fire', 'listen moves the hold to the patched call\'s department');
 });
 
-test('patch: avoid skips the call only when every talkgroup is avoided', () => {
+test('patch: avoid applies to the granted talkgroup only', () => {
   const s = scanner();
-  s.avoid(SUPERGROUP, 'always', T0);
-  patched(s, 1, T0);
-  assert.equal(s.currentId, 1, 'the member is not avoided');
-  s.unavoid(SUPERGROUP, T0);
   s.avoid(5205, 'always', T0);
-  assert.equal(s.currentId, 1, 'the supergroup is not avoided');
+  patched(s, 1, T0);
+  assert.equal(s.currentId, 1, 'a member\'s avoid does not stop the patched call');
   s.avoid(SUPERGROUP, 'always', T0);
-  assert.equal(s.currentId, null, 'every talkgroup avoided');
+  assert.equal(s.currentId, null, 'avoiding the supergroup stops it');
   start(s, 2, 4101, T0 + 10);
   assert.equal(s.currentId, 2);
 });
 
-test('patch: Avoid on a patched call avoids all of its talkgroups and stops it, even after Listen', () => {
+test('patch: Avoid on a patched call avoids its supergroup and stops it, even after Listen', () => {
   const s = scanner();
   patched(s, 1, T0);
   start(s, 2, 4101, T0 + 10);
   s.listen(1, T0 + 20);
-  s.avoidCall(s.current(), '1h', T0 + 30);
-  assert.deepEqual(s.avoidedList(T0 + 30).map((a) => a.talkgroup), [4102, 5205]);
+  s.avoid(s.current().talkgroup, '1h', T0 + 30);
+  assert.deepEqual(s.avoidedList(T0 + 30).map((a) => a.talkgroup), [SUPERGROUP]);
   assert.equal(s.currentId, 2);
   patched(s, 3, T0 + 40);
   start(s, 4, 5205, T0 + 50);
   end(s, 2, T0 + 60);
-  assert.equal(s.currentId, null, 'neither the patch nor its member plays');
+  assert.equal(s.currentId, 4, 'the member\'s own calls still play');
 });
 
 test('patch: an unticked list skips the call only when every talkgroup\'s list is unticked', () => {
@@ -850,15 +847,14 @@ test('patch: the best priority among the talkgroups counts, for preempting and b
   assert.equal(p.currentId, 1, 'P1 does not preempt a call with a P2 member');
 });
 
-test('patch: emergency alerts unless every talkgroup is avoided; it busts a hold as before', () => {
+test('patch: emergency alerts unless the supergroup is avoided; it busts a hold as before', () => {
   const s = scanner();
-  s.avoid(SUPERGROUP, 'always', T0);
+  s.avoid(5205, 'always', T0);
   patched(s, 1, T0, { emergency: true });
   assert.equal(s.alerts.size, 1);
   assert.deepEqual(s.alerts.get(s.calls.get(1).key).talkgroups, MEMBERS);
   const a = scanner();
   a.avoid(SUPERGROUP, 'always', T0);
-  a.avoid(5205, 'always', T0);
   patched(a, 1, T0, { emergency: true });
   assert.equal(a.alerts.size, 0);
   assert.equal(a.currentId, null);
@@ -899,15 +895,15 @@ test('patch: during the delay a reply on any of the call\'s talkgroups plays', (
   assert.equal(u.currentId, 3, 'a patched call carrying the waited-on talkgroup is a reply');
 });
 
-test('patch: the delay waits on while any talkgroup of the call is scannable', () => {
+test('patch: the delay waits on until the supergroup is avoided', () => {
   const s = delayed();
   patched(s, 1, T0);
   start(s, 2, 4101, T0 + 100);
   end(s, 1, T0 + 1000);
-  s.avoid(SUPERGROUP, '15m', T0 + 1100);
+  s.avoid(5205, '15m', T0 + 1100);
   assert.notEqual(s.waiting(T0 + 1100), null);
-  s.avoid(5205, '15m', T0 + 1200);
-  assert.equal(s.currentId, 2, 'every talkgroup avoided ends the delay');
+  s.avoid(SUPERGROUP, '15m', T0 + 1200);
+  assert.equal(s.currentId, 2, 'avoiding the supergroup ends the delay');
 });
 
 test('patch: patch events are ignored; Recent keeps the call\'s talkgroups', () => {

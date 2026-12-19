@@ -300,7 +300,7 @@ function renderNowPlaying(t) {
   $('continue').disabled = call === null && wait === null;
   const select = $('now-priority');
   if (call && document.activeElement !== select) select.value = String(scanner.priority(call.talkgroup));
-  const lastTg = call?.talkgroup ?? scanner.lastTalkgroup;
+  const lastTg = scanner.holdCandidate();
   $('replay10').disabled = !player.running || lastTg === null;
   $('replay-note').hidden = player.clip === null;
 }
@@ -423,7 +423,7 @@ function buildAvoidMenu() {
       onclick: () => {
         closeAvoidMenu(true);
         const call = scanner.current();
-        if (call) act((t) => scanner.avoidCall(call, option.key, t));
+        if (call) act((t) => scanner.avoid(call.talkgroup, option.key, t));
       },
     }, option.label));
   }
@@ -485,7 +485,7 @@ function bindControls() {
     if (call) act((t) => scanner.setPriority(call.talkgroup, Number($('now-priority').value), t));
   });
   $('replay10').addEventListener('click', () => {
-    const talkgroup = scanner.current()?.talkgroup ?? scanner.lastTalkgroup;
+    const talkgroup = scanner.holdCandidate();
     if (talkgroup !== null) replay(store.lastOfTalkgroup(talkgroup, REPLAY_TAIL_BLOCKS), `last 10 s of ${scanner.label(talkgroup)}`);
   });
   $('replay-stop').addEventListener('click', () => player.stopClip());
