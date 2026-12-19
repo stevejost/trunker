@@ -1,0 +1,387 @@
+// Unit tests for scanner.js. Run: node --test crates/p25/web/test/
+// Synthetic talkgroups and unit IDs only.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  AudioStore, OTHER_LIST, RECENT_LIMIT, Scanner, avoidExpiry, defaultSettings, formatDuration,
+  formatMHz, nextMorning, parseSettings,
+} from '../scanner.js';
+
+const T0 = Date.UTC(2026, 0, 15, 12, 0, 0);
+
+const TABLE = [
+  { talkgroup: 4101, alpha_tag: 'Sheriff Dispatch', category: 'Sheriff', tag: 'Law Dispatch', mode: 'D' },
+  { talkgroup: 4102, alpha_tag: 'Sheriff Tac 2', category: 'Sheriff', tag: 'Law Tac', mode: 'D' },
+  { talkgroup: 5201, alpha_tag: 'Fire Dispatch', category: 'Fire', tag: 'Fire Dispatch', mode: 'D' },
+  { talkgroup: 5205, alpha_tag: 'Fire Tac 5', category: 'Fire', tag: 'Fire Tac', mode: 'D' },
+];
+
+function scanner() {
+  const s = new Scanner(defaultSettings());
+  s.setTalkgroups(TABLE);
+  return s;
+}
+
+function start(s, callId, talkgroup, at, extra = {}) {
+  return s.handleEvent({
+    type: 'call_start', call_id: callId, system: 'Synthetic', talkgroup, source: 1000 + callId,
+    frequency_hz: 851_012_500, slot: null, timestamp_ms: at, emergency: false, encrypted: false,
+    priority: null, ...extra,
+  }, at);
+}
+
+function end(s, callId, at) {
+  return s.handleEvent({ type: 'call_end', call_id: callId, reason: 'timeout', frame_count: 10, timestamp_ms: at }, at);
+}
+
+test('nothing playing: the first playable call starts', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  assert.equal(s.currentId, 1);
+});
+
+test('selection order: emergency, then P1, then P2, then earliest start', () => {
+  const s = scanner();
+  s.setPriority(4101, 2, T0);
+  s.setPriority(5205, 1, T0);
+  start(s, 1, 5201, T0);
+  start(s, 2, 4101, T0 + 10);
+  start(s, 3, 5205, T0 + 20);
+  start(s, 4, 4102, T0 + 30, { emergency: true });
+  assert.deepEqual(s.activeCalls().map((c) => c.id), [4, 3, 2, 1]);
+  // Emergency preempted everything.
+  assert.equal(s.currentId, 4);
+  end(s, 4, T0 + 40);
+  assert.equal(s.currentId, 3, 'P1 next');
+  end(s, 3, T0 + 50);
+  assert.equal(s.currentId, 2, 'then P2');
+  end(s, 2, T0 + 60);
+  assert.equal(s.currentId, 1, 'then the rest');
+});
+
+test('earliest start wins among equals, regardless of arrival order', () => {
+  const s = scanner();
+  start(s, 1, 4101, T0 + 500);
+  start(s, 2, 5201, T0 + 100);
+  start(s, 3, 5205, T0 + 300);
+  assert.equal(s.currentId, 1, 'first arrival plays: no preemption among equals');
+  end(s, 1, T0 + 600);
+  assert.equal(s.currentId, 2);
+});
+
+test('P1 preempts a non-priority call; P2 does not', () => {
+  const s = scanner();
+  s.setPriority(4101, 1, T0);
+  s.setPriority(4102, 2, T0);
+  start(s, 1, 5201, T0);
+  start(s, 2, 4102, T0 + 10);
+  assert.equal(s.currentId, 1, 'P2 waits');
+  start(s, 3, 4101, T0 + 20);
+  assert.equal(s.currentId, 3, 'P1 preempts');
+});
+
+test('P1 does not preempt a P2 call or an emergency', () => {
+  const s = scanner();
+  s.setPriority(4101, 1, T0);
+  s.setPriority(4102, 2, T0);
+  start(s, 1, 4102, T0);
+  start(s, 2, 4101, T0 + 10);
+  assert.equal(s.currentId, 1);
+  const e = scanner();
+  e.setPriority(4101, 1, T0);
+  start(e, 1, 5201, T0, { emergency: true });
+  start(e, 2, 4101, T0 + 10);
+  assert.equal(e.currentId, 1);
+});
+
+test('marking the waiting talkgroup P1 preempts at once', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  start(s, 2, 4101, T0 + 10);
+  s.setPriority(4101, 1, T0 + 20);
+  assert.equal(s.currentId, 2);
+});
+
+test('emergency shows an alert until acknowledged, even after the call ends', () => {
+  const s = scanner();
+  start(s, 1, 4102, T0, { emergency: true });
+  assert.equal(s.alerts.size, 1);
+  end(s, 1, T0 + 1000);
+  assert.equal(s.alerts.size, 1);
+  s.acknowledge();
+  assert.equal(s.alerts.size, 0);
+});
+
+test('call_update turning on emergency raises the alert and preempts', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  start(s, 2, 4102, T0 + 10);
+  assert.equal(s.currentId, 1);
+  s.handleEvent({ type: 'call_update', call_id: 2, emergency: true }, T0 + 20);
+  assert.equal(s.currentId, 2);
+  assert.equal(s.alerts.size, 1);
+});
+
+test('hold: new calls on the held talkgroup play, others do not', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  assert.ok(s.setMode('hold', T0 + 10));
+  assert.equal(s.holdTalkgroup, 5201);
+  start(s, 2, 4101, T0 + 20);
+  end(s, 1, T0 + 30);
+  assert.equal(s.currentId, null, 'other talkgroup is not played while holding');
+  start(s, 3, 5201, T0 + 40);
+  assert.equal(s.currentId, 3);
+  s.setMode('scan', T0 + 50);
+  end(s, 3, T0 + 60);
+  assert.equal(s.currentId, 2, 'scan resumes');
+});
+
+test('hold ignores priority on other talkgroups', () => {
+  const s = scanner();
+  s.setPriority(4101, 1, T0);
+  start(s, 1, 5201, T0);
+  s.setMode('hold', T0);
+  start(s, 2, 4101, T0 + 10);
+  assert.equal(s.currentId, 1);
+});
+
+test('hold with nothing ever heard is refused', () => {
+  const s = scanner();
+  assert.equal(s.setMode('hold', T0), false);
+  assert.equal(s.mode, 'scan');
+});
+
+test('hold-busting: an emergency on another talkgroup plays, then hold resumes', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  s.setMode('hold', T0);
+  start(s, 2, 4102, T0 + 10, { emergency: true });
+  assert.equal(s.currentId, 2);
+  assert.equal(s.mode, 'hold');
+  end(s, 2, T0 + 20);
+  assert.equal(s.currentId, 1, 'back on the held talkgroup');
+});
+
+test('continue: stops the call, skips its talkgroup for the window, then allows it', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  start(s, 2, 4101, T0 + 10);
+  s.continueScan(T0 + 1000);
+  assert.equal(s.currentId, 2);
+  end(s, 2, T0 + 2000);
+  start(s, 3, 5201, T0 + 3000);
+  assert.equal(s.currentId, null, 'talkgroup 5201 is inside its skip window; call 1 is dismissed');
+  s.tick(T0 + 5999);
+  assert.equal(s.currentId, null);
+  s.tick(T0 + 6000);
+  assert.equal(s.currentId, 3, 'new call on 5201 plays after 5 s');
+  assert.ok(s.calls.has(1));
+  end(s, 3, T0 + 7000);
+  assert.equal(s.currentId, null, 'the continued call itself stays dismissed');
+});
+
+test('continue uses the configured window and leaves hold', () => {
+  const s = scanner();
+  s.setContinueSeconds(2);
+  start(s, 1, 5201, T0);
+  s.setMode('hold', T0);
+  s.continueScan(T0);
+  assert.equal(s.mode, 'scan');
+  assert.ok(s.isSkipped(5201, T0 + 1999));
+  assert.ok(!s.isSkipped(5201, T0 + 2000));
+  s.setContinueSeconds(500);
+  assert.equal(s.settings.continueSeconds, 60);
+  s.setContinueSeconds('x');
+  assert.equal(s.settings.continueSeconds, 5);
+});
+
+test('avoid: stops the playing talkgroup and expires on its own', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  start(s, 2, 4101, T0 + 10);
+  s.avoid(5201, '15m', T0 + 20);
+  assert.equal(s.currentId, 2);
+  assert.deepEqual(s.avoidedList(T0 + 20).map((a) => a.talkgroup), [5201]);
+  end(s, 2, T0 + 30);
+  assert.equal(s.currentId, null);
+  assert.equal(s.tick(T0 + 20 + 15 * 60_000 - 1), false);
+  assert.equal(s.currentId, null);
+  assert.equal(s.tick(T0 + 20 + 15 * 60_000), true, 'expiry reported so settings get saved');
+  assert.deepEqual(s.avoidedList(T0 + 20 + 15 * 60_000), []);
+  assert.equal(s.currentId, 1);
+});
+
+test('avoid always never expires; unavoid restores', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  s.avoid(5201, 'always', T0);
+  s.tick(T0 + 365 * 86_400_000);
+  assert.equal(s.currentId, null);
+  assert.deepEqual(s.avoidedList(T0).map((a) => a.expiresAt), [null]);
+  s.unavoid(5201, T0);
+  assert.equal(s.currentId, 1);
+});
+
+test('avoid choices compute their expiry', () => {
+  assert.equal(avoidExpiry('15m', T0), T0 + 15 * 60_000);
+  assert.equal(avoidExpiry('1h', T0), T0 + 3_600_000);
+  assert.equal(avoidExpiry('4h', T0), T0 + 4 * 3_600_000);
+  assert.equal(avoidExpiry('always', T0), null);
+  assert.equal(avoidExpiry('tomorrow', T0), nextMorning(T0));
+  assert.throws(() => avoidExpiry('forever', T0));
+});
+
+test('until tomorrow is the next 06:00 local', () => {
+  const evening = new Date(2026, 5, 10, 22, 30).getTime();
+  assert.equal(nextMorning(evening), new Date(2026, 5, 11, 6, 0).getTime());
+  const night = new Date(2026, 5, 10, 2, 0).getTime();
+  assert.equal(nextMorning(night), new Date(2026, 5, 10, 6, 0).getTime());
+  const six = new Date(2026, 5, 10, 6, 0).getTime();
+  assert.equal(nextMorning(six), new Date(2026, 5, 11, 6, 0).getTime());
+});
+
+test('encrypted calls are listed but never played, not even by Listen', () => {
+  const s = scanner();
+  s.setPriority(4101, 1, T0);
+  start(s, 1, 4101, T0, { encrypted: true, emergency: true });
+  assert.equal(s.currentId, null);
+  assert.equal(s.activeCalls().length, 1);
+  assert.equal(s.listen(1, T0), false);
+  assert.equal(s.currentId, null);
+});
+
+test('a playing call that turns encrypted stops at once', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  assert.ok(s.listen(1, T0));
+  s.handleEvent({ type: 'call_update', call_id: 1, encrypted: true }, T0 + 10);
+  assert.equal(s.currentId, null);
+});
+
+test('unticked scan lists are not played; Other holds unknown talkgroups', () => {
+  const s = scanner();
+  assert.deepEqual(s.listNames(), ['Fire', 'Sheriff', OTHER_LIST]);
+  assert.equal(s.listOf(9999), OTHER_LIST);
+  s.setListEnabled('Fire', false, T0);
+  start(s, 1, 5201, T0);
+  assert.equal(s.currentId, null);
+  start(s, 2, 9999, T0 + 10);
+  assert.equal(s.currentId, 2);
+  s.setListEnabled(OTHER_LIST, false, T0 + 20);
+  assert.equal(s.currentId, null, 'unticking the playing list stops it');
+  s.setListEnabled('Fire', true, T0 + 30);
+  assert.equal(s.currentId, 1);
+});
+
+test('listen is a manual pick: it plays a call, resists P1, not emergency', () => {
+  const s = scanner();
+  s.setPriority(4101, 1, T0);
+  start(s, 1, 5201, T0);
+  start(s, 2, 5205, T0 + 10);
+  assert.ok(s.listen(2, T0 + 20));
+  assert.equal(s.currentId, 2);
+  assert.equal(s.mode, 'scan', 'listen is not hold');
+  start(s, 3, 4101, T0 + 30);
+  assert.equal(s.currentId, 2);
+  start(s, 4, 4102, T0 + 40, { emergency: true });
+  assert.equal(s.currentId, 4);
+});
+
+test('listen while holding moves the hold to that talkgroup', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  s.setMode('hold', T0);
+  start(s, 2, 4101, T0 + 10);
+  s.listen(2, T0 + 20);
+  assert.equal(s.holdTalkgroup, 4101);
+});
+
+test('reconnect rebuilds calls from the snapshot', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  s.resetCalls();
+  assert.equal(s.calls.size, 0);
+  assert.equal(s.currentId, null);
+  start(s, 1, 5201, T0);
+  assert.equal(s.currentId, 1);
+});
+
+test('unknown events, unknown fields and malformed frames are ignored', () => {
+  const s = scanner();
+  assert.equal(s.handleEvent({ type: 'site_status', call_id: 3 }, T0), false);
+  assert.equal(s.handleEvent({ type: 'call_start' }, T0), false);
+  assert.equal(s.handleEvent(null, T0), false);
+  assert.equal(s.handleEvent({ type: 'call_end', call_id: 77 }, T0), false);
+  assert.ok(start(s, 1, 5201, T0, { future_field: { nested: true } }));
+  assert.equal(s.calls.get(1).future_field, undefined);
+});
+
+test('call_update sets the unit; recent keeps the last 50 newest first', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0, { source: null });
+  assert.equal(s.calls.get(1).source, null);
+  s.handleEvent({ type: 'call_update', call_id: 1, source: 1234 }, T0 + 10);
+  assert.equal(s.calls.get(1).source, 1234);
+  for (let id = 2; id < 2 + RECENT_LIMIT + 5; id += 1) start(s, id, 4101, T0);
+  for (let id = 1; id < 2 + RECENT_LIMIT + 5; id += 1) end(s, id, T0 + 1000 + id);
+  assert.equal(s.recent.length, RECENT_LIMIT);
+  assert.equal(s.recent[0].id, RECENT_LIMIT + 6);
+  assert.equal(s.duration(s.recent[0], T0 + 99_999), 1000 + RECENT_LIMIT + 6);
+});
+
+test('labels fall back to TG n', () => {
+  const s = scanner();
+  assert.equal(s.label(4101), 'Sheriff Dispatch');
+  assert.equal(s.label(7777), 'TG 7777');
+});
+
+test('live duration follows the server clock', () => {
+  const s = scanner();
+  const skew = 3000; // server clock 3 s ahead of the page
+  s.handleEvent({ type: 'call_start', call_id: 1, talkgroup: 5201, timestamp_ms: T0 + skew }, T0);
+  assert.equal(s.duration(s.calls.get(1), T0 + 4000), 4000);
+});
+
+test('settings parse tolerates garbage and round-trips', () => {
+  assert.deepEqual(parseSettings('not json'), defaultSettings());
+  assert.deepEqual(parseSettings('null'), defaultSettings());
+  const s = scanner();
+  s.setPriority(4101, 1, T0);
+  s.avoid(5201, 'always', T0);
+  s.avoid(5205, '1h', T0);
+  s.setListEnabled('Fire', false, T0);
+  s.setContinueSeconds(8);
+  const back = parseSettings(JSON.stringify(s.settings));
+  assert.deepEqual(back, s.settings);
+  const odd = parseSettings(JSON.stringify({ priorities: { 1: 7 }, avoids: { 2: 'x' }, volume: 4 }));
+  assert.deepEqual(odd.priorities, {});
+  assert.deepEqual(odd.avoids, {});
+  assert.equal(odd.volume, 1);
+});
+
+test('formatting', () => {
+  assert.equal(formatMHz(851_012_500), '851.0125');
+  assert.equal(formatDuration(0), '0:00');
+  assert.equal(formatDuration(65_400), '1:05');
+  assert.equal(formatDuration(3_725_000), '1:02:05');
+});
+
+test('audio store drops the oldest blocks past its cap and replays by talkgroup', () => {
+  const store = new AudioStore(5);
+  const block = (n) => Int16Array.of(n);
+  store.add(1, 5201, block(1));
+  store.add(1, 5201, block(2));
+  store.add(2, 4101, block(3));
+  store.add(3, 5201, block(4));
+  store.add(3, 5201, block(5));
+  store.add(3, 5201, block(6));
+  assert.equal(store.total, 5);
+  assert.deepEqual(store.forCall(1).map((b) => b[0]), [2]);
+  store.add(2, 4101, block(7));
+  assert.ok(!store.has(1));
+  assert.deepEqual(store.lastOfTalkgroup(5201, 2).map((b) => b[0]), [5, 6]);
+  assert.deepEqual(store.lastOfTalkgroup(5201, 10).map((b) => b[0]), [4, 5, 6]);
+  assert.deepEqual(store.forCall(2).map((b) => b[0]), [3, 7]);
+});
