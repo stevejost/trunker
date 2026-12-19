@@ -22,8 +22,9 @@ use crate::p25::consts::SYMBOL_RATE;
 use crate::p25::error::P25Error;
 use crate::p25::nid::{DataUnit, NetworkId, NidIntegrityPolicy};
 use crate::p25::receiver::{DataUnitReceiver, ReceiverEvent};
+use crate::p25::soft::SoftDibit;
 use crate::p25::status::{StatusDeinterleaver, StreamSymbol};
-use crate::p25::types::{Dibit, Frequency, Nac};
+use crate::p25::types::{Frequency, Nac};
 use crate::params::{DecimationParams, ReceiverParams};
 
 /// Target IF rate after all decimation: 24 kHz (5 samples/symbol at 4800 baud).
@@ -612,7 +613,7 @@ impl ChannelPipeline {
         match event {
             // A frame sync inside an open data unit is data: the unit's
             // length is known, so it cannot be a real sync (#156).
-            SymbolEvent::SyncDetected(dibit) if self.data_unit_open() => {
+            SymbolEvent::SyncDetected(symbol) if self.data_unit_open() => {
                 probe.sync(&self.sync_tap(true));
                 tracing::debug!(
                     frequency = ?self.voice_frequency,
@@ -620,7 +621,7 @@ impl ChannelPipeline {
                     sync_spacing_symbols = self.flywheel.symbols_since_sync().saturating_add(1),
                     "frame sync inside an open data unit: ignored"
                 );
-                self.receive_symbol(dibit)
+                self.receive_symbol(symbol)
             }
             SymbolEvent::SyncDetected(_) => {
                 probe.sync(&self.sync_tap(false));
@@ -629,7 +630,7 @@ impl ChannelPipeline {
                 self.handle_sync();
                 None
             }
-            SymbolEvent::Symbol(dibit) => self.receive_symbol(dibit),
+            SymbolEvent::Symbol(symbol) => self.receive_symbol(symbol),
         }
     }
 
@@ -663,12 +664,12 @@ impl ChannelPipeline {
 
     /// Take one symbol (not a frame sync's last): coast if the flywheel
     /// says the expected frame sync was missed, then decode it.
-    fn receive_symbol(&mut self, dibit: Dibit) -> Option<ReceiverEvent> {
+    fn receive_symbol(&mut self, symbol: SoftDibit) -> Option<ReceiverEvent> {
         if self.flywheel.on_symbol() {
             self.coast();
         }
         self.measure_symbol();
-        self.handle_symbol(dibit)
+        self.handle_symbol(symbol)
     }
 
     /// Add the latest symbol's decision error and power to the symbol
@@ -938,20 +939,20 @@ impl ChannelPipeline {
     }
 
     /// Process a single decoded symbol through the protocol stack.
-    fn handle_symbol(&mut self, dibit: Dibit) -> Option<ReceiverEvent> {
+    fn handle_symbol(&mut self, symbol: SoftDibit) -> Option<ReceiverEvent> {
         if self.framing == Framing::Idle {
             return None;
         }
 
         // Strip status symbols.
-        let data_dibit = match self.status_deinterleaver.feed(dibit) {
-            StreamSymbol::Data(d) => d,
+        let data_symbol = match self.status_deinterleaver.feed(symbol) {
+            StreamSymbol::Data(data) => data,
             StreamSymbol::Status(_) => return None,
         };
 
         // Feed to protocol receiver. Its NID is checked while the unit's
         // framing (coasted or not) is still known.
-        let event = self.receiver.feed(data_dibit);
+        let event = self.receiver.feed(data_symbol);
         let event = self.track_voice_framing(event);
 
         // If receiver finished this data unit, wait for next sync.
@@ -1066,6 +1067,7 @@ mod tests {
     use super::*;
     use crate::p25::consts::DEVIATION_OUTER_HZ;
     use crate::p25::nid::NidWord;
+    use crate::p25::types::Dibit;
 
     #[test]
     fn pipeline_constructs_c4fm() {
@@ -2104,11 +2106,12 @@ mod tests {
         let events = dibits
             .iter()
             .filter_map(|&dibit| {
+                let symbol = SoftDibit::hard(dibit);
                 let event = if detector.feed(dibit) {
                     syncs += 1;
-                    SymbolEvent::SyncDetected(dibit)
+                    SymbolEvent::SyncDetected(symbol)
                 } else {
-                    SymbolEvent::Symbol(dibit)
+                    SymbolEvent::Symbol(symbol)
                 };
                 pipeline.handle_symbol_event(event, &mut NoProbe)
             })

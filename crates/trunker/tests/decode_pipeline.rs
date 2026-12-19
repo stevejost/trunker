@@ -9,6 +9,7 @@ use trunker::p25::crc;
 use trunker::p25::ident::IdentTable;
 use trunker::p25::nid::{DataUnit, NidWord};
 use trunker::p25::receiver::{DataUnitReceiver, ReceiverEvent};
+use trunker::p25::soft::SoftDibit;
 use trunker::p25::status::{StatusDeinterleaver, StreamSymbol};
 use trunker::p25::tsbk::{TsbkOpcode, TsbkPayload};
 use trunker::p25::types::{Dibit, Nac};
@@ -172,7 +173,7 @@ fn decode_synthetic_tsdu_through_full_pipeline() {
     let mut status_deinterleaver = StatusDeinterleaver::new();
     let mut data_dibits = Vec::new();
     for &dibit in &transmitted {
-        match status_deinterleaver.feed(dibit) {
+        match status_deinterleaver.feed(SoftDibit::hard(dibit)) {
             StreamSymbol::Data(d) => data_dibits.push(d),
             StreamSymbol::Status(_) => { /* discard */ }
         }
@@ -180,7 +181,8 @@ fn decode_synthetic_tsdu_through_full_pipeline() {
 
     // Verify we recovered the original data.
     assert_eq!(data_dibits.len(), raw_data.len());
-    assert_eq!(data_dibits, raw_data);
+    let recovered: Vec<Dibit> = data_dibits.iter().map(|symbol| symbol.dibit()).collect();
+    assert_eq!(recovered, raw_data);
 
     // 4. Feed into DataUnitReceiver.
     let mut receiver = DataUnitReceiver::default();
@@ -279,7 +281,7 @@ fn decode_grant_with_frequency_resolution() {
     let mut status_deinterleaver = StatusDeinterleaver::new();
     let mut data_dibits = Vec::new();
     for &dibit in &transmitted {
-        if let StreamSymbol::Data(d) = status_deinterleaver.feed(dibit) {
+        if let StreamSymbol::Data(d) = status_deinterleaver.feed(SoftDibit::hard(dibit)) {
             data_dibits.push(d);
         }
     }

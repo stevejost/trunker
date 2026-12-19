@@ -17,19 +17,16 @@ const DEINTERLEAVE_TABLE: [usize; CODING_DIBITS] = [
     44, 45, 68, 69, 92, 93, 20, 21, 46, 47, 70, 71, 94, 95, 22, 23, 48, 49, 72, 73, 96, 97, 24, 25,
 ];
 
-/// Deinterleave 98 coded dibits from transmitted order to original order.
+/// Deinterleave 98 coded dibits (hard, or with their soft levels) from
+/// transmitted order to original order.
 ///
 /// Takes dibits in the order they were received (after status symbol removal)
 /// and returns them in the order expected by the trellis decoder.
 ///
 /// The table maps output position to input position: output[i] comes from
 /// received[DEINTERLEAVE_TABLE[i]].
-pub fn deinterleave(received: &[Dibit; CODING_DIBITS]) -> [Dibit; CODING_DIBITS] {
-    let mut output = [Dibit::new(0); CODING_DIBITS];
-    for (output_index, &input_index) in DEINTERLEAVE_TABLE.iter().enumerate() {
-        output[output_index] = received[input_index];
-    }
-    output
+pub fn deinterleave<T: Copy>(received: &[T; CODING_DIBITS]) -> [T; CODING_DIBITS] {
+    std::array::from_fn(|output_index| received[DEINTERLEAVE_TABLE[output_index]])
 }
 
 /// Interleave 98 coded dibits from trellis order to transmitted order:

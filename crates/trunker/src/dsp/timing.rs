@@ -5,6 +5,7 @@
 //! sample offset, symbols are extracted every 5 samples from that point.
 
 use crate::p25::consts::SYMBOL_RATE;
+use crate::p25::soft::{SoftDibit, SymbolGeometry};
 use crate::p25::types::Dibit;
 
 use super::probe::{NoProbe, Probe};
@@ -142,8 +143,11 @@ impl SymbolTiming {
 
         if self.sync_detector.feed(dibit) {
             self.locked = true;
+            // The sync's last symbol keeps the soft level it was sliced
+            // with, before the slicer is recalibrated.
+            let symbol = self.soft_symbol(dibit);
             self.calibrate_from_sync();
-            return Some(SymbolEvent::SyncDetected(dibit));
+            return Some(SymbolEvent::SyncDetected(symbol));
         }
 
         if self.locked {
@@ -152,7 +156,7 @@ impl SymbolTiming {
                 self.sync_samples
                     .drain(..self.sync_samples.len() - SYNC_DIBITS);
             }
-            return Some(SymbolEvent::Symbol(dibit));
+            return Some(SymbolEvent::Symbol(self.soft_symbol(dibit)));
         }
 
         // Search mode: rotate through timing offsets.
@@ -165,6 +169,11 @@ impl SymbolTiming {
         }
 
         None
+    }
+
+    /// The latest symbol, decided as `dibit`, with its soft level.
+    fn soft_symbol(&self, dibit: Dibit) -> SoftDibit {
+        SoftDibit::new(dibit, self.last_soft_level(), SymbolGeometry::Linear)
     }
 
     /// Calibrate slicer thresholds from the sync pattern samples.
@@ -181,14 +190,15 @@ impl Default for SymbolTiming {
     }
 }
 
-/// Events produced by the symbol timing recovery block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Events produced by the symbol timing recovery block (and the CQPSK
+/// demodulator). Each carries the symbol's hard decision and soft level.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SymbolEvent {
     /// Frame sync pattern detected, ending with this symbol. Subsequent
     /// symbols belong to the new data unit.
-    SyncDetected(Dibit),
+    SyncDetected(SoftDibit),
     /// A symbol was extracted at the correct timing point.
-    Symbol(Dibit),
+    Symbol(SoftDibit),
 }
 
 #[cfg(test)]
@@ -254,8 +264,8 @@ mod tests {
 
         let mut symbols = Vec::new();
         for sample in baseband {
-            if let Some(SymbolEvent::Symbol(d)) = timing.process(sample) {
-                symbols.push(d);
+            if let Some(SymbolEvent::Symbol(symbol)) = timing.process(sample) {
+                symbols.push(symbol.dibit());
             }
         }
 
@@ -302,14 +312,17 @@ mod tests {
         }
         assert!(timing.is_locked());
         // 0.6 is 1.2 levels at half amplitude.
-        let mut level = None;
+        let mut symbol = None;
         for _ in 0..SAMPLES_PER_SYMBOL {
-            if let Some(SymbolEvent::Symbol(_)) = timing.process(0.6) {
-                level = Some(timing.last_soft_level());
+            if let Some(SymbolEvent::Symbol(soft)) = timing.process(0.6) {
+                symbol = Some(soft);
             }
         }
-        let level = level.expect("one symbol per symbol period");
-        assert!((level - 1.2).abs() < 1e-5, "soft level {level}");
+        let symbol = symbol.expect("one symbol per symbol period");
+        assert!((timing.last_soft_level() - 1.2).abs() < 1e-5);
+        assert_eq!(symbol.level(), timing.last_soft_level());
+        assert_eq!(symbol.geometry(), SymbolGeometry::Linear);
+        assert_eq!(symbol.dibit(), Dibit::new(0b00));
     }
 
     #[test]
