@@ -111,6 +111,27 @@ Voice events include call context (frequency, talkgroup, source) from the CC gra
 {"nac":"0x5FC","type":"voice_frame","frequency":851.0625,"talkgroup":3769,"source":12345,"imbe":"1234567890ABCDEF123456","errors":0}
 ```
 
+**Patches.** A Motorola system can patch talkgroups together into a
+supergroup (MOT_GRG_ADD_CMD) and then grant the patched calls to the
+supergroup. `p25 trunk` tracks the active patches and prints a line when
+one starts, gains or loses members, or ends:
+
+```jsonl
+{"type":"patch_started","supergroup":3571,"members":[3565,3571],"stream_seconds":1.08}
+{"type":"patch_ended","supergroup":3571,"members":[3565,3571],"stream_seconds":60.501}
+```
+
+`stream_seconds` is the time into the recording or stream. A patch's
+members are the talkgroups announced for it within the last 30 s; a
+patch not announced for 30 s ends (the control channel's outages do not
+count), and so does every patch when the decoder stops. Voice events and
+`call_quality` lines of a call on a patched supergroup carry its members
+after `talkgroup`, as in
+`"talkgroup":3571,"source":12345,"patched_talkgroups":[3565,3571]`; the
+field is absent otherwise. To compare with older output, drop the patch
+lines and the field:
+`jq -c 'select(.type // "" | startswith("patch_") | not) | del(.patched_talkgroups)'`.
+
 **Measuring voice quality.** Add `--quality` to see how each call sounded
 and why. With `--json-output` it adds a `call_quality` line as each call
 ends, and a `channel_quality` line per channel at the end. The lines show
@@ -174,6 +195,12 @@ p25 listen 127.0.0.1:7355 --system srrcs --talkgroup 3769:L --talkgroup 3773:R \
 `p25 listen` writes 8 kHz stereo s16le PCM to stdout and one JSON line per
 call event to stderr. Any player that reads raw PCM works
 (`aplay -f S16_LE -r 8000 -c 2` on Linux).
+
+A `--talkgroup` also plays the calls of any patch it is in: when the
+system patches 3565 into supergroup 3571, `--talkgroup 3565:L` plays the
+calls on 3571 on the left too. The server sends `patch_started`,
+`patch_updated` and `patch_ended` events, and each `call_start` on a
+patched supergroup lists its `patched_talkgroups`.
 
 trunker does not decrypt encrypted traffic; encrypted calls are labelled
 and produce no audio.
