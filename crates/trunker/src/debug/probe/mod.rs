@@ -595,7 +595,6 @@ impl ChannelTally {
             carrier_offset_hz: (role == ChannelRole::Control)
                 .then(|| pipeline.carrier_offset_hz())
                 .flatten(),
-            mos_estimate_mean: None,
         }
     }
 }

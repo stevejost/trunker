@@ -21,7 +21,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::call_stream::EndedCallQuality;
-use crate::decode::mos::mos_estimate;
 use crate::dsp::quality::{PowerMeter, SymbolQuality};
 use crate::p25::nid::DataUnit;
 use crate::p25::receiver::ReceiverEvent;
@@ -469,29 +468,6 @@ pub struct ChannelQuality {
     /// the end of the run, in hertz, once its AFC knew it (#162); `None`
     /// for voice channels and C4FM.
     pub carrier_offset_hz: Option<f64>,
-    /// Mean of the estimated MOS of the channel's calls that have one
-    /// ([`mos_estimate`]); `None` when none has.
-    pub mos_estimate_mean: Option<f64>,
-}
-
-/// Ended calls on one voice channel.
-#[derive(Debug, Clone, Copy, Default)]
-struct VoiceTotals {
-    /// Calls that ended.
-    calls: u64,
-    /// Their summed quality.
-    quality: CallQuality,
-    /// Sum of their estimated MOS, over the calls that have one.
-    mos_sum: f64,
-    /// Calls with an estimated MOS.
-    mos_calls: u64,
-}
-
-impl VoiceTotals {
-    /// Mean estimated MOS of the calls that have one.
-    fn mos_mean(&self) -> Option<f64> {
-        (self.mos_calls > 0).then(|| self.mos_sum / self.mos_calls as f64)
-    }
 }
 
 /// Voice quality per channel and per stats interval, for `--quality`.
@@ -499,7 +475,7 @@ impl VoiceTotals {
 pub struct QualityTally {
     modulation: Modulation,
     /// Calls ended per voice channel, and their summed quality.
-    voice: BTreeMap<Frequency, VoiceTotals>,
+    voice: BTreeMap<Frequency, (u64, CallQuality)>,
     /// Symbols decoded per control channel, and its latest known carrier
     /// offset in hertz.
     control: BTreeMap<Frequency, (SymbolQuality, Option<f64>)>,
@@ -530,13 +506,9 @@ impl QualityTally {
 
     /// Add an ended call to its channel's totals.
     pub fn note_ended_call(&mut self, ended: &EndedCallQuality) {
-        let totals = self.voice.entry(ended.frequency).or_default();
-        totals.calls += 1;
-        totals.quality.merge(&ended.quality);
-        if let Some(mos) = mos_estimate(&ended.quality) {
-            totals.mos_sum += mos;
-            totals.mos_calls += 1;
-        }
+        let (calls, quality) = self.voice.entry(ended.frequency).or_default();
+        *calls += 1;
+        quality.merge(&ended.quality);
     }
 
     /// Add symbols decoded on the control channel at `frequency`, and
@@ -596,15 +568,14 @@ impl QualityTally {
             .copied()
             .collect();
         let voice = voice_frequencies.into_iter().map(|frequency| {
-            let totals = self.voice.get(&frequency).copied().unwrap_or_default();
+            let (calls, quality) = self.voice.get(&frequency).copied().unwrap_or_default();
             ChannelQuality {
                 frequency,
                 role: ChannelRole::Voice,
-                calls: totals.calls,
-                quality: totals.quality,
+                calls,
+                quality,
                 idle_power: idle_power.get(&frequency).copied().unwrap_or_default(),
                 carrier_offset_hz: None,
-                mos_estimate_mean: totals.mos_mean(),
             }
         });
         let control =
@@ -619,7 +590,6 @@ impl QualityTally {
                     },
                     idle_power: PowerMeter::default(),
                     carrier_offset_hz,
-                    mos_estimate_mean: None,
                 },
             );
         let mut channels: Vec<ChannelQuality> = voice.chain(control).collect();
@@ -1058,36 +1028,6 @@ mod tests {
         assert_eq!(channels[1].quality.clean, 2);
         assert_eq!(channels[1].carrier_offset_hz, None);
         assert_eq!(channels[2].idle_power.samples(), 1);
-    }
-
-    #[test]
-    fn channel_mos_is_the_mean_over_calls_with_an_estimate() {
-        let mut tally = QualityTally::new(Modulation::Cqpsk);
-        let mut clean = CallQuality::default();
-        clean.add(&frame_quality(FrameClass::Clean, 0));
-        let mut muted = CallQuality::default();
-        muted.add(&frame_quality(FrameClass::Muted, 0));
-        let mut encrypted = CallQuality::default();
-        encrypted.add(&EventQuality {
-            frame: Some(FrameQuality {
-                class: FrameClass::Muted,
-                corrected_bits: 0,
-                encrypted: true,
-            }),
-            ..EventQuality::default()
-        });
-        for call in [clean, muted, encrypted, CallQuality::default()] {
-            tally.note_ended_call(&ended(852_000_000, call));
-        }
-        let mut symbols = SymbolQuality::default();
-        symbols.add(0.1, 1e-4);
-        tally.note_control_symbols(Frequency::from_hz(851_500_000), &symbols, None);
-
-        let channels = tally.channels(&BTreeMap::new());
-        assert_eq!(channels[0].mos_estimate_mean, None, "control channel");
-        assert_eq!(channels[1].calls, 4);
-        let expected = (mos_estimate(&clean).unwrap() + 1.0) / 2.0;
-        assert_eq!(channels[1].mos_estimate_mean, Some(expected));
     }
 
     #[test]

@@ -1528,9 +1528,6 @@ pub struct ChannelQualityJson {
     /// control channel).
     #[serde(flatten)]
     pub figures: QualityFiguresJson,
-    /// Mean `mos_estimate` of the channel's calls that have one (2
-    /// decimals); null when none has, and on a control channel.
-    pub mos_estimate_mean: Option<f64>,
     /// Mean power while the voice channel was idle, from 100 ms after a
     /// terminator to the next transmission, in dBFS; null for a control
     /// channel or a channel never idle. High idle power means another
@@ -1555,7 +1552,6 @@ pub fn channel_quality_line(channel: &ChannelQuality, modulation: Modulation) ->
         role: channel.role.name(),
         calls: channel.calls,
         figures: QualityFiguresJson::new(&channel.quality, modulation),
-        mos_estimate_mean: rounded(channel.mos_estimate_mean, 2),
         idle_power_dbfs: rounded(channel.idle_power.dbfs(), 1),
         carrier_offset_hz: rounded(channel.carrier_offset_hz, 1),
         lo_ppm: rounded(
@@ -2675,7 +2671,6 @@ mod tests {
             quality: sample_call_quality(),
             idle_power,
             carrier_offset_hz: None,
-            mos_estimate_mean: Some(3.456),
         };
         let line = channel_quality_line(&channel, Modulation::Cqpsk);
         assert!(
@@ -2685,7 +2680,7 @@ mod tests {
             "{line}"
         );
         assert!(
-            line.ends_with(r#""ldus_missed":5,"mos_estimate_mean":3.46,"idle_power_dbfs":-70.0}"#),
+            line.ends_with(r#""ldus_missed":5,"idle_power_dbfs":-70.0}"#),
             "{line}"
         );
     }
@@ -2699,14 +2694,10 @@ mod tests {
             quality: CallQuality::default(),
             idle_power: crate::dsp::quality::PowerMeter::default(),
             carrier_offset_hz: Some(446.04),
-            mos_estimate_mean: None,
         };
         let line = channel_quality_line(&channel, Modulation::Cqpsk);
         assert!(
-            line.ends_with(concat!(
-                r#""mos_estimate_mean":null,"idle_power_dbfs":null,"#,
-                r#""carrier_offset_hz":446.0,"lo_ppm":0.5226}"#
-            )),
+            line.ends_with(r#""idle_power_dbfs":null,"carrier_offset_hz":446.0,"lo_ppm":0.5226}"#),
             "{line}"
         );
     }
