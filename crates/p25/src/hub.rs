@@ -1,7 +1,7 @@
 //! Client registry shared by `p25 trunk --serve` and `--web`.
 //!
-//! The [`Hub`] owns every connected client's outgoing queue and the set of
-//! calls in progress. The decode thread pushes pre-encoded frames into it;
+//! The [`Hub`] owns every connected client's outgoing queue and the sets of
+//! calls and supergroup patches in progress. The decode thread pushes pre-encoded frames into it;
 //! per-client writer threads drain the queues onto the sockets. Nothing in
 //! here blocks the decode thread: a client whose queue is full is dropped.
 //!
@@ -92,13 +92,15 @@ pub enum AudioFilter {
 }
 
 impl AudioFilter {
-    /// Whether audio for `talkgroup` on `system` passes this filter.
-    pub fn wants(&self, system: &str, talkgroup: u32) -> bool {
+    /// Whether audio for a call on `system` passes this filter, given
+    /// the call's `talkgroups`: its own and, on a patched supergroup, its
+    /// patch's members (#174). Any one of them subscribed is enough.
+    pub fn wants(&self, system: &str, talkgroups: &[u32]) -> bool {
         match self {
             Self::All => true,
             Self::Targets(targets) => targets
                 .iter()
-                .any(|target| target.system == system && target.talkgroup == talkgroup),
+                .any(|target| target.system == system && talkgroups.contains(&target.talkgroup)),
         }
     }
 }
@@ -190,6 +192,9 @@ pub struct Hub<F = SharedFrame> {
     next_client_id: u64,
     /// Call id to its encoded `call_start` frame, replayed to late joiners.
     open_calls: BTreeMap<CallId, F>,
+    /// Supergroup to its patch's encoded `patch_started` frame, replayed
+    /// to late joiners before the calls.
+    open_patches: BTreeMap<u32, F>,
     /// Set by [`Hub::close`]; a closed hub registers no new clients.
     closed: bool,
 }
@@ -200,6 +205,7 @@ impl<F> Default for Hub<F> {
             clients: BTreeMap::new(),
             next_client_id: 0,
             open_calls: BTreeMap::new(),
+            open_patches: BTreeMap::new(),
             closed: false,
         }
     }
@@ -207,8 +213,8 @@ impl<F> Default for Hub<F> {
 
 impl<F: Clone> Hub<F> {
     /// Register a client: queue the greeting (the hello and anything else
-    /// every connection starts with) and the in-progress calls, then add
-    /// it.
+    /// every connection starts with), the active patches and the
+    /// in-progress calls, then add it.
     ///
     /// Runs under the hub lock, so the client sees every later event exactly
     /// once and never an event for a call before that call's start.
@@ -231,7 +237,8 @@ impl<F: Clone> Hub<F> {
             shut_down(&client.socket);
             return None;
         }
-        for frame in greeting.iter().chain(self.open_calls.values()) {
+        let replay = self.open_patches.values().chain(self.open_calls.values());
+        for frame in greeting.iter().chain(replay) {
             if let Err(error) = client.sender.try_send(frame.clone()) {
                 client.disconnect(&error);
                 return None;
@@ -277,10 +284,22 @@ impl<F: Clone> Hub<F> {
         self.broadcast(&frame);
     }
 
-    /// Send an audio frame to clients subscribed to `(system, talkgroup)`.
-    pub fn send_audio(&mut self, system: &str, talkgroup: u32, frame: &F) {
+    /// Send a patch change of `supergroup` to every client, and replay
+    /// `replay` (the patch's `patch_started` with its current members) to
+    /// clients that join later, or nothing once the patch has ended.
+    pub fn patch_changed(&mut self, supergroup: u32, replay: Option<F>, frame: F) {
+        match replay {
+            Some(replay) => self.open_patches.insert(supergroup, replay),
+            None => self.open_patches.remove(&supergroup),
+        };
+        self.broadcast(&frame);
+    }
+
+    /// Send an audio frame of a call to clients subscribed to `system` and
+    /// any of `talkgroups`: the call's own and its patch's members.
+    pub fn send_audio(&mut self, system: &str, talkgroups: &[u32], frame: &F) {
         self.clients.retain(|_, client| {
-            if !lock(&client.filter).wants(system, talkgroup) {
+            if !lock(&client.filter).wants(system, talkgroups) {
                 return true;
             }
             try_send(client, frame)
@@ -294,6 +313,7 @@ impl<F: Clone> Hub<F> {
     pub fn close(&mut self) -> Vec<ClosingWriter> {
         self.closed = true;
         self.open_calls.clear();
+        self.open_patches.clear();
         std::mem::take(&mut self.clients)
             .into_values()
             .map(Client::<F>::into_closing_writer)
@@ -592,22 +612,22 @@ mod tests {
     #[test]
     fn audio_filter_subscribe_all_default() {
         // New connections start with `All` (see `connect_client`).
-        assert!(AudioFilter::All.wants("srrcs", 1234));
-        assert!(AudioFilter::All.wants("other", 0));
+        assert!(AudioFilter::All.wants("srrcs", &[1234]));
+        assert!(AudioFilter::All.wants("other", &[0]));
     }
 
     #[test]
     fn audio_filter_subscribe_targets() {
         let filter = AudioFilter::Targets(vec![target("srrcs", 100), target("srrcs", 200)]);
-        assert!(filter.wants("srrcs", 100));
-        assert!(filter.wants("srrcs", 200));
-        assert!(!filter.wants("srrcs", 300));
+        assert!(filter.wants("srrcs", &[100]));
+        assert!(filter.wants("srrcs", &[200]));
+        assert!(!filter.wants("srrcs", &[300]));
     }
 
     #[test]
     fn subscribe_empty_means_no_audio() {
         let filter = AudioFilter::from(Command::Subscribe { targets: vec![] });
-        assert!(!filter.wants("srrcs", 100));
+        assert!(!filter.wants("srrcs", &[100]));
     }
 
     #[test]
@@ -618,7 +638,7 @@ mod tests {
     #[test]
     fn system_name_mismatch_filtered() {
         let filter = AudioFilter::Targets(vec![target("srrcs", 100)]);
-        assert!(!filter.wants("other", 100));
+        assert!(!filter.wants("other", &[100]));
     }
 
     #[test]
@@ -633,8 +653,8 @@ mod tests {
             targets: vec![target("srrcs", 200)],
         });
 
-        hub.send_audio("srrcs", 100, &frame(3));
-        hub.send_audio("srrcs", 200, &frame(4));
+        hub.send_audio("srrcs", &[100], &frame(3));
+        hub.send_audio("srrcs", &[200], &frame(4));
         assert_eq!(received(&receiver), [1, 4]);
     }
 
@@ -645,7 +665,7 @@ mod tests {
         hub.add_client(client, &[frame(1)]);
 
         hub.call_started(CallId(7), frame(2));
-        hub.send_audio("srrcs", 100, &frame(3));
+        hub.send_audio("srrcs", &[100], &frame(3));
         hub.call_ended(CallId(7), frame(4));
         assert_eq!(received(&receiver), [1, 2, 4]);
     }
@@ -658,7 +678,7 @@ mod tests {
         hub.add_client(wanted, &[frame(1)]);
         hub.add_client(other, &[frame(1)]);
 
-        hub.send_audio("srrcs", 100, &frame(3));
+        hub.send_audio("srrcs", &[100], &frame(3));
         assert_eq!(received(&wanted_rx), [1, 3]);
         assert_eq!(received(&other_rx), [1]);
     }
@@ -696,6 +716,55 @@ mod tests {
     }
 
     #[test]
+    fn member_subscription_gets_audio_of_its_supergroup_calls() {
+        let mut hub = Hub::default();
+        let (member, member_rx, _) = test_client(AudioFilter::Targets(vec![target("srrcs", 3565)]));
+        let (other, other_rx, _) = test_client(AudioFilter::Targets(vec![target("srrcs", 200)]));
+        hub.add_client(member, &[frame(1)]);
+        hub.add_client(other, &[frame(1)]);
+
+        // A call on supergroup 3571, patched with 3565.
+        hub.send_audio("srrcs", &[3571, 3565, 3571], &frame(3));
+        assert_eq!(received(&member_rx), [1, 3]);
+        assert_eq!(received(&other_rx), [1]);
+    }
+
+    #[test]
+    fn audio_filter_matches_any_of_a_calls_talkgroups() {
+        let filter = AudioFilter::Targets(vec![target("srrcs", 3565)]);
+        assert!(filter.wants("srrcs", &[3571, 3565, 3571]));
+        assert!(!filter.wants("srrcs", &[3571]));
+        assert!(!filter.wants("other", &[3571, 3565]));
+        assert!(!filter.wants("srrcs", &[]));
+        assert!(AudioFilter::All.wants("srrcs", &[]));
+    }
+
+    #[test]
+    fn active_patches_are_replayed_before_calls_and_ended_ones_are_not() {
+        let mut hub = Hub::default();
+        hub.call_started(CallId(1), frame(10));
+        hub.patch_changed(3571, Some(frame(30)), frame(30));
+        hub.patch_changed(3327, Some(frame(40)), frame(40));
+        hub.patch_changed(3571, Some(frame(31)), frame(32)); // updated
+        hub.patch_changed(3327, None, frame(41)); // ended
+
+        let (late, receiver, _) = test_client(AudioFilter::All);
+        hub.add_client(late, &[frame(1)]);
+        // Hello, the patch with its current members, then the call.
+        assert_eq!(received(&receiver), [1, 31, 10]);
+    }
+
+    #[test]
+    fn patch_changes_go_to_every_client() {
+        let mut hub = Hub::default();
+        let (client, receiver, _) = test_client(AudioFilter::Targets(vec![]));
+        hub.add_client(client, &[frame(1)]);
+        hub.patch_changed(3571, Some(frame(30)), frame(30));
+        hub.patch_changed(3571, None, frame(33));
+        assert_eq!(received(&receiver), [1, 30, 33]);
+    }
+
+    #[test]
     fn client_whose_greeting_overflows_its_queue_is_not_registered() {
         let mut hub = Hub::default();
         // Hello plus this many replayed starts is one more than fits.
@@ -720,12 +789,12 @@ mod tests {
         // hello already used one slot, so the slow queue fills first.
         let _ = received(&fast_rx);
         for _ in 0..CLIENT_QUEUE_FRAMES {
-            hub.send_audio("srrcs", 1, &frame(3));
+            hub.send_audio("srrcs", &[1], &frame(3));
             let _ = received(&fast_rx);
         }
         assert_eq!(hub.client_count(), 1, "slow client dropped");
 
-        hub.send_audio("srrcs", 1, &frame(5));
+        hub.send_audio("srrcs", &[1], &frame(5));
         assert_eq!(received(&fast_rx), [5], "fast client unaffected");
     }
 

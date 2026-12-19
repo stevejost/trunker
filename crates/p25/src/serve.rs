@@ -16,11 +16,13 @@ use std::collections::HashMap;
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 use trunker::call_stream::{CallAudio, CallEnd, CallEvent, CallStart, CallUpdate};
 use trunker::decode::{DecoderEvent, EventSink};
+use trunker::patch::PatchEvent;
 use trunker_wire::{
     AUDIO_SAMPLE_RATE_HZ, AudioFormat, AudioPacket, CallId, FrameKind, Hello, PROTOCOL_NAME,
     PROTOCOL_VERSION, write_frame,
@@ -119,6 +121,16 @@ impl WireSink {
         }
     }
 
+    /// Publish one patch change, and keep the patch for late joiners
+    /// while it is active.
+    pub fn handle_patch(&mut self, event: &PatchEvent) {
+        let (supergroup, event, replay) = self.book.patch(event, SystemTime::now());
+        let replay = replay.and_then(|replay| json_frame(FrameKind::Event, &replay));
+        if let Some(frame) = json_frame(FrameKind::Event, &event) {
+            lock(&self.hub).patch_changed(supergroup, replay, frame);
+        }
+    }
+
     fn call_started(&mut self, start: &CallStart) {
         let (call_id, event) = self.book.start(start);
         if let Some(frame) = json_frame(FrameKind::Event, &event) {
@@ -165,7 +177,7 @@ fn send_block(
     block: &AudioBlock,
 ) {
     if let Some(frame) = audio_frame(encoders, packet, block) {
-        lock(hub).send_audio(block.system, block.talkgroup, &frame);
+        lock(hub).send_audio(block.system, block.talkgroups, &frame);
     }
 }
 
@@ -202,8 +214,10 @@ fn audio_frame(
 
 impl EventSink for WireSink {
     fn handle(&mut self, event: DecoderEvent) -> bool {
-        if let DecoderEvent::Call(call) = &event {
-            self.handle_call(call);
+        match &event {
+            DecoderEvent::Call(call) => self.handle_call(call),
+            DecoderEvent::Patch(patch) => self.handle_patch(patch),
+            _ => {}
         }
         true
     }
@@ -270,6 +284,7 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime};
     use trunker::call_tracker::{CallId as EngineCallId, EndReason};
     use trunker::p25::types::{Frequency, SourceId, TalkgroupId};
+    use trunker::patch::PatchChange;
     use trunker_wire::{AUDIO_FRAME_SAMPLES, CallEndReason, Command, Event, Target, read_frame};
 
     const SYSTEM: &str = "srrcs";
@@ -535,6 +550,70 @@ mod tests {
         // Subscribed elsewhere: both events, no audio in between.
         expect_start(&mut other_talkgroup, 1);
         expect_end(&mut other_talkgroup, 1, CallEndReason::Terminator);
+        sink.shutdown();
+    }
+
+    fn patch_event(started: bool, members: &[u16]) -> DecoderEvent {
+        let change = PatchChange {
+            supergroup: TalkgroupId::new(3571),
+            members: members.iter().copied().map(TalkgroupId::new).collect(),
+            stream_time: Duration::ZERO,
+        };
+        DecoderEvent::Patch(if started {
+            PatchEvent::Started(change)
+        } else {
+            PatchEvent::Ended(change)
+        })
+    }
+
+    #[test]
+    fn member_subscriber_hears_supergroup_calls_and_late_joiners_get_patches() {
+        let (mut sink, address) = start_server();
+        let mut member = connect(address);
+        let targets = vec![Target {
+            system: SYSTEM.into(),
+            talkgroup: 3565,
+        }];
+        let subscribe = Command::Subscribe {
+            targets: targets.clone(),
+        };
+        send_command(&mut member, &subscribe);
+        wait_for_filter(&sink, &hub::AudioFilter::Targets(targets));
+
+        sink.handle(patch_event(true, &[3565, 3571]));
+        let DecoderEvent::Call(CallEvent::Started(start)) = started(1, 3571, None) else {
+            unreachable!("started makes a start");
+        };
+        sink.handle(DecoderEvent::Call(CallEvent::Started(CallStart {
+            patched_talkgroups: vec![TalkgroupId::new(3565), TalkgroupId::new(3571)],
+            ..start
+        })));
+        sink.handle(audio(1, 0));
+        sink.handle(audio(1, 1));
+
+        let Event::PatchStarted(patch) = read_event(&mut member) else {
+            panic!("expected patch_started");
+        };
+        assert_eq!((patch.supergroup, patch.members), (3571, vec![3565, 3571]));
+        let Event::CallStart {
+            patched_talkgroups, ..
+        } = expect_start(&mut member, 1)
+        else {
+            unreachable!("checked by expect_start");
+        };
+        assert_eq!(patched_talkgroups, [3565, 3571]);
+        assert_eq!(read_audio(&mut member).sequence, 0, "member hears the call");
+
+        // A late joiner gets the patch, then the call.
+        let mut late = connect(address);
+        assert!(matches!(read_event(&mut late), Event::PatchStarted(_)));
+        expect_start(&mut late, 1);
+
+        sink.handle(ended(1, EndReason::LcTerminator));
+        sink.handle(patch_event(false, &[3565, 3571]));
+        assert_eq!(read_audio(&mut member).sequence, 1);
+        expect_end(&mut member, 1, CallEndReason::Terminator);
+        assert!(matches!(read_event(&mut member), Event::PatchEnded(_)));
         sink.shutdown();
     }
 
