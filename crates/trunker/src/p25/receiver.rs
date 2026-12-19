@@ -94,9 +94,13 @@ enum State {
 /// (trunking signaling), LDU1/LDU2 (voice), and terminator data units.
 pub struct DataUnitReceiver {
     state: State,
-    /// Buffer for accumulating dibits in the current phase.
-    buffer: Vec<Dibit>,
-    /// Target number of dibits to collect in the current phase.
+    /// Dibits collected in the current phase: a NID, or one coded TSBK
+    /// block, the longer of the two.
+    buffer: [Dibit; CODING_DIBITS],
+    /// How many dibits of `buffer` the current phase has collected.
+    buffered: usize,
+    /// Dibits the current phase collects: [`NID_DIBITS`] or
+    /// [`CODING_DIBITS`].
     target: usize,
     /// The NID from the current data unit.
     current_nid: Option<NetworkId>,
@@ -117,7 +121,8 @@ impl DataUnitReceiver {
     pub fn new(integrity_policy: NidIntegrityPolicy) -> Self {
         Self {
             state: State::CollectNid,
-            buffer: Vec::with_capacity(CODING_DIBITS),
+            buffer: [Dibit::new(0); CODING_DIBITS],
+            buffered: 0,
             target: NID_DIBITS,
             current_nid: None,
             frame_group: None,
@@ -132,7 +137,7 @@ impl DataUnitReceiver {
     /// learned about the channel (its NAC) is kept.
     pub fn reset(&mut self) {
         self.state = State::CollectNid;
-        self.buffer.clear();
+        self.buffered = 0;
         self.target = NID_DIBITS;
         self.current_nid = None;
         self.frame_group = None;
@@ -145,41 +150,31 @@ impl DataUnitReceiver {
     /// Returns an event when a NID, TSBK, voice frame, or other
     /// component is decoded. Returns `None` when more dibits are needed.
     pub fn feed(&mut self, dibit: Dibit) -> Option<ReceiverEvent> {
-        // Streaming states bypass the buffer/target mechanism
-        // and feed directly to the appropriate receiver.
         match self.state {
-            State::DecodeLcFrameGroup | State::DecodeCcFrameGroup => {
-                return self.feed_frame_group(dibit);
-            }
-            State::DecodeHeader => {
-                return self.feed_header(dibit);
-            }
-            State::DecodeLcTerminator => {
-                return self.feed_terminator(dibit);
-            }
-            _ => {}
+            State::CollectNid | State::CollectTsbk => self.feed_collect(dibit),
+            State::DecodeLcFrameGroup | State::DecodeCcFrameGroup => self.feed_frame_group(dibit),
+            State::DecodeHeader => self.feed_header(dibit),
+            State::DecodeLcTerminator => self.feed_terminator(dibit),
+            // Discard dibits until externally reset via reset().
+            State::Skip => None,
         }
+    }
 
-        self.buffer.push(dibit);
-
-        if self.buffer.len() < self.target {
+    /// Add `dibit` to the NID or TSBK block being collected, and decode it
+    /// once it has its `target` dibits.
+    fn feed_collect(&mut self, dibit: Dibit) -> Option<ReceiverEvent> {
+        // In bounds: `buffered` is below `target`, at most CODING_DIBITS,
+        // since it restarts at 0 on reaching it.
+        self.buffer[self.buffered] = dibit;
+        self.buffered += 1;
+        if self.buffered < self.target {
             return None;
         }
-
-        match self.state {
-            State::CollectNid => self.process_nid(),
-            State::CollectTsbk => self.process_tsbk(),
-            State::DecodeLcFrameGroup
-            | State::DecodeCcFrameGroup
-            | State::DecodeHeader
-            | State::DecodeLcTerminator => {
-                unreachable!("handled above")
-            }
-            State::Skip => {
-                // Discard dibits until externally reset via reset().
-                self.buffer.clear();
-                None
-            }
+        self.buffered = 0;
+        if matches!(self.state, State::CollectNid) {
+            self.process_nid()
+        } else {
+            self.process_tsbk()
         }
     }
 
@@ -193,8 +188,7 @@ impl DataUnitReceiver {
 
     /// Process a complete NID.
     fn process_nid(&mut self) -> Option<ReceiverEvent> {
-        let dibits: Vec<Dibit> = self.buffer.drain(..).collect();
-        let received = match NidWord::from_dibits(&dibits) {
+        let received = match NidWord::from_dibits(&self.buffer[..NID_DIBITS]) {
             Ok(received) => received,
             Err(err) => {
                 self.state = State::Skip;
@@ -340,21 +334,8 @@ impl DataUnitReceiver {
 
     /// Process a complete set of 98 coded TSBK dibits.
     fn process_tsbk(&mut self) -> Option<ReceiverEvent> {
-        let coded_dibits: Vec<Dibit> = self.buffer.drain(..).collect();
-
         // Deinterleave the 98 coded dibits.
-        let coded_array: [Dibit; CODING_DIBITS] = match coded_dibits.try_into() {
-            Ok(arr) => arr,
-            Err(_) => {
-                self.state = State::Skip;
-                return Some(ReceiverEvent::Error(P25Error::PayloadTooShort {
-                    expected: CODING_DIBITS,
-                    actual: 0,
-                }));
-            }
-        };
-
-        let deinterleaved = interleave::deinterleave(&coded_array);
+        let deinterleaved = interleave::deinterleave(&self.buffer);
 
         // Trellis decode: 98 coded dibits -> 48 data dibits.
         let decoded = match trellis::decode(&deinterleaved) {
