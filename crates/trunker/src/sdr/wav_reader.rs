@@ -117,8 +117,13 @@ fn has_wav_magic(header: &[u8]) -> bool {
 
 /// Whether the file at `path` is a WAV file (RIFF, RF64 or BW64).
 ///
-/// A file shorter than the 12-byte RIFF header is not a WAV file.
+/// A file shorter than the 12-byte RIFF header is not a WAV file, and
+/// neither is a FIFO, pipe or device: the WAV reader must seek, and
+/// reading a header here would consume the start of the stream (#131).
 pub fn is_wav_file(path: &Path) -> Result<bool, SdrError> {
+    if std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file()) {
+        return Ok(false);
+    }
     let mut file = open(path)?;
     let mut header = [0u8; RIFF_HEADER_BYTES];
     match file.read_exact(&mut header) {
@@ -686,6 +691,33 @@ mod tests {
         let (_dir2, short) = write_temp(b"RIFF", "short.iq");
         assert!(!is_wav_file(&short).unwrap());
         assert!(is_wav_file(Path::new("/nonexistent/x.wav")).is_err());
+    }
+
+    /// A FIFO holding a WAV header is not sniffed: the header stays in
+    /// the FIFO for the raw reader (#131). Linux lets this process hold
+    /// both ends through one read-write open, so nothing blocks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fifo_is_not_sniffed() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iq.fifo");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_path is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let mut fifo = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let header = riff(MAGIC_RIFF, &[], 0, &[]);
+        fifo.write_all(&header[..RIFF_HEADER_BYTES]).unwrap();
+
+        assert!(!is_wav_file(&path).unwrap());
+
+        let mut left = [0u8; RIFF_HEADER_BYTES];
+        fifo.read_exact(&mut left).unwrap();
+        assert_eq!(left, header[..RIFF_HEADER_BYTES]);
     }
 
     #[test]
