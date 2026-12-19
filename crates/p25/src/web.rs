@@ -13,8 +13,9 @@
 //!    trunker-wire [`Event`](trunker_wire::Event) JSON as text messages;
 //! 4. audio as binary messages, one per 20 ms block of one call: call id
 //!    (u64 LE), sequence (u32 LE), then 160 i16 LE samples, levelled like
-//!    the wire stream (one block behind, so a call's last block comes
-//!    just before its `call_end`). Every call's audio goes to every client; the page
+//!    the wire stream: one block behind, so a call's last block comes
+//!    just before its `call_end`, or is dropped if the call timed out or
+//!    was displaced. Every call's audio goes to every client; the page
 //!    chooses what to play. Encrypted calls never carry audio (#161).
 //!
 //! Clients send nothing in v1. Each client has a bounded queue, as in

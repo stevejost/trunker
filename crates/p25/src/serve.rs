@@ -5,6 +5,12 @@
 //! The decode thread encodes each frame once and hands the bytes to the
 //! [`Hub`], which queues them for per-client writer threads without ever
 //! blocking. Encrypted calls are announced and carry no audio (#161).
+//!
+//! Audio is leveled one 20 ms block behind (see [`CallBook`]): each block
+//! is sent when the call's next one is decoded, and the last just before
+//! the `call_end` of a call ended by a terminator. A call that times out
+//! or is displaced loses its last block, which would otherwise arrive
+//! after a long silence.
 
 use std::collections::HashMap;
 use std::net::TcpListener;
@@ -133,25 +139,33 @@ impl WireSink {
     }
 
     fn call_audio(&mut self, audio: &CallAudio) {
-        let Some(block) = self.book.level_audio(audio) else {
-            return;
-        };
-        if let Some(frame) = audio_frame(&mut self.encoders, &mut self.packet, &block) {
-            lock(&self.hub).send_audio(block.system, block.talkgroup, &frame);
+        if let Some(block) = self.book.level_audio(audio) {
+            send_block(&self.hub, &mut self.encoders, &mut self.packet, &block);
         }
     }
 
     fn call_ended(&mut self, end: &CallEnd) {
         let (call_id, event, last_block) = self.book.end(end);
-        if let Some(block) = last_block
-            && let Some(frame) = audio_frame(&mut self.encoders, &mut self.packet, &block)
-        {
-            lock(&self.hub).send_audio(block.system, block.talkgroup, &frame);
+        if let Some(block) = last_block {
+            send_block(&self.hub, &mut self.encoders, &mut self.packet, &block);
         }
         self.encoders.remove(&call_id);
         if let Some(frame) = json_frame(FrameKind::Event, &event) {
             lock(&self.hub).call_ended(call_id, frame);
         }
+    }
+}
+
+/// Encode one leveled block of a call's audio and send it to every client
+/// subscribed to the call.
+fn send_block(
+    hub: &Mutex<Hub>,
+    encoders: &mut HashMap<CallId, Option<opus::Encoder>>,
+    packet: &mut [u8],
+    block: &AudioBlock,
+) {
+    if let Some(frame) = audio_frame(encoders, packet, block) {
+        lock(hub).send_audio(block.system, block.talkgroup, &frame);
     }
 }
 
@@ -544,10 +558,27 @@ mod tests {
         ));
         sink.handle(audio(2, 1));
         sink.handle(ended(2, EndReason::Displaced));
-        // Block 0 was held for leveling until block 1 arrived.
+        // Block 0 was held for leveling until block 1 arrived. Block 1,
+        // still held when the call was displaced, is stale and dropped.
         assert_eq!(read_audio(&mut late).sequence, 0);
-        assert_eq!(read_audio(&mut late).sequence, 1);
         expect_end(&mut late, 2, CallEndReason::Displaced);
+        sink.shutdown();
+    }
+
+    #[test]
+    fn timed_out_call_drops_its_held_last_block() {
+        let (mut sink, address) = start_server();
+        let mut client = connect(address);
+        sink.handle(started(1, 100, None));
+        sink.handle(audio(1, 0));
+        sink.handle(audio(1, 1));
+        sink.handle(ended(1, EndReason::Timeout));
+
+        expect_start(&mut client, 1);
+        // Block 1 would arrive seconds after block 0, once clients have
+        // run dry, so it is not sent at all.
+        assert_eq!(read_audio(&mut client).sequence, 0);
+        expect_end(&mut client, 1, CallEndReason::Timeout);
         sink.shutdown();
     }
 
@@ -717,13 +748,13 @@ mod tests {
         for sequence in 0..50 {
             sink.handle(audio(1, sequence));
         }
-        sink.handle(ended(1, EndReason::Timeout));
+        sink.handle(ended(1, EndReason::SimpleTerminator));
 
         expect_start(&mut stayer, 1);
         for sequence in 0..50 {
             assert_eq!(read_audio(&mut stayer).sequence, sequence, "gapless");
         }
-        expect_end(&mut stayer, 1, CallEndReason::Timeout);
+        expect_end(&mut stayer, 1, CallEndReason::Terminator);
         sink.shutdown();
     }
 
@@ -760,8 +791,8 @@ mod tests {
         for sequence in 0..FRAMES {
             sink.handle(audio(1, sequence));
         }
-        // The last block, held for leveling, is sent on the call's end.
-        sink.handle(ended(1, EndReason::Timeout));
+        // The last block, held for leveling, is sent on the terminator.
+        sink.handle(ended(1, EndReason::SimpleTerminator));
 
         expect_start(&mut client, 1);
         let mut decoder = opus::Decoder::new(AUDIO_SAMPLE_RATE_HZ, opus::Channels::Mono).unwrap();

@@ -3,8 +3,9 @@
 //! The IMBE vocoder's raw output peaks near 1000, about -30 dBFS of i16
 //! full scale, which is far too quiet to listen to. Every place that turns
 //! vocoder output into 16-bit PCM (`p25 trunk --serve` and `--web`, call
-//! recordings) uses a [`Leveler`] per call, so they all play at the same
-//! level.
+//! recordings, `p25 cc --audio-file`) uses a [`Leveler`] per audio stream,
+//! so they all play at the same level. A stream is one call on the servers
+//! and in call recordings, and a whole output file otherwise.
 //!
 //! The limiter looks one block (one 20 ms vocoder frame) ahead: the gain
 //! ramps down before a loud block so its peak lands at [`LIMIT_PEAK`], and
@@ -29,19 +30,25 @@ const MIN_PEAK: f32 = 1.0;
 /// Gain for one block: `gain`, lowered so the block's peak lands at
 /// [`LIMIT_PEAK`] at most.
 ///
-/// `gain` is a linear factor. NaN samples are ignored when finding the
-/// peak; an infinite sample gives a gain of zero.
+/// `gain` is a linear factor. Non-finite samples (NaN, infinities) are
+/// ignored when finding the peak: they are decoder faults, not signal,
+/// and [`to_i16`] writes them as silence. So the gain is never zero, and
+/// one bad sample cannot mute what follows it.
 pub fn limited_gain(samples: &[f32], gain: f32) -> f32 {
     let peak = samples
         .iter()
+        .filter(|sample| sample.is_finite())
         .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
     gain.min(LIMIT_PEAK / peak.max(MIN_PEAK))
 }
 
-/// Round a sample to i16, saturating at the i16 limits. NaN becomes 0.
+/// Round a sample to i16, saturating at the i16 limits. Non-finite
+/// samples (NaN, infinities) become 0, silence.
 pub fn to_i16(sample: f32) -> i16 {
-    // The clamp keeps the value in range, so the cast cannot wrap; a NaN
-    // survives the clamp and the saturating cast turns it into 0.
+    if !sample.is_finite() {
+        return 0;
+    }
+    // The clamp keeps the value in range, so the cast cannot wrap.
     sample
         .round()
         .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
@@ -58,7 +65,8 @@ pub fn to_i16(sample: f32) -> i16 {
 /// reaches each block's limit by the block's first sample.
 pub const RELEASE_PER_BLOCK: f32 = 1.148_698_4;
 
-/// A smooth peak limiter for one call's vocoder output, one block behind.
+/// A smooth peak limiter for one stream of vocoder output, one block
+/// behind.
 ///
 /// Every block `k` gets a target gain `t_k`: [`VOCODER_GAIN`], lowered by
 /// [`limited_gain`] so the block's peak lands at [`LIMIT_PEAK`] at most.
@@ -71,10 +79,14 @@ pub const RELEASE_PER_BLOCK: f32 = 1.148_698_4;
 /// talkers, whose blocks never reach the limit, get exactly
 /// [`VOCODER_GAIN`].
 ///
-/// Use one leveler per call. Feed blocks with [`push`](Leveler::push),
-/// then [`flush`](Leveler::flush) at the call's end for its last block;
-/// [`discard`](Leveler::discard) drops the held block instead. The output
-/// lags the input by one block (20 ms) and has one block per input block.
+/// Use one leveler per audio stream: per call where calls are kept apart
+/// (the servers, call recordings), or per output file, where the gain
+/// carries from one call into the next (`p25 cc --audio-file`). Feed
+/// blocks with [`push`](Leveler::push), then [`flush`](Leveler::flush) at
+/// the stream's end for its last block; [`discard`](Leveler::discard)
+/// drops the held block instead. The output lags the input by one block
+/// (20 ms) and has one block per input block. Non-finite samples are
+/// written as silence and do not lower the gain.
 #[derive(Debug, Clone, Default)]
 pub struct Leveler {
     /// Raw samples of the held block.
@@ -328,15 +340,46 @@ mod tests {
     }
 
     #[test]
-    fn non_finite_samples_stay_in_range() {
-        let out = level_call(&[vec![f32::NAN, f32::INFINITY, 10.0]]);
-        assert_eq!(out[0].len(), 3);
-        assert_eq!(out[0][0], 0, "NaN becomes silence");
+    fn non_finite_samples_are_silent_and_leave_the_gain_alone() {
+        let mut bad = constant(500.0);
+        bad[0] = f32::NAN;
+        bad[1] = f32::INFINITY;
+        bad[2] = f32::NEG_INFINITY;
+        let mut blocks = vec![constant(500.0), bad];
+        blocks.extend(vec![constant(500.0); 50]);
+        let out = level_call(&blocks);
+        assert_eq!(out.len(), blocks.len());
+        assert_eq!(out[1][..3], [0, 0, 0], "non-finite becomes silence");
+        // The rest of the bad block, and every block after it, keep the
+        // fixed gain: one bad sample must not mute the stream.
+        let fixed = to_i16(500.0 * VOCODER_GAIN);
+        assert!(out[1][3..].iter().all(|&sample| sample == fixed));
+        for (k, block) in out.iter().enumerate().skip(2) {
+            assert_eq!(block, &vec![fixed; BLOCK], "block {k}");
+        }
+    }
+
+    #[test]
+    fn empty_block_is_written_empty_and_keeps_the_limit() {
+        let quiet = constant(500.0);
+        let loud = constant(4.0 * QUIET_PEAK);
+        let out = level_call(&[quiet.clone(), Vec::new(), quiet.clone()]);
+        let lengths: Vec<usize> = out.iter().map(Vec::len).collect();
+        assert_eq!(lengths, [BLOCK, 0, BLOCK], "one output per input block");
+        let fixed = vec![to_i16(500.0 * VOCODER_GAIN); BLOCK];
+        assert_eq!((&out[0], &out[2]), (&fixed, &fixed), "fixed gain kept");
+        // An empty block hides the next one from the look-ahead, but the
+        // block after it still ramps from at most its own limit.
+        let out = level_call(&[quiet, Vec::new(), loud]);
+        let loudest = out.iter().flatten().map(|s| s.unsigned_abs()).max();
+        assert!(loudest <= Some(LIMIT_PEAK as u16), "peak {loudest:?}");
     }
 
     #[test]
     fn limited_gain_is_unchanged_below_the_limit() {
         assert_eq!(limited_gain(&[1000.0, -2000.0], 1.0), 1.0);
+        let non_finite = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        assert_eq!(limited_gain(&non_finite, VOCODER_GAIN), VOCODER_GAIN);
         assert_eq!(limited_gain(&[], VOCODER_GAIN), VOCODER_GAIN);
         assert_eq!(limited_gain(&[0.0; 4], VOCODER_GAIN), VOCODER_GAIN);
     }
@@ -354,6 +397,7 @@ mod tests {
         assert_eq!(to_i16(40_000.0), i16::MAX);
         assert_eq!(to_i16(-40_000.0), i16::MIN);
         assert_eq!(to_i16(f32::NAN), 0);
-        assert_eq!(to_i16(f32::NEG_INFINITY), i16::MIN);
+        assert_eq!(to_i16(f32::INFINITY), 0);
+        assert_eq!(to_i16(f32::NEG_INFINITY), 0);
     }
 }

@@ -132,10 +132,25 @@ impl CallBook {
     /// Forget an ended call and return its `call_end` event, with the
     /// call's last block of audio, which its leveler held back, if any.
     /// Send the block before the event.
+    ///
+    /// Only a terminator, which follows the call's last voice frame at
+    /// once, releases the block. A call that times out has been silent for
+    /// `--call-timeout`, and one displaced by a new grant or talker
+    /// usually for a while too, so clients have run dry and the block
+    /// would play as a lone 20 ms blip after the silence; it is dropped.
+    ///
+    /// The book has no clock, so a held block waits for the call's next
+    /// block. When a talker keys up again on the same call after a missed
+    /// terminator, the previous transmission's last 20 ms leads the new
+    /// one.
     pub fn end(&mut self, end: &CallEnd) -> (CallId, Event, Option<AudioBlock<'_>>) {
         let call_id = wire_call_id(end.id);
+        let terminated = matches!(
+            end.reason,
+            EndReason::LcTerminator | EndReason::SimpleTerminator
+        );
         let last_block = self.calls.remove(&call_id).and_then(|mut call| {
-            let flushed = !call.encrypted && call.leveler.flush(&mut self.pcm);
+            let flushed = terminated && !call.encrypted && call.leveler.flush(&mut self.pcm);
             flushed.then_some(AudioBlock {
                 call_id,
                 system: &self.system,
@@ -340,6 +355,31 @@ mod tests {
         assert_eq!(block.pcm, [1600; AUDIO_FRAME_SAMPLES], "fixed gain");
         assert_eq!(released(&mut book, 7, 2), Some((7, 1)));
         assert_eq!(ended_with(&mut book, 7), Some((7, 2)), "last block");
+    }
+
+    #[test]
+    fn only_a_terminator_releases_the_held_last_block() {
+        for (reason, released_last) in [
+            (EndReason::LcTerminator, true),
+            (EndReason::SimpleTerminator, true),
+            (EndReason::Timeout, false),
+            (EndReason::Displaced, false),
+        ] {
+            let mut book = CallBook::new("srrcs".into());
+            book.start(&start(7, false));
+            assert_eq!(released(&mut book, 7, 0), None);
+            assert_eq!(released(&mut book, 7, 1), Some((7, 0)));
+            let end = CallEnd {
+                reason,
+                ..call_end(7)
+            };
+            let (_, event, last_block) = book.end(&end);
+            let last = last_block.map(|block| (block.call_id.0, block.sequence));
+            let expected = released_last.then_some((7, 1));
+            assert_eq!(last, expected, "{reason:?}");
+            assert!(matches!(event, Event::CallEnd { .. }), "{reason:?}");
+            assert_eq!(book.len(), 0, "{reason:?}");
+        }
     }
 
     #[test]
