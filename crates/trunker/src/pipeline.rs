@@ -1382,12 +1382,17 @@ mod tests {
     /// A C4FM pipeline that takes the 24 kHz IF directly, with no
     /// decimation filter to distort the FM spectrum's outer sidebands.
     fn c4fm_if_pipeline() -> ChannelPipeline {
+        c4fm_if_pipeline_with_timeout(None)
+    }
+
+    /// [`c4fm_if_pipeline`] with a sync timeout, in IF samples.
+    fn c4fm_if_pipeline_with_timeout(sync_timeout_samples: Option<u32>) -> ChannelPipeline {
         ChannelPipeline::with_params_at_if(
             PipelineConfig {
                 sample_rate: CHANNEL_RATE,
                 modulation: Modulation::C4fm,
                 nid_integrity: NidIntegrityPolicy::default(),
-                sync_timeout_samples: None,
+                sync_timeout_samples,
             },
             &ReceiverParams::production(),
         )
@@ -1407,6 +1412,8 @@ mod tests {
     ) -> Vec<Complex<f32>> {
         let samples_per_symbol =
             f64::from(CHANNEL_RATE) / f64::from(SYMBOL_RATE) / (1.0 + clock_error_ppm * 1e-6);
+        // 0.1 symbols is half a sample: the integrate-and-dump centres each
+        // output half a sample back, so this puts its instants on samples.
         let first_sample_symbols = if half_sample { 0.0 } else { 0.1 };
         let rotation = std::f64::consts::TAU * offset_hz / f64::from(CHANNEL_RATE);
         crate::dsp::c4fm_mod::c4fm_modulate(dibits, samples_per_symbol, first_sample_symbols)
@@ -1529,6 +1536,40 @@ mod tests {
                 "{clock_error_ppm} ppm: deviation error {error:.1} Hz"
             );
         }
+    }
+
+    /// The C4FM path's slicer thresholds, `(upper, mid, lower)`.
+    fn c4fm_thresholds(pipeline: &ChannelPipeline) -> (f32, f32, f32) {
+        match &pipeline.demod_path {
+            DemodPath::C4fm { timing, .. } => timing.slicer_thresholds(),
+            DemodPath::Cqpsk { .. } => panic!("not a C4FM pipeline"),
+        }
+    }
+
+    /// A sync-timeout reset rebuilds the C4FM path as new (#171 item 5:
+    /// it used to leave the slicer thresholds at 0), and the pipeline
+    /// reacquires the frames that follow. The thresholds are what pin the
+    /// fix: a zero-spread slicer reads every symbol as ±3, so it still
+    /// finds the sync, whose symbols are all ±3.
+    #[test]
+    fn c4fm_pipeline_acquires_after_sync_timeout_reset() {
+        // Longer than the warmup, so only the silence triggers a reset.
+        let timeout = 12_000;
+        let fresh = c4fm_thresholds(&c4fm_if_pipeline());
+        let mut pipeline = c4fm_if_pipeline_with_timeout(Some(timeout));
+        let nids = count_nids(&mut pipeline, clean_c4fm_frames(false));
+        assert!(nids >= FRAMES - 1, "decoded {nids} NIDs before the reset");
+        assert_ne!(c4fm_thresholds(&pipeline), fresh, "the syncs calibrated it");
+
+        for _ in 0..timeout {
+            assert!(pipeline.process_sample(Complex::new(0.0, 0.0)).is_none());
+        }
+        assert_eq!(pipeline.sync_timeout_resets(), 1);
+        assert_eq!(c4fm_thresholds(&pipeline), fresh);
+
+        let nids = count_nids(&mut pipeline, clean_c4fm_frames(false));
+        assert!(nids >= FRAMES - 1, "decoded {nids} NIDs after the reset");
+        assert_eq!(pipeline.sync_timeout_resets(), 1);
     }
 
     /// The receiver BAAA-B §8.6 describes takes either transmitter (§8.1):
