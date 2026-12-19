@@ -1602,10 +1602,10 @@ impl ChannelManager {
 
     /// Whether the whole channel at `frequency` lies inside the usable
     /// band: the source's passband and the Nyquist band, less their
-    /// guards (see [`UsableBand`]).
+    /// guards (see [`UsableBand`]). The offset tested is the one the
+    /// channel is tuned to, the LO error included when it is known.
     pub fn is_in_band(&self, frequency: Frequency) -> bool {
-        self.usable_band
-            .contains(frequency.hz() as f64 - self.center_frequency_hz)
+        self.usable_band.contains(self.channel_offset_hz(frequency))
     }
 
     /// Count a grant outside the usable band, and log its frequency the
@@ -2286,12 +2286,12 @@ mod tests {
 
     #[test]
     fn is_in_band_boundary() {
-        // Centre 852 MHz at 2.4 MS/s. Flat (a file, an RTL-SDR): channel
-        // edges to 1.2 MHz less the 25 kHz guard, so centres to
-        // ±1.16875 MHz. The SDRplay's 1.536 MHz filter: edges to 768 kHz
-        // less the guard, so centres to ±736.75 kHz.
+        // Centre 852 MHz at 2.4 MS/s. Flat (an RTL-SDR): channel edges to
+        // 1.2 MHz less the 250 kHz alias guard, so centres to
+        // ±943.75 kHz. The SDRplay's 1.536 MHz filter: edges to 768 kHz
+        // less the 25 kHz guard, so centres to ±736.75 kHz.
         let cases = [
-            (Passband::Flat, 1_168_750),
+            (Passband::Flat, 943_750),
             (TunerBandwidth::Khz1536.passband(), 736_750),
         ];
         for (passband, max_offset) in cases {
@@ -2307,6 +2307,17 @@ mod tests {
                 assert!(!in_band(sign * (max_offset + 1)), "{passband:?}");
             }
         }
+    }
+
+    #[test]
+    fn is_in_band_tests_the_lo_corrected_offset() {
+        // The edge channel at -943.75 kHz is in band until an LO error
+        // tunes it 2 kHz further out.
+        let mut manager = ChannelManager::new(make_config());
+        let edge = Frequency::from_hz(852_000_000 - 943_750);
+        assert!(manager.is_in_band(edge));
+        manager.set_lo_error(LoError::from_offset(-2_000.0, edge).unwrap());
+        assert!(!manager.is_in_band(edge));
     }
 
     #[test]

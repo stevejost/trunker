@@ -53,8 +53,9 @@ NOTES = {
     "old": "OP25's voice and transmission figures here are dominated by a capture artefact. Two OP25 voice "
            "receivers are sent to grants outside this 2.4 MHz recording; the tune fails and each receiver and "
            "its talkgroup stay stuck for the rest of the run, so OP25 never follows those talkgroups (3769 and "
-           "3577) again. They carry about a third of the voice. trunker misses the three band-edge channels "
-           "outside the 80% of the band it uses. See docs/BENCHMARK.md.",
+           "3577) again. They carry about a third of the voice. trunker skips the three band-edge channels: "
+           "they lie within 250 kHz of the band edge, where the RTL-SDR folds in channels from beyond the "
+           "other edge. See docs/BENCHMARK.md.",
 }
 CF32_BYTES = 8
 INT16_IQ_BYTES = 4

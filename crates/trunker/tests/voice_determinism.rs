@@ -53,7 +53,7 @@ use common::{Sample, require_sample};
 
 /// Wideband sample rate of the synthetic signal: wide enough that both
 /// channels, 12.5 kHz either side of the centre, lie inside the usable
-/// band, 25 kHz inside Nyquist (see `trunker::sdr::passband`).
+/// band, 10 kHz inside Nyquist at this rate (see `trunker::sdr::passband`).
 const SYNTHETIC_RATE: u32 = 96_000;
 
 /// Samples per symbol at the synthetic rate (4800 baud).

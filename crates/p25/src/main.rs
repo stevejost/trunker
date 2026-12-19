@@ -618,12 +618,19 @@ fn main() -> Result<()> {
             // No centre frequency means the signal is at the centre.
             let center_freq =
                 resolve_center_freq(center_freq, source.input.as_deref()).unwrap_or(0);
+            // A file's centre is what it was tuned to; a live radio is
+            // tuned here.
+            let tune_frequency = if source.input.is_some() {
+                center_freq
+            } else {
+                live_tune_frequency(frequency, center_freq)
+            };
             let (mut sample_source, sample_rate) = open_sample_source(
                 source,
                 format,
                 &live,
                 sample_rate,
-                live_tune_frequency(frequency, center_freq),
+                tune_frequency,
                 frequency,
                 running.clone(),
             )?;
@@ -940,7 +947,7 @@ fn open_sample_source(
     control_channel_hz: u64,
     running: Arc<AtomicBool>,
 ) -> Result<(SampleSource, u32)> {
-    warn_if_near_dc(frequency, control_channel_hz);
+    report_control_channel_on_dc(frequency, control_channel_hz, source.input.is_none());
     let sdrplay = live.sdrplay;
     if let Some(input_path) = source.input {
         sdrplay.reject_for("file input")?;
@@ -955,16 +962,34 @@ fn open_sample_source(
     Ok((opened, sample_rate))
 }
 
-/// Warn when the control channel at `control_channel_hz` sits on the
-/// zero-IF DC spike of a capture centred on `center_hz`, for every input
-/// (#168); a centre of 0 is unknown.
-fn warn_if_near_dc(center_hz: u64, control_channel_hz: u64) {
-    if center_hz != 0 && passband::near_dc(center_hz, control_channel_hz) {
+/// Whether the control channel at `control_channel_hz` sits on the
+/// zero-IF DC spike of a capture centred on `center_hz`; a centre of 0 is
+/// unknown, and never on it.
+fn control_channel_on_dc(center_hz: u64, control_channel_hz: u64) -> bool {
+    center_hz != 0 && passband::near_dc(center_hz, control_channel_hz)
+}
+
+/// Report a control channel on the zero-IF DC spike (#168): a warning
+/// for a `live` radio, which can be tuned off-channel, and a note for a
+/// file, which cannot.
+fn report_control_channel_on_dc(center_hz: u64, control_channel_hz: u64, live: bool) {
+    if !control_channel_on_dc(center_hz, control_channel_hz) {
+        return;
+    }
+    if live {
         tracing::warn!(
             center_hz,
             control_channel_hz,
-            "control channel is within {} Hz of the centre (zero-IF DC spike); \
-             when capturing, tune off-channel, e.g. -f 852453125 for SRRCS",
+            "control channel is within {} Hz of the tuned centre (zero-IF DC spike); \
+             tune off-channel, e.g. -f 852453125 for SRRCS",
+            passband::DC_GUARD_HZ
+        );
+    } else {
+        tracing::info!(
+            center_hz,
+            control_channel_hz,
+            "control channel is within {} Hz of the capture's centre (zero-IF DC spike); \
+             captures tuned off-channel decode it better",
             passband::DC_GUARD_HZ
         );
     }
@@ -2456,6 +2481,17 @@ mod tests {
     fn live_tune_frequency_prefers_center_freq() {
         assert_eq!(live_tune_frequency(852_350_000, 0), 852_350_000);
         assert_eq!(live_tune_frequency(852_350_000, 852_453_125), 852_453_125);
+    }
+
+    #[test]
+    fn control_channel_on_dc_needs_a_known_centre() {
+        // A known centre tuned off-channel, as for SRRCS.
+        assert!(!control_channel_on_dc(852_453_125, 852_350_000));
+        // An unknown centre (a file without --center-freq).
+        assert!(!control_channel_on_dc(0, 852_350_000));
+        // The control channel on the centre, and just inside the guard.
+        assert!(control_channel_on_dc(852_350_000, 852_350_000));
+        assert!(control_channel_on_dc(852_350_000, 852_362_499));
     }
 
     #[test]

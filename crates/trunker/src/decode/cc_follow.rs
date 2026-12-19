@@ -1,4 +1,4 @@
-//! Control channel following within the wideband window (#39).
+//! Control channel following within the wideband capture (#39).
 //!
 //! A P25 site may move its control channel between several frequencies
 //! (SRRCS rotates between 852.350, 853.1875, 853.450 and 853.875 MHz).
@@ -19,12 +19,13 @@
 //! the followed site announces (RFSS_STS_BCST and SCCB), in order of first
 //! appearance. Every time is counted in wideband samples, so a file and a
 //! live radio behave the same. Nothing here retunes the radio: every
-//! candidate must lie inside the captured window.
+//! candidate must lie inside the capture's usable band (#168), the band
+//! the channel manager spawns voice channels in.
 
 use crate::p25::ident::IdentTable;
 use crate::p25::tsbk::{Tsbk, TsbkPayload, alternate_control_channels};
 use crate::p25::types::{Frequency, Nac, RfssId, SiteId, SystemId};
-use crate::sdr::passband::UsableBand;
+use crate::sdr::passband::{Passband, UsableBand};
 
 /// Seconds a candidate is listened to for a first TSBK before the next is
 /// tried. A cold start reaches its first TSBK in about 0.2 s.
@@ -42,16 +43,16 @@ pub const CC_CONFIRM_SECONDS: f64 = 2.0;
 /// Errors from setting up control channel following.
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum CcFollowError {
-    /// Every configured control channel lies outside the usable window.
+    /// Every configured control channel lies outside the usable band.
     #[error(
-        "no control channel candidate within the usable window \
-         ({center_hz} Hz +/- {half_window_hz} Hz): {candidates:?} Hz"
+        "no control channel candidate within the usable band \
+         ({center_hz} Hz +/- {max_offset_hz} Hz): {candidates:?} Hz"
     )]
-    NoCandidateInWindow {
+    NoCandidateInBand {
         /// Capture center frequency in hertz.
         center_hz: u64,
-        /// Half the usable window in hertz.
-        half_window_hz: u64,
+        /// Largest channel-centre offset from the centre, in hertz.
+        max_offset_hz: u64,
         /// The rejected candidates in hertz.
         candidates: Vec<u64>,
     },
@@ -152,7 +153,7 @@ struct Identity {
 pub struct CcFollower {
     /// Frequencies to probe, in order.
     candidates: Vec<Frequency>,
-    /// Announced frequencies outside the window (warned about once).
+    /// Announced frequencies outside the band (warned about once).
     skipped: Vec<Frequency>,
     center_hz: f64,
     /// The offsets from the centre a candidate may lie at.
@@ -169,16 +170,16 @@ pub struct CcFollower {
 
 impl CcFollower {
     /// A follower probing the first of `candidates` (in hertz) that lies
-    /// inside `band`, the usable band of a capture at `center` and
-    /// `sample_rate`: the band the channel manager spawns voice channels
-    /// in.
+    /// inside the usable band of a capture at `center` and `sample_rate`
+    /// hertz from a source with `passband`: the band the channel manager
+    /// spawns voice channels in.
     ///
     /// Candidates outside the band are skipped with a warning; if none is
     /// left this fails.
     pub fn new(
         center: Frequency,
         sample_rate: u32,
-        band: UsableBand,
+        passband: Passband,
         candidates: &[Frequency],
         timings: FollowTimings,
     ) -> Result<Self, CcFollowError> {
@@ -186,7 +187,7 @@ impl CcFollower {
             candidates: Vec::new(),
             skipped: Vec::new(),
             center_hz: center.hz() as f64,
-            band,
+            band: UsableBand::new(sample_rate, passband),
             sample_rate: f64::from(sample_rate),
             timings,
             now: 0,
@@ -198,9 +199,9 @@ impl CcFollower {
             follower.add_candidate(frequency);
         }
         if follower.candidates.is_empty() {
-            return Err(CcFollowError::NoCandidateInWindow {
+            return Err(CcFollowError::NoCandidateInBand {
                 center_hz: center.hz(),
-                half_window_hz: follower.band.max_offset_hz() as u64,
+                max_offset_hz: follower.band.max_offset_hz() as u64,
                 candidates: candidates.iter().map(|f| f.hz()).collect(),
             });
         }
@@ -433,7 +434,7 @@ impl CcFollower {
         }
     }
 
-    /// Append a new candidate if it lies inside the usable window; warn
+    /// Append a new candidate if it lies inside the usable band; warn
     /// once about one outside it. Returns whether it was added.
     fn add_candidate(&mut self, frequency: Frequency) -> bool {
         if self.candidates.contains(&frequency) || self.skipped.contains(&frequency) {
@@ -444,8 +445,8 @@ impl CcFollower {
             tracing::warn!(
                 %frequency,
                 offset_hz,
-                half_window_hz = self.band.max_offset_hz(),
-                "control channel outside the usable window; skipped"
+                max_offset_hz = self.band.max_offset_hz(),
+                "control channel outside the usable band; skipped"
             );
             self.skipped.push(frequency);
             return false;
@@ -478,7 +479,6 @@ mod tests {
     use crate::p25::service_options::ServiceOptions;
     use crate::p25::tsbk::{SecondaryControlChannel, TsbkHeader, TsbkOpcode};
     use crate::p25::types::{ChannelNumber, SourceId, SystemServiceClass, TalkgroupId};
-    use crate::sdr::passband::Passband;
 
     /// The live SDRplay set-up: 6 MS/s around 852.453125 MHz.
     const CENTER_HZ: u64 = 852_453_125;
@@ -604,7 +604,7 @@ mod tests {
                 follower: CcFollower::new(
                     hz(CENTER_HZ),
                     SAMPLE_RATE,
-                    UsableBand::new(SAMPLE_RATE, Passband::Flat),
+                    Passband::Flat,
                     &candidates,
                     TIMINGS,
                 )
@@ -861,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn candidates_outside_the_window_are_skipped() {
+    fn candidates_outside_the_band_are_skipped() {
         let narrow = |candidates: &[Frequency]| narrow_follower(candidates);
         let follower = narrow(&[hz(CC_853_450), hz(CC_852_350)]).unwrap();
         assert_eq!(follower.candidates(), [hz(CC_852_350)]);
@@ -879,18 +879,18 @@ mod tests {
     /// [`Passband::unknown`]), so 853.1875 MHz is in and 853.45 out.
     fn narrow_follower(candidates: &[Frequency]) -> Result<CcFollower, CcFollowError> {
         const RATE: u32 = 2_400_000;
-        let band = UsableBand::new(RATE, Passband::unknown(RATE));
-        CcFollower::new(hz(CC_852_350), RATE, band, candidates, TIMINGS)
+        let passband = Passband::unknown(RATE);
+        CcFollower::new(hz(CC_852_350), RATE, passband, candidates, TIMINGS)
     }
 
     #[test]
-    fn no_candidate_in_the_window_is_an_error() {
+    fn no_candidate_in_the_band_is_an_error() {
         let error = narrow_follower(&[hz(CC_853_875)]).unwrap_err();
         assert_eq!(
             error,
-            CcFollowError::NoCandidateInWindow {
+            CcFollowError::NoCandidateInBand {
                 center_hz: CC_852_350,
-                half_window_hz: 928_750,
+                max_offset_hz: 928_750,
                 candidates: vec![CC_853_875],
             }
         );
@@ -901,12 +901,20 @@ mod tests {
 
     #[test]
     fn a_flat_source_follows_a_control_channel_near_its_edge() {
-        // 853.45 MHz is 1.1 MHz from 852.35: outside 80% of 2.4 MS/s,
-        // inside the flat band's ±1.16875 MHz.
-        let band = UsableBand::new(2_400_000, Passband::Flat);
-        let follower =
-            CcFollower::new(hz(CC_852_350), 2_400_000, band, &[hz(CC_853_450)], TIMINGS).unwrap();
-        assert_eq!(follower.candidates(), [hz(CC_853_450)]);
+        // A flat 2.4 MS/s capture around 852.35 MHz takes candidates
+        // within ±943.75 kHz: 15 kHz more than a radio reporting no
+        // filter, and not 853.45 MHz, 1.1 MHz off.
+        const NEAR_EDGE_HZ: u64 = CC_852_350 + 937_500;
+        let follower = CcFollower::new(
+            hz(CC_852_350),
+            2_400_000,
+            Passband::Flat,
+            &[hz(CC_853_450), hz(NEAR_EDGE_HZ)],
+            TIMINGS,
+        )
+        .unwrap();
+        assert_eq!(follower.candidates(), [hz(NEAR_EDGE_HZ)]);
+        assert!(narrow_follower(&[hz(NEAR_EDGE_HZ)]).is_err());
     }
 
     #[test]

@@ -30,7 +30,7 @@ use crate::p25::tsbk::{Tsbk, TsbkPayload};
 use crate::p25::types::{Frequency, Nac};
 use crate::pipeline::{self, ChannelPipeline, PipelineConfig};
 use crate::sdr::pacer::Pacer;
-use crate::sdr::passband::{Passband, UsableBand};
+use crate::sdr::passband::Passband;
 use crate::sdr::sample_source::{SampleSource, SdrStatsHandles};
 
 /// Configuration for the wideband trunked decoder.
@@ -314,7 +314,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         let cc_follower = CcFollower::new(
             Frequency::from_hz(config.center_frequency),
             config.sample_rate,
-            UsableBand::new(config.sample_rate, passband),
+            passband,
             &control_channel_candidates(config),
             FollowTimings::at_sample_rate(config.sample_rate),
         )?;
@@ -1834,7 +1834,7 @@ mod tests {
         decoder.cc_follower = CcFollower::new(
             Frequency::from_hz(config.center_frequency),
             config.sample_rate,
-            UsableBand::new(config.sample_rate, Passband::Flat),
+            Passband::Flat,
             &control_channel_candidates(&config),
             SHORT_TIMINGS,
         )
@@ -1965,7 +1965,7 @@ mod tests {
         decoder.cc_follower = CcFollower::new(
             Frequency::from_hz(config.center_frequency),
             config.sample_rate,
-            UsableBand::new(config.sample_rate, Passband::Flat),
+            Passband::Flat,
             &[Frequency::from_hz(ALTERNATE_CC_HZ)],
             FollowTimings::at_sample_rate(config.sample_rate),
         )
@@ -2087,7 +2087,7 @@ mod tests {
     }
 
     #[test]
-    fn decoder_needs_a_control_channel_in_the_window() {
+    fn decoder_needs_a_control_channel_in_the_band() {
         let mut config = decoder_config(None);
         config.control_channels = vec![860_000_000];
 
@@ -2099,9 +2099,9 @@ mod tests {
             Vec::new(),
         )
         .err()
-        .expect("an out-of-window control channel is an error");
+        .expect("an out-of-band control channel is an error");
 
-        assert!(error.to_string().contains("usable window"), "{error}");
+        assert!(error.to_string().contains("usable band"), "{error}");
         assert!(error.to_string().contains("860000000"), "{error}");
     }
 

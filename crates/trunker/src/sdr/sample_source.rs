@@ -8,6 +8,7 @@ use num_complex::Complex;
 use super::cf32_reader::Cf32Reader;
 use super::error::SdrError;
 use super::passband::Passband;
+use super::sdrplay_config::TunerBandwidth;
 use super::sdrplay_source::SdrplaySource;
 use super::soapy_source::SoapySource;
 use super::u8_reader::U8Reader;
@@ -34,11 +35,19 @@ impl SampleSource {
     }
 
     /// The analog passband in front of the samples (#168): the tuner
-    /// filter of a live radio, or [`Passband::Flat`] for a file, whose
-    /// filter is not recorded, so its band is used to the digital limit.
+    /// filter of a live radio. A file does not record its filter:
+    ///
+    /// - a WAV is an SDRconnect capture, so from an SDRplay, and gets the
+    ///   tuner filter the native source picks for its rate (5 MHz at
+    ///   6 MS/s, as measured on RUSH1M; 1.536 MHz at 2.4 to 4.8 MS/s);
+    /// - CF32 and U8 files are taken to come from an RTL-SDR, and are
+    ///   [`Passband::Flat`].
     pub fn passband(&self) -> Passband {
         match self {
-            SampleSource::Cf32(_) | SampleSource::U8(_) | SampleSource::Wav(_) => Passband::Flat,
+            SampleSource::Cf32(_) | SampleSource::U8(_) => Passband::Flat,
+            SampleSource::Wav(reader) => {
+                TunerBandwidth::default_for(reader.sample_rate()).passband()
+            }
             SampleSource::Soapy(source) => source.passband(),
             SampleSource::Sdrplay(source) => source.passband(),
         }
@@ -126,19 +135,39 @@ mod tests {
         assert_eq!(source.count(), 2);
     }
 
-    #[test]
-    fn wav_source_is_a_file_source() {
+    /// A WAV file of one IQ sample (0.5, -0.5) at `sample_rate`, and a
+    /// source reading it.
+    fn wav_source(sample_rate: u32) -> (tempfile::NamedTempFile, SampleSource) {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0")
             .unwrap();
-        file.write_all(&48_000u32.to_le_bytes()).unwrap();
-        file.write_all(&192_000u32.to_le_bytes()).unwrap();
+        file.write_all(&sample_rate.to_le_bytes()).unwrap();
+        file.write_all(&(sample_rate * 4).to_le_bytes()).unwrap();
         file.write_all(&[4, 0, 16, 0]).unwrap();
         file.write_all(b"data\x04\0\0\0\0\x40\0\xc0").unwrap();
         let source = SampleSource::Wav(WavIqReader::open(file.path()).unwrap());
+        (file, source)
+    }
+
+    #[test]
+    fn wav_source_is_a_file_source() {
+        let (_file, source) = wav_source(48_000);
         assert!(!source.is_live());
         assert!(source.sdr_stats_handles().is_none());
-        assert_eq!(source.passband(), Passband::Flat);
         assert_eq!(source.collect::<Vec<_>>(), [Complex::new(0.5, -0.5)]);
+    }
+
+    #[test]
+    fn a_wav_has_the_sdrplay_tuner_filter_for_its_rate() {
+        // SDRconnect captures: the 1.536 MHz filter at 2.4 MS/s, and the
+        // 5 MHz filter at 6 MS/s (measured on RUSH1M).
+        for (rate, bandwidth_hz) in [(2_400_000, 1_536_000), (6_000_000, 5_000_000)] {
+            let (_file, source) = wav_source(rate);
+            assert_eq!(
+                source.passband(),
+                Passband::Analog { bandwidth_hz },
+                "{rate}"
+            );
+        }
     }
 }
