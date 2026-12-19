@@ -22,7 +22,6 @@ mod common;
 mod synthetic;
 
 use std::collections::BTreeMap;
-use std::f64::consts::TAU;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -108,23 +107,11 @@ fn channel_baseband(delay_symbols: usize) -> Vec<Complex<f32>> {
 
 /// Sum of the two channels, each shifted to its offset from the center.
 fn two_channel_signal() -> Vec<Complex<f32>> {
-    let offsets = [-12_500.0, 12_500.0];
     let channels = [
-        channel_baseband(0),
-        channel_baseband(SECOND_CHANNEL_DELAY_SYMBOLS),
+        (channel_baseband(0), -12_500.0),
+        (channel_baseband(SECOND_CHANNEL_DELAY_SYMBOLS), 12_500.0),
     ];
-    let length = channels.iter().map(Vec::len).max().unwrap_or(0);
-    (0..length)
-        .map(|n| {
-            let mut sum = Complex::new(0.0, 0.0);
-            for (channel, offset) in channels.iter().zip(offsets) {
-                let phase = TAU * offset * n as f64 / f64::from(SYNTHETIC_RATE);
-                let tone = Complex::new(phase.cos() as f32, phase.sin() as f32);
-                sum += channel.get(n).copied().unwrap_or_default() * tone;
-            }
-            sum * 0.5
-        })
-        .collect()
+    synthetic::mix(&channels, SYNTHETIC_RATE)
 }
 
 fn tsbk(opcode: TsbkOpcode, payload: TsbkPayload) -> Tsbk {

@@ -4,23 +4,26 @@
 //!
 //! Each builder is the transmit side of a decoder in the library, built
 //! from the library's public encoders (trellis, interleave, BCH, Golay,
-//! Hamming, Reed-Solomon, cyclic). A data unit is frame sync
-//! (TIA-102.BAAA-B §7.3), NID (§7.5) and payload, with a status symbol
-//! as every 36th dibit (§7.4). The voice frame interleave is read back
-//! from the library's own deinterleaver, so these builders do not check
-//! it; the deinterleaver's unit tests do.
+//! Hamming, Reed-Solomon, cyclic, the TSBK encoder of `p25 debug`). A
+//! data unit is frame sync (TIA-102.BAAA-B §7.3), NID (§7.5) and payload,
+//! with a status symbol as every 36th dibit (§7.4). The voice frame
+//! interleave is read back from the library's own deinterleaver, so these
+//! builders do not check it; the deinterleaver's unit tests do.
 //!
 //! Committed tests must give these builders synthetic IDs only.
 
 // Each test binary uses only part of this module.
 #![allow(dead_code)]
 
+use std::f64::consts::TAU;
+use std::sync::LazyLock;
+
+use num_complex::Complex;
+use trunker::debug::probe::pulse::encode_tsbk;
 use trunker::p25::coding::{cyclic, golay, hamming, reed_solomon};
-use trunker::p25::consts::{CODING_DIBITS, DIBITS_PER_STATUS_UPDATE, FRAME_SYNC, SYNC_SYMBOLS};
+use trunker::p25::consts::{DIBITS_PER_STATUS_UPDATE, FRAME_SYNC, SYNC_SYMBOLS};
 use trunker::p25::crc;
-use trunker::p25::interleave::interleave;
 use trunker::p25::nid::{DataUnit, NidWord};
-use trunker::p25::trellis::TrellisEncoder;
 use trunker::p25::types::{Dibit, Hexbit, Nac};
 use trunker::p25::voice::descramble::{VOICE_FRAME_DIBITS, descramble};
 use trunker::p25::voice::pn::PseudoRandom;
@@ -72,7 +75,7 @@ pub fn idle_dibits(count: usize) -> Vec<Dibit> {
 }
 
 /// The low `count` dibits of `word`, most significant first.
-fn word_dibits(word: u64, count: usize) -> impl Iterator<Item = Dibit> {
+pub fn word_dibits(word: u64, count: usize) -> impl Iterator<Item = Dibit> {
     (0..count)
         .rev()
         .map(move |i| Dibit::new(((word >> (2 * i)) & 0x03) as u8))
@@ -117,17 +120,10 @@ pub fn tsbk_data(octet0: u8, arguments: [u8; 8]) -> [u8; TSBK_DATA_BYTES] {
 /// One TSBK's 98 transmitted dibits: CRC-16 appended, trellis coded and
 /// interleaved (TIA-102.AABB-B §2.1).
 pub fn coded_tsbk(data: &[u8; TSBK_DATA_BYTES]) -> Vec<Dibit> {
-    let crc = crc::crc16(data);
-    let dibits: Vec<Dibit> = data
-        .iter()
-        .chain(&crc.to_be_bytes())
-        .flat_map(|&byte| word_dibits(u64::from(byte), 4))
-        .collect();
-    let coded: [Dibit; CODING_DIBITS] = TrellisEncoder::new()
-        .encode_all(&dibits)
-        .try_into()
-        .expect("a TSBK codes to 98 dibits");
-    interleave(&coded).to_vec()
+    let mut bytes = [0u8; TSBK_DATA_BYTES + 2];
+    bytes[..TSBK_DATA_BYTES].copy_from_slice(data);
+    bytes[TSBK_DATA_BYTES..].copy_from_slice(&crc::crc16(data).to_be_bytes());
+    encode_tsbk(&bytes)
 }
 
 /// A TSDU carrying `tsbks` in order. Each TSBK's opcode octet must carry
@@ -158,10 +154,66 @@ fn bytes_to_hexbits(bytes: &[u8], hexbits: &mut [Hexbit]) {
     }
 }
 
+/// Coded bits of the chunks u_0..u_7: Golay (23,12), Hamming (15,11),
+/// and u_7 uncoded. They fill the frame's 144 bits.
+const CODED_CHUNK_BITS: [usize; 8] = [23, 23, 23, 23, 15, 15, 15, 7];
+
+/// Where each coded bit of a voice frame is sent: `[chunk][bit]` (bit 0
+/// the LSB) to (dibit index, the bit's mask in that dibit).
+type InterleaveMap = [[(usize, u8); 23]; 8];
+
+/// The voice frame interleave, read once off the library's [`descramble`].
+static INTERLEAVE_MAP: LazyLock<InterleaveMap> = LazyLock::new(interleave_map);
+
+/// Read the interleave off [`descramble`] one set bit at a time, and check
+/// that every one of the 144 bits belongs to exactly one chunk bit.
+fn interleave_map() -> InterleaveMap {
+    let mut map = [[(usize::MAX, 0); 23]; 8];
+    let mut placed = 0;
+    for dibit in 0..VOICE_FRAME_DIBITS {
+        for mask in [0b10, 0b01] {
+            let mut probe = [Dibit::new(0); VOICE_FRAME_DIBITS];
+            probe[dibit] = Dibit::new(mask);
+            for (chunk, bits) in map.iter_mut().enumerate() {
+                let word = descramble(&probe, chunk);
+                if word != 0 {
+                    bits[word.trailing_zeros() as usize] = (dibit, mask);
+                    placed += 1;
+                }
+            }
+        }
+    }
+    // 144 placements filling all 144 chunk bits: a one-to-one map.
+    assert_eq!(placed, 2 * VOICE_FRAME_DIBITS, "frame bits placed");
+    for (bits, count) in map.iter().zip(CODED_CHUNK_BITS) {
+        assert!(
+            bits[..count]
+                .iter()
+                .all(|&(dibit, _)| dibit < VOICE_FRAME_DIBITS)
+        );
+    }
+    map
+}
+
 /// One IMBE voice frame's 72 dibits: Golay and Hamming coded, PN
 /// scrambled with the seed u_0, and interleaved (the inverse of
 /// `VoiceFrame::decode`).
 pub fn voice_frame(chunks: &ImbeChunks) -> [Dibit; VOICE_FRAME_DIBITS] {
+    let mut frame = [0u8; VOICE_FRAME_DIBITS];
+    for (chunk, (word, bits)) in code_chunks(chunks).iter().zip(&*INTERLEAVE_MAP).enumerate() {
+        for (bit, &(dibit, mask)) in bits[..CODED_CHUNK_BITS[chunk]].iter().enumerate() {
+            if (word >> bit) & 1 != 0 {
+                frame[dibit] |= mask;
+            }
+        }
+    }
+    frame.map(Dibit::new)
+}
+
+/// The coded chunks of a voice frame: u_0 Golay coded, u_1..u_3 Golay and
+/// u_4..u_6 Hamming coded and PN scrambled with the seed u_0, and u_7 as
+/// it is (TIA-102.BAAA-B §7.5).
+fn code_chunks(chunks: &ImbeChunks) -> [u32; 8] {
     let seed = chunks[0] as u16;
     let mut pn = PseudoRandom::new(seed);
     let mut coded = [0u32; 8];
@@ -173,25 +225,7 @@ pub fn voice_frame(chunks: &ImbeChunks) -> [Dibit; VOICE_FRAME_DIBITS] {
         coded[index] = u32::from(hamming::standard::encode(chunks[index] as u16)) ^ pn.next_15();
     }
     coded[7] = chunks[7];
-    interleave_voice_frame(&coded)
-}
-
-/// Place each coded chunk's bits in the frame: the inverse of the
-/// library's [`descramble`], found by reading back one set bit at a time.
-/// Every one of the 144 bits belongs to exactly one chunk.
-fn interleave_voice_frame(coded: &[u32; 8]) -> [Dibit; VOICE_FRAME_DIBITS] {
-    let mut frame = [0u8; VOICE_FRAME_DIBITS];
-    for (dibit_index, dibit) in frame.iter_mut().enumerate() {
-        for bit in [0b10, 0b01] {
-            let mut probe = [Dibit::new(0); VOICE_FRAME_DIBITS];
-            probe[dibit_index] = Dibit::new(bit);
-            let carried = (0..8).any(|chunk| descramble(&probe, chunk) & coded[chunk] != 0);
-            if carried {
-                *dibit |= bit;
-            }
-        }
-    }
-    frame.map(Dibit::new)
+    coded
 }
 
 /// The 24 hexbits of an LDU's extra pieces as transmitted: each hexbit
@@ -277,4 +311,31 @@ pub fn hdu(nac: u16, talkgroup: u16) -> Vec<Dibit> {
 /// A simple terminator (TDU).
 pub fn tdu(nac: u16) -> Vec<Dibit> {
     data_unit(nac, DUID_TDU, &[Dibit::new(0); TDU_NULL_DIBITS])
+}
+
+// ---------------------------------------------------------------------------
+// Wideband
+// ---------------------------------------------------------------------------
+
+/// A wideband capture at `sample_rate` of `channels`: each baseband
+/// shifted by its offset from the center (hertz), shorter ones padded
+/// with silence, summed and scaled by the number of channels.
+pub fn mix(channels: &[(Vec<Complex<f32>>, f64)], sample_rate: u32) -> Vec<Complex<f32>> {
+    let length = channels
+        .iter()
+        .map(|(baseband, _)| baseband.len())
+        .max()
+        .unwrap_or(0);
+    let scale = 1.0 / channels.len() as f32;
+    (0..length)
+        .map(|n| {
+            let mut sum = Complex::new(0.0, 0.0);
+            for (baseband, offset) in channels {
+                let phase = TAU * offset * n as f64 / f64::from(sample_rate);
+                let tone = Complex::new(phase.cos() as f32, phase.sin() as f32);
+                sum += baseband.get(n).copied().unwrap_or_default() * tone;
+            }
+            sum * scale
+        })
+        .collect()
 }
