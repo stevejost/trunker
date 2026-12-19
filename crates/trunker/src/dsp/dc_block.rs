@@ -8,21 +8,15 @@ use num_complex::Complex;
 /// Corner (−3 dB) of the wideband IQ DC blocker, hertz (#169): 0.5 Hz.
 ///
 /// The blocker's step response decays as exp(−2π·f_c·t): 27 dB a second
-/// at 0.5 Hz. A step in the receiver's DC (a gain change, a dongle
-/// warming up) 10 dB under the carrier, 11 dB more than the U8 midpoint
-/// error on the CC capture (−21 dBc), is under −60 dBc 1.8 s later.
+/// at 0.5 Hz, so a DC step 10 dB under the carrier is under −60 dBc 1.8 s
+/// later (#169 asks for 2 s). A lower corner would be slower.
 ///
-/// A lower corner takes less of a channel that sits on 0 Hz (`p25 cc`
-/// tuned to the channel, live or on a capture centred on it). The notch's
-/// noise bandwidth is π·f_c; a 4800-baud signal has about 1/4800 of its
-/// power per hertz near its centre, so the notch takes π·f_c / 4800 of
-/// it: −35 dB at 0.5 Hz. Measured on the CC capture (centred on the CC,
-/// its DC set by hand with the dongle's 127.4 midpoint), both modulations
-/// keep all 1,226 TSBKs, in order, at every corner tried (0.3, 0.5, 1 and
-/// 2 Hz), and only the notch shows: CQPSK EVM 8.90% without the blocker,
-/// 9.01, 9.10, 9.31 and 9.72%; C4FM 5.86%, then 5.90, 5.94, 6.03 and
-/// 6.23%. 0.5 Hz is about the lowest corner that takes the step above
-/// under −60 dBc within 2 s (#169's test needs 25 dB a second).
+/// A higher corner takes more of a channel that sits on 0 Hz (`p25 cc`
+/// tuned to the channel). The notch's noise bandwidth is π·f_c; a
+/// 4800-baud signal has about 1/4800 of its power per hertz near its
+/// centre, so the notch takes π·f_c / 4800 of it: −35 dB at 0.5 Hz. The
+/// corners measured on the gold recordings are in docs/DECODER.md
+/// ("DC blocker (#169)").
 pub const IQ_DC_BLOCK_CORNER_HZ: f64 = 0.5;
 
 /// One-pole DC blocker for the raw wideband IQ (#169).
@@ -39,29 +33,17 @@ pub const IQ_DC_BLOCK_CORNER_HZ: f64 = 0.5;
 /// 1 / (1 − a) samples (the pole's time constant, 1 / (2π·f_c) = 0.32 s
 /// at 0.5 Hz) it is the mean of every sample so far, and the samples pass
 /// unchanged. Then the mean is subtracted whole and the pole takes over
-/// with no step in its gain (1 / n has come down to 1 − a). Two starts
-/// were rejected (#169 review):
-///
-/// - Started from zero, DC present from the first sample (every live
-///   start) decays at only 27 dB a second, so DC well above a weak
-///   carrier at the centre stays on it for a second or more.
-/// - Subtracting the mean from the first sample removes that DC at once,
-///   but on a channel at 0 Hz the early mean is mostly the channel's own
-///   signal: its error is about P / (4800·t) for a 4800-baud channel of
-///   power P averaged for t seconds (measured on the wideband capture:
-///   −17 dBc at 20 ms, −31 dBc at 0.1 s), far above the receiver's DC
-///   (−39 dBc there), and it cost that capture its first TSDU.
-///
-/// Held for one time constant, the mean is about as close as the pole's
-/// steady state (−32 against −35 dBc by that formula) when it is first
-/// used, and before that the channel sees its input exactly as without a
-/// blocker. DC of any size is gone 0.32 s after the start.
+/// with no step in its gain (1 / n has come down to 1 − a), so DC of any
+/// size is gone 0.32 s after the start. On a channel at 0 Hz the early
+/// mean is mostly the channel's own signal (about P / (4800·t) for a
+/// 4800-baud channel of power P averaged for t seconds), which is why it
+/// is held until then rather than used from the first sample; the starts
+/// that were measured and rejected are in docs/DECODER.md.
 ///
 /// Written so, once warm, the only dependence from one sample to the
-/// next is one multiply-add per component (the estimate's): about 1.4 ns
-/// a sample (measured, #169; docs/DECODER.md). The estimate is kept in
-/// f64: at 6 MS/s, 1 − a is about 5e-7, and an f32 estimate would round
-/// its updates away.
+/// next is one multiply-add per component (the estimate's). The estimate
+/// is kept in f64: at 6 MS/s, 1 − a is about 5e-7, and an f32 estimate
+/// would round its updates away.
 #[derive(Debug, Clone)]
 pub struct IqDcBlocker {
     /// The pole a.

@@ -168,7 +168,7 @@ No source removes its DC: the channelizer does, for all of them (next
 section). So the U8 midpoint is the byte range's, 127.5, and not tuned to
 a dongle. An RTL-SDR's zero sits near 127.4 (the project's captures) and
 moves with the dongle and its temperature; before the DC blocker that 0.1
-step cost a channel at the capture's centre half its SNR (#169).
+step cost a channel at the capture's centre about 6 dB of its SNR (#169).
 
 ### 2. Channel Filter and Decimation
 
@@ -259,11 +259,11 @@ kept (2,541) and the CC's EVM falls 6.72 → 4.15%, its SNR 24.6 → 29.4 dB.
 DC of any size is gone 0.32 s after the start: the synthetic control
 channel acquires at 0.364 s under DC as strong as its carrier and at
 0.398 s under DC 20 dB stronger (`tests/dc_start_synthetic.rs`; 0.038 s
-with no DC). At +6 dB the
-receiver, not the blocker, is the limit: frame syncs found under the DC
-confirm the AFC with the Costas loop pulled off by it, and the loop is then
-held between data units, so it acquires at 0.99 s (0.86 s from zero,
-0.038 s with the mean subtracted from the first sample).
+with no DC). At +6 dB the receiver, not the blocker, is the limit (#234):
+frame syncs found under the DC confirm the AFC with the Costas loop pulled
+off by it, and the loop is then held between data units, so it acquires at
+0.99 s (0.86 s from zero, 0.038 s with the mean subtracted from the first
+sample). The test bounds that case at 1.1 s, against regression only.
 
 It costs about 1.4 ns a sample on the main thread (the channelizer's push
 2.43 → 3.9 ns at 6 MS/s, `target-cpu=native`), under 1% of a core live at

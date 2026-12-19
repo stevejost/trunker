@@ -765,21 +765,34 @@ mod tests {
         }
     }
 
-    /// A single channel is the DC blocker, then the filter bank and its
-    /// tap.
+    /// A single channel is the DC blocker, applied once, then the filter
+    /// bank and its tap. The input runs past the blocker's warm-up (0.32 s,
+    /// during which it passes samples unchanged) and carries a DC, so no
+    /// blocker, or two, would give a different IF.
     #[test]
     fn a_single_channel_is_its_tap() {
-        let input = noise(3 * channelizer(RATE_6M).samples_per_block());
+        let rate = 48_000;
+        let dc = Complex::new(0.2_f32, -0.1);
+        let input: Vec<Complex<f32>> = noise(rate as usize).into_iter().map(|s| s + dc).collect();
         let mut single =
-            SingleChannel::new(RATE_6M, OFFSETS_HZ[1], &DecimationParams::default()).unwrap();
-        assert_eq!(single.decimation(), 250);
+            SingleChannel::new(rate, OFFSETS_HZ[2], &DecimationParams::default()).unwrap();
         let mut out = Vec::new();
         for &sample in &input {
             out.extend_from_slice(single.push(sample));
         }
-        let mut blocker = IqDcBlocker::new(f64::from(RATE_6M), IQ_DC_BLOCK_CORNER_HZ);
-        let blocked: Vec<Complex<f32>> = input.iter().map(|&s| blocker.process(s)).collect();
-        assert_eq!(out, run(RATE_6M, OFFSETS_HZ[1], &blocked));
+        let block = |samples: &[Complex<f32>]| {
+            let mut blocker = IqDcBlocker::new(f64::from(rate), IQ_DC_BLOCK_CORNER_HZ);
+            samples
+                .iter()
+                .map(|&s| blocker.process(s))
+                .collect::<Vec<_>>()
+        };
+        let once = block(&input);
+        assert_eq!(out, run(rate, OFFSETS_HZ[2], &once));
+        assert_ne!(out, run(rate, OFFSETS_HZ[2], &input));
+        assert_ne!(out, run(rate, OFFSETS_HZ[2], &block(&once)));
+        let six = SingleChannel::new(RATE_6M, OFFSETS_HZ[1], &DecimationParams::default()).unwrap();
+        assert_eq!(six.decimation(), 250);
     }
 
     /// A channel at the capture's centre loses the receiver's DC (#169):
