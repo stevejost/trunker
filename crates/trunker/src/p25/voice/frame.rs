@@ -13,17 +13,22 @@
 //!
 //! # Soft decisions (#167)
 //!
-//! With [`VoiceDecoding::Soft`], the default, steps 2, 4 and 5 use Chase-2
+//! The default is [`VoiceDecoding::Hard`]. With [`VoiceDecoding::Soft`]
+//! (the bench's `voice.soft_decision`), steps 2, 4 and 5 use Chase-2
 //! decoding: each bit's reliability comes from its symbol's soft level,
 //! through the same zigzag as the bit itself. The error count of a chunk
 //! is still the Hamming distance from the received hard word to the chosen
 //! codeword, so the vocoder's repeat and mute rules (TIA-102.BABA Eqs
-//! 96–98) read it as before. It is never below the hard decoder's count,
-//! and a chunk whose received word is a codeword decodes to that codeword
-//! with no errors either way, so an error-free frame is the same frame on
-//! both paths. Above the guaranteed radius (3 for Golay, 1 for Hamming),
-//! where the hard decoder can only report its wrong guess as 3 or 1
-//! errors, the soft decoder reports up to 7 or 5.
+//! 96–98) read it as before. Per chunk it is never below the hard
+//! decoder's count, and a chunk whose received word is a codeword decodes
+//! to that codeword with no errors either way. Above the guaranteed radius
+//! (3 for Golay, 1 for Hamming), where the hard decoder can only report
+//! its wrong guess as 3 or 1 errors, the soft decoder reports up to 7 or 5.
+//!
+//! Per frame the total can fall: a different u_0 is a different PN seed,
+//! so u_1..u_6 are descrambled, and counted, differently. Soft voice
+//! decoding stays off by default until real-signal evidence shows the
+//! frames it changes are more often right (#167).
 
 use super::descramble::{self, VOICE_FRAME_DIBITS};
 use super::pn::PseudoRandom;
@@ -40,11 +45,11 @@ const HAMMING_CHUNK_BITS: usize = 15;
 /// How the voice frame FEC decides each chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VoiceDecoding {
-    /// Chase-2 on the symbols' soft levels (#167).
-    #[default]
+    /// Chase-2 on the symbols' soft levels (#167). Bench only, for A/B
+    /// (`voice.soft_decision`, docs/TUNING.md).
     Soft,
-    /// Hard decisions only: the slicer's dibits, as before #167. Kept for
-    /// A/B on the bench (`voice.soft_decision`, docs/TUNING.md).
+    /// Hard decisions only: the slicer's dibits. The default.
+    #[default]
     Hard,
 }
 

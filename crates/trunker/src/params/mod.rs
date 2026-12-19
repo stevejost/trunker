@@ -330,7 +330,9 @@ pub struct VoiceParams {
 impl Default for VoiceParams {
     fn default() -> Self {
         Self {
-            soft_decision: VoiceDecoding::default() == VoiceDecoding::Soft,
+            // Hard decisions: soft voice decoding has not yet shown, on
+            // the recordings, that the frames it changes are right (#167).
+            soft_decision: false,
         }
     }
 }
@@ -392,7 +394,9 @@ mod tests {
         assert_eq!(params.framing.cc_sync_timeout_samples, 24_000);
         assert_eq!(params.framing.voice_sync_timeout_samples, 12_000);
         assert_eq!(params.c4fm.search_window_symbols, 96);
-        assert_eq!(params.voice.decoding(), VoiceDecoding::Soft);
+        assert_eq!(params.voice.decoding(), VoiceDecoding::Hard);
+        // The receiver's standalone constructor agrees with the params.
+        assert_eq!(params.voice.decoding(), VoiceDecoding::default());
     }
 
     #[test]

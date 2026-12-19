@@ -138,7 +138,7 @@ impl DataUnitReceiver {
         }
     }
 
-    /// This receiver, decoding voice frames as `decoding` says (soft
+    /// This receiver, decoding voice frames as `decoding` says (hard
     /// decisions unless told otherwise).
     pub fn with_voice_decoding(self, decoding: VoiceDecoding) -> Self {
         Self {
