@@ -86,6 +86,7 @@ fn decode_synthetic_tsdu_through_full_pipeline() {
             rfss_id,
             site_id,
             channel,
+            ..
         } => {
             assert_eq!(system_id.value(), 0x0AA);
             assert_eq!(rfss_id.value(), 0xE7);

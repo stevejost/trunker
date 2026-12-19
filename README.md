@@ -359,15 +359,21 @@ All messages include fields suitable for filtering with `jq` or any JSON-aware t
 | Field | Opcodes |
 |---|---|
 | `system_id` | `NET_STS_BCST`, `RFSS_STS_BCST`, `ADJ_STS_BCST`, `U_REG_RSP`, `U_DE_REG_ACK`, `ACK_RSP_FNE` |
+| `lra`, `service_class` | `NET_STS_BCST`, `RFSS_STS_BCST`, `ADJ_STS_BCST` (the site's Location Registration Area and System Service Class) |
+| `network_active`, `roamer_reaccess_control` | `RFSS_STS_BCST` (`network_active` also on `ADJ_STS_BCST`) |
+| `conventional`, `failure`, `valid` | `ADJ_STS_BCST`: the adjacent site is conventional, has failed, or (`valid` false) is not being heard and the rest is its last known data |
 | `wacn` | `NET_STS_BCST`, `U_DE_REG_ACK`, `ACK_RSP_FNE` |
 | `rfss_id`, `site_id` | `RFSS_STS_BCST`, `ADJ_STS_BCST`, `SCCB` |
-| `talkgroup` | `GRP_V_CH_GRANT`, `GRP_V_CH_GRANT_UPDT_EXP` |
-| `source` | `GRP_V_CH_GRANT`, `UNT_TO_UNT_ANS_REQ`, `U_DE_REG_ACK`, `ACK_RSP_FNE` |
+| `talkgroup` | `GRP_V_CH_GRANT`, `GRP_V_CH_GRANT_UPDT_EXP`; on `DENY_RSP` the talkgroup of the denied group call (with `call_options`), else `null` |
+| `source` | `GRP_V_CH_GRANT`, `UU_ANS_REQ`, `U_DE_REG_ACK`, `ACK_RSP_FNE` (`null` when `additional_info_valid` is false) |
+| `call_target` | `DENY_RSP`: the unit a denied individual call was for, else `null` |
+| `unit` | `TELE_INT_CH_GRANT_UPDT`: the subscriber on the telephone call (its source address, or its target address for a call from the telephone network) |
+| `call_timer_ms` | `TELE_INT_CH_GRANT_UPDT`, `null` when the system gives no call timer |
 | `frequency_1`, `frequency_2` | `SCCB` (the site's alternate control channels, MHz) |
-| `service_options`, `emergency`, `encrypted`, `duplex`, `packet`, `priority` | Every grant that carries service options: `GRP_V_CH_GRANT`, `GRP_V_CH_GRANT_UPDT_EXP`, `UNT_TO_UNT_ANS_REQ`, `TELE_INT_CH_GRANT_UPDT`. `service_options` is the raw octet; `encrypted` is its protected bit. `priority` is 0-7: 1 lowest, 4 default, 7 highest, 0 reserved but shown as sent. `MOT_GRG_CN_GRANT` (a Motorola message with no public layout) carries only the raw `service_options` octet, uninterpreted |
-| `nsapi` | `SNDCP_DATA_CH_GRANT`, `SNDCP_DATA_CH_ANN_EXP` (with `service_options`, `emergency`, `encrypted`, `duplex`, `packet`) |
+| `service_options`, `emergency`, `encrypted`, `duplex`, `packet`, `priority` | Every grant that carries service options: `GRP_V_CH_GRANT`, `GRP_V_CH_GRANT_UPDT_EXP`, `UU_ANS_REQ`, `TELE_INT_CH_GRANT_UPDT`. `service_options` is the raw octet; `encrypted` is its protected bit. `priority` is 0-7: 1 lowest, 4 default, 7 highest, 0 reserved but shown as sent. `MOT_GRG_CN_GRANT` (a Motorola message with no public layout) carries only the raw `service_options` octet, uninterpreted |
+| `nsapi` | `SN-DATA_CHN_GNT`, `SN-DATA_CHN_ANN_EXP` (with `service_options`, `emergency`, `encrypted`, `duplex`, `packet`) |
 | `slot` (`slot_a`, `slot_b`) | Grants on a TDMA channel only: the slot, whose carrier `frequency` gives |
-| `transmit_frequency`, `receive_frequency` | Explicit channel pairs. `transmit_frequency` is the frequency to listen to; `receive_frequency` is the subscriber uplink (with `receive_channel` 65535 it is the implicit pair of the transmit channel). On `SNDCP_DATA_CH_ANN_EXP` both are `null` unless `autonomous_access` is set, as the channel fields are valid only then |
+| `transmit_frequency`, `receive_frequency` | Explicit channel pairs. `transmit_frequency` is the frequency to listen to; `receive_frequency` is the subscriber uplink (with `receive_channel` 65535 it is the implicit pair of the transmit channel). On `SN-DATA_CHN_ANN_EXP` both are `null` unless `autonomous_access` is set, as the channel fields are valid only then |
 | `bandwidth`, `transmit_offset` | `IDEN_UP`, `IDEN_UP_VU`, `IDEN_UP_TDMA`. `null` for a reserved bandwidth, or for an identifier with no transmit offset |
 | `channel_type`, `slots_per_carrier` | `IDEN_UP_TDMA` |
 | `emergency_alarm` | `ACK_RSP_FNE` (the acknowledged service is an emergency alarm) |

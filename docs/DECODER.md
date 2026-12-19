@@ -711,28 +711,29 @@ Trellis Decode ──► 1/2 rate trellis code, Viterbi-like decoder
 CRC-16 Check ───► CCITT CRC-16 over first 10 bytes
     │               Bytes 10-11 carry the CRC value
     ▼
-Parse Opcode ───► First byte: opcode (8 bits)
-    │               Bit 8: last_block flag
-    │               Remaining: opcode-specific fields
+Parse Header ───► Octet 0: last block (b7), protected (b6),
+    │               6-bit opcode (b5-0) (TIA-102.AABC-E §2.1)
+    │               Octet 1: MFID; octets 2-9: the arguments
     ▼
 TsbkPayload enum
 ```
 
-**Supported TSBK opcodes** (`p25/tsbk.rs`), standard MFID ($00/$01).
-Names follow TIA-102.AABC; layouts are checked against OP25 `tk_p25.py`
-and SRRCS traffic (#118):
+**Supported TSBK opcodes** (`p25/tsbk.rs`), standard MFID ($00/$01;
+treating $01 like $00 is not backed by AABC-E §2.1, which assumes $00).
+Names are the TIA-102.AABC-E aliases; layouts are the AABC-E figures,
+checked on SRRCS traffic (#118, #183):
 
 | Opcode | JSON name | Key Fields |
 |---|---|---|
 | 0x00 | GRP_V_CH_GRANT | service options, channel, talkgroup, source |
 | 0x02 | GRP_V_CH_GRANT_UPDT | channel_a, talkgroup_a, channel_b, talkgroup_b |
 | 0x03 | GRP_V_CH_GRANT_UPDT_EXP | service options, transmit_channel (T), receive_channel (R), talkgroup |
-| 0x05 | UNT_TO_UNT_ANS_REQ | service options, target, source |
-| 0x09 | TELE_INT_CH_GRANT_UPDT | service options, channel, call_timer_ms, target |
-| 0x14 | SNDCP_DATA_CH_GRANT | data service options (with NSAPI), transmit_channel, receive_channel, target |
-| 0x16 | SNDCP_DATA_CH_ANN_EXP | data service options (with NSAPI), autonomous_access, requested_access, transmit_channel, receive_channel, data_access_control |
-| 0x20 | ACK_RSP_FNE | service_type (emergency_alarm when $27), source or wacn/system_id, target |
-| 0x27 | DENY_RSP | service_type, reason, additional, target |
+| 0x05 | UU_ANS_REQ | service options, target, source |
+| 0x09 | TELE_INT_CH_GRANT_UPDT | service options, channel, call_timer_ms (null when not provided), unit (source, or target for a PSTN-initiated call) |
+| 0x14 | SN-DATA_CHN_GNT | data service options (with NSAPI), transmit_channel, receive_channel, target |
+| 0x16 | SN-DATA_CHN_ANN_EXP | data service options (with NSAPI), autonomous_access, requested_access, transmit_channel, receive_channel, data_access_control |
+| 0x20 | ACK_RSP_FNE | service_type (emergency_alarm when $27), source or wacn/system_id (null when AIV = 0), target |
+| 0x27 | DENY_RSP | service_type, reason, call_options and talkgroup (group service) or call_target (individual service) or raw additional, all null when AIV = 0; target |
 | 0x28 | GRP_AFF_RSP | local_global, group_affiliation_value, group, target |
 | 0x2C | U_REG_RSP | response, system_id, source_id, source_address |
 | 0x2F | U_DE_REG_ACK | wacn, system_id, source |
@@ -741,9 +742,9 @@ and SRRCS traffic (#118):
 | 0x34 | IDEN_UP_VU | identifier, BW VU (6.25 or 12.5 kHz), offset, spacing, base_freq |
 | 0x35 | TIME_DATE_ANN | UTC date, UTC time, local time offset (each only when valid) |
 | 0x39 | SCCB | rfss_id, site_id, channel_1/2, service_class_1/2 (alternate CCs) |
-| 0x3A | RFSS_STS_BCST | system_id, rfss_id, site_id, channel (current CC) |
-| 0x3B | NET_STS_BCST | wacn, system_id, channel, service_class |
-| 0x3C | ADJ_STS_BCST | system_id, rfss_id, site_id, channel |
+| 0x3A | RFSS_STS_BCST | lra, roamer_reaccess_control (R), network_active (A), system_id, rfss_id, site_id, channel (current CC), service_class |
+| 0x3B | NET_STS_BCST | lra, wacn, system_id, channel, service_class |
+| 0x3C | ADJ_STS_BCST | lra, conventional (C), failure (F), valid (V), network_active (A), system_id, rfss_id, site_id, channel, service_class |
 | 0x3D | IDEN_UP | identifier, bw, offset, spacing, base_freq |
 
 Under the Motorola MFID ($90), 0x00, 0x02 and 0x03 are MOT_GRG_ADD_CMD,

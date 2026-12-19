@@ -586,7 +586,7 @@ mod tests {
 
     #[test]
     fn parse_deny_response() {
-        let json = r#"{"name":"DENY_RSP","additional_info_valid":false,"service_type":4,"reason":2,"additional":0,"target":12345}"#;
+        let json = r#"{"name":"DENY_RSP","additional_info_valid":false,"service_type":4,"reason":2,"call_options":null,"talkgroup":null,"call_target":null,"additional":null,"target":12345}"#;
         let msg = parse_json_line(json).unwrap();
         assert_eq!(
             msg,

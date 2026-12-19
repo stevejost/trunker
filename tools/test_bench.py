@@ -107,6 +107,45 @@ class TsbkKeyTest(unittest.TestCase):
         protected = bytes([0x40]) + GRANT[1:10]
         self.assertIn("data", normalized.tsbk_from_octets(protected.hex())[3])
 
+    def assert_octets_match_line(self, opcode, args, line):
+        """The octet parse of `args` gives the same fields as trunker's `line`."""
+        octets = tsbk_octets(opcode, 0x00, args)
+        line = dict(line, opcode="0x%02X" % opcode, manufacturer_id=0, last_block=False)
+        self.assertEqual(normalized.tsbk_from_octets(octets[:10].hex()), normalized.tsbk_from_trunker(line))
+
+    def test_deny_rsp_additional_information_follows_the_service_type(self):
+        empty = {"call_options": None, "talkgroup": None, "call_target": None, "additional": None}
+        group = dict(empty, additional_info_valid=True, service_type=0, reason=0x77, call_options=0,
+                     talkgroup=3773, target=0x56789A)
+        self.assertEqual(normalized.tsbk_from_octets(
+            tsbk_octets(0x27, 0x00, [0x80, 0x77, 0x00, 0x0E, 0xBD, 0x56, 0x78, 0x9A])[:10].hex())[3], group)
+        self.assert_octets_match_line(0x27, [0x80, 0x77, 0x00, 0x0E, 0xBD, 0x56, 0x78, 0x9A], group)
+        unit = dict(empty, additional_info_valid=True, service_type=4, reason=0x66, call_target=0x123456,
+                    target=0x56789A)
+        self.assert_octets_match_line(0x27, [0x84, 0x66, 0x12, 0x34, 0x56, 0x56, 0x78, 0x9A], unit)
+        invalid = dict(empty, additional_info_valid=False, service_type=4, reason=0x66, target=0x56789A)
+        self.assert_octets_match_line(0x27, [0x04, 0x66, 0x12, 0x34, 0x56, 0x56, 0x78, 0x9A], invalid)
+        raw = dict(empty, additional_info_valid=True, service_type=8, reason=0x66, additional="00000C",
+                   target=0x56789A)
+        self.assert_octets_match_line(0x27, [0x88, 0x66, 0x00, 0x00, 0x0C, 0x56, 0x78, 0x9A], raw)
+
+    def test_ack_rsp_fne_without_aiv_has_no_address(self):
+        line = {"additional_info_valid": False, "service_type": 0x23, "source": None, "wacn": None,
+                "system_id": None, "target": 0x345678}
+        self.assert_octets_match_line(0x20, [0x23, 0x00, 0xFF, 0xFF, 0xFD, 0x34, 0x56, 0x78], line)
+
+    def test_status_broadcasts_carry_the_flags(self):
+        adjacent = {"lra": 1, "conventional": True, "failure": True, "valid": False, "network_active": False,
+                    "system_id": "0x5F2", "rfss_id": 1, "site_id": 3, "channel": 0x01C3, "service_class": "0x70"}
+        self.assert_octets_match_line(0x3C, [0x01, 0xC5, 0xF2, 0x01, 0x03, 0x01, 0xC3, 0x70], adjacent)
+        rfss = {"lra": 0xCC, "roamer_reaccess_control": False, "network_active": True, "system_id": "0x0AA",
+                "rfss_id": 0xE7, "site_id": 0x18, "channel": 0xD573, "service_class": "0x51"}
+        self.assert_octets_match_line(0x3A, [0xCC, 0x10, 0xAA, 0xE7, 0x18, 0xD5, 0x73, 0x51], rfss)
+
+    def test_telephone_grant_without_call_timer(self):
+        line = {"service_options": 0, "channel": 7, "call_timer_ms": None, "unit": 0x345678}
+        self.assert_octets_match_line(0x09, [0x00, 0x00, 0x07, 0x00, 0x00, 0x34, 0x56, 0x78], line)
+
     def test_sync_bcst_matches_trunker_and_gives_system_seconds(self):
         octets = tsbk_octets(0x30, 0x00, sync_args(2, 3230), last=True)
         from_octets = normalized.tsbk_from_octets(octets[:10].hex())

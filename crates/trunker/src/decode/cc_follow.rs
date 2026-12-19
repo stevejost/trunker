@@ -483,8 +483,10 @@ fn announced_site(tsbk: &Tsbk) -> Option<SiteIdentity> {
 mod tests {
     use super::*;
     use crate::p25::service_options::ServiceOptions;
-    use crate::p25::tsbk::{SecondaryControlChannel, TsbkHeader, TsbkOpcode};
-    use crate::p25::types::{ChannelNumber, SourceId, SystemServiceClass, TalkgroupId};
+    use crate::p25::tsbk::{RfssStatusFlags, SecondaryControlChannel, TsbkHeader, TsbkOpcode};
+    use crate::p25::types::{
+        ChannelNumber, LocationRegistrationArea, SourceId, SystemServiceClass, TalkgroupId,
+    };
 
     /// The live SDRplay set-up: 6 MS/s around 852.453125 MHz.
     const CENTER_HZ: u64 = 852_453_125;
@@ -573,10 +575,16 @@ mod tests {
         tsbk(
             TsbkOpcode::RfssStatusBroadcast,
             TsbkPayload::RfssStatusBroadcast {
+                lra: LocationRegistrationArea::new(0),
+                flags: RfssStatusFlags {
+                    roamer_reaccess_control: false,
+                    network_active: true,
+                },
                 system_id: site.system_id,
                 rfss_id: site.rfss_id,
                 site_id: site.site_id,
                 channel: channel(control_channel),
+                service_class: SystemServiceClass::new(0x70),
             },
         )
     }

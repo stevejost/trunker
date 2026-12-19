@@ -5,7 +5,9 @@
 //! and dispatch.
 //!
 //! The opcode only names a standard message when the MFID is standard
-//! ($00 or $01). Under another MFID the same opcode is a vendor message:
+//! ($00, or $01, which is treated like $00 although AABC-E §2.1 does not
+//! back that; see [`MFID_STANDARD_ALT`]). Under another MFID the same
+//! opcode is a vendor message:
 //! the Motorola ($90) group regroup messages are parsed, and every other
 //! vendor message is kept as raw bytes.
 
@@ -18,15 +20,16 @@ use crate::p25::ident::{ChannelType, IdentTable};
 use crate::p25::service_options::{DataServiceOptions, ServiceOptions};
 use crate::p25::system_time::{SyncBroadcast, TimeDateAnnouncement};
 use crate::p25::types::{
-    ChannelNumber, Dibit, Frequency, RfssId, SiteId, SourceId, SystemId, SystemServiceClass,
-    TalkgroupId, Wacn,
+    ChannelNumber, Dibit, Frequency, LocationRegistrationArea, RfssId, SiteId, SourceId, SystemId,
+    SystemServiceClass, TalkgroupId, Wacn,
 };
 
 /// TSBK opcode identifying the message type.
 ///
-/// Names follow TIA-102.AABC (layouts checked against OP25 `tk_p25.py`
-/// and SRRCS traffic). An opcode names a standard message only under a
-/// standard MFID; see [`TsbkHeader::message_name`].
+/// Names are the TIA-102.AABC-E aliases (Tables 4.2-1, 5.2-1 and 6.2-1),
+/// and the layouts are the AABC-E figures, checked on SRRCS traffic. An
+/// opcode names a standard message only under a standard MFID; see
+/// [`TsbkHeader::message_name`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TsbkOpcode {
     /// Group voice channel grant, GRP_V_CH_GRANT (0x00).
@@ -114,10 +117,10 @@ impl TsbkOpcode {
             Self::GroupVoiceChannelGrant => "GRP_V_CH_GRANT",
             Self::GroupVoiceChannelGrantUpdate => "GRP_V_CH_GRANT_UPDT",
             Self::GroupVoiceChannelGrantUpdateExplicit => "GRP_V_CH_GRANT_UPDT_EXP",
-            Self::UnitToUnitAnswerRequest => "UNT_TO_UNT_ANS_REQ",
+            Self::UnitToUnitAnswerRequest => "UU_ANS_REQ",
             Self::TelephoneInterconnectChannelGrantUpdate => "TELE_INT_CH_GRANT_UPDT",
-            Self::SndcpDataChannelGrant => "SNDCP_DATA_CH_GRANT",
-            Self::SndcpDataChannelAnnouncementExplicit => "SNDCP_DATA_CH_ANN_EXP",
+            Self::SndcpDataChannelGrant => "SN-DATA_CHN_GNT",
+            Self::SndcpDataChannelAnnouncementExplicit => "SN-DATA_CHN_ANN_EXP",
             Self::AcknowledgeResponseFne => "ACK_RSP_FNE",
             Self::DenyResponse => "DENY_RSP",
             Self::GroupAffiliationResponse => "GRP_AFF_RSP",
@@ -336,16 +339,7 @@ pub enum TsbkPayload {
     },
     /// Telephone interconnect voice channel grant update
     /// (TELE_INT_CH_GRANT_UPDT, 0x09).
-    TelephoneInterconnectChannelGrantUpdate {
-        /// Service options (AABC-E §2.3.24).
-        service_options: ServiceOptions,
-        /// Channel in use.
-        channel: ChannelNumber,
-        /// Call timer: the call's time limit (sent in 100 ms units).
-        call_timer: Duration,
-        /// Unit on the call.
-        target: SourceId,
-    },
+    TelephoneInterconnectChannelGrantUpdate(TelephoneGrant),
     /// SNDCP data channel grant (SN-DATA_CHN_GNT, 0x14).
     SndcpDataChannelGrant {
         /// Data service options (AABC-E §2.3.12).
@@ -378,29 +372,18 @@ pub enum TsbkPayload {
     },
     /// Acknowledge response from the FNE (ACK_RSP_FNE, 0x20).
     AcknowledgeResponseFne {
-        /// Additional information valid (AIV): `address` carries data.
-        additional_info_valid: bool,
         /// Service type (inbound opcode) being acknowledged;
         /// [`SERVICE_TYPE_EMERGENCY_ALARM`] for an emergency alarm.
         service_type: u8,
-        /// The unit or system the acknowledgement is from.
-        address: AcknowledgedAddress,
-        /// Target unit.
+        /// The source unit, or the target's WACN and system ID, from the
+        /// Additional Information; `None` when AIV = 0, as the field is
+        /// then to be ignored (AABC-E §2.3.2, §6.2.1).
+        address: Option<AcknowledgedAddress>,
+        /// Target unit (its Target ID when the address is a system).
         target: SourceId,
     },
-    /// Deny response (DENY_RSP, 0x27).
-    DenyResponse {
-        /// Additional information valid (AIV): `additional` carries data.
-        additional_info_valid: bool,
-        /// Service type (inbound opcode) being denied.
-        service_type: u8,
-        /// Deny reason.
-        reason: u8,
-        /// Additional information, such as the requested talkgroup.
-        additional: SourceId,
-        /// Target unit.
-        target: SourceId,
-    },
+    /// Deny response (DENY_RSP, 0x27, AABC-E §6.2.5).
+    DenyResponse(ServiceResponse),
     /// Identifier update: IDEN_UP (0x3D), IDEN_UP_VU (0x34) or
     /// IDEN_UP_TDMA (0x33).
     IdentifierUpdate {
@@ -470,8 +453,10 @@ pub enum TsbkPayload {
         /// empty or whose channel is 0 is unused.
         channels: [SecondaryControlChannel; 2],
     },
-    /// Network status broadcast (NET_STS_BCST, 0x3B).
+    /// Network status broadcast (NET_STS_BCST, 0x3B, AABC-E §6.2.11).
     NetworkStatusBroadcast {
+        /// Location Registration Area of the site.
+        lra: LocationRegistrationArea,
         /// Wide Area Communication Network identifier.
         wacn: Wacn,
         /// System identifier.
@@ -481,8 +466,12 @@ pub enum TsbkPayload {
         /// Services the control channel offers.
         service_class: SystemServiceClass,
     },
-    /// RFSS status broadcast.
+    /// RFSS status broadcast (RFSS_STS_BCST, 0x3A, AABC-E §6.2.15).
     RfssStatusBroadcast {
+        /// Location Registration Area of the site.
+        lra: LocationRegistrationArea,
+        /// The R and A flags of octet 3.
+        flags: RfssStatusFlags,
         /// System identifier.
         system_id: SystemId,
         /// RF subsystem identifier.
@@ -491,9 +480,15 @@ pub enum TsbkPayload {
         site_id: SiteId,
         /// Control channel.
         channel: ChannelNumber,
+        /// Services the control channel offers.
+        service_class: SystemServiceClass,
     },
-    /// Adjacent site status broadcast.
+    /// Adjacent site status broadcast (ADJ_STS_BCST, 0x3C, AABC-E §6.2.2).
     AdjacentStatusBroadcast {
+        /// Location Registration Area of the adjacent site.
+        lra: LocationRegistrationArea,
+        /// The C, F, V and A flags of octet 3.
+        flags: AdjacentSiteFlags,
         /// System identifier.
         system_id: SystemId,
         /// RF subsystem identifier.
@@ -502,6 +497,8 @@ pub enum TsbkPayload {
         site_id: SiteId,
         /// Control channel.
         channel: ChannelNumber,
+        /// Services the adjacent site's control channel offers.
+        service_class: SystemServiceClass,
     },
     /// Motorola group regroup add command (MOT_GRG_ADD_CMD, 0x00/$90):
     /// patches talkgroups into a supergroup. Carries no channel.
@@ -574,6 +571,94 @@ pub enum AcknowledgedAddress {
         /// System identifier.
         system_id: SystemId,
     },
+}
+
+/// A telephone interconnect channel grant or grant update, abbreviated
+/// format (TELE_INT_CH_GRANT, AABC-E §4.2.6.1; TELE_INT_CH_GRANT_UPDT,
+/// §4.2.9.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelephoneGrant {
+    /// Service options (AABC-E §2.3.24).
+    pub service_options: ServiceOptions,
+    /// Channel to tune to.
+    pub channel: ChannelNumber,
+    /// Call timer: how long the call may hold the channel, or `None` when
+    /// the system does not say ($0000, AABC-E §2.3.8).
+    pub call_timer: Option<Duration>,
+    /// The subscriber on the call: its source address, or its target
+    /// address when the call is PSTN-initiated. The TSBK does not say
+    /// which (the notes to Figures 4.2.6-1 and 4.2.9-1).
+    pub unit: SourceId,
+}
+
+/// The fields DENY_RSP and QUE_RSP share (AABC-E §6.2.5, §6.2.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceResponse {
+    /// Service type: the inbound opcode of the service denied or queued.
+    pub service_type: u8,
+    /// Reason code (AABC-E Annex B for DENY_RSP, Annex C for QUE_RSP).
+    pub reason: u8,
+    /// The Additional Information (octets 4-6), as the service type
+    /// lays it out.
+    pub additional: ResponseInfo,
+    /// The unit that requested the service.
+    pub target: SourceId,
+}
+
+/// The Additional Information of a DENY_RSP or QUE_RSP, whose layout
+/// depends on the audience of the service (AABC-E §6.2.5, §6.2.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseInfo {
+    /// AIV = 0: the field is to be ignored (AABC-E §2.3.2).
+    NotValid,
+    /// A group audience service: the call options and the group.
+    Group {
+        /// Call options applied to the service (octet 4), raw.
+        call_options: u8,
+        /// The group (talkgroup) the call was for.
+        talkgroup: TalkgroupId,
+    },
+    /// An individual audience service: the unit the call was for.
+    Unit(SourceId),
+    /// A telephone interconnect service, in a QUE_RSP: the expected time
+    /// in the queue.
+    QueueTime(Duration),
+    /// AIV = 1 under a service type with no layout here: the raw octets.
+    Unknown([u8; 3]),
+}
+
+impl ResponseInfo {
+    /// Whether the AIV flag was set.
+    pub fn is_valid(&self) -> bool {
+        !matches!(self, Self::NotValid)
+    }
+}
+
+/// The R and A flags of an RFSS_STS_BCST (AABC-E §6.2.15.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RfssStatusFlags {
+    /// R: a roaming unit re-accesses voice channels through the control
+    /// channel (`false`: through the voice channel).
+    pub roamer_reaccess_control: bool,
+    /// A: the site has an active network connection to the RFSS
+    /// controller.
+    pub network_active: bool,
+}
+
+/// The C, F, V and A flags of an ADJ_STS_BCST (AABC-E §6.2.2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdjacentSiteFlags {
+    /// C: the broadcast advertises a conventional channel.
+    pub conventional: bool,
+    /// F: the adjacent site is in a failure condition.
+    pub failure: bool,
+    /// V: the information is known to be current. When clear, the site is
+    /// not communicating with the adjacent site, and the rest is the last
+    /// known data.
+    pub valid: bool,
+    /// A: the adjacent site has an active network connection to the RFSS
+    /// controller.
+    pub network_active: bool,
 }
 
 /// One of the two channel slots in an SCCB.
@@ -692,14 +777,14 @@ fn parse_standard_payload(opcode: TsbkOpcode, data: &[u8; 12]) -> TsbkPayload {
         }
         TsbkOpcode::UnitToUnitAnswerRequest => parse_unit_to_unit_answer_request(data),
         TsbkOpcode::TelephoneInterconnectChannelGrantUpdate => {
-            parse_telephone_interconnect_grant_update(data)
+            TsbkPayload::TelephoneInterconnectChannelGrantUpdate(parse_telephone_grant(data))
         }
         TsbkOpcode::SndcpDataChannelGrant => parse_sndcp_data_channel_grant(data),
         TsbkOpcode::SndcpDataChannelAnnouncementExplicit => {
             parse_sndcp_data_channel_announcement(data)
         }
         TsbkOpcode::AcknowledgeResponseFne => parse_acknowledge_response_fne(data),
-        TsbkOpcode::DenyResponse => parse_deny_response(data),
+        TsbkOpcode::DenyResponse => TsbkPayload::DenyResponse(parse_service_response(data, false)),
         TsbkOpcode::GroupAffiliationResponse => parse_group_affiliation_response(data),
         TsbkOpcode::UnitRegistrationResponse => parse_unit_registration_response(data),
         TsbkOpcode::UnitDeregistrationAck => parse_unit_deregistration_ack(data),
@@ -829,15 +914,43 @@ fn parse_wacn_system_id(data: &[u8; 12]) -> (Wacn, SystemId) {
     (Wacn::new(wacn), SystemId::new(system_id))
 }
 
-/// Parse network status broadcast, NET_STS_BCST (opcode 0x3B).
+/// The channel number in bytes `at` and `at + 1`.
+fn channel_at(data: &[u8; 12], at: usize) -> ChannelNumber {
+    ChannelNumber::new(u16::from_be_bytes([data[at], data[at + 1]]))
+}
+
+/// The talkgroup (group address) in bytes `at` and `at + 1`.
+fn talkgroup_at(data: &[u8; 12], at: usize) -> TalkgroupId {
+    TalkgroupId::new(u16::from_be_bytes([data[at], data[at + 1]]))
+}
+
+/// The 24-bit unit address in bytes `at` to `at + 2`.
+fn unit_at(data: &[u8; 12], at: usize) -> SourceId {
+    SourceId::new(u32::from_be_bytes([
+        0,
+        data[at],
+        data[at + 1],
+        data[at + 2],
+    ]))
+}
+
+/// The 12-bit system ID in the low nibble of byte 3 and byte 4, the
+/// position used by RFSS_STS_BCST and ADJ_STS_BCST.
+fn system_id_at_octet_3(data: &[u8; 12]) -> SystemId {
+    SystemId::new((u16::from(data[3] & 0x0F) << 8) | u16::from(data[4]))
+}
+
+/// Parse network status broadcast, NET_STS_BCST (opcode 0x3B,
+/// AABC-E §6.2.11.1).
 ///
 /// Layout bytes 2-9: [lra(1), wacn(2.5), sys(1.5), ch(2), ssc(1)]
 fn parse_network_status_broadcast(data: &[u8; 12]) -> TsbkPayload {
     let (wacn, system_id) = parse_wacn_system_id(data);
     TsbkPayload::NetworkStatusBroadcast {
+        lra: LocationRegistrationArea::new(data[2]),
         wacn,
         system_id,
-        channel: ChannelNumber::new(u16::from_be_bytes([data[7], data[8]])),
+        channel: channel_at(data, 7),
         service_class: SystemServiceClass::new(data[9]),
     }
 }
@@ -847,7 +960,7 @@ fn parse_network_status_broadcast(data: &[u8; 12]) -> TsbkPayload {
 /// Layout bytes 2-9: [rfss(1), site(1), ch_1(2), ssc_1(1), ch_2(2), ssc_2(1)]
 fn parse_secondary_control_channel_broadcast(data: &[u8; 12]) -> TsbkPayload {
     let slot = |offset: usize| SecondaryControlChannel {
-        channel: ChannelNumber::new(u16::from_be_bytes([data[offset], data[offset + 1]])),
+        channel: channel_at(data, offset),
         service_class: SystemServiceClass::new(data[offset + 2]),
     };
     TsbkPayload::SecondaryControlChannelBroadcast {
@@ -857,32 +970,58 @@ fn parse_secondary_control_channel_broadcast(data: &[u8; 12]) -> TsbkPayload {
     }
 }
 
-/// Parse RFSS status broadcast (opcode 0x3A).
-///
-/// Layout bytes 2-9: [area(1), sys(1.5), rfss(1), site(1), ch(2), svc(1)]
-fn parse_rfss_status_broadcast(data: &[u8; 12]) -> TsbkPayload {
-    // System ID = bottom 4 of byte 3 + byte 4 = 12 bits
-    let system_id_raw = (((data[3] & 0x0F) as u16) << 8) | data[4] as u16;
+/// RFSS_STS_BCST octet 3 bit 5: R, roamer re-access through the control
+/// channel (AABC-E §6.2.15.1).
+const ROAMER_REACCESS_FLAG: u8 = 0x20;
+/// Octet 3 bit 4 of RFSS_STS_BCST and ADJ_STS_BCST: A, network active
+/// (AABC-E §6.2.15.1, §6.2.2.1).
+const NETWORK_ACTIVE_FLAG: u8 = 0x10;
+/// ADJ_STS_BCST octet 3 bit 7: C, conventional channel (AABC-E §6.2.2.1).
+const CONVENTIONAL_FLAG: u8 = 0x80;
+/// ADJ_STS_BCST octet 3 bit 6: F, site failure (AABC-E §6.2.2.1).
+const FAILURE_FLAG: u8 = 0x40;
+/// ADJ_STS_BCST octet 3 bit 5: V, information valid (AABC-E §6.2.2.1).
+const VALID_FLAG: u8 = 0x20;
 
+/// Parse RFSS status broadcast, RFSS_STS_BCST (opcode 0x3A,
+/// AABC-E §6.2.15.1).
+///
+/// Layout bytes 2-9: [lra(1), reserved(2 bits) + R + A + sys(12 bits),
+/// rfss(1), site(1), ch(2), ssc(1)]
+fn parse_rfss_status_broadcast(data: &[u8; 12]) -> TsbkPayload {
     TsbkPayload::RfssStatusBroadcast {
-        system_id: SystemId::new(system_id_raw),
+        lra: LocationRegistrationArea::new(data[2]),
+        flags: RfssStatusFlags {
+            roamer_reaccess_control: data[3] & ROAMER_REACCESS_FLAG != 0,
+            network_active: data[3] & NETWORK_ACTIVE_FLAG != 0,
+        },
+        system_id: system_id_at_octet_3(data),
         rfss_id: RfssId::new(data[5]),
         site_id: SiteId::new(data[6]),
-        channel: ChannelNumber::new(u16::from_be_bytes([data[7], data[8]])),
+        channel: channel_at(data, 7),
+        service_class: SystemServiceClass::new(data[9]),
     }
 }
 
-/// Parse adjacent site status broadcast (opcode 0x3C).
+/// Parse adjacent site status broadcast, ADJ_STS_BCST (opcode 0x3C,
+/// AABC-E §6.2.2.1).
 ///
-/// Layout bytes 2-9: [area(1), sys_hi(0.5), sys_lo(1), rfss(1), site(1), ch(2), svc(1)]
+/// Layout bytes 2-9: [lra(1), C + F + V + A + sys(12 bits), rfss(1),
+/// site(1), ch(2), ssc(1)]
 fn parse_adjacent_status_broadcast(data: &[u8; 12]) -> TsbkPayload {
-    let system_id_raw = (((data[3] & 0x0F) as u16) << 8) | data[4] as u16;
-
     TsbkPayload::AdjacentStatusBroadcast {
-        system_id: SystemId::new(system_id_raw),
+        lra: LocationRegistrationArea::new(data[2]),
+        flags: AdjacentSiteFlags {
+            conventional: data[3] & CONVENTIONAL_FLAG != 0,
+            failure: data[3] & FAILURE_FLAG != 0,
+            valid: data[3] & VALID_FLAG != 0,
+            network_active: data[3] & NETWORK_ACTIVE_FLAG != 0,
+        },
+        system_id: system_id_at_octet_3(data),
         rfss_id: RfssId::new(data[5]),
         site_id: SiteId::new(data[6]),
-        channel: ChannelNumber::new(u16::from_be_bytes([data[7], data[8]])),
+        channel: channel_at(data, 7),
+        service_class: SystemServiceClass::new(data[9]),
     }
 }
 
@@ -910,20 +1049,24 @@ fn parse_unit_to_unit_answer_request(data: &[u8; 12]) -> TsbkPayload {
     }
 }
 
-/// Unit of the TELE_INT_CH_GRANT_UPDT call timer, in milliseconds.
+/// Unit of the Call Timer, in milliseconds (AABC-E §2.3.8).
 const CALL_TIMER_UNIT_MS: u64 = 100;
 
-/// Parse telephone interconnect channel grant update,
-/// TELE_INT_CH_GRANT_UPDT (opcode 0x09).
+/// Call Timer value meaning "not provided" (AABC-E §2.3.8).
+const CALL_TIMER_NOT_PROVIDED: u16 = 0x0000;
+
+/// The fields of a telephone interconnect grant or grant update
+/// (AABC-E §4.2.6.1, §4.2.9.1).
 ///
-/// Layout: [opts(1), ch(2), call_timer(2), target(3)]
-fn parse_telephone_interconnect_grant_update(data: &[u8; 12]) -> TsbkPayload {
-    let call_timer_units = u16::from_be_bytes([data[5], data[6]]) as u64;
-    TsbkPayload::TelephoneInterconnectChannelGrantUpdate {
+/// Layout bytes 2-9: [opts(1), ch(2), call_timer(2), source or target(3)]
+fn parse_telephone_grant(data: &[u8; 12]) -> TelephoneGrant {
+    let call_timer = u16::from_be_bytes([data[5], data[6]]);
+    TelephoneGrant {
         service_options: ServiceOptions::new(data[2]),
-        channel: ChannelNumber::new(u16::from_be_bytes([data[3], data[4]])),
-        call_timer: Duration::from_millis(call_timer_units * CALL_TIMER_UNIT_MS),
-        target: SourceId::new(u32::from_be_bytes([0, data[7], data[8], data[9]])),
+        channel: channel_at(data, 3),
+        call_timer: (call_timer != CALL_TIMER_NOT_PROVIDED)
+            .then(|| Duration::from_millis(u64::from(call_timer) * CALL_TIMER_UNIT_MS)),
+        unit: unit_at(data, 7),
     }
 }
 
@@ -964,49 +1107,90 @@ fn parse_sndcp_data_channel_announcement(data: &[u8; 12]) -> TsbkPayload {
     }
 }
 
-/// Additional information valid (AIV) flag in byte 2 of ACK_RSP_FNE and
-/// DENY_RSP.
+/// Additional information valid (AIV) flag in byte 2 of ACK_RSP_FNE,
+/// DENY_RSP and QUE_RSP (AABC-E §2.3.2).
 const ADDITIONAL_INFO_VALID_FLAG: u8 = 0x80;
 
-/// Extended address (EX) flag in byte 2 of ACK_RSP_FNE.
+/// Extended address (EX) flag in byte 2 of ACK_RSP_FNE (AABC-E §6.2.1.1).
 const EXTENDED_ADDRESS_FLAG: u8 = 0x40;
 
-/// Service type field (the low 6 bits) of byte 2 in ACK_RSP_FNE and DENY_RSP.
+/// Service type field (the low 6 bits) of byte 2 in ACK_RSP_FNE, DENY_RSP
+/// and QUE_RSP (AABC-E §2.3.25).
 const SERVICE_TYPE_MASK: u8 = 0x3F;
 
-/// Parse acknowledge response from the FNE, ACK_RSP_FNE (opcode 0x20).
+/// Parse acknowledge response from the FNE, ACK_RSP_FNE (opcode 0x20,
+/// AABC-E §6.2.1.1).
 ///
 /// Layout: [aiv(1 bit) + ex(1 bit) + service_type(6 bits), address(4), target(3)].
-/// With EX=0 the address is a reserved byte and a unit (bytes 4-6); with
-/// EX=1 it is a WACN and system ID (bytes 3-6).
+/// With AIV=0 the address is to be ignored. Otherwise, with EX=0 it is a
+/// reserved byte and a unit (bytes 4-6); with EX=1 it is a WACN and
+/// system ID (bytes 3-6).
 fn parse_acknowledge_response_fne(data: &[u8; 12]) -> TsbkPayload {
-    let address = if data[2] & EXTENDED_ADDRESS_FLAG == 0 {
-        AcknowledgedAddress::Unit(SourceId::new(u32::from_be_bytes([
-            0, data[4], data[5], data[6],
-        ])))
+    let address = if data[2] & ADDITIONAL_INFO_VALID_FLAG == 0 {
+        None
+    } else if data[2] & EXTENDED_ADDRESS_FLAG == 0 {
+        Some(AcknowledgedAddress::Unit(unit_at(data, 4)))
     } else {
         let (wacn, system_id) = parse_wacn_system_id(data);
-        AcknowledgedAddress::System { wacn, system_id }
+        Some(AcknowledgedAddress::System { wacn, system_id })
     };
     TsbkPayload::AcknowledgeResponseFne {
-        additional_info_valid: data[2] & ADDITIONAL_INFO_VALID_FLAG != 0,
         service_type: data[2] & SERVICE_TYPE_MASK,
         address,
-        target: SourceId::new(u32::from_be_bytes([0, data[7], data[8], data[9]])),
+        target: unit_at(data, 7),
     }
 }
 
-/// Parse deny response, DENY_RSP (opcode 0x27).
+/// Group audience services, by inbound opcode: GRP_V_REQ (AABC-E Table
+/// 4.1-1) and GRP_DATA_REQ (Table 5.1-1). Their DENY_RSP and QUE_RSP
+/// carry call options and a group (§6.2.5, §6.2.14).
+const GROUP_AUDIENCE_SERVICES: [u8; 2] = [0x00, 0x11];
+
+/// Individual audience services between two units, by inbound opcode:
+/// UU_V_REQ, UU_ANS_RSP (AABC-E Table 4.1-1) and IND_DATA_REQ (Table
+/// 5.1-1). Their DENY_RSP and QUE_RSP carry the called unit.
+const UNIT_AUDIENCE_SERVICES: [u8; 3] = [0x04, 0x05, 0x10];
+
+/// Telephone interconnect services, by inbound opcode: TELE_INT_DIAL_REQ,
+/// TELE_INT_PSTN_REQ and TELE_INT_ANS_RSP (AABC-E Table 4.1-1). Their
+/// QUE_RSP carries the expected queue time (§6.2.14).
+const TELEPHONE_SERVICES: [u8; 3] = [0x08, 0x09, 0x0A];
+
+/// Unit of the QUE_RSP expected queue time, in seconds (AABC-E §6.2.14).
+const QUEUE_TIME_UNIT_S: u64 = 5;
+
+/// The Additional Information (bytes 4-6) of a DENY_RSP or QUE_RSP, laid
+/// out by the service type (AABC-E §6.2.5, §6.2.14). Only a QUE_RSP
+/// (`queued`) gives a telephone call a queue time.
+fn parse_response_info(data: &[u8; 12], queued: bool) -> ResponseInfo {
+    let service_type = data[2] & SERVICE_TYPE_MASK;
+    if data[2] & ADDITIONAL_INFO_VALID_FLAG == 0 {
+        ResponseInfo::NotValid
+    } else if GROUP_AUDIENCE_SERVICES.contains(&service_type) {
+        ResponseInfo::Group {
+            call_options: data[4],
+            talkgroup: talkgroup_at(data, 5),
+        }
+    } else if UNIT_AUDIENCE_SERVICES.contains(&service_type) {
+        ResponseInfo::Unit(unit_at(data, 4))
+    } else if queued && TELEPHONE_SERVICES.contains(&service_type) {
+        let periods = u64::from(unit_at(data, 4).value());
+        ResponseInfo::QueueTime(Duration::from_secs(periods * QUEUE_TIME_UNIT_S))
+    } else {
+        ResponseInfo::Unknown([data[4], data[5], data[6]])
+    }
+}
+
+/// The fields DENY_RSP and QUE_RSP share (AABC-E §6.2.5, §6.2.14).
 ///
-/// Layout: [aiv(1 bit) + reserved(1 bit) + service_type(6 bits), reason(1),
-/// additional(3), target(3)]
-fn parse_deny_response(data: &[u8; 12]) -> TsbkPayload {
-    TsbkPayload::DenyResponse {
-        additional_info_valid: data[2] & ADDITIONAL_INFO_VALID_FLAG != 0,
+/// Layout: [aiv(1 bit) + reserved(1 bit) + service_type(6 bits),
+/// reason(1), additional(3), target(3)]
+fn parse_service_response(data: &[u8; 12], queued: bool) -> ServiceResponse {
+    ServiceResponse {
         service_type: data[2] & SERVICE_TYPE_MASK,
         reason: data[3],
-        additional: SourceId::new(u32::from_be_bytes([0, data[4], data[5], data[6]])),
-        target: SourceId::new(u32::from_be_bytes([0, data[7], data[8], data[9]])),
+        additional: parse_response_info(data, queued),
+        target: unit_at(data, 7),
     }
 }
 
@@ -1026,9 +1210,10 @@ fn parse_group_affiliation_response(data: &[u8; 12]) -> TsbkPayload {
     }
 }
 
-/// Parse unit registration response (opcode 0x2C).
+/// Parse unit registration response, U_REG_RSP (opcode 0x2C,
+/// AABC-E §6.2.21.1).
 ///
-/// Layout: [rv(2 bits) + syid(12 bits) + reserved(2 bits), sid(3), sa(3)]
+/// Layout: [reserved(2 bits) + rv(2 bits) + syid(12 bits), sid(3), sa(3)]
 fn parse_unit_registration_response(data: &[u8; 12]) -> TsbkPayload {
     let rv = (data[2] >> 4) & 0x03;
     let system_id_raw = (((data[2] & 0x0F) as u16) << 8) | data[3] as u16;
@@ -1266,25 +1451,17 @@ mod tests {
                 TsbkOpcode::GroupVoiceChannelGrantUpdateExplicit,
                 "GRP_V_CH_GRANT_UPDT_EXP",
             ),
-            (
-                0x05,
-                TsbkOpcode::UnitToUnitAnswerRequest,
-                "UNT_TO_UNT_ANS_REQ",
-            ),
+            (0x05, TsbkOpcode::UnitToUnitAnswerRequest, "UU_ANS_REQ"),
             (
                 0x09,
                 TsbkOpcode::TelephoneInterconnectChannelGrantUpdate,
                 "TELE_INT_CH_GRANT_UPDT",
             ),
-            (
-                0x14,
-                TsbkOpcode::SndcpDataChannelGrant,
-                "SNDCP_DATA_CH_GRANT",
-            ),
+            (0x14, TsbkOpcode::SndcpDataChannelGrant, "SN-DATA_CHN_GNT"),
             (
                 0x16,
                 TsbkOpcode::SndcpDataChannelAnnouncementExplicit,
-                "SNDCP_DATA_CH_ANN_EXP",
+                "SN-DATA_CHN_ANN_EXP",
             ),
             (0x20, TsbkOpcode::AcknowledgeResponseFne, "ACK_RSP_FNE"),
             (0x27, TsbkOpcode::DenyResponse, "DENY_RSP"),
@@ -1517,7 +1694,7 @@ mod tests {
     #[test]
     fn unparsed_motorola_opcodes_are_unknown() {
         let body = [0xC0, 0x80, 0xC0, 0x00, 0x00, 0x00, 0x08, 0x00];
-        // 0x05 and 0x09 would be UNT_TO_UNT_ANS_REQ and
+        // 0x05 and 0x09 would be UU_ANS_REQ and
         // TELE_INT_CH_GRANT_UPDT under a standard MFID; 0x0B (MOT_BSI) is
         // not parsed either.
         for opcode_byte in [0x85, 0x89, 0x8B] {
@@ -1723,11 +1900,19 @@ mod tests {
 
         match parsed.payload {
             TsbkPayload::RfssStatusBroadcast {
+                lra,
+                flags,
                 system_id,
                 rfss_id,
                 site_id,
                 channel,
+                service_class,
             } => {
+                assert_eq!(lra.value(), 0xCC);
+                // Octet 3 = 0x10: A set, R clear.
+                assert!(flags.network_active);
+                assert!(!flags.roamer_reaccess_control);
+                assert_eq!(service_class.value(), 0x51);
                 assert_eq!(system_id.value(), 0x0AA);
                 assert_eq!(rfss_id.value(), 0xE7);
                 assert_eq!(site_id.value(), 0x18);
@@ -1756,11 +1941,13 @@ mod tests {
         assert_eq!(parsed.header.message_name(), "NET_STS_BCST");
         match parsed.payload {
             TsbkPayload::NetworkStatusBroadcast {
+                lra,
                 wacn,
                 system_id,
                 channel,
                 service_class,
             } => {
+                assert_eq!(lra.value(), 0xCA);
                 assert_eq!(wacn.value(), 0xFC2BC);
                 assert_eq!(system_id.value(), 0xF5B);
                 assert_eq!(channel.value(), 0xDCE7);
@@ -1786,18 +1973,113 @@ mod tests {
 
         match parsed.payload {
             TsbkPayload::AdjacentStatusBroadcast {
+                lra,
+                flags,
                 system_id,
                 rfss_id,
                 site_id,
                 channel,
+                service_class,
             } => {
+                assert_eq!(lra.value(), 0xAA);
+                // Octet 3 = 0x1B: only A set.
+                assert_eq!(
+                    flags,
+                    AdjacentSiteFlags {
+                        conventional: false,
+                        failure: false,
+                        valid: false,
+                        network_active: true,
+                    }
+                );
                 assert_eq!(system_id.value(), 0xBCD);
                 assert_eq!(rfss_id.value(), 5);
                 assert_eq!(site_id.value(), 10);
                 assert_eq!(channel.value(), 0x6123);
+                assert_eq!(service_class.value(), 0xFF);
             }
             other => panic!("expected AdjacentStatusBroadcast, got {other:?}"),
         }
+    }
+
+    /// The ADJ_STS_BCST flags of octet 3 (AABC-E Figure 6.2.2-1), one at
+    /// a time; the system ID's nibble is not a flag.
+    #[test]
+    fn adjacent_status_flags_are_octet_3_bits_7_to_4() {
+        let flags_of = |octet_3: u8| {
+            let body = [0x01, octet_3, 0x23, 0x01, 0x02, 0x00, 0x10, 0x70];
+            match parse(&make_tsbk(0xBC, MFID_STANDARD, body))
+                .unwrap()
+                .payload
+            {
+                TsbkPayload::AdjacentStatusBroadcast {
+                    flags, system_id, ..
+                } => (flags, system_id.value() & 0xF00),
+                other => panic!("expected AdjacentStatusBroadcast, got {other:?}"),
+            }
+        };
+        let none = AdjacentSiteFlags {
+            conventional: false,
+            failure: false,
+            valid: false,
+            network_active: false,
+        };
+        assert_eq!(flags_of(0x0F), (none, 0xF00));
+        let conventional = AdjacentSiteFlags {
+            conventional: true,
+            ..none
+        };
+        assert_eq!(flags_of(0x80), (conventional, 0));
+        assert_eq!(
+            flags_of(0x40),
+            (
+                AdjacentSiteFlags {
+                    failure: true,
+                    ..none
+                },
+                0
+            )
+        );
+        assert_eq!(
+            flags_of(0x20),
+            (
+                AdjacentSiteFlags {
+                    valid: true,
+                    ..none
+                },
+                0
+            )
+        );
+        let active = AdjacentSiteFlags {
+            network_active: true,
+            ..none
+        };
+        assert_eq!(flags_of(0x10), (active, 0));
+    }
+
+    /// RFSS_STS_BCST octet 3 (AABC-E Figure 6.2.15-1): bits 7-6 are
+    /// reserved, bit 5 is R and bit 4 is A.
+    #[test]
+    fn rfss_status_flags_skip_the_reserved_bits() {
+        let flags_of = |octet_3: u8| {
+            let body = [0x01, octet_3, 0xF2, 0x01, 0x0C, 0x00, 0xD7, 0x70];
+            match parse(&make_tsbk(0xBA, MFID_STANDARD, body))
+                .unwrap()
+                .payload
+            {
+                TsbkPayload::RfssStatusBroadcast {
+                    flags, system_id, ..
+                } => (
+                    flags.roamer_reaccess_control,
+                    flags.network_active,
+                    system_id.value(),
+                ),
+                other => panic!("expected RfssStatusBroadcast, got {other:?}"),
+            }
+        };
+        assert_eq!(flags_of(0xC5), (false, false, 0x5F2));
+        assert_eq!(flags_of(0x25), (true, false, 0x5F2));
+        assert_eq!(flags_of(0x15), (false, true, 0x5F2));
     }
 
     #[test]
@@ -2312,25 +2594,40 @@ mod tests {
 
     #[test]
     fn parse_telephone_interconnect_grant_update() {
-        // options 0x80, channel 0x0115, call timer 600 (60 s), target 0x345678
+        // AABC-E Figure 4.2.9-1: options 0x80, channel 0x0115, call timer
+        // 600 (60 s), unit 0x345678.
         let body = [0x80, 0x01, 0x15, 0x02, 0x58, 0x34, 0x56, 0x78];
         let parsed = parse(&make_tsbk(0x89, MFID_STANDARD, body)).unwrap();
         assert_eq!(parsed.header.message_name(), "TELE_INT_CH_GRANT_UPDT");
         match parsed.payload {
-            TsbkPayload::TelephoneInterconnectChannelGrantUpdate {
-                service_options,
-                channel,
-                call_timer,
-                target,
-            } => {
-                assert_eq!(service_options.raw(), 0x80);
-                assert!(service_options.emergency());
-                assert_eq!(channel.value(), 0x0115);
-                assert_eq!(call_timer, Duration::from_secs(60));
-                assert_eq!(target.value(), 0x345678);
+            TsbkPayload::TelephoneInterconnectChannelGrantUpdate(grant) => {
+                assert_eq!(grant.service_options.raw(), 0x80);
+                assert!(grant.service_options.emergency());
+                assert_eq!(grant.channel.value(), 0x0115);
+                assert_eq!(grant.call_timer, Some(Duration::from_secs(60)));
+                assert_eq!(grant.unit.value(), 0x345678);
             }
             other => panic!("expected TelephoneInterconnectChannelGrantUpdate, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn telephone_call_timer_zero_is_not_provided() {
+        // AABC-E §2.3.8: $0000 means the system gives no call timer, and
+        // $0001 is the shortest, 100 ms.
+        let timer_of = |high: u8, low: u8| {
+            let body = [0x04, 0x01, 0x15, high, low, 0x34, 0x56, 0x78];
+            match parse(&make_tsbk(0x89, MFID_STANDARD, body))
+                .unwrap()
+                .payload
+            {
+                TsbkPayload::TelephoneInterconnectChannelGrantUpdate(grant) => grant.call_timer,
+                other => panic!("expected TelephoneInterconnectChannelGrantUpdate, got {other:?}"),
+            }
+        };
+        assert_eq!(timer_of(0x00, 0x00), None);
+        assert_eq!(timer_of(0x00, 0x01), Some(Duration::from_millis(100)));
+        assert_eq!(timer_of(0xFF, 0xFF), Some(Duration::from_millis(6_553_500)));
     }
 
     #[test]
@@ -2339,7 +2636,7 @@ mod tests {
         // target 0x345678.
         let body = [0x00, 0x00, 0x07, 0xFF, 0xFF, 0x34, 0x56, 0x78];
         let parsed = parse(&make_tsbk(0x94, MFID_STANDARD, body)).unwrap();
-        assert_eq!(parsed.header.message_name(), "SNDCP_DATA_CH_GRANT");
+        assert_eq!(parsed.header.message_name(), "SN-DATA_CHN_GNT");
         match parsed.payload {
             TsbkPayload::SndcpDataChannelGrant {
                 service_options,
@@ -2368,7 +2665,7 @@ mod tests {
         // channel $FFFF, data access control 1.
         let body = [0x00, 0xC0, 0x00, 0x07, 0xFF, 0xFF, 0x00, 0x01];
         let parsed = parse(&make_tsbk(0x96, MFID_STANDARD, body)).unwrap();
-        assert_eq!(parsed.header.message_name(), "SNDCP_DATA_CH_ANN_EXP");
+        assert_eq!(parsed.header.message_name(), "SN-DATA_CHN_ANN_EXP");
         match parsed.payload {
             TsbkPayload::SndcpDataChannelAnnouncementExplicit {
                 service_options,
@@ -2443,14 +2740,15 @@ mod tests {
         assert_eq!(parsed.header.message_name(), "ACK_RSP_FNE");
         match parsed.payload {
             TsbkPayload::AcknowledgeResponseFne {
-                additional_info_valid,
                 service_type,
                 address,
                 target,
             } => {
-                assert!(additional_info_valid);
                 assert_eq!(service_type, 0x23);
-                assert_eq!(address, AcknowledgedAddress::Unit(SourceId::new(0xFFFFFD)));
+                assert_eq!(
+                    address,
+                    Some(AcknowledgedAddress::Unit(SourceId::new(0xFFFFFD)))
+                );
                 assert_eq!(target.value(), 0x345678);
             }
             other => panic!("expected AcknowledgeResponseFne, got {other:?}"),
@@ -2473,14 +2771,36 @@ mod tests {
                 assert_eq!(service_type, 0x29);
                 assert_eq!(
                     address,
-                    AcknowledgedAddress::System {
+                    Some(AcknowledgedAddress::System {
                         wacn: Wacn::new(0xBEE00),
                         system_id: SystemId::new(0x5F2),
-                    }
+                    })
                 );
                 assert_eq!(target.value(), 0x456789);
             }
             other => panic!("expected AcknowledgeResponseFne, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn acknowledge_response_without_additional_info_has_no_address() {
+        // AIV=0 (AABC-E §2.3.2, §6.2.1): octets 3-6 are to be ignored,
+        // whatever EX and the octets say.
+        for octet_2 in [0x23, 0x63] {
+            let body = [octet_2, 0x00, 0x12, 0x34, 0x56, 0x34, 0x56, 0x78];
+            let parsed = parse(&make_tsbk(0xA0, MFID_STANDARD, body)).unwrap();
+            match parsed.payload {
+                TsbkPayload::AcknowledgeResponseFne {
+                    service_type,
+                    address,
+                    target,
+                } => {
+                    assert_eq!(service_type, 0x23);
+                    assert_eq!(address, None, "octet 2 {octet_2:#04X}");
+                    assert_eq!(target.value(), 0x345678);
+                }
+                other => panic!("expected AcknowledgeResponseFne, got {other:?}"),
+            }
         }
     }
 
@@ -2507,50 +2827,96 @@ mod tests {
         assert!(!table.update(&parsed));
     }
 
-    #[test]
-    fn parse_deny_response() {
-        // SRRCS: AIV=1, service 0x00 (GRP_V_REQ), reason 0x77, additional
-        // = talkgroup 3773, target 0x56789A.
-        let body = [0x80, 0x77, 0x00, 0x0E, 0xBD, 0x56, 0x78, 0x9A];
+    /// The DENY_RSP fields of bytes 2-9.
+    fn deny_response(body: [u8; 8]) -> ServiceResponse {
         let parsed = parse(&make_tsbk(0xA7, MFID_STANDARD, body)).unwrap();
         assert_eq!(parsed.header.opcode, TsbkOpcode::DenyResponse);
         assert_eq!(parsed.header.message_name(), "DENY_RSP");
         match parsed.payload {
-            TsbkPayload::DenyResponse {
-                additional_info_valid,
-                service_type,
-                reason,
-                additional,
-                target,
-            } => {
-                assert!(additional_info_valid);
-                assert_eq!(service_type, 0x00);
-                assert_eq!(reason, 0x77);
-                assert_eq!(additional.value(), 3773);
-                assert_eq!(target.value(), 0x56789A);
-            }
+            TsbkPayload::DenyResponse(response) => response,
             other => panic!("expected DenyResponse, got {other:?}"),
         }
     }
 
     #[test]
-    fn deny_response_without_additional_info() {
-        // AIV=0, service 0x04 (UU_V_REQ) in the low 6 bits.
-        let body = [0x04, 0x20, 0x00, 0x00, 0x00, 0x0A, 0x0B, 0x0C];
-        let parsed = parse(&make_tsbk(0xA7, MFID_STANDARD, body)).unwrap();
-        match parsed.payload {
-            TsbkPayload::DenyResponse {
-                additional_info_valid,
-                service_type,
-                reason,
-                ..
-            } => {
-                assert!(!additional_info_valid);
-                assert_eq!(service_type, 0x04);
-                assert_eq!(reason, 0x20);
+    fn parse_deny_response() {
+        // SRRCS shape (AABC-E §6.2.5): AIV=1, service 0x00 (GRP_V_REQ),
+        // reason 0x77, octet 4 call options 0x00, octets 5-6 talkgroup
+        // 3773, target 0x56789A.
+        let response = deny_response([0x80, 0x77, 0x00, 0x0E, 0xBD, 0x56, 0x78, 0x9A]);
+        assert_eq!(response.service_type, 0x00);
+        assert_eq!(response.reason, 0x77);
+        assert_eq!(
+            response.additional,
+            ResponseInfo::Group {
+                call_options: 0x00,
+                talkgroup: TalkgroupId::new(3773),
             }
-            other => panic!("expected DenyResponse, got {other:?}"),
+        );
+        assert!(response.additional.is_valid());
+        assert_eq!(response.target.value(), 0x56789A);
+    }
+
+    #[test]
+    fn deny_response_group_call_options_are_octet_4() {
+        // A GRP_DATA_REQ (0x11) denial with call options 0x44: the options
+        // are not part of the group address.
+        let response = deny_response([0x91, 0x10, 0x44, 0x0E, 0xBD, 0x56, 0x78, 0x9A]);
+        assert_eq!(
+            response.additional,
+            ResponseInfo::Group {
+                call_options: 0x44,
+                talkgroup: TalkgroupId::new(3773),
+            }
+        );
+    }
+
+    #[test]
+    fn deny_response_individual_service_names_the_called_unit() {
+        // UU_V_REQ (0x04), UU_ANS_RSP (0x05) and IND_DATA_REQ (0x10):
+        // octets 4-6 are the target unit of the call.
+        for service_type in [0x04, 0x05, 0x10] {
+            let body = [
+                0x80 | service_type,
+                0x67,
+                0x12,
+                0x34,
+                0x56,
+                0x56,
+                0x78,
+                0x9A,
+            ];
+            let response = deny_response(body);
+            assert_eq!(response.service_type, service_type);
+            assert_eq!(
+                response.additional,
+                ResponseInfo::Unit(SourceId::new(0x123456)),
+                "service {service_type:#04X}"
+            );
         }
+    }
+
+    #[test]
+    fn deny_response_without_additional_info() {
+        // AIV=0, service 0x04 (UU_V_REQ) in the low 6 bits: the octets are
+        // ignored.
+        let response = deny_response([0x04, 0x20, 0x12, 0x34, 0x56, 0x0A, 0x0B, 0x0C]);
+        assert_eq!(response.additional, ResponseInfo::NotValid);
+        assert!(!response.additional.is_valid());
+        assert_eq!(response.service_type, 0x04);
+        assert_eq!(response.reason, 0x20);
+        assert_eq!(response.target.value(), 0x0A0B0C);
+    }
+
+    #[test]
+    fn deny_response_of_another_service_keeps_the_raw_octets() {
+        // A telephone request (TELE_INT_DIAL_REQ, 0x08) has no DENY_RSP
+        // layout, and nor does a queue time: the octets stay raw.
+        let response = deny_response([0x88, 0x30, 0x00, 0x00, 0x0C, 0x0A, 0x0B, 0x0C]);
+        assert_eq!(
+            response.additional,
+            ResponseInfo::Unknown([0x00, 0x00, 0x0C])
+        );
     }
 
     #[test]
@@ -2726,11 +3092,13 @@ mod tests {
         let parsed = parse(&make_tsbk(0xBB, MFID_STANDARD, body)).unwrap();
         match parsed.payload {
             TsbkPayload::NetworkStatusBroadcast {
+                lra,
                 wacn,
                 system_id,
                 channel,
                 service_class,
             } => {
+                assert_eq!(lra.value(), 0x00);
                 assert_eq!(wacn.value(), 0xBEE00);
                 assert_eq!(system_id.value(), 0x5F2);
                 let frequency = srrcs_ident_table().resolve_frequency(channel).unwrap();
