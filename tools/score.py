@@ -2,14 +2,19 @@
 """Score one decode, or compare two, from `p25 ... --json-output --quality`.
 
 Usage:
-    tools/score.py RUN [RUN_B] [--weak MHZ,MHZ,...] [--json]
+    tools/score.py RUN [RUN_B] [--weak MHZ,MHZ,...] [--extends] [--json]
 
 A RUN is a JSONL file or a decode cache entry (a directory holding
 stdout.jsonl, see tools/decode.py). For each voice channel it prints the
 voice frames and the `channel_quality` figures; then the weak class (the
 --weak frequencies), the good class (every other voice channel) and the
 control channel; then the totals. With two runs it prints B - A for every
-figure and checks that the TSBKs of A are a subsequence of those of B.
+figure, the line kinds only one run has, and checks that the TSBKs of A
+are a subsequence of those of B.
+
+--extends matches B's TSBKs to A's on A's keys only, for rounds that add
+JSON fields: it reports the keys B adds per message name, and the values
+B changes per key, instead of failing every extended line.
 
 Class figures are recomputed from the channel counts: impaired_pct is
 (lost + repeated + muted) / frames_expected, phase error is the
@@ -38,6 +43,10 @@ FIGURES = ("voice_frames", "frames_expected", "impaired_pct", "ldus_missed",
            "phase_error_rms_deg", "snr_est_db")
 # Missing or extra TSBK lines printed as examples.
 EXAMPLE_LINES = 5
+# Distinct values kept as examples of an added key or a changed value.
+EXAMPLE_VALUES = 3
+# Longest example value printed, in characters.
+EXAMPLE_WIDTH = 40
 
 
 def jsonl_path(run):
@@ -61,17 +70,49 @@ def is_frequency_field(name):
     return "frequency" in name and name != "base_frequency"
 
 
+def is_unit_field(name):
+    """True for fields that may carry a unit address; their values are
+    never kept as examples (CLAUDE.md privacy rules)."""
+    return name in ("source", "target") or name.startswith(("source_", "target_")) or "unit" in name
+
+
+def add_example(examples, value):
+    """Keep a value as an example if there is room and it is new."""
+    if len(examples) < EXAMPLE_VALUES and value not in examples:
+        examples.append(value)
+
+
+def line_kind(value):
+    """A line's kind: its `type`, or its message name for a TSBK."""
+    kind = value.get("type")
+    return kind if kind is not None else value.get("name", "tsbk")
+
+
+def note_kind(kinds, value):
+    """Count a line under its kind, with every key and a few of its values."""
+    entry = kinds.setdefault(line_kind(value), {"lines": 0, "keys": {}})
+    entry["lines"] += 1
+    for name, field in value.items():
+        key = entry["keys"].setdefault(name, {"lines": 0, "examples": []})
+        key["lines"] += 1
+        if not is_unit_field(name):
+            add_example(key["examples"], field)
+
+
 def read_run(run):
-    """Voice frames per channel (Hz), channel_quality lines, calls and TSBKs."""
+    """Voice frames per channel (Hz), channel_quality lines, calls, TSBKs
+    and the line kinds with their keys."""
     frames = collections.Counter()
     channels = {}
     calls = 0
     tsbks = []
+    kinds = {}
     lines = 0
     with open(jsonl_path(run)) as handle:
         for number, line in enumerate(handle, start=1):
             value = json.loads(line)
             lines += 1
+            note_kind(kinds, value)
             kind = value.get("type")
             if kind is None:
                 tsbks.append((number, value))
@@ -81,7 +122,8 @@ def read_run(run):
                 calls += 1
             elif kind == "channel_quality":
                 channels[(value.get("role", "voice"), megahertz_key(value["frequency"]))] = value
-    return {"frames": frames, "channels": channels, "calls": calls, "tsbks": tsbks, "lines": lines}
+    return {"frames": frames, "channels": channels, "calls": calls, "tsbks": tsbks,
+            "kinds": kinds, "lines": lines}
 
 
 def channel_figures(frames, line):
@@ -168,9 +210,11 @@ def deltas(score_a, score_b):
     }
 
 
-def tsbk_match_key(value):
-    """A TSBK's identity without its band-plan frequencies, as JSON text."""
-    kept = {name: field for name, field in value.items() if not is_frequency_field(name)}
+def tsbk_match_key(value, keys=None):
+    """A TSBK's identity on the given keys (all if None) without its
+    band-plan frequencies, as JSON text."""
+    kept = {name: field for name, field in value.items()
+            if (keys is None or name in keys) and not is_frequency_field(name)}
     return json.dumps(kept, sort_keys=True)
 
 
@@ -187,18 +231,26 @@ def frequency_change(value_a, value_b):
     return outcome
 
 
-def unmatched_tsbks(tsbks_a, tsbks_b):
-    """Pairs of A and B in order, plus the A and B lines left over."""
+def matched_chunks(tsbks_a, tsbks_b, key_b=tsbk_match_key):
+    """Pairs of A and B matched in order, and the unmatched (A lines,
+    B lines) chunks between them. B's lines are keyed by key_b."""
     keys_a = [tsbk_match_key(value) for _, value in tsbks_a]
-    keys_b = [tsbk_match_key(value) for _, value in tsbks_b]
+    keys_b = [key_b(value) for _, value in tsbks_b]
     matcher = difflib.SequenceMatcher(None, keys_a, keys_b, autojunk=False)
-    pairs, left_a, left_b = [], [], []
+    pairs, chunks = [], []
     for tag, a_start, a_end, b_start, b_end in matcher.get_opcodes():
         if tag == "equal":
             pairs.extend(zip(tsbks_a[a_start:a_end], tsbks_b[b_start:b_end]))
         else:
-            left_a.extend(tsbks_a[a_start:a_end])
-            left_b.extend(tsbks_b[b_start:b_end])
+            chunks.append((tsbks_a[a_start:a_end], tsbks_b[b_start:b_end]))
+    return pairs, chunks
+
+
+def unmatched_tsbks(tsbks_a, tsbks_b):
+    """Pairs of A and B in order, plus the A and B lines left over."""
+    pairs, chunks = matched_chunks(tsbks_a, tsbks_b)
+    left_a = [line for chunk_a, _ in chunks for line in chunk_a]
+    left_b = [line for _, chunk_b in chunks for line in chunk_b]
     return pairs, left_a, left_b
 
 
@@ -230,15 +282,138 @@ def superset_check(tsbks_a, tsbks_b):
     }
 
 
-def compare(data_a, data_b, weak_mhz):
-    """Both scores, their deltas and the TSBK superset check."""
-    score_a, score_b = score(data_a, weak_mhz), score(data_b, weak_mhz)
+def keys_by_name(tsbks):
+    """Every key used by each message name."""
+    keys = collections.defaultdict(set)
+    for _, value in tsbks:
+        keys[value.get("name")].update(value)
+    return keys
+
+
+def pair_by_name(chunks, key_b, spare):
+    """Within each unmatched chunk, pair A's lines with B's lines of the
+    same message name, in order. A line whose key is among B's spare
+    lines is `moved`; one with no partner is `missing`; B's lines left
+    are `extra`."""
+    pairs, missing, moved, extra = [], [], [], []
+    for chunk_a, chunk_b in chunks:
+        waiting = collections.defaultdict(collections.deque)
+        for line in chunk_b:
+            waiting[line[1].get("name")].append(line)
+        for number, value in chunk_a:
+            key = key_b(value)
+            if spare[key] > 0:
+                spare[key] -= 1
+                moved.append(number)
+            elif waiting[value.get("name")]:
+                pairs.append(((number, value), waiting[value.get("name")].popleft()))
+            else:
+                missing.append(number)
+        extra.extend(number for queue in waiting.values() for number, _ in queue)
+    return pairs, missing, moved, sorted(extra)
+
+
+def value_changes(value_a, value_b):
+    """A's keys whose value B changed, as {key: [A value, B value]}
+    ("(absent)" when B dropped the key), and whether B filled a band-plan
+    frequency that A left null."""
+    changed, filled = {}, False
+    for name, field in value_a.items():
+        if name in value_b and value_b[name] == field:
+            continue
+        if is_frequency_field(name) and field is None and name in value_b:
+            filled = True
+        else:
+            changed[name] = [field, value_b.get(name, "(absent)")]
+    return changed, filled
+
+
+def note_changes(changed_values, name, changed):
+    """Count a line's changed values per message name and key."""
+    for key, values in changed.items():
+        entry = changed_values.setdefault(name, {}).setdefault(key, {"lines": 0, "examples": []})
+        entry["lines"] += 1
+        if not is_unit_field(key):
+            add_example(entry["examples"], values)
+
+
+def extends_check(tsbks_a, tsbks_b):
+    """Check that every TSBK of A appears in B, in order, on A's keys.
+
+    B's lines are matched on the keys A uses for the same message name, so
+    keys B adds do not count. Unmatched lines of the same name are paired
+    in order within each gap; their differing values are `changed`, and
+    are counted per key in `changed_values`.
+    """
+    keys = keys_by_name(tsbks_a)
+
+    def key_b(value):
+        return tsbk_match_key(value, keys.get(value.get("name")))
+
+    pairs, chunks = matched_chunks(tsbks_a, tsbks_b, key_b)
+    spare = collections.Counter(key_b(value) for _, chunk_b in chunks for _, value in chunk_b)
+    paired, missing, moved, extra = pair_by_name(chunks, key_b, spare)
+    changed, changed_values, filled = [], {}, 0
+    for (number_a, value_a), (number_b, value_b) in pairs + paired:
+        line_changes, line_filled = value_changes(value_a, value_b)
+        filled += line_filled
+        if line_changes:
+            changed.append((number_a, number_b))
+            note_changes(changed_values, value_a.get("name"), line_changes)
     return {
+        "superset": not missing and not moved and not changed,
+        "matched": len(pairs) + len(paired),
+        "missing": missing,
+        "moved": moved,
+        "extra": extra,
+        "changed": sorted(changed),
+        "filled": filled,
+        "changed_values": changed_values,
+    }
+
+
+def line_kinds(kinds_a, kinds_b):
+    """Line kinds (types, or message names of TSBKs) that only one run has,
+    with their line counts."""
+    return {
+        "added": {kind: entry["lines"] for kind, entry in sorted(kinds_b.items())
+                  if kind not in kinds_a},
+        "removed": {kind: entry["lines"] for kind, entry in sorted(kinds_a.items())
+                    if kind not in kinds_b},
+    }
+
+
+def added_keys(kinds_a, kinds_b):
+    """Keys B's lines carry that A's lines of the same kind never do, with
+    the number of B lines carrying each and a few example values."""
+    added = {}
+    for kind, entry in sorted(kinds_b.items()):
+        if kind not in kinds_a:
+            continue
+        new = {name: key for name, key in sorted(entry["keys"].items())
+               if name not in kinds_a[kind]["keys"]}
+        if new:
+            added[kind] = new
+    return added
+
+
+def compare(data_a, data_b, weak_mhz, extends=False):
+    """Both scores, their deltas, the line kinds only one run has and the
+    TSBK check: the plain superset check, or the --extends one with the
+    keys B adds."""
+    score_a, score_b = score(data_a, weak_mhz), score(data_b, weak_mhz)
+    result = {
         "a": score_a,
         "b": score_b,
         "delta": deltas(score_a, score_b),
-        "tsbk": superset_check(data_a["tsbks"], data_b["tsbks"]),
+        "kinds": line_kinds(data_a["kinds"], data_b["kinds"]),
     }
+    if extends:
+        result["tsbk"] = extends_check(data_a["tsbks"], data_b["tsbks"])
+        result["added_keys"] = added_keys(data_a["kinds"], data_b["kinds"])
+    else:
+        result["tsbk"] = superset_check(data_a["tsbks"], data_b["tsbks"])
+    return result
 
 
 def cell(value):
@@ -281,10 +456,30 @@ def print_totals(totals_a, totals_b=None):
             print(f"{name:14} {value} -> {totals_b[name]} ({totals_b[name] - value:+d})")
 
 
-def print_superset(check):
-    """The TSBK superset verdict and examples of what broke it."""
+def example_text(value):
+    """An example value as compact JSON, cut to EXAMPLE_WIDTH characters."""
+    text = json.dumps(value, separators=(",", ":"))
+    return text if len(text) <= EXAMPLE_WIDTH else text[:EXAMPLE_WIDTH - 3] + "..."
+
+
+def examples_text(key, examples, show):
+    """A key's examples as text, each shown by `show`; unit address
+    values are never kept, so none are shown for them."""
+    if is_unit_field(key):
+        return "(unit IDs not shown)"
+    return "e.g. " + ", ".join(show(example) for example in examples)
+
+
+def change_text(values):
+    """A changed value as `A -> B`."""
+    return " -> ".join(example_text(value) for value in values)
+
+
+def print_superset(check, extends):
+    """The TSBK verdict and examples of what broke it."""
     verdict = "yes" if check["superset"] else "NO"
-    print(f"\nTSBKs of A in B, in order: {verdict} (matched {check['matched']}, "
+    keys = " on A's keys" if extends else ""
+    print(f"\nTSBKs of A in B{keys}, in order: {verdict} (matched {check['matched']}, "
           f"frequencies filled {check['filled']})")
     for name, side in (("missing", "A"), ("moved", "A"), ("extra", "B"), ("changed", "A/B")):
         entries = check[name]
@@ -293,6 +488,24 @@ def print_superset(check):
             for entry in entries[:EXAMPLE_LINES]
         )
         print(f"  {name:8} {len(entries):6}  {f'{side} lines {examples}' if entries else ''}")
+    if extends:
+        print_keyed("values changed, A -> B (line counts)", check["changed_values"], change_text)
+
+
+def print_keyed(title, table, show):
+    """Per kind and key, a line count and examples each shown by `show`."""
+    print(f"{title}:{'' if table else ' none'}")
+    for kind, keys in table.items():
+        for name, entry in keys.items():
+            print(f"  {f'{kind}.{name}':32} {entry['lines']:6}  "
+                  f"{examples_text(name, entry['examples'], show)}")
+
+
+def print_kinds(kinds):
+    """The line kinds that only one run has, with their line counts."""
+    for side, run in (("added", "B"), ("removed", "A")):
+        entries = ", ".join(f"{kind} {count}" for kind, count in kinds[side].items())
+        print(f"line kinds only in {run}: {entries or 'none'}")
 
 
 def print_report(result, comparing):
@@ -309,7 +522,11 @@ def print_report(result, comparing):
     print_table("classes", a["classes"], b["classes"], delta["classes"])
     print()
     print_totals(a["totals"], b["totals"])
-    print_superset(result["tsbk"])
+    print_kinds(result["kinds"])
+    extends = "added_keys" in result
+    if extends:
+        print_keyed("keys added by B (B line counts)", result["added_keys"], example_text)
+    print_superset(result["tsbk"], extends)
 
 
 def parse_weak(text):
@@ -322,13 +539,21 @@ def main(argv=None):
     parser.add_argument("runs", nargs="+", metavar="RUN", help="JSONL file or cache entry")
     parser.add_argument("--weak", type=parse_weak, default=RUSH_WEAK_MHZ,
                         help="weak channels in MHz, comma-separated (default: the RUSH four)")
+    parser.add_argument("--extends", action="store_true",
+                        help="match B's TSBKs to A's on A's keys only, and report "
+                             "the keys B adds and the values it changes")
     parser.add_argument("--json", action="store_true", help="print JSON instead of text")
     options = parser.parse_args(sys.argv[1:] if argv is None else argv)
     if len(options.runs) > 2:
         parser.error("give one run, or two to compare")
+    if options.extends and len(options.runs) != 2:
+        parser.error("--extends compares two runs")
     data = [read_run(run) for run in options.runs]
     comparing = len(data) == 2
-    result = compare(*data, options.weak) if comparing else score(data[0], options.weak)
+    if comparing:
+        result = compare(*data, options.weak, options.extends)
+    else:
+        result = score(data[0], options.weak)
     if options.json:
         json.dump(result, sys.stdout, indent=1)
         print()
