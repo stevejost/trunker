@@ -27,10 +27,11 @@
 //! On CQPSK the level is the differential phase itself. On C4FM it is the
 //! discriminator's, and the discriminator slips a whole turn (an FM click,
 //! 8 levels) when noise or the CQPSK envelope takes the signal near the
-//! origin. Measured on the SRRCS control channel recording through the
-//! C4FM path, a line metric (+3 and −3 six levels apart) cost three
-//! quarters of the TSBKs that hard decisions decode; the circle gains
-//! 13%. On synthetic constant-envelope C4FM the circle beats the line too.
+//! origin. On the SRRCS control channel recording through the C4FM path,
+//! hard decisions decode 785 TSBKs; soft decisions with a line metric
+//! (+3 and −3 six levels apart) decode 221, and on the circle 932, a
+//! strict superset of the 785. On synthetic constant-envelope C4FM the
+//! circle beats the line too.
 //!
 //! A C4FM level beyond ±4 (an outer symbol's overshoot, or a slip) cannot
 //! tell an overshooting ±3 from a wrapped ∓3, so it is clamped to ±4,
