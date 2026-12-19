@@ -96,11 +96,12 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // 851.825, 853.1625; 2 others change in place); one GRP_V_CH_USR naming
 // its grant's talkgroup and one adjacent-site LC gained (852.7375,
 // 853.1625), and one adjacent-site LC on 852.7375 is now attributed to
-// another call on that channel. The fill rises 302 -> 311, in three calls whose last LDU now
-// decodes exactly (851.825 +1 and +3, 852.7375 +5). The weak four's
-// impaired share 1.88 -> 1.62 % (851.625 0.99 -> 0.80, 851.825 2.06 ->
-// 1.76, 852.7375 3.12 -> 2.77, 853.1625 2.35 -> 2.13); the good channels'
-// is unchanged. docs/DECODER.md has the earlier changes.
+// another call on that channel. The fill rises 302 -> 311, in three
+// calls whose last LDU now decodes exactly (851.825 +1 and +3, 852.7375
+// +5). The weak four's impaired share 1.88 -> 1.62 % (851.625 0.99 ->
+// 0.80, 851.825 2.06 -> 1.76, 852.7375 3.12 -> 2.77, 853.1625 2.35 ->
+// 2.13); the good channels' is unchanged. docs/DECODER.md has the
+// earlier changes.
 
 /// FNV-1a digest of the default JSON output (every line), on an x86_64
 /// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for

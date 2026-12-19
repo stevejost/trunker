@@ -666,7 +666,8 @@ trunker/
 │   │
 │   ├── dsp/
 │   │   ├── mod.rs
-│   │   ├── fm_demod.rs          # C4FM FM discriminator
+│   │   ├── fm_demod.rs          # C4FM detector + integrate-and-dump (BAAA-B §8.6)
+│   │   ├── c4fm_mod.rs          # C4FM modulator (test signal generation)
 │   │   ├── cqpsk_demod.rs       # CQPSK coherent demodulator (simulcast)
 │   │   ├── cqpsk_mod.rs         # CQPSK modulator (test signal generation)
 │   │   ├── afc.rs               # CQPSK automatic frequency control, LO error (ppm)
@@ -675,9 +676,8 @@ trunker/
 │   │   ├── timing.rs            # Symbol timing recovery (C4FM path)
 │   │   ├── slicer.rs            # Dibit decision slicer
 │   │   ├── filter.rs            # FIR decimating low-pass filter
-│   │   ├── fir_filter.rs        # Real-coefficient FIR filters (C4FM RRC, CQPSK receive filter)
+│   │   ├── fir_filter.rs        # Real and complex FIR filters (CQPSK receive filter)
 │   │   ├── cqpsk_rx_filter.rs   # CQPSK receive filter (BAAA-B §8.3)
-│   │   ├── dc_block.rs          # DC offset removal
 │   │   ├── agc.rs               # Automatic gain control
 │   │   ├── nco.rs               # Numerically controlled oscillator
 │   │   ├── quality.rs           # Symbol quality: EVM, phase error, SNR estimate

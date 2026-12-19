@@ -344,14 +344,15 @@ symbols' soft levels (`p25/coding/chase.rs`). Each bit's reliability is
 its symbol's distance from the bit's decision boundary on the phase
 circle (`p25/soft.rs`), taken through the same zigzag as the bit; a bit
 whose level disagrees with the hard decision would count as undecided
-(0); since #171 that happens on neither path. The error count per chunk stays the Hamming distance from
-the received hard word to the chosen codeword, so the BABA repeat and
-mute rules read it as before. Per chunk Chase-2 can only raise it, and a
-chunk received as a codeword decodes the same on both paths. Per frame
-the total can fall: a soft u_0 that differs from the hard one is a
-different PN seed, so u_1..u_6 are descrambled, and counted, against
-other masks. In the round's clip A/B 7 frames went from repeated to played that way,
-about 4 of them probably garbage.
+(0); since #171 that happens on neither path. The error count per chunk
+stays the Hamming distance from the received hard word to the chosen
+codeword, so the BABA repeat and mute rules read it as before. Per chunk
+Chase-2 can only raise it, and a chunk received as a codeword decodes
+the same on both paths. Per frame the total can fall: a soft u_0 that
+differs from the hard one is a different PN seed, so u_1..u_6 are
+descrambled, and counted, against other masks. In the round's clip A/B
+7 frames went from repeated to played that way, about 4 of them
+probably garbage.
 
 **The default is hard (0).** On the recordings soft voice decoding did
 not meet #167's acceptance: weak-four impaired rose 2.84→2.98% on RUSH1M

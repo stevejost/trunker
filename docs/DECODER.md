@@ -295,6 +295,24 @@ Frame Sync ────────► Compares the 48-bit sync word bit by bit
 There is no DC blocker: a carrier offset adds the same level to every
 symbol, and the slicer's mid, calibrated from the sync, removes it.
 
+**Capture range.** Before the first sync the slicer mid follows the
+linear mean of the levels, each unwrapped to within half a turn of the
+mid. A carrier offset pushes the outer peaks past ±4 levels, where they
+wrap and pull that mean back towards zero. A circular mean is no cure:
+the four levels are evenly spaced on the circle, and an alternating ±3
+idle with no offset at all has its circular mean at a half turn (2.4
+kHz). No mean of the levels settles the offset; only a sync read at the
+right mid does. Measured on the control channel capture tuned off on
+purpose (`p25 cc --frequency`): 1,226 TSBKs on frequency; tuned 1 kHz
+high 1,223; 1 kHz low, ±1.5 kHz and ±2 kHz 1,214; 2.5 kHz high 929 and
+low 1,214; 3 kHz high 1,175 and low 1,214. The old discriminator path
+decoded 792, 575, 399 and 92 tuned 1.5, 2.5 and 3 kHz high and 3 kHz
+low. On synthetic spec C4FM whose first sync follows 2,000 symbols of
+alternating ±3 idle, every symbol a peak, the range is only ±900 Hz
+(nothing at ±1 kHz): the wrapped peaks hold the mid near zero.
+`c4fm_decodes_carrier_offsets` pins ±700 Hz. A pre-lock offset estimate
+that is not a linear mean is a follow-up.
+
 #### 3b. CQPSK Path
 
 **Files:** `dsp/cqpsk_demod.rs`, `dsp/afc.rs`, `dsp/agc.rs`, `dsp/cqpsk_rx_filter.rs`, `dsp/fir_filter.rs`, `dsp/gardner.rs`, `dsp/costas.rs`, `dsp/diff_decoder.rs`, `dsp/interpolator.rs`, `dsp/slicer.rs`
