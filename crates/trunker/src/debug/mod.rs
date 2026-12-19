@@ -22,6 +22,7 @@ use crate::output::event_handler::{self, GatedVocoder};
 use crate::output::wav::WavWriter;
 use crate::p25::ident::IdentTable;
 use crate::p25::nid::NidIntegrityPolicy;
+use crate::params::ReceiverParams;
 use crate::pipeline::{ChannelPipeline, Modulation, PipelineConfig};
 use crate::sdr::cf32_reader::Cf32Reader;
 use crate::sdr::u8_reader::U8Reader;
@@ -292,7 +293,8 @@ fn decode_cc(
 ///
 /// Like [`decode_cc`], it tunes with an NCO and the pipeline's own
 /// decimation cascade, not the production channelizer, so its output is
-/// not production-identical.
+/// not production-identical. Its tracking loops are a voice channel's
+/// ([`ReceiverParams::production_voice`], #201), as in production.
 fn decode_voice(
     file: FileInput,
     offset: f64,
@@ -310,7 +312,7 @@ fn decode_voice(
         nid_integrity,
         sync_timeout_samples: Some(crate::pipeline::CC_SYNC_TIMEOUT_SAMPLES),
     };
-    let mut pipeline = ChannelPipeline::new(config)?;
+    let mut pipeline = ChannelPipeline::with_params(config, &ReceiverParams::production_voice())?;
     let mut ident_table = IdentTable::new();
     let mut tsbk_count: u64 = 0;
 

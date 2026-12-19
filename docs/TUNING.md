@@ -404,8 +404,8 @@ round decoded fewer TSBKs (−103, −175, −119, +18; about −4.5%) at a
 slightly higher phase error (8.4 to 11.3° against 9.4 to 12.2°), which no
 recording had shown. No TSBK may be lost, so the slow loops are scoped
 to voice pipelines (`ChannelPipeline::for_voice_channelizer`, built by
-the channel manager); `p25 cc`, the trunk decoder's control channel and
-every other pipeline keep the defaults.
+the channel manager, and `p25 debug decode-voice`); `p25 cc`, the trunk
+decoder's control channel and every other pipeline keep the defaults.
 
 Scoped, against main 1c9a3bf: every TSBK line and every control
 channel quality line is byte-identical on RUSH, RUSH1M, OLD and its U8
@@ -902,7 +902,9 @@ Standard output gets JSON lines: one `sweep_result` per (point, clip)
 with `tsbks`, `voice_frames`, `calls` and the clip's `quality` figures as
 `--quality` prints them; then one `sweep_point` per point with its
 `label`, `changed` (keys of the control clips' parameters that differ
-from the defaults), `objective`, each
+from the defaults; in a plan of voice clips only, those parameters are
+the voice set, so even the base lists `agc.alpha=0.001` and
+`gardner.gain_mu=0.003`), `objective`, each
 term's value, `tie_break`, `rejected`, `violations` and `rank` (1 is the
 best accepted point; `null` if rejected). Standard error gets the table.
 

@@ -280,6 +280,23 @@ mod tests {
     }
 
     #[test]
+    fn the_control_channel_keeps_the_default_tracking_loops() {
+        let config = ControlChannelConfig {
+            sample_rate: 2_400_000,
+            offset_hz: 0.0,
+            modulation: pipeline::Modulation::Cqpsk,
+            nid_integrity: NidIntegrityPolicy::Strict,
+            decode_audio: false,
+            audio_file: None,
+            heartbeat_seconds: 0,
+            quality: false,
+            channel_frequency: Frequency::from_hz(0),
+        };
+        let (pipeline, _) = tune(&config).unwrap();
+        assert_eq!(*pipeline.params(), ReceiverParams::production());
+    }
+
+    #[test]
     fn emit_heartbeat_writes_json_line() {
         let event = DecoderEvent::Heartbeat {
             timestamp: std::time::SystemTime::UNIX_EPOCH,

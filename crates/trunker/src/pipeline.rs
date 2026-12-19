@@ -760,6 +760,13 @@ impl ChannelPipeline {
         self.total_decimation
     }
 
+    /// The parameters the stages were built from, so tests can check which
+    /// role's tracking loops a pipeline got (#201).
+    #[cfg(test)]
+    pub(crate) fn params(&self) -> &ReceiverParams {
+        &self.params
+    }
+
     /// Mark this pipeline as decoding the voice channel at `frequency`.
     ///
     /// Voice channels reset routinely while idle, so their sync-timeout

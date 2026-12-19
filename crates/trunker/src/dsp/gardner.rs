@@ -789,10 +789,9 @@ mod tests {
     /// Run a noise-free signal through a loop tracking with `gain_mu`,
     /// locked after 200 symbols, and drop one input sample once it has
     /// tracked for 2,000 more: the loop's instants step one sample late.
-    /// Returns
-    /// the symbols until the error, averaged over 8 symbols, stays within
-    /// 0.25 and within 0.1 sample, and the error's largest swing past
-    /// zero (samples early).
+    /// Returns the symbols until the error, averaged over 8 symbols, stays
+    /// within 0.25 and within 0.1 sample, and the error's largest swing
+    /// past zero (samples early).
     fn timing_step_recovery(gain_mu: f32) -> (usize, usize, f64) {
         const STEP_SYMBOL: usize = 2_200;
         let received = Received::new(8_000, None, 0.0, 0.0, 13);

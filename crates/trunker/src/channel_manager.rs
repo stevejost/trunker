@@ -1588,6 +1588,7 @@ impl Drop for ChannelManager {
 mod tests {
     use super::*;
     use crate::call_stream::{CallEvent, CallStream, GrantKind, VoiceGrant, voice_grants};
+    use crate::dsp::{agc, gardner};
     use crate::p25::ident::IdentTable;
     use crate::p25::nid::DataUnit;
     use crate::p25::service_options::ServiceOptions;
@@ -1691,6 +1692,17 @@ mod tests {
                 talkgroup_b: TalkgroupId::new(talkgroup_b),
             },
         }
+    }
+
+    #[test]
+    fn voice_pipelines_track_with_the_voice_loops() {
+        let manager = ChannelManager::new(make_config()).unwrap();
+        let pipeline = manager
+            .new_voice_pipeline(Frequency::from_hz(852_100_000))
+            .unwrap();
+        assert_eq!(*pipeline.params(), ReceiverParams::production_voice());
+        assert_eq!(pipeline.params().agc.alpha, agc::VOICE_ALPHA);
+        assert_eq!(pipeline.params().gardner.gain_mu, gardner::VOICE_GAIN_MU);
     }
 
     #[test]
