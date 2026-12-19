@@ -282,7 +282,9 @@ fn call_intervals(
 
 /// `intervals` with each start moved back to the start of the receiver
 /// run it falls in, if that run began at most
-/// [`EPOCH_LOOKBACK_SECONDS`] earlier; sorted and merged.
+/// [`EPOCH_LOOKBACK_SECONDS`] earlier; sorted and merged, and joined
+/// across the gap between two intervals of one run, so a replay feeds
+/// the run's pipeline the IF it had, without a splice.
 fn with_epoch_starts(
     shared: &Shared,
     log: &super::ring::ChannelLog,
@@ -303,10 +305,13 @@ fn with_epoch_starts(
         })
         .collect();
     moved.sort_unstable();
+    let run_of = |sample| log.epoch_at(sample).map(|epoch| epoch.id);
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(moved.len());
     for (start, end) in moved {
         match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            Some(last) if start <= last.1 || run_of(start) == run_of(last.1) => {
+                last.1 = last.1.max(end);
+            }
             _ => merged.push((start, end)),
         }
     }

@@ -86,6 +86,10 @@ pub struct ChannelReplay {
     pub runs: usize,
     /// Runs whose start the window had cut off.
     pub partial_runs: usize,
+    /// Holes in the saved IF inside a run (blocks the live decoder
+    /// dropped, or that aged out of the buffer before the save took
+    /// them); frames after one can differ.
+    pub gaps: usize,
     /// Frames the bundle saved for the channel.
     pub saved_frames: usize,
     /// Frames the replay decoded.
@@ -169,13 +173,15 @@ pub fn run(args: &ReplayArgs, out: &mut impl Write) -> Result<()> {
         comparison.frequency_hz = channel.frequency_hz;
         comparison.runs = replay.runs;
         comparison.partial_runs = replay.partial_runs;
+        comparison.gaps = replay.gaps;
         writeln!(
             out,
-            "{} Hz: {} runs ({} cut by the window), {} frames saved, {} replayed, \
-             {} match, {} differ, {} missing, {} extra",
+            "{} Hz: {} runs ({} cut by the window, {} gaps), {} frames saved, \
+             {} replayed, {} match, {} differ, {} missing, {} extra",
             comparison.frequency_hz,
             comparison.runs,
             comparison.partial_runs,
+            comparison.gaps,
             comparison.saved_frames,
             comparison.replayed_frames,
             comparison.matching,
@@ -211,6 +217,7 @@ struct Replayed {
     frames: Vec<ReplayedFrame>,
     runs: usize,
     partial_runs: usize,
+    gaps: usize,
 }
 
 /// Replay one channel's blocks, a fresh pipeline per receiver run, and
@@ -227,13 +234,22 @@ fn replay_channel(
         frames: Vec::new(),
         runs: 0,
         partial_runs: 0,
+        gaps: 0,
     };
     for run in blocks.chunk_by(|a, b| a.epoch == b.epoch) {
         let epoch = sidecar.epochs.iter().find(|e| e.id == run[0].epoch);
         replayed.runs += 1;
-        if epoch.is_none_or(|epoch| run[0].first_sample > epoch.start_sample) {
+        // A run's first IF sample is the wideband sample after its start.
+        if epoch.is_none_or(|epoch| run[0].first_sample > epoch.start_sample + sidecar.stride) {
             replayed.partial_runs += 1;
         }
+        replayed.gaps += run
+            .windows(2)
+            .filter(|pair| {
+                let end = pair[0].first_sample + pair[0].samples.len() as u64 * sidecar.stride;
+                pair[1].first_sample != end
+            })
+            .count();
         let mut channel = RunDecoder::new(decoder.pipeline(frequency, epoch)?, frequency);
         for block in run {
             channel.process_block(block, sidecar.stride, &mut replayed.frames, &mut audio)?;

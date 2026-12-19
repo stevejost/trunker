@@ -314,6 +314,46 @@ fn a_conversation_is_gathered_across_channels_and_past_the_window() {
 }
 
 #[test]
+fn a_channel_run_is_saved_whole_between_the_talkgroups_calls() {
+    let root = tempfile::tempdir().unwrap();
+    let config = InvestigateConfig::new(30, root.path().join("investigations"), settings());
+    let mut radio = Radio::new(config);
+    radio.spawn(VOICE);
+    radio.call(&started(1, TALKGROUP, VOICE));
+    radio.run(2.0);
+    radio.call(&ended(1));
+    // Another talkgroup holds the channel in the same run, past the
+    // post-roll and the run look-back, before the talkgroup answers.
+    radio.call(&started(2, 4102, VOICE));
+    radio.run(12.0);
+    radio.call(&ended(2));
+    radio.call(&started(3, TALKGROUP, VOICE));
+    radio.run(0.5);
+    let accepted = radio.handle.request_save(3).unwrap();
+    radio.run(0.5);
+    radio.call(&ended(3));
+    radio.stop(VOICE);
+    radio.run(12.0);
+    let dir = radio.save_dir();
+    let manifest = finished_manifest(&dir, &accepted.bundle);
+    radio.finish();
+
+    let ids: Vec<u64> = manifest.calls.iter().map(|call| call.call_id).collect();
+    assert_eq!(ids, [1, 3]);
+    let voice = &manifest.channels[0];
+    assert_eq!(voice.role, "voice");
+    // The run's IF without a hole, so a replay is not spliced.
+    let bundle_dir = dir.join(&accepted.bundle);
+    let sidecar = bundle::read_sidecar(&bundle_dir, &voice.sidecar).unwrap();
+    assert_eq!(voice.blocks, at(15.0) / BLOCK_SAMPLES);
+    for pair in sidecar.blocks.windows(2) {
+        assert_eq!(pair[0].0 + u64::from(pair[0].1) * STRIDE, pair[1].0);
+    }
+    // The frames follow the IF, the other talkgroup's included.
+    assert_eq!(manifest.frames, voice.blocks / 5);
+}
+
+#[test]
 fn encrypted_unknown_and_old_calls_are_refused() {
     let root = tempfile::tempdir().unwrap();
     let mut radio = Radio::new(config(root.path()));

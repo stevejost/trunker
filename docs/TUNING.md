@@ -953,9 +953,16 @@ into `<BUNDLE>/replay` by default:
   (the leveler's gain at the end of the frame's block): the series for
   the low-voice investigation;
 - `replay.json`: per channel, frames saved, replayed, matching (same
-  sample, codewords and errors), differing, missing and extra, and the
-  runs the window cut off (`partial_runs`), whose first frames can
-  differ because the live pipeline had already settled.
+  sample, codewords and errors), differing, missing and extra; the runs
+  the window cut off (`partial_runs`), whose first frames can differ
+  because the live pipeline had already settled; and the holes in the
+  saved IF inside a run (`gaps`: blocks the live decoder dropped, or
+  that left the buffer before the save took them), after which frames
+  can differ too.
+
+A saved channel's IF covers each receiver run whole from the
+talkgroup's first call in it to its last, other talkgroups' calls in
+between included, so the replay is not spliced.
 
 A run saved whole replays to the live decode's frames: the stored IF is
 the voice thread's input, quantized to 16 bits per block. Use replay to
