@@ -146,6 +146,36 @@ class TsbkKeyTest(unittest.TestCase):
         line = {"service_options": 0, "channel": 7, "call_timer_ms": None, "unit": 0x345678}
         self.assert_octets_match_line(0x09, [0x00, 0x00, 0x07, 0x00, 0x00, 0x34, 0x56, 0x78], line)
 
+    def test_new_opcodes_match_trunker_lines(self):
+        """The #182 messages: octets 2-9 and the line the Rust JSON tests check."""
+        cases = [
+            (0x04, [0x01, 0xCB, 0x00, 0x07, 0xD1, 0x00, 0x07, 0xD2],
+             {"channel": 0x01CB, "frequency": 853.875, "target": 2001, "source": 2002}),
+            (0x08, [0x04, 0x01, 0xCB, 0x02, 0x58, 0x00, 0x07, 0xD3],
+             {"service_options": 4, "channel": 0x01CB, "call_timer_ms": 60_000, "unit": 2003}),
+            (0x15, [0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x07, 0xD4],
+             {"service_options": 1, "nsapi": 1, "data_access_control": 1, "target": 2004}),
+            (0x1D, [0x0A, 0x83, 0x00, 0x07, 0xD5, 0x00, 0x07, 0xD6],
+             {"tx_time_s": 10, "silent": True, "tx_multiplier": 3, "source": 2005, "target": 2006}),
+            (0x1F, [0x00, 0x00, 0x00, 0x07, 0xD7, 0x00, 0x07, 0xD8], {"target": 2007, "source": 2008}),
+            (0x21, [0x88, 0x2F, 0x00, 0x00, 0x0C, 0x00, 0x07, 0xD9],
+             {"additional_info_valid": True, "service_type": 8, "reason": 0x2F, "call_options": None,
+              "talkgroup": None, "call_target": None, "additional": None, "target": 2009, "queue_time_s": 60}),
+            (0x24, [0x00, 0x7F, 0x00, 0x07, 0xDB, 0x00, 0x07, 0xDC],
+             {"class": 0, "operand": 0x7F, "function": "RADIO_INHIBIT", "arguments": 2011, "target": 2012}),
+            (0x29, [0x01, 0x0C, 0x01, 0xCB, 0x00, 0xFF, 0xFF, 0x04],
+             {"rfss_id": 1, "site_id": 12, "transmit_channel": 0x01CB, "receive_channel": 0xFFFF,
+              "service_class": "0x04"}),
+            (0x2A, [0x00, 0x00, 0x00, 0x07, 0xD7, 0x00, 0x07, 0xD8], {"target": 2007, "source": 2008}),
+            (0x38, [0x02, 0x3F, 0x05, 0x40, 0x3F, 0xFF, 0xFF, 0x03],
+             {"wuid_validity": 2, "wuid_validity_minutes": 300, "services_available": "0x3F0540",
+              "services_supported": "0x3FFFFF", "request_priority_level": 3}),
+        ]
+        for opcode, args, line in cases:
+            with self.subTest(opcode=hex(opcode)):
+                self.assert_octets_match_line(opcode, args, line)
+                self.assertNotEqual(normalized.message_name(0, opcode)[:4], "MFID")
+
     def test_sync_bcst_matches_trunker_and_gives_system_seconds(self):
         octets = tsbk_octets(0x30, 0x00, sync_args(2, 3230), last=True)
         from_octets = normalized.tsbk_from_octets(octets[:10].hex())

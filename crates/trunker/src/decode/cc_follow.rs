@@ -16,7 +16,7 @@
 //!   it, so the lost frequency is tried last.
 //!
 //! Candidates are the configured frequencies, in order, then the channels
-//! the followed site announces (RFSS_STS_BCST and SCCB), in order of first
+//! the followed site announces (RFSS_STS_BCST, SCCB and SCCB_EXP), in order of first
 //! appearance. Every time is counted in wideband samples, so a file and a
 //! live radio behave the same. Nothing here retunes the radio: every
 //! candidate must lie inside the capture's usable band (#168), the band
@@ -426,6 +426,9 @@ impl CcFollower {
             }
             TsbkPayload::SecondaryControlChannelBroadcast {
                 rfss_id, site_id, ..
+            }
+            | TsbkPayload::SecondaryControlChannelBroadcastExplicit {
+                rfss_id, site_id, ..
             } => identity
                 .site
                 .is_some_and(|site| site.rfss_id == *rfss_id && site.site_id == *site_id),
@@ -600,6 +603,22 @@ mod tests {
                 rfss_id: RfssId::new(1),
                 site_id: SiteId::new(site_id),
                 channels: slots.map(slot),
+            },
+        )
+    }
+
+    /// An SCCB_EXP announcing `frequency` (Channel (R) implicit).
+    fn sccb_explicit(site_id: u8, frequency: u64, class: u8) -> Tsbk {
+        tsbk(
+            TsbkOpcode::SecondaryControlChannelBroadcastExplicit,
+            TsbkPayload::SecondaryControlChannelBroadcastExplicit {
+                rfss_id: RfssId::new(1),
+                site_id: SiteId::new(site_id),
+                channel: SecondaryControlChannel {
+                    channel: channel(frequency),
+                    service_class: SystemServiceClass::new(class),
+                },
+                receive_channel: ChannelNumber::IMPLICIT,
             },
         )
     }
@@ -836,6 +855,19 @@ mod tests {
             [CC_852_350, CC_853_875, CC_853_1875, CC_853_450]
         );
         assert!(script.take().is_empty(), "learning does not retune");
+    }
+
+    #[test]
+    fn the_followed_site_announces_explicit_candidates() {
+        let mut script = Script::new(&[CC_852_350]);
+        script.lock_with_site(CC_852_350);
+
+        script.tsbk(SRRCS_NAC, &sccb_explicit(13, CC_853_450, BACKUP_CC_CLASS));
+        script.tsbk(SRRCS_NAC, &sccb_explicit(12, CC_853_1875, 0));
+        assert_eq!(script.candidates(), [CC_852_350], "other site, unused slot");
+
+        script.tsbk(SRRCS_NAC, &sccb_explicit(12, CC_853_875, BACKUP_CC_CLASS));
+        assert_eq!(script.candidates(), [CC_852_350, CC_853_875]);
     }
 
     #[test]

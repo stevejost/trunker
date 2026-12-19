@@ -251,6 +251,14 @@ def _service_response(b, queued=False):
     return fields
 
 
+def _unit_to_unit_grant(b):
+    return {"channel": _u16(b, 2), "target": _u24(b, 4), "source": _u24(b, 7)}
+
+
+def _target_and_source(b):
+    return {"target": _u24(b, 4), "source": _u24(b, 7)}
+
+
 def _telephone_grant(b):
     timer = _u16(b, 5)
     return {"service_options": b[2], "channel": _u16(b, 3),
@@ -281,6 +289,20 @@ STANDARD_FIELDS = {
                      "source": _u24(b, 7)},
     0x02: lambda b: {"channel_a": _u16(b, 2), "talkgroup_a": _u16(b, 4), "channel_b": _u16(b, 6),
                      "talkgroup_b": _u16(b, 8)},
+    0x04: _unit_to_unit_grant,
+    0x06: _unit_to_unit_grant,
+    0x08: _telephone_grant,
+    0x15: lambda b: {"service_options": b[2], "data_access_control": _u16(b, 5), "target": _u24(b, 7)},
+    0x1D: lambda b: {"tx_time_s": b[2], "silent": bool(b[3] & 0x80), "tx_multiplier": b[3] & 0x03,
+                     "source": _u24(b, 4), "target": _u24(b, 7)},
+    0x1F: _target_and_source,
+    0x21: lambda b: _service_response(b, queued=True),
+    0x24: lambda b: {"class": b[2], "operand": b[3], "arguments": _u24(b, 4), "target": _u24(b, 7)},
+    0x29: lambda b: {"rfss_id": b[2], "site_id": b[3], "transmit_channel": _u16(b, 4),
+                     "receive_channel": _u16(b, 7), "service_class": "0x%02X" % b[9]},
+    0x2A: _target_and_source,
+    0x38: lambda b: {"wuid_validity": b[2], "services_available": "0x%06X" % _u24(b, 3),
+                     "services_supported": "0x%06X" % _u24(b, 6), "request_priority_level": b[9] & 0x07},
     0x03: lambda b: {"service_options": b[2], "transmit_channel": _u16(b, 4),
                      "receive_channel": _u16(b, 6), "talkgroup": _u16(b, 8)},
     0x05: lambda b: {"service_options": b[2], "target": _u24(b, 4), "source": _u24(b, 7)},
@@ -326,10 +348,12 @@ NAME_ONLY = {TIME_DATE_ANN}
 # trunker's message names (AABC-E), for showing octet-only decoders' TSBKs.
 STANDARD_NAMES = {
     0x00: "GRP_V_CH_GRANT", 0x02: "GRP_V_CH_GRANT_UPDT", 0x03: "GRP_V_CH_GRANT_UPDT_EXP",
-    0x05: "UU_ANS_REQ", 0x09: "TELE_INT_CH_GRANT_UPDT", 0x14: "SN-DATA_CHN_GNT",
-    0x16: "SN-DATA_CHN_ANN_EXP", 0x20: "ACK_RSP_FNE", 0x27: "DENY_RSP", 0x28: "GRP_AFF_RSP",
-    0x2C: "U_REG_RSP", 0x2F: "U_DE_REG_ACK", 0x30: "SYNC_BCST", 0x33: "IDEN_UP_TDMA", 0x34: "IDEN_UP_VU",
-    0x35: "TIME_DATE_ANN", 0x39: "SCCB", 0x3A: "RFSS_STS_BCST", 0x3B: "NET_STS_BCST",
+    0x04: "UU_V_CH_GRANT", 0x05: "UU_ANS_REQ", 0x06: "UU_V_CH_GRANT_UPDT", 0x08: "TELE_INT_CH_GRANT",
+    0x09: "TELE_INT_CH_GRANT_UPDT", 0x14: "SN-DATA_CHN_GNT", 0x15: "SN-DATA_PAGE_REQ",
+    0x16: "SN-DATA_CHN_ANN_EXP", 0x1D: "RAD_MON_CMD", 0x1F: "CALL_ALRT", 0x20: "ACK_RSP_FNE",
+    0x21: "QUE_RSP", 0x24: "EXT_FNCT_CMD", 0x27: "DENY_RSP", 0x28: "GRP_AFF_RSP", 0x29: "SCCB_EXP",
+    0x2A: "GRP_AFF_Q", 0x2C: "U_REG_RSP", 0x2F: "U_DE_REG_ACK", 0x30: "SYNC_BCST", 0x33: "IDEN_UP_TDMA",
+    0x34: "IDEN_UP_VU", 0x35: "TIME_DATE_ANN", 0x38: "SYS_SRV_BCST", 0x39: "SCCB", 0x3A: "RFSS_STS_BCST", 0x3B: "NET_STS_BCST",
     0x3C: "ADJ_STS_BCST", 0x3D: "IDEN_UP",
 }
 MOTOROLA_NAMES = {0x00: "MOT_GRG_ADD_CMD", 0x02: "MOT_GRG_CN_GRANT", 0x03: "MOT_GRG_CN_GRANT_UPDT"}

@@ -363,15 +363,19 @@ All messages include fields suitable for filtering with `jq` or any JSON-aware t
 | `network_active`, `roamer_reaccess_control` | `RFSS_STS_BCST` (`network_active` also on `ADJ_STS_BCST`) |
 | `conventional`, `failure`, `valid` | `ADJ_STS_BCST`: the adjacent site is conventional, has failed, or (`valid` false) is not being heard and the rest is its last known data |
 | `wacn` | `NET_STS_BCST`, `U_DE_REG_ACK`, `ACK_RSP_FNE` |
-| `rfss_id`, `site_id` | `RFSS_STS_BCST`, `ADJ_STS_BCST`, `SCCB` |
+| `rfss_id`, `site_id` | `RFSS_STS_BCST`, `ADJ_STS_BCST`, `SCCB`, `SCCB_EXP` |
 | `talkgroup` | `GRP_V_CH_GRANT`, `GRP_V_CH_GRANT_UPDT_EXP`; on `DENY_RSP` the talkgroup of the denied group call (with `call_options`), else `null` |
 | `source` | `GRP_V_CH_GRANT`, `UU_ANS_REQ`, `U_DE_REG_ACK`, `ACK_RSP_FNE` (`null` when `additional_info_valid` is false) |
-| `call_target` | `DENY_RSP`: the unit a denied individual call was for, else `null` |
-| `unit` | `TELE_INT_CH_GRANT_UPDT`: the subscriber on the telephone call (its source address, or its target address for a call from the telephone network) |
-| `call_timer_ms` | `TELE_INT_CH_GRANT_UPDT`, `null` when the system gives no call timer |
-| `frequency_1`, `frequency_2` | `SCCB` (the site's alternate control channels, MHz) |
-| `service_options`, `emergency`, `encrypted`, `duplex`, `packet`, `priority` | Every grant that carries service options: `GRP_V_CH_GRANT`, `GRP_V_CH_GRANT_UPDT_EXP`, `UU_ANS_REQ`, `TELE_INT_CH_GRANT_UPDT`. `service_options` is the raw octet; `encrypted` is its protected bit. `priority` is 0-7: 1 lowest, 4 default, 7 highest, 0 reserved but shown as sent. `MOT_GRG_CN_GRANT` (a Motorola message with no public layout) carries only the raw `service_options` octet, uninterpreted |
-| `nsapi` | `SN-DATA_CHN_GNT`, `SN-DATA_CHN_ANN_EXP` (with `service_options`, `emergency`, `encrypted`, `duplex`, `packet`) |
+| `call_target` | `DENY_RSP`, `QUE_RSP`: the unit a denied or queued individual call was for, else `null` (`talkgroup` and `call_options` likewise for a group call) |
+| `queue_time_s` | `QUE_RSP`: the expected wait of a queued telephone call, else `null` |
+| `target`, `source` | Unit IDs: also `UU_V_CH_GRANT`, `UU_V_CH_GRANT_UPDT` (a private call's two units), `CALL_ALRT`, `GRP_AFF_Q`, `RAD_MON_CMD` (`source` monitors `target`) |
+| `unit` | `TELE_INT_CH_GRANT`, `TELE_INT_CH_GRANT_UPDT`: the subscriber on the telephone call (its source address, or its target address for a call from the telephone network) |
+| `call_timer_ms` | `TELE_INT_CH_GRANT`, `TELE_INT_CH_GRANT_UPDT`, `null` when the system gives no call timer |
+| `class`, `operand`, `function`, `arguments` | `EXT_FNCT_CMD`: `function` names the unit control commands (`RADIO_CHECK`, `RADIO_INHIBIT`, `RADIO_UNINHIBIT`, `RADIO_DETACH` and their `_ACK`s), `null` for a reserved one |
+| `wuid_validity_minutes`, `services_available`, `services_supported`, `request_priority_level` | `SYS_SRV_BCST` (`null` minutes: the validity timer is off) |
+| `frequency_1`, `frequency_2` | `SCCB` (the site's alternate control channels, MHz; `SCCB_EXP` gives one as `transmit_frequency`) |
+| `service_options`, `emergency`, `encrypted`, `duplex`, `packet`, `priority` | Every grant that carries service options: `GRP_V_CH_GRANT`, `GRP_V_CH_GRANT_UPDT_EXP`, `UU_ANS_REQ`, `TELE_INT_CH_GRANT`, `TELE_INT_CH_GRANT_UPDT`. `service_options` is the raw octet; `encrypted` is its protected bit. `priority` is 0-7: 1 lowest, 4 default, 7 highest, 0 reserved but shown as sent. `MOT_GRG_CN_GRANT` (a Motorola message with no public layout) carries only the raw `service_options` octet, uninterpreted |
+| `nsapi` | `SN-DATA_CHN_GNT`, `SN-DATA_PAGE_REQ`, `SN-DATA_CHN_ANN_EXP` (with `service_options`, `emergency`, `encrypted`, `duplex`, `packet`) |
 | `slot` (`slot_a`, `slot_b`) | Grants on a TDMA channel only: the slot, whose carrier `frequency` gives |
 | `transmit_frequency`, `receive_frequency` | Explicit channel pairs. `transmit_frequency` is the frequency to listen to; `receive_frequency` is the subscriber uplink (with `receive_channel` 65535 it is the implicit pair of the transmit channel). On `SN-DATA_CHN_ANN_EXP` both are `null` unless `autonomous_access` is set, as the channel fields are valid only then |
 | `bandwidth`, `transmit_offset` | `IDEN_UP`, `IDEN_UP_VU`, `IDEN_UP_TDMA`. `null` for a reserved bandwidth, or for an identifier with no transmit offset |
