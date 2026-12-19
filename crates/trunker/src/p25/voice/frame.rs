@@ -497,7 +497,7 @@ mod tests {
 
         // With every other bit as sure as that one, the override margin
         // keeps the hard decode: two bits at 0.1 against one at 1 is not
-        // enough (#167, dev B's guard).
+        // enough (OVERRIDE_MARGIN in coding/chase.rs).
         let soft = VoiceFrame::decode(&symbols, VoiceDecoding::Soft);
         assert_eq!(soft.chunks, hard.chunks);
 
