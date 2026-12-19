@@ -529,9 +529,10 @@ fn run() -> Result<()> {
     // stderr would hide its errors. So is `p25 trunk` with `--serve` or
     // `--web`: it runs as a server, whose clients are not a TUI on this
     // terminal, and its listening address, warnings and errors must show.
-    // So is `p25 trunk` without `--json-output`: its stdout carries no
-    // events for a TUI, and its stats lines and `--quality` table are on
-    // stderr.
+    // So is `p25 trunk` without `--json-output`: its stats lines and
+    // `--quality` table are on stderr. On a live SDR its stdout still
+    // carries heartbeat lines, so piping that into a TUI mixes the stats
+    // lines and driver noise into the terminal; that niche use is accepted.
     let cli = Cli::parse();
     let rust_log_set = std::env::var_os("RUST_LOG").is_some();
     let keeps_stderr = match &cli.command {

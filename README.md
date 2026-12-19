@@ -933,7 +933,7 @@ use_try_shorthand = true
 
 - **SDRplay: disable bias-T unless needed.** Use `--setting biasT_ctrl=false` unless you are powering an external LNA through the antenna port.
 
-- **Viewing logs while piping.** When stdout is piped (e.g., `p25 cc ... | p25 monitor`) and stderr is the terminal, stderr is suppressed to avoid corrupting the TUI. To see decode logs: `p25 cc ... 2>decode.log | p25 monitor`. Set `RUST_LOG=debug` for verbose output.
+- **Viewing logs while piping.** When stdout is piped (e.g., `p25 cc ... | p25 monitor`) and stderr is the terminal, stderr is suppressed to avoid corrupting the TUI. Fatal errors still reach the terminal, and `p25 trunk` without `--json-output` or with `--serve`/`--web`, `p25 listen` and `p25 debug` keep stderr. To see decode logs: `p25 cc ... 2>decode.log | p25 monitor`. Set `RUST_LOG=debug` for verbose output.
 
 ---
 
