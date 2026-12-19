@@ -736,7 +736,7 @@ checked on SRRCS traffic (#118, #183):
 | 0x14 | SN-DATA_CHN_GNT | data service options (with NSAPI), transmit_channel, receive_channel, target |
 | 0x15 | SN-DATA_PAGE_REQ | data service options (with NSAPI), data_access_control, target |
 | 0x16 | SN-DATA_CHN_ANN_EXP | data service options (with NSAPI), autonomous_access, requested_access, transmit_channel, receive_channel, data_access_control |
-| 0x1D | RAD_MON_CMD | tx_time_s, silent, tx_multiplier, source (monitoring), target (monitored) |
+| 0x1D | RAD_MON_CMD | transmit_time_s, silent, transmit_multiplier, source (monitoring), target (monitored) |
 | 0x1F | CALL_ALRT | target, source |
 | 0x20 | ACK_RSP_FNE | service_type (emergency_alarm when $27), source or wacn/system_id (null when AIV = 0), target |
 | 0x21 | QUE_RSP | as DENY_RSP, plus queue_time_s (telephone services) |

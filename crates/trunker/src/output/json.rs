@@ -160,17 +160,15 @@ pub struct ServiceResponseJson {
 impl ServiceResponseJson {
     /// The JSON fields of `response`.
     fn new(response: &ServiceResponse) -> Self {
-        let (mut call_options, mut talkgroup, mut call_target, mut additional) =
-            (None, None, None, None);
-        match response.additional {
+        let (call_options, talkgroup, call_target, additional) = match response.additional {
             ResponseInfo::Group {
-                call_options: options,
-                talkgroup: group,
-            } => (call_options, talkgroup) = (Some(options), Some(group.value())),
-            ResponseInfo::Unit(unit) => call_target = Some(unit.value()),
-            ResponseInfo::Unknown(octets) => additional = Some(hex(&octets)),
-            ResponseInfo::NotValid | ResponseInfo::QueueTime(_) => {}
-        }
+                call_options,
+                talkgroup,
+            } => (Some(call_options), Some(talkgroup.value()), None, None),
+            ResponseInfo::Unit(unit) => (None, None, Some(unit.value()), None),
+            ResponseInfo::Unknown(octets) => (None, None, None, Some(hex(&octets))),
+            ResponseInfo::NotValid | ResponseInfo::QueueTime(_) => (None, None, None, None),
+        };
         Self {
             additional_info_valid: response.additional.is_valid(),
             service_type: response.service_type,
@@ -287,11 +285,11 @@ pub enum TsbkFields {
     RadioUnitMonitorCommand {
         /// How long the monitored unit transmits, in seconds (0: it does
         /// not key).
-        tx_time_s: u64,
+        transmit_time_s: u64,
         /// Silent mode.
         silent: bool,
         /// TX Mult, 0-3 (0: it does not key).
-        tx_multiplier: u8,
+        transmit_multiplier: u8,
         /// The monitoring unit ID.
         source: u32,
         /// The monitored unit ID.
@@ -821,9 +819,9 @@ pub fn to_json_value(nac: Nac, tsbk: &Tsbk, ident_table: &IdentTable) -> TsbkJso
             source,
             target,
         } => TsbkFields::RadioUnitMonitorCommand {
-            tx_time_s: transmit_time.as_secs(),
+            transmit_time_s: transmit_time.as_secs(),
             silent: *silent,
-            tx_multiplier: *transmit_multiplier,
+            transmit_multiplier: *transmit_multiplier,
             source: source.value(),
             target: target.value(),
         },
@@ -2653,9 +2651,9 @@ mod tests {
         let v = json_value(&data, &IdentTable::new());
 
         assert_eq!(v["name"], "RAD_MON_CMD");
-        assert_eq!(v["tx_time_s"], 10);
+        assert_eq!(v["transmit_time_s"], 10);
         assert_eq!(v["silent"], true);
-        assert_eq!(v["tx_multiplier"], 3);
+        assert_eq!(v["transmit_multiplier"], 3);
         assert_eq!(v["source"], 2005);
         assert_eq!(v["target"], 2006);
     }
@@ -2683,6 +2681,14 @@ mod tests {
         assert_eq!(group["talkgroup"], 3773);
         assert!(group["queue_time_s"].is_null());
         assert_eq!(group["target"], 2009);
+
+        let raw = json_value(
+            &[0xA1, 0x00, 0x92, 0x2F, 0x00, 0x00, 0x0C, 0x00, 0x07, 0xD9],
+            &IdentTable::new(),
+        );
+        assert_eq!(raw["additional"], "00000C");
+        assert!(raw["queue_time_s"].is_null());
+        assert!(raw["call_target"].is_null());
     }
 
     #[test]

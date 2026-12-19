@@ -156,7 +156,7 @@ class TsbkKeyTest(unittest.TestCase):
             (0x15, [0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x07, 0xD4],
              {"service_options": 1, "nsapi": 1, "data_access_control": 1, "target": 2004}),
             (0x1D, [0x0A, 0x83, 0x00, 0x07, 0xD5, 0x00, 0x07, 0xD6],
-             {"tx_time_s": 10, "silent": True, "tx_multiplier": 3, "source": 2005, "target": 2006}),
+             {"transmit_time_s": 10, "silent": True, "transmit_multiplier": 3, "source": 2005, "target": 2006}),
             (0x1F, [0x00, 0x00, 0x00, 0x07, 0xD7, 0x00, 0x07, 0xD8], {"target": 2007, "source": 2008}),
             (0x21, [0x88, 0x2F, 0x00, 0x00, 0x0C, 0x00, 0x07, 0xD9],
              {"additional_info_valid": True, "service_type": 8, "reason": 0x2F, "call_options": None,

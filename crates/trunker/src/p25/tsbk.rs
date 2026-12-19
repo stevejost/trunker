@@ -594,7 +594,8 @@ pub enum TsbkPayload {
         /// System services the site is equipped for.
         services_supported: u32,
         /// The lowest service request priority processed now (1-7, as in
-        /// the Service Options priority; AABC-E §2.3.24).
+        /// the Service Options priority; AABC-E §2.3.24). The reserved
+        /// %000 (Table 2.3.24-1) is shown as sent.
         request_priority_level: u8,
     },
     /// Network status broadcast (NET_STS_BCST, 0x3B, AABC-E §6.2.11).
@@ -883,7 +884,8 @@ pub struct AdjacentSiteFlags {
     pub network_active: bool,
 }
 
-/// One of the two channel slots in an SCCB.
+/// An alternate control channel and its System Service Class: one of
+/// SCCB's two slots, or SCCB_EXP's Channel (T).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SecondaryControlChannel {
     /// The alternate control channel.
@@ -919,11 +921,13 @@ pub fn alternate_control_channels(tsbk: &Tsbk, ident_table: &IdentTable) -> Vec<
             .filter(|slot| slot.is_used())
             .map(|slot| slot.channel)
             .collect(),
-        TsbkPayload::SecondaryControlChannelBroadcastExplicit { channel, .. } => Some(channel)
-            .filter(|slot| slot.is_used())
-            .map(|slot| slot.channel)
-            .into_iter()
-            .collect(),
+        TsbkPayload::SecondaryControlChannelBroadcastExplicit { channel, .. } => {
+            if channel.is_used() {
+                vec![channel.channel]
+            } else {
+                Vec::new()
+            }
+        }
         _ => Vec::new(),
     };
     let mut frequencies: Vec<Frequency> = channels
@@ -1029,10 +1033,10 @@ fn parse_standard_payload(opcode: TsbkOpcode, data: &[u8; 12]) -> TsbkPayload {
         },
         TsbkOpcode::AcknowledgeResponseFne => parse_acknowledge_response_fne(data),
         TsbkOpcode::QueuedResponse => {
-            TsbkPayload::QueuedResponse(parse_service_response(data, true))
+            TsbkPayload::QueuedResponse(parse_service_response(opcode, data))
         }
         TsbkOpcode::ExtendedFunctionCommand => parse_extended_function_command(data),
-        TsbkOpcode::DenyResponse => TsbkPayload::DenyResponse(parse_service_response(data, false)),
+        TsbkOpcode::DenyResponse => TsbkPayload::DenyResponse(parse_service_response(opcode, data)),
         TsbkOpcode::GroupAffiliationResponse => parse_group_affiliation_response(data),
         TsbkOpcode::SecondaryControlChannelBroadcastExplicit => {
             parse_secondary_control_channel_broadcast_explicit(data)
@@ -1180,14 +1184,14 @@ fn talkgroup_at(data: &[u8; 12], at: usize) -> TalkgroupId {
     TalkgroupId::new(u16::from_be_bytes([data[at], data[at + 1]]))
 }
 
+/// The 24-bit big-endian value in bytes `at` to `at + 2`.
+fn u24_at(data: &[u8; 12], at: usize) -> u32 {
+    u32::from_be_bytes([0, data[at], data[at + 1], data[at + 2]])
+}
+
 /// The 24-bit unit address in bytes `at` to `at + 2`.
 fn unit_at(data: &[u8; 12], at: usize) -> SourceId {
-    SourceId::new(u32::from_be_bytes([
-        0,
-        data[at],
-        data[at + 1],
-        data[at + 2],
-    ]))
+    SourceId::new(u24_at(data, at))
 }
 
 /// The 12-bit system ID in the low nibble of byte 3 and byte 4, the
@@ -1254,8 +1258,8 @@ const REQUEST_PRIORITY_LEVEL_MASK: u8 = 0x07;
 fn parse_system_service_broadcast(data: &[u8; 12]) -> TsbkPayload {
     TsbkPayload::SystemServiceBroadcast {
         wuid_validity: WuidValidity::new(data[2]),
-        services_available: unit_at(data, 3).value(),
-        services_supported: unit_at(data, 6).value(),
+        services_available: u24_at(data, 3),
+        services_supported: u24_at(data, 6),
         request_priority_level: data[9] & REQUEST_PRIORITY_LEVEL_MASK,
     }
 }
@@ -1414,7 +1418,7 @@ fn parse_extended_function_command(data: &[u8; 12]) -> TsbkPayload {
             class: data[2],
             operand: data[3],
         },
-        arguments: unit_at(data, 4).value(),
+        arguments: u24_at(data, 4),
         target: unit_at(data, 7),
     }
 }
@@ -1510,8 +1514,8 @@ const QUEUE_TIME_UNIT_S: u64 = 5;
 
 /// The Additional Information (bytes 4-6) of a DENY_RSP or QUE_RSP, laid
 /// out by the service type (AABC-E §6.2.5, §6.2.14). Only a QUE_RSP
-/// (`queued`) gives a telephone call a queue time.
-fn parse_response_info(data: &[u8; 12], queued: bool) -> ResponseInfo {
+/// gives a telephone call a queue time.
+fn parse_response_info(opcode: TsbkOpcode, data: &[u8; 12]) -> ResponseInfo {
     let service_type = data[2] & SERVICE_TYPE_MASK;
     if data[2] & ADDITIONAL_INFO_VALID_FLAG == 0 {
         ResponseInfo::NotValid
@@ -1522,8 +1526,8 @@ fn parse_response_info(data: &[u8; 12], queued: bool) -> ResponseInfo {
         }
     } else if UNIT_AUDIENCE_SERVICES.contains(&service_type) {
         ResponseInfo::Unit(unit_at(data, 4))
-    } else if queued && TELEPHONE_SERVICES.contains(&service_type) {
-        let periods = u64::from(unit_at(data, 4).value());
+    } else if opcode == TsbkOpcode::QueuedResponse && TELEPHONE_SERVICES.contains(&service_type) {
+        let periods = u64::from(u24_at(data, 4));
         ResponseInfo::QueueTime(Duration::from_secs(periods * QUEUE_TIME_UNIT_S))
     } else {
         ResponseInfo::Unknown([data[4], data[5], data[6]])
@@ -1534,11 +1538,11 @@ fn parse_response_info(data: &[u8; 12], queued: bool) -> ResponseInfo {
 ///
 /// Layout: [aiv(1 bit) + reserved(1 bit) + service_type(6 bits),
 /// reason(1), additional(3), target(3)]
-fn parse_service_response(data: &[u8; 12], queued: bool) -> ServiceResponse {
+fn parse_service_response(opcode: TsbkOpcode, data: &[u8; 12]) -> ServiceResponse {
     ServiceResponse {
         service_type: data[2] & SERVICE_TYPE_MASK,
         reason: data[3],
-        additional: parse_response_info(data, queued),
+        additional: parse_response_info(opcode, data),
         target: unit_at(data, 7),
     }
 }
@@ -1791,10 +1795,21 @@ mod tests {
         let table = [
             (0x00, TsbkOpcode::GroupVoiceChannelGrant, "GRP_V_CH_GRANT"),
             (
+                0x02,
+                TsbkOpcode::GroupVoiceChannelGrantUpdate,
+                "GRP_V_CH_GRANT_UPDT",
+            ),
+            (
+                0x03,
+                TsbkOpcode::GroupVoiceChannelGrantUpdateExplicit,
+                "GRP_V_CH_GRANT_UPDT_EXP",
+            ),
+            (
                 0x04,
                 TsbkOpcode::UnitToUnitVoiceChannelGrant,
                 "UU_V_CH_GRANT",
             ),
+            (0x05, TsbkOpcode::UnitToUnitAnswerRequest, "UU_ANS_REQ"),
             (
                 0x06,
                 TsbkOpcode::UnitToUnitVoiceChannelGrantUpdate,
@@ -1805,49 +1820,38 @@ mod tests {
                 TsbkOpcode::TelephoneInterconnectChannelGrant,
                 "TELE_INT_CH_GRANT",
             ),
-            (0x15, TsbkOpcode::SndcpDataPageRequest, "SN-DATA_PAGE_REQ"),
-            (0x1D, TsbkOpcode::RadioUnitMonitorCommand, "RAD_MON_CMD"),
-            (0x1F, TsbkOpcode::CallAlert, "CALL_ALRT"),
-            (0x21, TsbkOpcode::QueuedResponse, "QUE_RSP"),
-            (0x24, TsbkOpcode::ExtendedFunctionCommand, "EXT_FNCT_CMD"),
-            (
-                0x29,
-                TsbkOpcode::SecondaryControlChannelBroadcastExplicit,
-                "SCCB_EXP",
-            ),
-            (0x2A, TsbkOpcode::GroupAffiliationQuery, "GRP_AFF_Q"),
-            (0x38, TsbkOpcode::SystemServiceBroadcast, "SYS_SRV_BCST"),
-            (
-                0x02,
-                TsbkOpcode::GroupVoiceChannelGrantUpdate,
-                "GRP_V_CH_GRANT_UPDT",
-            ),
-            (
-                0x03,
-                TsbkOpcode::GroupVoiceChannelGrantUpdateExplicit,
-                "GRP_V_CH_GRANT_UPDT_EXP",
-            ),
-            (0x05, TsbkOpcode::UnitToUnitAnswerRequest, "UU_ANS_REQ"),
             (
                 0x09,
                 TsbkOpcode::TelephoneInterconnectChannelGrantUpdate,
                 "TELE_INT_CH_GRANT_UPDT",
             ),
             (0x14, TsbkOpcode::SndcpDataChannelGrant, "SN-DATA_CHN_GNT"),
+            (0x15, TsbkOpcode::SndcpDataPageRequest, "SN-DATA_PAGE_REQ"),
             (
                 0x16,
                 TsbkOpcode::SndcpDataChannelAnnouncementExplicit,
                 "SN-DATA_CHN_ANN_EXP",
             ),
+            (0x1D, TsbkOpcode::RadioUnitMonitorCommand, "RAD_MON_CMD"),
+            (0x1F, TsbkOpcode::CallAlert, "CALL_ALRT"),
             (0x20, TsbkOpcode::AcknowledgeResponseFne, "ACK_RSP_FNE"),
+            (0x21, TsbkOpcode::QueuedResponse, "QUE_RSP"),
+            (0x24, TsbkOpcode::ExtendedFunctionCommand, "EXT_FNCT_CMD"),
             (0x27, TsbkOpcode::DenyResponse, "DENY_RSP"),
             (0x28, TsbkOpcode::GroupAffiliationResponse, "GRP_AFF_RSP"),
+            (
+                0x29,
+                TsbkOpcode::SecondaryControlChannelBroadcastExplicit,
+                "SCCB_EXP",
+            ),
+            (0x2A, TsbkOpcode::GroupAffiliationQuery, "GRP_AFF_Q"),
             (0x2C, TsbkOpcode::UnitRegistrationResponse, "U_REG_RSP"),
             (0x2F, TsbkOpcode::UnitDeregistrationAck, "U_DE_REG_ACK"),
             (0x30, TsbkOpcode::SynchronizationBroadcast, "SYNC_BCST"),
             (0x33, TsbkOpcode::IdentifierUpdateTdma, "IDEN_UP_TDMA"),
             (0x34, TsbkOpcode::IdentifierUpdateVu, "IDEN_UP_VU"),
             (0x35, TsbkOpcode::TimeDateAnnouncement, "TIME_DATE_ANN"),
+            (0x38, TsbkOpcode::SystemServiceBroadcast, "SYS_SRV_BCST"),
             (0x39, TsbkOpcode::SecondaryControlChannelBroadcast, "SCCB"),
             (0x3A, TsbkOpcode::RfssStatusBroadcast, "RFSS_STS_BCST"),
             (0x3B, TsbkOpcode::NetworkStatusBroadcast, "NET_STS_BCST"),
@@ -3487,7 +3491,11 @@ mod tests {
 
     #[test]
     fn renamed_standard_opcodes_reject_bad_crc() {
-        for opcode_byte in [0x89, 0x94, 0x96, 0xA0, 0xA7, 0xB0, 0xB5, 0xB9, 0xBB, 0xBD] {
+        let renamed = [0x89, 0x94, 0x96, 0xA0, 0xA7, 0xB0, 0xB5, 0xB9, 0xBB, 0xBD];
+        let new = [
+            0x84, 0x86, 0x88, 0x95, 0x9D, 0x9F, 0xA1, 0xA4, 0xA9, 0xAA, 0xB8,
+        ];
+        for opcode_byte in renamed.into_iter().chain(new) {
             let mut tsbk = make_tsbk(opcode_byte, MFID_STANDARD, SRRCS_SCCB_BODY);
             tsbk[11] ^= 0x01;
             assert!(
@@ -3808,12 +3816,31 @@ mod tests {
 
     #[test]
     fn new_opcodes_under_a_vendor_mfid_stay_unknown() {
-        for opcode in [
+        let opcodes = [
             0x04, 0x06, 0x08, 0x15, 0x1D, 0x1F, 0x21, 0x24, 0x29, 0x2A, 0x38,
-        ] {
-            let parsed = parse(&make_tsbk(0x80 | opcode, 0xA4, SCCB_EXP_BODY)).unwrap();
-            assert_eq!(parsed.header.message_name(), "UNKNOWN", "{opcode:#04X}");
-            assert!(matches!(parsed.payload, TsbkPayload::Unknown { .. }));
+        ];
+        for mfid in [MFID_MOTOROLA, 0xA4] {
+            for opcode in opcodes {
+                let parsed = parse(&make_tsbk(0x80 | opcode, mfid, SCCB_EXP_BODY)).unwrap();
+                assert_eq!(
+                    parsed.header.message_name(),
+                    "UNKNOWN",
+                    "{mfid:#04X} {opcode:#04X}"
+                );
+                assert!(matches!(parsed.payload, TsbkPayload::Unknown { .. }));
+            }
         }
+    }
+
+    #[test]
+    fn queued_response_of_another_service_keeps_the_raw_octets() {
+        // AIV = 1 under service 0x12, which has no QUE_RSP layout here:
+        // the octets stay raw.
+        let response = queued_response([0x92, 0x2F, 0x00, 0x00, 0x0C, 0x00, 0x07, 0xD9]);
+        assert_eq!(response.service_type, 0x12);
+        assert_eq!(
+            response.additional,
+            ResponseInfo::Unknown([0x00, 0x00, 0x0C])
+        );
     }
 }
