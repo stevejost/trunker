@@ -25,8 +25,9 @@ pub const CLIP_SAMPLE_BYTES: u64 = 8;
 /// do not show, so every clip is cut again. 2: clips are cut by the
 /// channelizer, as `p25 trunk` cuts its channels, not by an NCO and the
 /// decimation cascade (#194). 3: the channelizer removes the receiver's
-/// DC first (#169).
-pub const DECIMATOR_REVISION: u32 = 3;
+/// DC first (#169). 4: the DC estimate starts warm, from the mean of the
+/// first samples (#169 review).
+pub const DECIMATOR_REVISION: u32 = 4;
 
 /// FNV-1a offset basis and prime (64 bit).
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
