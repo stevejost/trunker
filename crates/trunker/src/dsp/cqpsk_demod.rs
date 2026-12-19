@@ -27,6 +27,7 @@ use super::sync::{
     LDU_SYMBOLS, QuadrantRotation, SYNC_DIBITS, SyncDetector, outer_levels_from_sync,
 };
 use super::timing::SymbolEvent;
+use crate::p25::soft::SoftDibit;
 use crate::params::ReceiverParams;
 
 /// Most bit errors in a frame sync whose symbols recalibrate the slicer:
@@ -360,6 +361,9 @@ impl CqpskDemodulator {
         let dibit = self.slicer.slice(level);
         probe.slicer(level, dibit);
         self.sync_samples.push(level);
+        // The phase change in levels: unlike the hard decision,
+        // independent of the slicer's calibration.
+        let symbol = SoftDibit::new(dibit, level);
 
         // Trim sync_samples unconditionally to prevent unbounded growth
         // when the demodulator has not yet locked.
@@ -377,15 +381,15 @@ impl CqpskDemodulator {
             {
                 self.calibrate_from_sync();
             }
-            return Some(SymbolEvent::SyncDetected(dibit));
+            return Some(SymbolEvent::SyncDetected(symbol));
         }
         if let Some(rotation) = self.rotated_sync() {
             self.on_rotated_sync(rotation);
-            return Some(SymbolEvent::SyncDetected(dibit));
+            return Some(SymbolEvent::SyncDetected(symbol));
         }
 
         if self.locked {
-            return Some(SymbolEvent::Symbol(dibit));
+            return Some(SymbolEvent::Symbol(symbol));
         }
 
         None
@@ -757,6 +761,21 @@ mod tests {
         let (thresholds, synced) = thresholds_after(&scaled_sync_levels(&[0, 5, 9]));
         assert!(synced);
         assert_ne!(thresholds, CqpskDemodulator::new().slicer_thresholds());
+    }
+
+    #[test]
+    fn symbols_carry_the_rescaled_phase_as_their_soft_level() {
+        let mut demod = CqpskDemodulator::new();
+        for &level in &sync_levels() {
+            demod.process_level(level, &mut NoProbe);
+        }
+        match demod.process_level(-3.7, &mut NoProbe) {
+            Some(SymbolEvent::Symbol(symbol)) => {
+                assert_eq!(symbol.level(), -3.7);
+                assert_eq!(symbol.dibit().bits(), 0b11);
+            }
+            other => panic!("expected a symbol, got {other:?}"),
+        }
     }
 
     #[test]

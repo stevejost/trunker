@@ -5,6 +5,7 @@
 //! status symbol appears 12 symbols after sync.
 
 use crate::p25::consts::{DIBITS_PER_STATUS_UPDATE, SYNC_SYMBOLS};
+use crate::p25::soft::SoftDibit;
 use crate::p25::types::Dibit;
 
 /// Status symbol values (TIA-102.BAAA-B §7.4, Table 16).
@@ -45,12 +46,12 @@ impl StatusCode {
 }
 
 /// A classified symbol from the P25 stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StreamSymbol {
     /// A status symbol (to be discarded for data decoding).
     Status(StatusCode),
-    /// A data symbol (to be passed to decoders).
-    Data(Dibit),
+    /// A data symbol, with its soft level (to be passed to decoders).
+    Data(SoftDibit),
 }
 
 /// Separates status symbols from data symbols in a P25 stream.
@@ -77,15 +78,15 @@ impl StatusDeinterleaver {
         }
     }
 
-    /// Classify the given dibit as a status or data symbol.
-    pub fn feed(&mut self, dibit: Dibit) -> StreamSymbol {
+    /// Classify the given symbol as a status or data symbol.
+    pub fn feed(&mut self, symbol: SoftDibit) -> StreamSymbol {
         self.position += 1;
         self.position %= DIBITS_PER_STATUS_UPDATE;
 
         if self.position == 0 {
-            StreamSymbol::Status(StatusCode::from_dibit(dibit))
+            StreamSymbol::Status(StatusCode::from_dibit(symbol.dibit()))
         } else {
-            StreamSymbol::Data(dibit)
+            StreamSymbol::Data(symbol)
         }
     }
 }
@@ -93,6 +94,10 @@ impl StatusDeinterleaver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hard(bits: u8) -> SoftDibit {
+        SoftDibit::hard(Dibit::new(bits))
+    }
 
     #[test]
     fn status_code_from_dibit_roundtrip() {
@@ -129,12 +134,12 @@ mod tests {
 
         // After sync (24 symbols), next 11 should be data
         for _ in 0..11 {
-            let result = deinterleaver.feed(Dibit::new(0b00));
-            assert_eq!(result, StreamSymbol::Data(Dibit::new(0b00)));
+            let result = deinterleaver.feed(hard(0b00));
+            assert_eq!(result, StreamSymbol::Data(hard(0b00)));
         }
 
         // 12th symbol should be status (24 + 12 = 36 = one full period)
-        let result = deinterleaver.feed(Dibit::new(0b00));
+        let result = deinterleaver.feed(hard(0b00));
         assert_eq!(result, StreamSymbol::Status(StatusCode::UnknownTalkAround));
     }
 
@@ -144,25 +149,25 @@ mod tests {
 
         // First 11 data + 1 status
         for _ in 0..11 {
-            deinterleaver.feed(Dibit::new(0b00));
+            deinterleaver.feed(hard(0b00));
         }
-        let result = deinterleaver.feed(Dibit::new(0b00));
+        let result = deinterleaver.feed(hard(0b00));
         assert!(matches!(result, StreamSymbol::Status(_)));
 
         // Next 35 data + 1 status
         for _ in 0..35 {
-            let result = deinterleaver.feed(Dibit::new(0b00));
-            assert_eq!(result, StreamSymbol::Data(Dibit::new(0b00)));
+            let result = deinterleaver.feed(hard(0b00));
+            assert_eq!(result, StreamSymbol::Data(hard(0b00)));
         }
-        let result = deinterleaver.feed(Dibit::new(0b00));
+        let result = deinterleaver.feed(hard(0b00));
         assert!(matches!(result, StreamSymbol::Status(_)));
 
         // And again: 35 data + 1 status
         for _ in 0..35 {
-            let result = deinterleaver.feed(Dibit::new(0b00));
-            assert_eq!(result, StreamSymbol::Data(Dibit::new(0b00)));
+            let result = deinterleaver.feed(hard(0b00));
+            assert_eq!(result, StreamSymbol::Data(hard(0b00)));
         }
-        let result = deinterleaver.feed(Dibit::new(0b00));
+        let result = deinterleaver.feed(hard(0b00));
         assert!(matches!(result, StreamSymbol::Status(_)));
     }
 
@@ -172,21 +177,28 @@ mod tests {
 
         // Advance to first status position
         for _ in 0..11 {
-            deinterleaver.feed(Dibit::new(0b00));
+            deinterleaver.feed(hard(0b00));
         }
 
         // Feed InboundBusy (0b01) at status position
-        let result = deinterleaver.feed(Dibit::new(0b01));
+        let result = deinterleaver.feed(hard(0b01));
         assert_eq!(result, StreamSymbol::Status(StatusCode::InboundBusy));
 
         // Advance to next status position
         for _ in 0..35 {
-            deinterleaver.feed(Dibit::new(0b00));
+            deinterleaver.feed(hard(0b00));
         }
 
         // Feed InboundIdle (0b11) at status position
-        let result = deinterleaver.feed(Dibit::new(0b11));
+        let result = deinterleaver.feed(hard(0b11));
         assert_eq!(result, StreamSymbol::Status(StatusCode::InboundIdle));
+    }
+
+    #[test]
+    fn data_symbols_keep_their_soft_level() {
+        let mut deinterleaver = StatusDeinterleaver::new();
+        let symbol = SoftDibit::new(Dibit::new(0b01), 2.4);
+        assert_eq!(deinterleaver.feed(symbol), StreamSymbol::Data(symbol));
     }
 
     #[test]
@@ -195,8 +207,8 @@ mod tests {
 
         // Feed different dibit values and verify they are preserved
         for value in 0..=3u8 {
-            let result = deinterleaver.feed(Dibit::new(value));
-            assert_eq!(result, StreamSymbol::Data(Dibit::new(value)));
+            let result = deinterleaver.feed(hard(value));
+            assert_eq!(result, StreamSymbol::Data(hard(value)));
         }
     }
 }

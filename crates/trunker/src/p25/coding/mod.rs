@@ -4,6 +4,7 @@
 //! interface for voice frames, link control, and header data blocks.
 
 pub mod bmcf;
+mod chase;
 pub mod cyclic;
 pub mod galois;
 pub mod golay;

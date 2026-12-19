@@ -21,10 +21,11 @@ use crate::p25::consts::{
     DATA_FRAG_DIBITS, EXTRA_HEXBITS, EXTRA_PIECE_DIBITS, EXTRA_WORD_DIBITS, VOICE_FRAME_DIBITS,
 };
 use crate::p25::error::P25Error;
+use crate::p25::soft::SoftDibit;
 use crate::p25::types::{Dibit, Hexbit};
 use crate::p25::voice::control::{LINK_CONTROL_BYTES, LinkControlFields};
 use crate::p25::voice::crypto::{CRYPTO_CONTROL_BYTES, CryptoControlFields};
-use crate::p25::voice::frame::VoiceFrame;
+use crate::p25::voice::frame::{VoiceDecoding, VoiceFrame};
 
 // ---------------------------------------------------------------------------
 // Frame group events
@@ -250,8 +251,10 @@ pub struct FrameGroupReceiver {
     group_type: FrameGroupType,
     /// Current state in the frame group structure.
     state: State,
-    /// Current voice frame dibit buffer (fixed-size, indexed by `frame_buffer_count`).
-    frame_buffer: [Dibit; VOICE_FRAME_DIBITS],
+    /// Current voice frame symbol buffer (fixed-size, indexed by `frame_buffer_count`).
+    frame_buffer: [SoftDibit; VOICE_FRAME_DIBITS],
+    /// How voice frames are decoded: soft or hard decisions.
+    decoding: VoiceDecoding,
     /// Number of dibits collected in the current frame.
     frame_buffer_count: usize,
     /// Extra piece accumulator (persists across pieces).
@@ -265,12 +268,14 @@ pub struct FrameGroupReceiver {
 }
 
 impl FrameGroupReceiver {
-    /// Create a new frame group receiver for the given type.
-    pub fn new(group_type: FrameGroupType) -> Self {
+    /// Create a new frame group receiver for the given type, decoding its
+    /// voice frames as `decoding` says.
+    pub fn new(group_type: FrameGroupType, decoding: VoiceDecoding) -> Self {
         Self {
             group_type,
             state: State::VoiceFrame,
-            frame_buffer: [Dibit::new(0); VOICE_FRAME_DIBITS],
+            frame_buffer: [SoftDibit::hard(Dibit::new(0)); VOICE_FRAME_DIBITS],
+            decoding,
             frame_buffer_count: 0,
             extra: ExtraReceiver::new(),
             data_fragment: DataFragmentReceiver::new(),
@@ -284,22 +289,23 @@ impl FrameGroupReceiver {
         matches!(self.state, State::Done)
     }
 
-    /// Feed one data dibit into the receiver.
+    /// Feed one data symbol into the receiver.
     ///
     /// Returns an event when a component is decoded, or `None` when more
-    /// dibits are needed.
-    pub fn feed(&mut self, dibit: Dibit) -> Option<FrameGroupEvent> {
+    /// symbols are needed. Only voice frames use the soft level; the extra
+    /// pieces and the low-speed data are decoded from the hard dibit.
+    pub fn feed(&mut self, symbol: SoftDibit) -> Option<FrameGroupEvent> {
         match self.state {
-            State::VoiceFrame => self.feed_voice_frame(dibit),
-            State::Extra => self.feed_extra(dibit),
-            State::DataFragment => self.feed_data_fragment(dibit),
+            State::VoiceFrame => self.feed_voice_frame(symbol),
+            State::Extra => self.feed_extra(symbol.dibit()),
+            State::DataFragment => self.feed_data_fragment(symbol.dibit()),
             State::Done => None,
         }
     }
 
-    /// Collect a voice frame dibit.
-    fn feed_voice_frame(&mut self, dibit: Dibit) -> Option<FrameGroupEvent> {
-        self.frame_buffer[self.frame_buffer_count] = dibit;
+    /// Collect a voice frame symbol.
+    fn feed_voice_frame(&mut self, symbol: SoftDibit) -> Option<FrameGroupEvent> {
+        self.frame_buffer[self.frame_buffer_count] = symbol;
         self.frame_buffer_count += 1;
 
         if self.frame_buffer_count < VOICE_FRAME_DIBITS {
@@ -323,6 +329,7 @@ impl FrameGroupReceiver {
 
         Some(FrameGroupEvent::VoiceFrame(VoiceFrame::decode(
             &frame_array,
+            self.decoding,
         )))
     }
 
@@ -531,7 +538,7 @@ mod tests {
     fn feed_all(recv: &mut FrameGroupReceiver, dibits: &[Dibit]) -> Vec<FrameGroupEvent> {
         dibits
             .iter()
-            .filter_map(|&dibit| recv.feed(dibit))
+            .filter_map(|&dibit| recv.feed(SoftDibit::hard(dibit)))
             .collect()
     }
 
@@ -643,14 +650,14 @@ mod tests {
 
     #[test]
     fn frame_group_receiver_counts_frames() {
-        let mut recv = FrameGroupReceiver::new(FrameGroupType::LinkControl);
+        let mut recv = FrameGroupReceiver::new(FrameGroupType::LinkControl, VoiceDecoding::Soft);
 
         let frame = build_zero_voice_frame();
 
         // Feed frame 1.
         let mut events = Vec::new();
         for dibit in &frame {
-            if let Some(event) = recv.feed(*dibit) {
+            if let Some(event) = recv.feed(SoftDibit::hard(*dibit)) {
                 events.push(event);
             }
         }
@@ -662,7 +669,7 @@ mod tests {
 
     #[test]
     fn frame_group_receiver_full_ldu1() {
-        let mut recv = FrameGroupReceiver::new(FrameGroupType::LinkControl);
+        let mut recv = FrameGroupReceiver::new(FrameGroupType::LinkControl, VoiceDecoding::Soft);
         let ldu1 = build_ldu1(&build_zero_voice_frame(), &build_data_fragment(0x42, 0x37));
 
         let events = feed_all(&mut recv, &ldu1);
@@ -700,8 +707,8 @@ mod tests {
     /// decodes cleanly, at its place.
     fn assert_frame_9_aligned_despite_lsd_errors(errors: [u16; 2]) {
         let frame = build_voice_frame(&[0x123, 0x456, 0x789, 0xABC, 0x1F0, 0x2E1, 0x3D2, 0x55]);
-        let expected = VoiceFrame::decode(&frame);
-        let mut recv = FrameGroupReceiver::new(FrameGroupType::LinkControl);
+        let expected = VoiceFrame::decode(&frame.map(SoftDibit::hard), VoiceDecoding::Soft);
+        let mut recv = FrameGroupReceiver::new(FrameGroupType::LinkControl, VoiceDecoding::Soft);
         let ldu1 = build_ldu1(&frame, &build_data_fragment_with_errors(0x42, 0x37, errors));
 
         let events = feed_all(&mut recv, &ldu1);

@@ -10,6 +10,7 @@ pub mod interleave;
 pub mod nid;
 pub mod receiver;
 pub mod service_options;
+pub mod soft;
 pub mod status;
 pub mod system_time;
 pub mod trellis;

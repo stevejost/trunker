@@ -12,13 +12,6 @@ pub enum P25Error {
         actual: u16,
     },
 
-    /// Trellis decoding failed.
-    #[error("trellis decode error: {reason}")]
-    TrellisDecode {
-        /// Description of what went wrong.
-        reason: String,
-    },
-
     /// Frame sync not found within expected window.
     #[error("frame sync not found")]
     NoFrameSync,
@@ -99,17 +92,6 @@ mod tests {
         assert_eq!(
             format!("{err}"),
             "payload too short: expected 12 bytes, got 8"
-        );
-    }
-
-    #[test]
-    fn trellis_decode_display() {
-        let err = P25Error::TrellisDecode {
-            reason: "invalid constellation point".to_string(),
-        };
-        assert_eq!(
-            format!("{err}"),
-            "trellis decode error: invalid constellation point"
         );
     }
 

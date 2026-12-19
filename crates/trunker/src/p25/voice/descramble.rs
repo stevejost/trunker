@@ -8,6 +8,7 @@
 //! Chunk sizes: u_0=23, u_1=23, u_2=23, u_3=23, u_4=15, u_5=15, u_6=15, u_7=7.
 //! Total: 144 bits = 72 dibits x 2 bits.
 
+use crate::p25::soft::SoftDibit;
 use crate::p25::types::Dibit;
 
 /// Number of dibits in a single IMBE voice frame.
@@ -18,34 +19,77 @@ pub const VOICE_FRAME_DIBITS: usize = 72;
 /// Returns the chunk as a right-aligned integer: u_0..u_3 are 23 bits,
 /// u_4..u_6 are 15 bits, and u_7 is 7 bits.
 pub fn descramble(dibits: &[Dibit; VOICE_FRAME_DIBITS], index: usize) -> u32 {
-    debug_assert!(index < 8, "chunk index must be 0..8, got {index}");
+    chunk_bits(index).fold(0u32, |word, bit| {
+        (word << 1) | u32::from(bit.of(dibits[bit.dibit_index]))
+    })
+}
 
-    let segments = &CHUNKS[index];
-    let mut word = 0u32;
+/// The reliability of every bit of chunk `index` (0..7), in levels (see
+/// [`SoftDibit`]), taken through the same zigzag as [`descramble`].
+///
+/// `N` is the chunk's width, and `reliabilities[i]` belongs to bit `i` of
+/// the descrambled word, bit 0 the least significant: the chunk is read
+/// most significant bit first, so its k-th bit is bit `N − 1 − k`. PN
+/// descrambling flips bits but not how sure they are, so the same
+/// reliabilities hold after it.
+pub fn reliabilities<const N: usize>(
+    symbols: &[SoftDibit; VOICE_FRAME_DIBITS],
+    index: usize,
+) -> [f32; N] {
+    debug_assert_eq!(
+        chunk_bits(index).count(),
+        N,
+        "chunk u_{index} is not {N} bits wide"
+    );
+    let mut reliabilities = [0.0; N];
+    for (position, bit) in chunk_bits(index).take(N).enumerate() {
+        reliabilities[N - 1 - position] = bit_reliability(symbols[bit.dibit_index], bit.high);
+    }
+    reliabilities
+}
 
-    for segment in segments.iter() {
-        if segment.count == 0 {
-            break;
-        }
+/// The reliability of one bit of `symbol`: the most significant bit if
+/// `high`, else the least significant (0 where the soft level contradicts
+/// the hard decision, see [`SoftDibit`]).
+fn bit_reliability(symbol: SoftDibit, high: bool) -> f32 {
+    if high {
+        symbol.msb_reliability()
+    } else {
+        symbol.lsb_reliability()
+    }
+}
 
-        let mut dibit_index = segment.start;
-        let mut use_high = segment.start_high;
+/// Where one chunk bit sits: a dibit and which of its two bits.
+#[derive(Clone, Copy)]
+struct BitPosition {
+    /// The dibit's index within the frame.
+    dibit_index: usize,
+    /// The most significant bit if true, else the least significant.
+    high: bool,
+}
 
-        for _ in 0..segment.count {
-            let dibit = dibits[dibit_index].bits();
-            let bit = if use_high {
-                (dibit >> 1) & 1
-            } else {
-                dibit & 1
-            };
-            word = (word << 1) | bit as u32;
-
-            dibit_index += 3;
-            use_high = !use_high;
+impl BitPosition {
+    /// This bit of `dibit`.
+    fn of(self, dibit: Dibit) -> u8 {
+        if self.high {
+            dibit.bits() >> 1
+        } else {
+            dibit.bits() & 1
         }
     }
+}
 
-    word
+/// The bits of chunk `index` (0..8) in the order they are read, most
+/// significant first: each segment steps 3 dibits forward and alternates
+/// between the high and low bit.
+fn chunk_bits(index: usize) -> impl Iterator<Item = BitPosition> {
+    debug_assert!(index < 8, "chunk index must be 0..8, got {index}");
+    CHUNKS[index].iter().flat_map(|segment| {
+        (0..segment.count).map(move |step| BitPosition {
+            dibit_index: segment.start + 3 * step,
+            high: segment.start_high == step.is_multiple_of(2),
+        })
+    })
 }
 
 /// A zigzag segment: starting dibit index, whether to start with the high
@@ -220,5 +264,43 @@ mod tests {
         let u0 = descramble(&dibits, 0);
         // u_0 MSB should be 1, all others 0.
         assert_eq!(u0, 1 << 22);
+    }
+
+    /// Reliabilities of chunk `index` as a vector, whatever its width.
+    fn chunk_reliabilities(symbols: &[SoftDibit; VOICE_FRAME_DIBITS], index: usize) -> Vec<f32> {
+        match index {
+            0..=3 => reliabilities::<23>(symbols, index).to_vec(),
+            4..=6 => reliabilities::<15>(symbols, index).to_vec(),
+            _ => reliabilities::<7>(symbols, index).to_vec(),
+        }
+    }
+
+    #[test]
+    fn reliabilities_follow_the_bits_through_the_zigzag() {
+        // One symbol at +0.5: its high bit (the sign) has reliability 0.5
+        // and its low bit 1.5; every other bit sits at an ideal level,
+        // reliability 1. Each must land where descramble puts that bit.
+        let clean = [Dibit::new(0); VOICE_FRAME_DIBITS];
+        for target in 0..VOICE_FRAME_DIBITS {
+            let mut symbols = clean.map(SoftDibit::hard);
+            symbols[target] = SoftDibit::new(Dibit::new(0b00), 0.5);
+            for (high, expected) in [(true, 0.5), (false, 1.5)] {
+                let mut flipped = clean;
+                flipped[target] = Dibit::new(if high { 0b10 } else { 0b01 });
+                let (index, bit) = (0..8)
+                    .find_map(|index| {
+                        let word = descramble(&flipped, index);
+                        (word != 0).then(|| (index, word.trailing_zeros() as usize))
+                    })
+                    .unwrap();
+                let reliabilities = chunk_reliabilities(&symbols, index);
+                assert_eq!(reliabilities[bit], expected, "dibit {target}, u_{index}");
+                let others = reliabilities.iter().enumerate().filter(|&(i, _)| i != bit);
+                for (i, &reliability) in others {
+                    let sure = reliability == 1.0 || reliability == 1.5 || reliability == 0.5;
+                    assert!(sure, "dibit {target}: u_{index} bit {i} is {reliability}");
+                }
+            }
+        }
     }
 }

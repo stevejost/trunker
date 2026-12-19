@@ -10,11 +10,42 @@
 //! 4. Golay(23,12) decode u_1..u_3 (higher-priority voice data)
 //! 5. Hamming(15,11) decode u_4..u_6 (lower-priority voice data)
 //! 6. u_7 passes through unprotected (7 bits)
+//!
+//! # Soft decisions (#167)
+//!
+//! The default is [`VoiceDecoding::Hard`]. With [`VoiceDecoding::Soft`]
+//! (the bench's `voice.soft_decision`), steps 2, 4 and 5 use Chase-2
+//! decoding: each bit's reliability comes from its symbol's soft level,
+//! through the same zigzag as the bit itself. The error count of a chunk
+//! is still the Hamming distance from the received hard word to the chosen
+//! codeword, so the vocoder's repeat and mute rules (TIA-102.BABA Eqs
+//! 96–98) read it as before. Per chunk it is never below the hard
+//! decoder's count, and a chunk whose received word is a codeword decodes
+//! to that codeword with no errors either way. Above the guaranteed radius
+//! (3 for Golay, 1 for Hamming), where the hard decoder can only report
+//! its wrong guess as 3 or 1 errors, the soft decoder reports up to 7 or 5.
+//!
+//! Per frame the total can fall: a different u_0 is a different PN seed,
+//! so u_1..u_6 are descrambled, and counted, differently. Soft voice
+//! decoding stays off by default until real-signal evidence shows the
+//! frames it changes are more often right (#167).
 
 use super::descramble::{self, VOICE_FRAME_DIBITS};
 use super::pn::PseudoRandom;
 use crate::p25::coding::{golay, hamming};
+use crate::p25::soft::SoftDibit;
 use crate::p25::types::Dibit;
+
+/// How the voice frame FEC decides each chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VoiceDecoding {
+    /// Chase-2 on the symbols' soft levels (#167). Bench only, for A/B
+    /// (`voice.soft_decision`, docs/TUNING.md).
+    Soft,
+    /// Hard decisions only: the slicer's dibits. The default.
+    #[default]
+    Hard,
+}
 
 /// Decoded IMBE voice frame containing 88 bits of voice data.
 #[derive(Clone, Debug)]
@@ -26,28 +57,36 @@ pub struct VoiceFrame {
     /// - u_7: 7 bits (unprotected)
     pub chunks: [u32; 8],
 
-    /// Number of FEC errors corrected in each chunk u_0 through u_6.
+    /// Bit errors in each chunk u_0 through u_6: the Hamming distance from
+    /// the received word to the decoded codeword (at most 3 per Golay and
+    /// 1 per Hamming chunk decoded hard, 7 and 5 decoded soft).
     ///
     /// u_7 has no FEC so it is not included.
     pub errors: [usize; 7],
 }
 
 impl VoiceFrame {
-    /// Decode a voice frame from 72 coded, PN-scrambled, interleaved dibits.
+    /// Decode a voice frame from 72 coded, PN-scrambled, interleaved
+    /// symbols, deciding each chunk as `decoding` says.
     ///
     /// Returns the decoded frame with IMBE data chunks and error counts.
     /// Decoding cannot fail: Golay (23,12) and Hamming (15,11) are perfect
     /// codes, so every received word decodes to some codeword. Frames with
     /// more errors than the codes correct carry high error counts, which
     /// the vocoder's repeat and mute rules act on (TIA-102.BABA).
-    pub fn decode(dibits: &[Dibit; VOICE_FRAME_DIBITS]) -> Self {
+    pub fn decode(symbols: &[SoftDibit; VOICE_FRAME_DIBITS], decoding: VoiceDecoding) -> Self {
+        let dibits = symbols.map(SoftDibit::dibit);
+        let chunk = ChunkDecoder {
+            symbols,
+            dibits: &dibits,
+            decoding,
+        };
         let mut chunks = [0u32; 8];
         let mut errors = [0usize; 7];
 
         // Step 1: Decode u_0 (no PN scrambling) to get the 12-bit PN seed.
-        let (seed, err) = golay::standard::decode(descramble::descramble(dibits, 0));
-
-        chunks[0] = seed as u32;
+        let (seed, err) = chunk.golay(0, 0);
+        chunks[0] = u32::from(seed);
         errors[0] = err;
 
         // Step 2: Initialize PN generator from the seed.
@@ -55,28 +94,20 @@ impl VoiceFrame {
 
         // Step 3: Decode u_1..u_3 (Golay-protected, PN-scrambled).
         for index in 1..=3 {
-            let scrambled = descramble::descramble(dibits, index);
-            let coded = scrambled ^ pn.next_23();
-
-            let (data, err) = golay::standard::decode(coded);
-
-            chunks[index] = data as u32;
+            let (data, err) = chunk.golay(index, pn.next_23());
+            chunks[index] = u32::from(data);
             errors[index] = err;
         }
 
         // Step 4: Decode u_4..u_6 (Hamming-protected, PN-scrambled).
         for index in 4..=6 {
-            let scrambled = descramble::descramble(dibits, index);
-            let coded = scrambled ^ pn.next_15();
-
-            let (data, err) = hamming::standard::decode(coded as u16);
-
-            chunks[index] = data as u32;
+            let (data, err) = chunk.hamming(index, pn.next_15());
+            chunks[index] = u32::from(data);
             errors[index] = err;
         }
 
         // Step 5: u_7 is unprotected (7 bits, no FEC, no PN).
-        chunks[7] = descramble::descramble(dibits, 7);
+        chunks[7] = descramble::descramble(&dibits, 7);
 
         Self { chunks, errors }
     }
@@ -87,11 +118,67 @@ impl VoiceFrame {
     }
 }
 
+/// Decodes the FEC-protected chunks of one voice frame.
+struct ChunkDecoder<'a> {
+    /// The frame's symbols, for the bit reliabilities.
+    symbols: &'a [SoftDibit; VOICE_FRAME_DIBITS],
+    /// The frame's hard decisions.
+    dibits: &'a [Dibit; VOICE_FRAME_DIBITS],
+    /// Soft or hard decisions.
+    decoding: VoiceDecoding,
+}
+
+impl ChunkDecoder<'_> {
+    /// Golay (23,12) decode chunk `index` after XOR with the PN `mask`:
+    /// `(data, errors)`.
+    fn golay(&self, index: usize, mask: u32) -> (u16, usize) {
+        let word = descramble::descramble(self.dibits, index) ^ mask;
+        match self.decoding {
+            VoiceDecoding::Soft => golay::standard::decode_soft(
+                word,
+                &descramble::reliabilities::<{ golay::standard::CODEWORD_BITS }>(
+                    self.symbols,
+                    index,
+                ),
+            ),
+            VoiceDecoding::Hard => golay::standard::decode(word),
+        }
+    }
+
+    /// Hamming (15,11) decode chunk `index` after XOR with the PN `mask`:
+    /// `(data, errors)`.
+    fn hamming(&self, index: usize, mask: u32) -> (u16, usize) {
+        // A Hamming chunk and its mask are 15 bits wide, so the cast keeps
+        // every bit.
+        let word = (descramble::descramble(self.dibits, index) ^ mask) as u16;
+        match self.decoding {
+            VoiceDecoding::Soft => hamming::standard::decode_soft(
+                word,
+                &descramble::reliabilities::<{ hamming::standard::CODEWORD_BITS }>(
+                    self.symbols,
+                    index,
+                ),
+            ),
+            VoiceDecoding::Hard => hamming::standard::decode(word),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::p25::coding::{golay, hamming};
+    use crate::p25::soft::ideal_level;
     use crate::p25::voice::pn::PseudoRandom;
+
+    /// Both decodings, for behaviour they share.
+    const DECODINGS: [VoiceDecoding; 2] = [VoiceDecoding::Soft, VoiceDecoding::Hard];
+
+    /// Decode `dibits` with every symbol at its ideal level: all bits
+    /// equally reliable.
+    fn decode(dibits: &[Dibit; VOICE_FRAME_DIBITS], decoding: VoiceDecoding) -> VoiceFrame {
+        VoiceFrame::decode(&dibits.map(SoftDibit::hard), decoding)
+    }
 
     /// Build a clean (error-free) voice frame from known chunk values.
     ///
@@ -187,12 +274,13 @@ mod tests {
     fn decode_clean_frame_all_zeros() {
         let data = [0u32; 8];
         let dibits = build_test_frame(&data);
-        let frame = VoiceFrame::decode(&dibits);
-
-        for i in 0..8 {
-            assert_eq!(frame.chunks[i], 0, "chunk u_{i} should be 0");
+        for decoding in DECODINGS {
+            let frame = decode(&dibits, decoding);
+            for i in 0..8 {
+                assert_eq!(frame.chunks[i], 0, "chunk u_{i} should be 0");
+            }
+            assert_eq!(frame.total_errors(), 0);
         }
-        assert_eq!(frame.total_errors(), 0);
     }
 
     #[test]
@@ -208,15 +296,16 @@ mod tests {
             0x7F,  // u_7: 7-bit unprotected
         ];
         let dibits = build_test_frame(&data);
-        let frame = VoiceFrame::decode(&dibits);
-
-        for (i, (&got, &want)) in frame.chunks.iter().zip(&data).enumerate() {
-            assert_eq!(
-                got, want,
-                "chunk u_{i} mismatch: got {got:#X}, expected {want:#X}"
-            );
+        for decoding in DECODINGS {
+            let frame = decode(&dibits, decoding);
+            for (i, (&got, &want)) in frame.chunks.iter().zip(&data).enumerate() {
+                assert_eq!(
+                    got, want,
+                    "chunk u_{i} mismatch: got {got:#X}, expected {want:#X}"
+                );
+            }
+            assert_eq!(frame.total_errors(), 0);
         }
-        assert_eq!(frame.total_errors(), 0);
     }
 
     #[test]
@@ -229,14 +318,15 @@ mod tests {
         dibits[0] = Dibit::new(dibits[0].bits() ^ 1);
         dibits[10] = Dibit::new(dibits[10].bits() ^ 2);
 
-        let frame = VoiceFrame::decode(&dibits);
-
-        // Even with bit errors, the data should decode correctly.
-        for (i, (&got, &want)) in frame.chunks.iter().zip(&data).enumerate() {
-            assert_eq!(got, want, "chunk u_{i} mismatch after error correction");
+        for decoding in DECODINGS {
+            let frame = decode(&dibits, decoding);
+            // Even with bit errors, the data should decode correctly.
+            for (i, (&got, &want)) in frame.chunks.iter().zip(&data).enumerate() {
+                assert_eq!(got, want, "chunk u_{i} mismatch after error correction");
+            }
+            // Should have some corrected errors
+            assert!(frame.total_errors() > 0);
         }
-        // Should have some corrected errors
-        assert!(frame.total_errors() > 0);
     }
 
     #[test]
@@ -251,14 +341,17 @@ mod tests {
             for chunk in [0, 3] {
                 let mut coded = clean;
                 coded[chunk] ^= pattern;
-                let frame = VoiceFrame::decode(&scramble_into_dibits(&coded));
-                assert_eq!(frame.chunks, data);
-                assert_eq!(
-                    frame.errors[chunk],
-                    pattern.count_ones() as usize,
-                    "u_{chunk}, error pattern {pattern:#025b}"
-                );
-                assert_eq!(frame.total_errors(), pattern.count_ones() as usize);
+                let dibits = scramble_into_dibits(&coded);
+                for decoding in DECODINGS {
+                    let frame = decode(&dibits, decoding);
+                    assert_eq!(frame.chunks, data);
+                    assert_eq!(
+                        frame.errors[chunk],
+                        pattern.count_ones() as usize,
+                        "u_{chunk}, error pattern {pattern:#025b}, {decoding:?}"
+                    );
+                    assert_eq!(frame.total_errors(), pattern.count_ones() as usize);
+                }
             }
         }
     }
@@ -272,9 +365,13 @@ mod tests {
         for (index, dibit) in dibits.iter_mut().enumerate() {
             *dibit = Dibit::new((index * 7 + index / 5) as u8 & 0b11);
         }
-        let frame = VoiceFrame::decode(&dibits);
+        let frame = decode(&dibits, VoiceDecoding::Hard);
         assert!(frame.errors[..4].iter().all(|&errors| errors <= 3));
         assert!(frame.errors[4..].iter().all(|&errors| errors <= 1));
+        // Chase-2 flips at most 4 more bits than the hard decoder's radius.
+        let frame = decode(&dibits, VoiceDecoding::Soft);
+        assert!(frame.errors[..4].iter().all(|&errors| errors <= 7));
+        assert!(frame.errors[4..].iter().all(|&errors| errors <= 5));
     }
 
     #[test]
@@ -284,8 +381,10 @@ mod tests {
             let mut data = [0u32; 8];
             data[7] = val;
             let dibits = build_test_frame(&data);
-            let frame = VoiceFrame::decode(&dibits);
-            assert_eq!(frame.chunks[7], val, "u_7 should be {val:#X}");
+            for decoding in DECODINGS {
+                let frame = decode(&dibits, decoding);
+                assert_eq!(frame.chunks[7], val, "u_7 should be {val:#X}");
+            }
         }
     }
 
@@ -293,7 +392,7 @@ mod tests {
     fn total_errors_sums_all_chunks() {
         let data = [0u32; 8];
         let dibits = build_test_frame(&data);
-        let frame = VoiceFrame::decode(&dibits);
+        let frame = decode(&dibits, VoiceDecoding::Soft);
         assert_eq!(frame.total_errors(), 0);
         assert_eq!(frame.total_errors(), frame.errors.iter().sum::<usize>());
     }
@@ -308,12 +407,190 @@ mod tests {
         let dibits_a = build_test_frame(&data_a);
         let dibits_b = build_test_frame(&data_b);
 
-        let frame_a = VoiceFrame::decode(&dibits_a);
-        let frame_b = VoiceFrame::decode(&dibits_b);
+        let frame_a = decode(&dibits_a, VoiceDecoding::Soft);
+        let frame_b = decode(&dibits_b, VoiceDecoding::Soft);
 
         assert_eq!(frame_a.chunks[0], 0x001);
         assert_eq!(frame_b.chunks[0], 0x002);
         assert_eq!(frame_a.chunks[1], 0x100);
         assert_eq!(frame_b.chunks[1], 0x100);
+    }
+
+    /// Where bit `bit` (bit 0 the least significant) of coded chunk
+    /// `chunk` lands: its dibit, and whether it is that dibit's high bit.
+    fn bit_location(chunk: usize, bit: u32) -> (usize, bool) {
+        let clean = scramble_into_dibits(&[0; 8]);
+        let mut coded = [0u32; 8];
+        coded[chunk] = 1 << bit;
+        let flipped = scramble_into_dibits(&coded);
+        let index = (0..VOICE_FRAME_DIBITS)
+            .find(|&index| flipped[index] != clean[index])
+            .unwrap();
+        (index, flipped[index].bits() & 0b10 != 0)
+    }
+
+    /// `symbol` moved to 0.1 level from the boundary of its high or low
+    /// bit, on its own side: the slicer's decision stands, but barely.
+    fn weaken(symbol: SoftDibit, high: bool) -> SoftDibit {
+        let level = symbol.level();
+        let magnitude: f32 = match (high, level.abs() > 2.0) {
+            // The sign flips at 0 for ±1 and at ±4 for ±3.
+            (true, false) => 0.1,
+            (true, true) => 3.9,
+            // Inner or outer flips at ±2.
+            (false, false) => 1.9,
+            (false, true) => 2.1,
+        };
+        SoftDibit::new(symbol.dibit(), magnitude.copysign(level))
+    }
+
+    /// The frame for `data` with `bits` of coded chunk `chunk` flipped,
+    /// and the symbols carrying those bits weakened.
+    fn frame_with_weak_errors(data: &[u32; 8], chunk: usize, bits: &[u32]) -> [SoftDibit; 72] {
+        let mut coded = build_coded_chunks(data);
+        for &bit in bits {
+            coded[chunk] ^= 1 << bit;
+        }
+        let mut symbols = scramble_into_dibits(&coded).map(SoftDibit::hard);
+        for &bit in bits {
+            let (index, high) = bit_location(chunk, bit);
+            symbols[index] = weaken(symbols[index], high);
+        }
+        symbols
+    }
+
+    #[test]
+    fn soft_decisions_correct_four_weak_errors_in_a_golay_chunk() {
+        let data = [0x9C4, 0x456, 0x789, 0xABC, 0x3FF, 0x555, 0x001, 0x2A];
+        let symbols = frame_with_weak_errors(&data, 1, &[2, 9, 15, 21]);
+
+        let soft = VoiceFrame::decode(&symbols, VoiceDecoding::Soft);
+        assert_eq!(soft.chunks, data);
+        // The count is the distance from the received word: all 4 flips.
+        assert_eq!(soft.errors, [0, 4, 0, 0, 0, 0, 0]);
+
+        // Beyond its radius the hard decoder picks a wrong codeword, 3
+        // bits away, and reports 3 errors.
+        let hard = VoiceFrame::decode(&symbols, VoiceDecoding::Hard);
+        assert_ne!(hard.chunks[1], data[1]);
+        assert_eq!(hard.errors, [0, 3, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn soft_decisions_correct_the_pn_seed_and_so_the_whole_frame() {
+        // u_0 seeds the PN of u_1..u_6: a wrong hard u_0 garbles them all.
+        let data = [0x123, 0x456, 0x789, 0xABC, 0x3FF, 0x555, 0x001, 0x2A];
+        let symbols = frame_with_weak_errors(&data, 0, &[0, 7, 13, 22]);
+
+        let soft = VoiceFrame::decode(&symbols, VoiceDecoding::Soft);
+        assert_eq!(soft.chunks, data);
+        assert_eq!(soft.errors, [4, 0, 0, 0, 0, 0, 0]);
+        let hard = VoiceFrame::decode(&symbols, VoiceDecoding::Hard);
+        assert_ne!(hard.chunks[0], data[0]);
+    }
+
+    #[test]
+    fn soft_decisions_correct_two_weak_errors_in_a_hamming_chunk_against_a_sure_bit() {
+        let data = [0x9C4, 0x456, 0x789, 0xABC, 0x3FF, 0x555, 0x001, 0x2A];
+        let mut symbols = frame_with_weak_errors(&data, 5, &[3, 11]);
+
+        // Beyond its radius the hard decoder flips one more bit, to a
+        // wrong codeword 1 bit away.
+        let hard = VoiceFrame::decode(&symbols, VoiceDecoding::Hard);
+        assert_ne!(hard.chunks[5], data[5]);
+        assert_eq!(hard.errors, [0, 0, 0, 0, 0, 1, 0]);
+
+        // With every other bit as sure as that one, the override margin
+        // keeps the hard decode: two bits at 0.1 against one at 1 is not
+        // enough (OVERRIDE_MARGIN in coding/chase.rs).
+        let soft = VoiceFrame::decode(&symbols, VoiceDecoding::Soft);
+        assert_eq!(soft.chunks, hard.chunks);
+
+        // When the bit the hard decoder flips is as sure as a bit can be,
+        // Chase-2 overrules it, and counts the two real errors.
+        // u_5's PN mask follows those of u_1..u_3 and u_4.
+        let mut pn = PseudoRandom::new(data[0] as u16);
+        for _ in 1..=3 {
+            pn.next_23();
+        }
+        pn.next_15();
+        let received = descramble::descramble(&symbols.map(SoftDibit::dibit), 5) ^ pn.next_15();
+        let corrected = hamming::standard::encode(hard.chunks[5] as u16) as u32;
+        let flipped_bit = (received ^ corrected).trailing_zeros();
+        let (index, high) = bit_location(5, flipped_bit);
+        let sign = symbols[index].level().signum();
+        // ±2 is 2 levels from the sign boundaries; 0 and ±4 are 2 levels
+        // from the inner/outer boundary.
+        let sure = match (high, symbols[index].level().abs() > 2.0) {
+            (true, _) => 2.0,
+            (false, false) => 0.0,
+            (false, true) => 4.0,
+        };
+        symbols[index] = SoftDibit::new(symbols[index].dibit(), sign * sure);
+
+        let soft = VoiceFrame::decode(&symbols, VoiceDecoding::Soft);
+        assert_eq!(soft.chunks, data);
+        assert_eq!(soft.errors, [0, 0, 0, 0, 0, 2, 0]);
+    }
+
+    #[test]
+    fn errors_on_confident_bits_are_left_to_the_hard_decoder() {
+        // The same four errors on fully reliable symbols: nothing marks
+        // them, so Chase-2 keeps the hard decode.
+        let data = [0x9C4, 0x456, 0x789, 0xABC, 0x3FF, 0x555, 0x001, 0x2A];
+        let mut coded = build_coded_chunks(&data);
+        coded[1] ^= (1 << 2) | (1 << 9) | (1 << 15) | (1 << 21);
+        let symbols = scramble_into_dibits(&coded).map(SoftDibit::hard);
+        let soft = VoiceFrame::decode(&symbols, VoiceDecoding::Soft);
+        let hard = VoiceFrame::decode(&symbols, VoiceDecoding::Hard);
+        assert_eq!(soft.chunks, hard.chunks);
+        assert_eq!(soft.errors, hard.errors);
+    }
+
+    /// Deterministic xorshift for the noisy-frame test.
+    fn next_random(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    #[test]
+    fn soft_error_counts_never_fall_below_hard_and_clean_frames_agree() {
+        // Random levels: each symbol near a random ideal level, with the
+        // slicer's decision from the nominal thresholds.
+        let mut state = 0x9E37_79B9_7F4A_7C15;
+        let mut overrides = 0;
+        for _ in 0..2000 {
+            let symbols: [SoftDibit; VOICE_FRAME_DIBITS] = std::array::from_fn(|_| {
+                let random = next_random(&mut state);
+                let sent = ideal_level(Dibit::new((random & 0b11) as u8));
+                let noise = ((random >> 8) % 2001) as f32 / 1000.0 - 1.0;
+                let level = sent + 1.6 * noise;
+                let dibit = match level {
+                    l if l > 2.0 => 0b01,
+                    l if l > 0.0 => 0b00,
+                    l if l > -2.0 => 0b10,
+                    _ => 0b11,
+                };
+                SoftDibit::new(Dibit::new(dibit), level)
+            });
+            let soft = VoiceFrame::decode(&symbols, VoiceDecoding::Soft);
+            let hard = VoiceFrame::decode(&symbols, VoiceDecoding::Hard);
+            // Per chunk only while both read the same words: a different
+            // u_0 seeds a different PN mask for u_1..u_6.
+            let same_seed = soft.chunks[0] == hard.chunks[0];
+            let compared = if same_seed { 7 } else { 1 };
+            for chunk in 0..compared {
+                assert!(soft.errors[chunk] >= hard.errors[chunk], "u_{chunk}");
+            }
+            assert_eq!(soft.total_errors() == 0, hard.total_errors() == 0);
+            if soft.total_errors() == 0 {
+                assert_eq!(soft.chunks, hard.chunks);
+            }
+            overrides += usize::from(soft.chunks != hard.chunks);
+        }
+        // The noise is heavy enough that Chase-2 overrules some frames.
+        assert!(overrides > 0);
     }
 }

@@ -1,10 +1,12 @@
 //! Half-rate trellis (convolutional) coding for P25 TSBK payloads.
 //!
 //! Encoding maps each input dibit to a pair of output dibits using a 4-state
-//! finite state machine. Decoding uses the Viterbi algorithm with truncated
-//! history to find the most likely input sequence.
+//! finite state machine (TIA-102.BAAA-B §6.1). Decoding runs the Viterbi
+//! algorithm over the whole block with a pluggable branch metric: Hamming
+//! distance on hard dibits, or squared distance on soft levels (#167).
 
-use crate::p25::error::P25Error;
+use crate::p25::consts::{CODING_DIBITS, TSBK_DIBITS};
+use crate::p25::soft::SoftDibit;
 use crate::p25::types::Dibit;
 
 /// Number of states in the half-rate trellis FSM.
@@ -88,129 +90,95 @@ impl TrellisEncoder {
     }
 }
 
-/// Compute the Hamming distance between two 4-bit edge values.
-fn hamming_distance(a: u8, b: u8) -> usize {
-    (a ^ b).count_ones() as usize
+/// Encoder steps per block: the 48 data dibits and the flush dibit
+/// (TIA-102.BAAA-B §6 Table 11).
+const STEPS: usize = TSBK_DIBITS + 1;
+
+/// Coded dibits per encoder step: a constellation point is a dibit pair.
+const DIBITS_PER_STEP: usize = 2;
+
+/// For each step, and each state the encoder is in after it, the state it
+/// came from on the best path into that state.
+type Traceback = [[u8; NUM_STATES]; STEPS];
+
+/// The constellation point, as its dibit pair `(hi, lo)`, the encoder
+/// sends when it goes from `state` to `next` (TIA-102.BAAA-B §6.1
+/// Tables 12 and 13).
+fn transition_pair(state: usize, next: usize) -> (Dibit, Dibit) {
+    let (hi, lo) = CONSTELLATION_PAIRS[PAIR_INDEX[state][next]];
+    (Dibit::new(hi), Dibit::new(lo))
 }
 
-/// Pack a dibit pair into a 4-bit edge value for distance computation.
-fn pack_pair(hi: Dibit, lo: Dibit) -> u8 {
-    (hi.bits() << 2) | lo.bits()
+/// Decode 98 received hard dibits (deinterleaved) into the 48 data
+/// dibits, by Viterbi with the Hamming distance as branch metric.
+pub fn decode(received: &[Dibit; CODING_DIBITS]) -> [Dibit; TSBK_DIBITS] {
+    viterbi(|step, hi, lo| {
+        let pair = &received[step * DIBITS_PER_STEP..][..DIBITS_PER_STEP];
+        ((pair[0].bits() ^ hi.bits()).count_ones() + (pair[1].bits() ^ lo.bits()).count_ones())
+            as f32
+    })
 }
 
-/// A Viterbi path through the trellis.
-#[derive(Clone)]
-struct Path {
-    /// Accumulated Hamming distance (metric).
-    distance: usize,
-    /// History of states visited (oldest first).
-    history: Vec<usize>,
+/// Decode 98 received soft dibits (deinterleaved) into the 48 data
+/// dibits, by Viterbi with the squared distance (in levels², round the
+/// phase circle, see [`SoftDibit::squared_distance`]) between the soft
+/// levels and the ideal levels of the branch's dibit pair as branch
+/// metric.
+pub fn decode_soft(received: &[SoftDibit; CODING_DIBITS]) -> [Dibit; TSBK_DIBITS] {
+    viterbi(|step, hi, lo| {
+        let pair = &received[step * DIBITS_PER_STEP..][..DIBITS_PER_STEP];
+        pair[0].squared_distance(hi) + pair[1].squared_distance(lo)
+    })
 }
 
-impl Path {
-    fn new(initial_state: usize, initial_distance: usize) -> Self {
-        Self {
-            distance: initial_distance,
-            history: vec![initial_state],
-        }
-    }
-}
-
-/// Half-rate trellis decoder using the Viterbi algorithm.
+/// The data dibits on the path of least total `branch_metric(step, hi,
+/// lo)`, the cost of receiving `step`'s dibit pair when `(hi, lo)` was
+/// sent.
 ///
-/// Decodes 98 received dibits (49 pairs) into 48 data dibits plus one
-/// flushing dibit (which is discarded).
-pub fn decode(received: &[Dibit]) -> Result<Vec<Dibit>, P25Error> {
-    if received.len() != 98 {
-        return Err(P25Error::TrellisDecode {
-            reason: format!("expected 98 dibits, got {}", received.len()),
-        });
-    }
-
-    let best_path = viterbi_forward(received)?;
-    extract_decoded_dibits(&best_path)
-}
-
-/// Run the Viterbi forward pass over 49 dibit pairs.
-///
-/// Returns the surviving path with the minimum accumulated distance.
-fn viterbi_forward(received: &[Dibit]) -> Result<Path, P25Error> {
-    let mut paths: Vec<Path> = (0..NUM_STATES)
-        .map(|s| Path::new(s, if s == 0 { 0 } else { usize::MAX / 2 }))
-        .collect();
-
-    for pair_idx in 0..49 {
-        let received_edge = pack_pair(received[pair_idx * 2], received[pair_idx * 2 + 1]);
-
-        let mut new_paths: Vec<Path> = Vec::with_capacity(NUM_STATES);
-        for next_state in 0..NUM_STATES {
-            let best = find_best_predecessor(&paths, next_state, received_edge);
-            new_paths.push(best);
+/// The path starts in state 0 and, since the flush dibit is 00 and the
+/// next state is the input dibit, ends in state 0 (TIA-102.BAAA-B §6.1).
+fn viterbi(branch_metric: impl Fn(usize, Dibit, Dibit) -> f32) -> [Dibit; TSBK_DIBITS] {
+    let mut path_metrics = [f32::INFINITY; NUM_STATES];
+    path_metrics[0] = 0.0;
+    let mut traceback: Traceback = [[0; NUM_STATES]; STEPS];
+    for (step, came_from) in traceback.iter_mut().enumerate() {
+        let mut next_metrics = [f32::INFINITY; NUM_STATES];
+        for (next, next_metric) in next_metrics.iter_mut().enumerate() {
+            for (state, &metric) in path_metrics.iter().enumerate() {
+                let (hi, lo) = transition_pair(state, next);
+                let total = metric + branch_metric(step, hi, lo);
+                if total < *next_metric {
+                    *next_metric = total;
+                    // Below NUM_STATES (4), so it fits a u8.
+                    came_from[next] = state as u8;
+                }
+            }
         }
-        paths = new_paths;
+        path_metrics = next_metrics;
     }
-
-    paths
-        .into_iter()
-        .min_by_key(|p| p.distance)
-        .ok_or_else(|| P25Error::TrellisDecode {
-            reason: "no valid path found".to_string(),
-        })
+    trace_back(&traceback)
 }
 
-/// Extract 48 decoded dibits from the Viterbi path history.
-///
-/// The history contains states [s0, s1, ..., s49]. Each s_{i+1} is the
-/// decoded input dibit at step i. The first entry is the initial state
-/// and the last is the flush symbol; both are excluded.
-fn extract_decoded_dibits(path: &Path) -> Result<Vec<Dibit>, P25Error> {
-    if path.history.len() < 2 {
-        return Err(P25Error::TrellisDecode {
-            reason: "path history too short".to_string(),
-        });
-    }
-
-    let decoded: Vec<Dibit> = path.history[1..path.history.len() - 1]
-        .iter()
-        .map(|&state| Dibit::new(state as u8))
-        .collect();
-
-    if decoded.len() != 48 {
-        return Err(P25Error::TrellisDecode {
-            reason: format!("expected 48 decoded dibits, got {}", decoded.len()),
-        });
-    }
-
-    Ok(decoded)
-}
-
-/// Find the best predecessor state for a transition to `next_state`.
-fn find_best_predecessor(paths: &[Path], next_state: usize, received_edge: u8) -> Path {
-    let mut best_distance = usize::MAX;
-    let mut best_prev = 0;
-
-    for prev_state in 0..NUM_STATES {
-        let idx = PAIR_INDEX[prev_state][next_state];
-        let (hi, lo) = CONSTELLATION_PAIRS[idx];
-        let expected_edge = (hi << 2) | lo;
-        let dist = hamming_distance(received_edge, expected_edge);
-
-        let total = paths[prev_state].distance.saturating_add(dist);
-        if total < best_distance {
-            best_distance = total;
-            best_prev = prev_state;
+/// Follow `traceback` back from state 0 after the flush step. The state
+/// after each step is that step's input dibit.
+fn trace_back(traceback: &Traceback) -> [Dibit; TSBK_DIBITS] {
+    let mut decoded = [Dibit::new(0); TSBK_DIBITS];
+    let mut state = 0;
+    for step in (0..STEPS).rev() {
+        // The flush step's input (the last) is not data.
+        if step < TSBK_DIBITS {
+            decoded[step] = Dibit::new(state as u8);
         }
+        state = usize::from(traceback[step][state]);
     }
-
-    let mut new_path = paths[best_prev].clone();
-    new_path.distance = best_distance;
-    new_path.history.push(next_state);
-    new_path
+    decoded
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dsp::slicer::DibitSlicer;
+    use crate::p25::soft::ideal_level;
 
     #[test]
     fn constellation_pairs_table_has_16_entries() {
@@ -273,144 +241,216 @@ mod tests {
         );
     }
 
+    /// `input` (48 dibits) trellis-encoded with its flush: 98 dibits.
+    fn encode(input: &[Dibit; TSBK_DIBITS]) -> [Dibit; CODING_DIBITS] {
+        let encoded = TrellisEncoder::new().encode_all(input);
+        encoded.try_into().expect("48 dibits encode to 98")
+    }
+
+    /// A 48-dibit payload that steps through every state transition.
+    fn payload() -> [Dibit; TSBK_DIBITS] {
+        std::array::from_fn(|i| Dibit::new((i * 7 / 3 % 4) as u8))
+    }
+
+    /// `coded` received at its ideal levels plus `offsets`, wrapped round
+    /// the phase circle into [-4, 4), each sliced as the demodulator's
+    /// slicer does: at 0 and ±2.
+    fn received(coded: &[Dibit; CODING_DIBITS], offsets: &[f32]) -> [SoftDibit; CODING_DIBITS] {
+        let mut slicer = DibitSlicer::new();
+        slicer.calibrate(3.0, -3.0);
+        std::array::from_fn(|i| {
+            let level = (ideal_level(coded[i]) + offsets[i] + 4.0).rem_euclid(8.0) - 4.0;
+            SoftDibit::new(slicer.slice(level), level)
+        })
+    }
+
+    /// The hard decisions of `symbols`.
+    fn hard(symbols: &[SoftDibit; CODING_DIBITS]) -> [Dibit; CODING_DIBITS] {
+        std::array::from_fn(|i| symbols[i].dibit())
+    }
+
     #[test]
-    fn encode_then_decode_clean_signal() {
-        let input: Vec<Dibit> = [1, 2, 2, 2, 2, 1, 3, 3, 0, 2]
-            .iter()
-            .map(|&b| Dibit::new(b))
-            .collect();
+    fn hard_decode_of_a_clean_block_returns_its_payload() {
+        let input = payload();
+        assert_eq!(decode(&encode(&input)), input);
+        let zeros = [Dibit::new(0); TSBK_DIBITS];
+        assert_eq!(decode(&encode(&zeros)), zeros);
+        let threes = [Dibit::new(3); TSBK_DIBITS];
+        assert_eq!(decode(&encode(&threes)), threes);
+    }
 
-        let mut encoder = TrellisEncoder::new();
-        let encoded = encoder.encode_all(&input);
-
-        // 10 input + 1 flush = 11 pairs = 22 dibits
-        assert_eq!(encoded.len(), 22);
-
-        // Pad to 98 dibits for the decoder (fill remaining with
-        // encoded zeros from state 0)
-        let mut padded = encoded.clone();
-        let mut pad_encoder = TrellisEncoder::new();
-        // Encoder state after encoding input+flush is 0 (flush goes to 0)
-        // We need 49 - 11 = 38 more pairs = 38 input dibits + 0 extra flush
-        // But total must be exactly 98 dibits = 49 pairs
-        // We already have 11 pairs (22 dibits), need 38 more pairs
-        for _ in 0..37 {
-            let (hi, lo) = pad_encoder.encode(Dibit::new(0b00));
-            padded.push(hi);
-            padded.push(lo);
+    #[test]
+    fn hard_decode_corrects_scattered_bit_errors() {
+        let input = payload();
+        let mut coded = encode(&input);
+        for (at, flip) in [(2, 0b01), (10, 0b10), (20, 0b01), (50, 0b11), (97, 0b10)] {
+            coded[at] = Dibit::new(coded[at].bits() ^ flip);
         }
-        let (hi, lo) = pad_encoder.flush();
-        padded.push(hi);
-        padded.push(lo);
+        assert_eq!(decode(&coded), input);
+    }
 
-        assert_eq!(padded.len(), 98);
+    #[test]
+    fn soft_decode_of_a_clean_block_returns_its_payload() {
+        let input = payload();
+        let coded = encode(&input);
+        let symbols = received(&coded, &[0.0; CODING_DIBITS]);
+        assert_eq!(decode_soft(&symbols), input);
+    }
 
-        let decoded = decode(&padded).unwrap();
-        assert_eq!(decoded.len(), 48);
+    #[test]
+    fn soft_decode_corrects_a_burst_that_hard_decoding_cannot() {
+        // Ten symbols in a row, each moved just past a decision boundary
+        // (1.05 levels toward its inner/outer neighbour): ten hard bit
+        // errors, but ten near-ties on the soft levels.
+        let input = payload();
+        let coded = encode(&input);
+        let offsets: [f32; CODING_DIBITS] = std::array::from_fn(|at| {
+            let level = ideal_level(coded[at]);
+            let toward_inner = if level.abs() > 2.0 { -1.0 } else { 1.0 };
+            if (40..50).contains(&at) {
+                1.05 * toward_inner * level.signum()
+            } else {
+                0.0
+            }
+        });
+        let symbols = received(&coded, &offsets);
+        assert_ne!(decode(&hard(&symbols)), input, "hard decoding fails");
+        assert_eq!(decode_soft(&symbols), input, "soft decoding succeeds");
+    }
 
-        // First 10 should match our input
-        for (i, &d) in input.iter().enumerate() {
-            assert_eq!(
-                decoded[i].bits(),
-                d.bits(),
-                "mismatch at position {i}: expected {}, got {}",
-                d.bits(),
-                decoded[i].bits()
-            );
+    #[test]
+    fn soft_decode_takes_the_short_way_round_the_circle() {
+        // Every +3 received at -3.4, a phase error of 0.6 levels across
+        // ±π: near on the circle, though 6.4 levels away on a line.
+        let input = payload();
+        let coded = encode(&input);
+        let offsets: [f32; CODING_DIBITS] = std::array::from_fn(|i| {
+            if coded[i] == Dibit::new(0b01) {
+                1.6
+            } else {
+                0.0
+            }
+        });
+        assert!(
+            offsets.iter().filter(|&&o| o > 0.0).count() >= 10,
+            "+3 is sent often"
+        );
+        let symbols = received(&coded, &offsets);
+        assert!(
+            symbols.iter().any(|s| s.level() < -3.0),
+            "the levels wrapped"
+        );
+        assert_eq!(decode_soft(&symbols), input);
+    }
+
+    #[test]
+    fn soft_decoding_gains_on_gaussian_noise() {
+        use rand::SeedableRng;
+        use rand::rngs::SmallRng;
+        use rand_distr::{Distribution, Normal};
+        // Gaussian phase noise of 0.7 levels (31.5°) on every symbol: about
+        // half the blocks fail hard decoding, almost none fail soft.
+        const BLOCKS: usize = 200;
+        let mut rng = SmallRng::seed_from_u64(167);
+        let noise = Normal::new(0.0f32, 0.7).expect("a valid deviation");
+        let (mut hard_ok, mut soft_ok) = (0, 0);
+        for block in 0..BLOCKS {
+            let input: [Dibit; TSBK_DIBITS] =
+                std::array::from_fn(|i| Dibit::new(((i * 13 + block * 7) % 4) as u8));
+            let coded = encode(&input);
+            let offsets: [f32; CODING_DIBITS] = std::array::from_fn(|_| noise.sample(&mut rng));
+            let symbols = received(&coded, &offsets);
+            hard_ok += usize::from(decode(&hard(&symbols)) == input);
+            soft_ok += usize::from(decode_soft(&symbols) == input);
+        }
+        assert!(
+            hard_ok < BLOCKS * 6 / 10,
+            "hard decoded {hard_ok} of {BLOCKS}"
+        );
+        assert!(
+            soft_ok >= BLOCKS * 97 / 100,
+            "soft decoded {soft_ok} of {BLOCKS}"
+        );
+    }
+
+    /// Bit errors between two coded blocks.
+    fn hamming_distance(a: &[Dibit; CODING_DIBITS], b: &[Dibit; CODING_DIBITS]) -> u32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x.bits() ^ y.bits()).count_ones())
+            .sum()
+    }
+
+    #[test]
+    fn hard_decode_finds_a_nearest_codeword() {
+        use rand::rngs::SmallRng;
+        use rand::{Rng, SeedableRng};
+        // A maximum-likelihood decoder's codeword (every encoded payload
+        // ends in state 0) is never farther from the received block than
+        // the one sent, and no other payload one dibit away is nearer.
+        let mut rng = SmallRng::seed_from_u64(241);
+        for bit_error_percent in [0u32, 2, 5, 10, 50] {
+            for _ in 0..100 {
+                let sent: [Dibit; TSBK_DIBITS] =
+                    std::array::from_fn(|_| Dibit::new(rng.random_range(0..4)));
+                let coded = encode(&sent);
+                let received: [Dibit; CODING_DIBITS] = std::array::from_fn(|i| {
+                    let flip = (0..2).fold(0, |flip, bit| {
+                        let error = rng.random_range(0..100) < bit_error_percent;
+                        flip | (u8::from(error) << bit)
+                    });
+                    Dibit::new(coded[i].bits() ^ flip)
+                });
+                let decoded = decode(&received);
+                let distance = hamming_distance(&encode(&decoded), &received);
+                assert!(distance <= hamming_distance(&coded, &received));
+                for at in 0..TSBK_DIBITS {
+                    for change in 1..4 {
+                        let mut neighbour = decoded;
+                        neighbour[at] = Dibit::new(decoded[at].bits() ^ change);
+                        let other = hamming_distance(&encode(&neighbour), &received);
+                        assert!(distance <= other, "{bit_error_percent}%: dibit {at}");
+                    }
+                }
+            }
         }
     }
 
     #[test]
-    fn encode_decode_roundtrip_48_dibits() {
-        // Create a full 48-dibit payload
-        let input: Vec<Dibit> = (0..48).map(|i| Dibit::new((i % 4) as u8)).collect();
-
-        let mut encoder = TrellisEncoder::new();
-        let encoded = encoder.encode_all(&input);
-
-        // 48 + 1 flush = 49 pairs = 98 dibits
-        assert_eq!(encoded.len(), 98);
-
-        let decoded = decode(&encoded).unwrap();
-        assert_eq!(decoded.len(), 48);
-
-        for (i, (&orig, &dec)) in input.iter().zip(decoded.iter()).enumerate() {
-            assert_eq!(orig.bits(), dec.bits(), "mismatch at position {i}");
-        }
+    fn traceback_starts_from_state_zero_after_the_flush() {
+        // Every state came from the next one up: from state 0 after the
+        // flush, the inputs read back 1, 2, 3, 0, 1, ...
+        let traceback: Traceback =
+            [std::array::from_fn(|state| ((state + 1) % NUM_STATES) as u8); STEPS];
+        let decoded = trace_back(&traceback);
+        assert_eq!(decoded[TSBK_DIBITS - 1], Dibit::new(1));
+        assert_eq!(decoded[TSBK_DIBITS - 2], Dibit::new(2));
+        assert_eq!(decoded[TSBK_DIBITS - 3], Dibit::new(3));
+        assert_eq!(decoded[TSBK_DIBITS - 4], Dibit::new(0));
     }
 
     #[test]
-    fn decode_with_single_bit_errors() {
-        let input: Vec<Dibit> = (0..48).map(|i| Dibit::new((i % 4) as u8)).collect();
-
-        let mut encoder = TrellisEncoder::new();
-        let mut encoded = encoder.encode_all(&input);
-
-        // Inject single-bit errors in a few pairs
-        encoded[2] = Dibit::new(encoded[2].bits() ^ 0b01);
-        encoded[10] = Dibit::new(encoded[10].bits() ^ 0b10);
-        encoded[20] = Dibit::new(encoded[20].bits() ^ 0b01);
-
-        let decoded = decode(&encoded).unwrap();
-        assert_eq!(decoded.len(), 48);
-
-        for (i, (&orig, &dec)) in input.iter().zip(decoded.iter()).enumerate() {
-            assert_eq!(
-                orig.bits(),
-                dec.bits(),
-                "mismatch at position {i} after error injection"
-            );
-        }
+    fn a_corrupted_flush_pair_leaves_the_payload() {
+        let input = payload();
+        let mut coded = encode(&input);
+        coded[96] = Dibit::new(coded[96].bits() ^ 0b11);
+        assert_eq!(decode(&coded), input);
     }
 
     #[test]
-    fn decode_wrong_length_returns_error() {
-        let short: Vec<Dibit> = (0..96).map(|_| Dibit::new(0)).collect();
-        assert!(decode(&short).is_err());
-
-        let long: Vec<Dibit> = (0..100).map(|_| Dibit::new(0)).collect();
-        assert!(decode(&long).is_err());
-    }
-
-    #[test]
-    fn hamming_distance_correctness() {
-        assert_eq!(hamming_distance(0b0000, 0b0000), 0);
-        assert_eq!(hamming_distance(0b1111, 0b0000), 4);
-        assert_eq!(hamming_distance(0b1010, 0b0101), 4);
-        assert_eq!(hamming_distance(0b1100, 0b1010), 2);
-        assert_eq!(hamming_distance(0b0001, 0b0000), 1);
-    }
-
-    #[test]
-    fn pack_pair_correctness() {
-        assert_eq!(pack_pair(Dibit::new(0b11), Dibit::new(0b01)), 0b1101);
-        assert_eq!(pack_pair(Dibit::new(0b00), Dibit::new(0b00)), 0b0000);
-        assert_eq!(pack_pair(Dibit::new(0b10), Dibit::new(0b10)), 0b1010);
-    }
-
-    #[test]
-    fn encode_decode_all_zeros() {
-        let input: Vec<Dibit> = vec![Dibit::new(0); 48];
-        let mut encoder = TrellisEncoder::new();
-        let encoded = encoder.encode_all(&input);
-        assert_eq!(encoded.len(), 98);
-
-        let decoded = decode(&encoded).unwrap();
-        for (i, d) in decoded.iter().enumerate() {
-            assert_eq!(d.bits(), 0, "non-zero at position {i}");
-        }
-    }
-
-    #[test]
-    fn encode_decode_all_threes() {
-        let input: Vec<Dibit> = vec![Dibit::new(3); 48];
-        let mut encoder = TrellisEncoder::new();
-        let encoded = encoder.encode_all(&input);
-        assert_eq!(encoded.len(), 98);
-
-        let decoded = decode(&encoded).unwrap();
-        for (i, d) in decoded.iter().enumerate() {
-            assert_eq!(d.bits(), 3, "mismatch at position {i}");
-        }
+    fn transition_pairs_follow_tables_12_and_13() {
+        // Table 12 rate 1/2, state 0: inputs 0..3 give points 0, 15, 12, 3;
+        // Table 13: point 0 is (+1, -1), 15 is (-3, +1), 12 is (+1, +3),
+        // 3 is (-3, -3).
+        let levels = |state, next| {
+            let (hi, lo) = transition_pair(state, next);
+            (ideal_level(hi), ideal_level(lo))
+        };
+        assert_eq!(levels(0, 0), (1.0, -1.0));
+        assert_eq!(levels(0, 1), (-3.0, 1.0));
+        assert_eq!(levels(0, 2), (1.0, 3.0));
+        assert_eq!(levels(0, 3), (-3.0, -3.0));
+        // State 3, input 0 gives point 9: (+3, +3).
+        assert_eq!(levels(3, 0), (3.0, 3.0));
     }
 }

@@ -228,6 +228,7 @@ test fails when it no longer matches the registry.
 | `c4fm.rrc_span_symbols` | 5 | 1 to 20 | C4FM RRC receive filter span each side, symbols |
 | `c4fm.initial_outer_deviation_hz` | 1800 | 100 to 5000 | C4FM slicer's starting outer-symbol deviation, Hz |
 | `c4fm.search_window_symbols` | 96 | 24 to 10000 | C4FM symbols tried at one sampling phase before the next |
+| `voice.soft_decision` | 0 | 0 or 1 | Voice frame Golay/Hamming decoded by Chase-2 on soft levels (0 = hard decisions, #167) |
 
 ### The CQPSK level plan (#163, #116)
 
@@ -323,6 +324,82 @@ Kaiser flat decimator (`TRUNKER_DEC`), an AGC after the receive filter
 (`TRUNKER_AGC_POST`), an FLL (since #162 the AFC, `afc.*`), and
 receive-filter taps from a file (an MMSE design). They change the structure of the chain, so they stay as
 branches until one wins and becomes the code.
+
+### Soft-decision TSBK trellis (#167)
+
+TSBKs are Viterbi-decoded on the soft levels, with the squared distance
+round the phase circle as branch metric (`p25/trellis.rs`, `p25/soft.rs`);
+a block whose soft decode fails its CRC is decoded again on the hard
+decisions, so soft decoding adds TSBKs and never loses one. On the
+control-channel recording through the C4FM path, hard decisions decoded
+785 TSBKs; soft decisions with a line metric (+3 and −3 six levels apart)
+221, and on the circle 932, a strict superset of the 785; OLD through
+the C4FM path gains 135 TSBKs and, with the hard retry, loses none.
+Synthetic constant-envelope C4FM favours the circle too. Through the
+CQPSK path the output of RUSH, RUSH1M and the control-channel recording
+is byte-identical to hard decoding.
+
+### Soft-decision voice FEC (#167)
+
+With `voice.soft_decision=1`, voice frames decode their Golay (23,12)
+chunks u_0..u_3 and Hamming (15,11) chunks u_4..u_6 with Chase-2 on the
+symbols' soft levels (`p25/coding/chase.rs`). Each bit's reliability is
+its symbol's distance from the bit's decision boundary on the phase
+circle (`p25/soft.rs`), taken through the same zigzag as the bit; a bit
+whose level disagrees with the slicer's calibrated decision counts as
+undecided (0). The error count per chunk stays the Hamming distance from
+the received hard word to the chosen codeword, so the BABA repeat and
+mute rules read it as before. Per chunk Chase-2 can only raise it, and a
+chunk received as a codeword decodes the same on both paths. Per frame
+the total can fall: a soft u_0 that differs from the hard one is a
+different PN seed, so u_1..u_6 are descrambled, and counted, against
+other masks. In the round's clip A/B 7 frames went from repeated to played that way,
+about 4 of them probably garbage.
+
+**The default is hard (0).** On the recordings soft voice decoding did
+not meet #167's acceptance: weak-four impaired rose 2.84→2.98% on RUSH1M
+and 2.04→2.13% on RUSH; the synthetic whole-frame gain was 0.36–0.48 dB
+against the 1.5 dB target; on a real-signal pitch check u_0 favoured
+soft (17 to 3) but u_1..u_3 favoured hard (68 to 51). On the C4FM path
+(OLD with `--modulation c4fm`) it changed 9.8% of frames and raised
+impaired 8.49→9.47%. Re-decide once a real-signal arbiter with ground
+truth exists (#147, #151).
+
+A tried variant, reliabilities scaled by each symbol's IF amplitude
+(the scale of a differential product), gained nothing on the synthetic
+sweep (−0.11 to +0.14 dB) and was removed; it is in the history of
+`crates/trunker/tests/soft_decision.rs`.
+
+Untested cases: C4FM voice on a constant-envelope channel (no
+recording); there a confident outer symbol that overshoots past ±4 is
+clamped to ±4 and gets MSB reliability 0. A soft level referenced to
+the CQPSK slicer's calibrated mid (a pure rotation) would make the hard
+and soft decisions agree on every bit; not yet measured.
+
+**Benchmark caveat.** Soft decoding reports error counts above the hard
+radius (up to 7 per Golay and 5 per Hamming chunk); hard decoders,
+competitors included, cap them at 3 and 1. The benchmark's impaired
+figure applies the BABA repeat rule to the totals, so with
+`voice.soft_decision=1` it is not like-for-like: score capped counts, or
+wrong frames played against truth, before comparing.
+
+`voice.soft_decision=1` is reachable on the bench only (`p25 debug probe
+--set voice.soft_decision=1`, or a sweep point); there is no `p25 trunk`
+option.
+
+Two ignored tests in `crates/trunker/tests/soft_decision.rs` measure it
+(`cargo test --release -p trunker --test soft_decision -- --ignored
+--nocapture`):
+
+- `synthetic_sweep` sends known voice LDUs and TSDUs through the CQPSK
+  modulator, white noise (and a flat 10 Hz two-ray beat) and the real
+  receiver, decodes every frame and TSBK hard and soft from the same
+  received symbols, and prints error rates against the truth and the
+  Es/N0 gain at 1% (about a minute).
+- `clip_frame_pairs` decodes the IF clips named in
+  `TRUNKER_SOFT_AB_CLIPS` (comma-separated) with `voice.soft_decision` 1
+  and 0, and writes one JSON line per voice frame with both decodes and
+  their vocoder classes to `TRUNKER_SOFT_AB_OUT`.
 
 ## The probe
 

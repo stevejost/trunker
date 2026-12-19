@@ -4,19 +4,20 @@
 //! P25 data units: TSDU (trunking signaling), LDU1/LDU2 (voice),
 //! and terminator frames.
 
-use crate::p25::consts::{CODING_DIBITS, NID_DIBITS};
+use crate::p25::consts::{CODING_DIBITS, NID_DIBITS, TSBK_DIBITS};
 use crate::p25::error::P25Error;
 use crate::p25::interleave;
 use crate::p25::nid::{
     DataUnit, NAC_RECEIVE_ANY, NAC_REPEAT_ANY, NetworkId, NidCandidates, NidIntegrityPolicy,
     NidWord,
 };
+use crate::p25::soft::SoftDibit;
 use crate::p25::trellis;
 use crate::p25::tsbk::{self, Tsbk};
 use crate::p25::types::{Dibit, Nac};
 use crate::p25::voice::control::LinkControlFields;
 use crate::p25::voice::crypto::CryptoControlFields;
-use crate::p25::voice::frame::VoiceFrame;
+use crate::p25::voice::frame::{VoiceDecoding, VoiceFrame};
 use crate::p25::voice::frame_group::{FrameGroupEvent, FrameGroupReceiver, FrameGroupType};
 use crate::p25::voice::header::{VoiceHeaderFields, VoiceHeaderReceiver};
 use crate::p25::voice::terminator::VoiceLcTerminatorReceiver;
@@ -89,14 +90,15 @@ enum State {
 /// Receives data dibits and decodes P25 data units.
 ///
 /// After frame sync is detected externally, the caller feeds data
-/// dibits (with status symbols already removed) into this receiver.
+/// symbols (with status symbols already removed) into this receiver,
+/// each with its soft level.
 /// It collects the NID, dispatches based on DUID, and decodes TSDU
 /// (trunking signaling), LDU1/LDU2 (voice), and terminator data units.
 pub struct DataUnitReceiver {
     state: State,
-    /// Dibits collected in the current phase: a NID, or one coded TSBK
+    /// Symbols collected in the current phase: a NID, or one coded TSBK
     /// block, the longer of the two.
-    buffer: [Dibit; CODING_DIBITS],
+    buffer: [SoftDibit; CODING_DIBITS],
     /// How many dibits of `buffer` the current phase has collected.
     buffered: usize,
     /// Dibits the current phase collects: [`NID_DIBITS`] or
@@ -114,6 +116,8 @@ pub struct DataUnitReceiver {
     integrity_policy: NidIntegrityPolicy,
     /// Voice channel (with its NAC) or control channel, once known.
     channel: ChannelKind,
+    /// How voice frames are decoded: soft or hard decisions.
+    voice_decoding: VoiceDecoding,
 }
 
 impl DataUnitReceiver {
@@ -121,7 +125,7 @@ impl DataUnitReceiver {
     pub fn new(integrity_policy: NidIntegrityPolicy) -> Self {
         Self {
             state: State::CollectNid,
-            buffer: [Dibit::new(0); CODING_DIBITS],
+            buffer: [SoftDibit::hard(Dibit::new(0)); CODING_DIBITS],
             buffered: 0,
             target: NID_DIBITS,
             current_nid: None,
@@ -130,6 +134,16 @@ impl DataUnitReceiver {
             terminator_receiver: None,
             integrity_policy,
             channel: ChannelKind::Unknown,
+            voice_decoding: VoiceDecoding::default(),
+        }
+    }
+
+    /// This receiver, decoding voice frames as `decoding` says (hard
+    /// decisions unless told otherwise).
+    pub fn with_voice_decoding(self, decoding: VoiceDecoding) -> Self {
+        Self {
+            voice_decoding: decoding,
+            ..self
         }
     }
 
@@ -145,27 +159,27 @@ impl DataUnitReceiver {
         self.terminator_receiver = None;
     }
 
-    /// Feed one data dibit into the receiver.
+    /// Feed one data symbol into the receiver.
     ///
     /// Returns an event when a NID, TSBK, voice frame, or other
     /// component is decoded. Returns `None` when more dibits are needed.
-    pub fn feed(&mut self, dibit: Dibit) -> Option<ReceiverEvent> {
+    pub fn feed(&mut self, symbol: SoftDibit) -> Option<ReceiverEvent> {
         match self.state {
-            State::CollectNid | State::CollectTsbk => self.feed_collect(dibit),
-            State::DecodeLcFrameGroup | State::DecodeCcFrameGroup => self.feed_frame_group(dibit),
-            State::DecodeHeader => self.feed_header(dibit),
-            State::DecodeLcTerminator => self.feed_terminator(dibit),
+            State::CollectNid | State::CollectTsbk => self.feed_collect(symbol),
+            State::DecodeLcFrameGroup | State::DecodeCcFrameGroup => self.feed_frame_group(symbol),
+            State::DecodeHeader => self.feed_header(symbol.dibit()),
+            State::DecodeLcTerminator => self.feed_terminator(symbol.dibit()),
             // Discard dibits until externally reset via reset().
             State::Skip => None,
         }
     }
 
-    /// Add `dibit` to the NID or TSBK block being collected, and decode it
-    /// once it has its `target` dibits.
-    fn feed_collect(&mut self, dibit: Dibit) -> Option<ReceiverEvent> {
+    /// Add `symbol` to the NID or TSBK block being collected, and decode
+    /// it once it has its `target` dibits.
+    fn feed_collect(&mut self, symbol: SoftDibit) -> Option<ReceiverEvent> {
         // In bounds: `buffered` is below `target`, at most CODING_DIBITS,
         // since it restarts at 0 on reaching it.
-        self.buffer[self.buffered] = dibit;
+        self.buffer[self.buffered] = symbol;
         self.buffered += 1;
         if self.buffered < self.target {
             return None;
@@ -188,7 +202,8 @@ impl DataUnitReceiver {
 
     /// Process a complete NID.
     fn process_nid(&mut self) -> Option<ReceiverEvent> {
-        let received = match NidWord::from_dibits(&self.buffer[..NID_DIBITS]) {
+        let dibits: [Dibit; NID_DIBITS] = std::array::from_fn(|i| self.buffer[i].dibit());
+        let received = match NidWord::from_dibits(&dibits) {
             Ok(received) => received,
             Err(err) => {
                 self.state = State::Skip;
@@ -311,11 +326,17 @@ impl DataUnitReceiver {
                 self.target = CODING_DIBITS;
             }
             DataUnit::VoiceLcFrameGroup => {
-                self.frame_group = Some(FrameGroupReceiver::new(FrameGroupType::LinkControl));
+                self.frame_group = Some(FrameGroupReceiver::new(
+                    FrameGroupType::LinkControl,
+                    self.voice_decoding,
+                ));
                 self.state = State::DecodeLcFrameGroup;
             }
             DataUnit::VoiceCcFrameGroup => {
-                self.frame_group = Some(FrameGroupReceiver::new(FrameGroupType::CryptoControl));
+                self.frame_group = Some(FrameGroupReceiver::new(
+                    FrameGroupType::CryptoControl,
+                    self.voice_decoding,
+                ));
                 self.state = State::DecodeCcFrameGroup;
             }
             DataUnit::VoiceHeader => {
@@ -334,38 +355,20 @@ impl DataUnitReceiver {
 
     /// Process a complete set of 98 coded TSBK dibits.
     fn process_tsbk(&mut self) -> Option<ReceiverEvent> {
-        // Deinterleave the 98 coded dibits.
-        let deinterleaved = interleave::deinterleave(&self.buffer);
+        // Deinterleave the 98 coded symbols, then trellis decode them on
+        // their soft levels: 98 coded dibits -> 48 data dibits. Soft
+        // decoding is not a superset of hard (a C4FM level clamped at ±4,
+        // or a CQPSK level the calibrated slicer reads differently), so a
+        // block whose CRC fails soft is tried again on the hard decisions.
+        let coded = interleave::deinterleave(&self.buffer);
+        let parsed = decode_tsbk(&trellis::decode_soft(&coded)).or_else(|soft_error| {
+            let hard = coded.map(SoftDibit::dibit);
+            decode_tsbk(&trellis::decode(&hard)).map_err(|_| soft_error)
+        });
 
-        // Trellis decode: 98 coded dibits -> 48 data dibits.
-        let decoded = match trellis::decode(&deinterleaved) {
-            Ok(d) => d,
-            Err(err) => {
-                self.state = State::Skip;
-                return Some(ReceiverEvent::Error(err));
-            }
-        };
-
-        // Convert 48 dibits to 12 bytes.
-        let bytes = match tsbk::dibits_to_bytes(&decoded) {
-            Ok(b) => b,
-            Err(err) => {
-                self.state = State::Skip;
-                return Some(ReceiverEvent::Error(err));
-            }
-        };
-
-        tracing::trace!(
-            bytes = %format!("{:02X?}", bytes),
-            "TSBK raw bytes"
-        );
-
-        // Parse and CRC-verify the TSBK.
-        match tsbk::parse(&bytes) {
+        match parsed {
             Ok(tsbk_msg) => {
-                let is_last = tsbk_msg.header.last_block;
-
-                if is_last {
+                if tsbk_msg.header.last_block {
                     // Last block: done with this data unit.
                     self.state = State::Skip;
                 }
@@ -380,9 +383,9 @@ impl DataUnitReceiver {
         }
     }
 
-    /// Feed a dibit into the active frame group receiver and translate
+    /// Feed a symbol into the active frame group receiver and translate
     /// frame group events into receiver events.
-    fn feed_frame_group(&mut self, dibit: Dibit) -> Option<ReceiverEvent> {
+    fn feed_frame_group(&mut self, symbol: SoftDibit) -> Option<ReceiverEvent> {
         let fg = match self.frame_group.as_mut() {
             Some(fg) => fg,
             None => {
@@ -391,7 +394,7 @@ impl DataUnitReceiver {
             }
         };
 
-        let event = fg.feed(dibit)?;
+        let event = fg.feed(symbol)?;
 
         // Check if the frame group is finished after this event.
         if fg.is_done() {
@@ -454,6 +457,13 @@ impl DataUnitReceiver {
             Err(err) => ReceiverEvent::Error(err),
         })
     }
+}
+
+/// The TSBK in 48 trellis-decoded `dibits`, CRC-verified.
+fn decode_tsbk(dibits: &[Dibit; TSBK_DIBITS]) -> Result<Tsbk, P25Error> {
+    let bytes = tsbk::dibits_to_bytes(dibits)?;
+    tracing::trace!(bytes = %format!("{bytes:02X?}"), "TSBK raw bytes");
+    tsbk::parse(&bytes)
 }
 
 /// Whether `access_code` is one of the NACs reserved for receivers and
@@ -572,7 +582,7 @@ mod tests {
 
         let mut events = Vec::new();
         for dibit in &nid_dibits {
-            if let Some(event) = receiver.feed(*dibit) {
+            if let Some(event) = receiver.feed(SoftDibit::hard(*dibit)) {
                 events.push(event);
             }
         }
@@ -594,7 +604,7 @@ mod tests {
         let nid_dibits = u64_to_dibits(make_nid_word(0x293, 0x0));
 
         for dibit in &nid_dibits {
-            receiver.feed(*dibit);
+            receiver.feed(SoftDibit::hard(*dibit));
         }
 
         assert!(!receiver.is_done());
@@ -609,7 +619,7 @@ mod tests {
         let nid_dibits = u64_to_dibits(make_nid_word(0x293, 0xF));
 
         for dibit in &nid_dibits {
-            receiver.feed(*dibit);
+            receiver.feed(SoftDibit::hard(*dibit));
         }
 
         assert!(!receiver.is_done());
@@ -624,7 +634,7 @@ mod tests {
         let nid_dibits = u64_to_dibits(make_nid_word(0x293, 0x3));
 
         for dibit in &nid_dibits {
-            receiver.feed(*dibit);
+            receiver.feed(SoftDibit::hard(*dibit));
         }
 
         assert!(receiver.is_done());
@@ -636,7 +646,7 @@ mod tests {
         let nid_dibits = make_tsdu_nid_dibits(0x293);
 
         for dibit in &nid_dibits {
-            receiver.feed(*dibit);
+            receiver.feed(SoftDibit::hard(*dibit));
         }
 
         assert!(!receiver.is_done());
@@ -650,7 +660,7 @@ mod tests {
         // Feed NID.
         let nid_dibits = make_tsdu_nid_dibits(0x293);
         for dibit in &nid_dibits {
-            receiver.feed(*dibit);
+            receiver.feed(SoftDibit::hard(*dibit));
         }
 
         // Feed one TSBK (last_block=1, opcode=0x3A RFSS status).
@@ -660,7 +670,7 @@ mod tests {
 
         let mut events = Vec::new();
         for dibit in &coded_tsbk {
-            if let Some(event) = receiver.feed(*dibit) {
+            if let Some(event) = receiver.feed(SoftDibit::hard(*dibit)) {
                 events.push(event);
             }
         }
@@ -678,13 +688,97 @@ mod tests {
     }
 
     #[test]
+    fn tsbks_are_trellis_decoded_on_their_soft_levels() {
+        use crate::p25::soft::ideal_level;
+        let mut receiver = DataUnitReceiver::default();
+        for dibit in &make_tsdu_nid_dibits(0x293) {
+            receiver.feed(SoftDibit::hard(*dibit));
+        }
+
+        // Every coded dibit's hard decision inverted, its soft level
+        // right: only a decoder that reads the soft levels gets the TSBK.
+        let payload: [u8; 8] = [0xCC, 0x10, 0xAA, 0xE7, 0x18, 0xD5, 0x73, 0x51];
+        let events: Vec<ReceiverEvent> = make_coded_tsbk(0xBA, &payload)
+            .iter()
+            .filter_map(|&dibit| {
+                let wrong = Dibit::new(dibit.bits() ^ 0b11);
+                let symbol = SoftDibit::new(wrong, ideal_level(dibit));
+                receiver.feed(symbol)
+            })
+            .collect();
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ReceiverEvent::Tsbk(tsbk) => {
+                assert_eq!(tsbk.header.opcode, TsbkOpcode::RfssStatusBroadcast);
+            }
+            other => panic!("expected Tsbk event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tsbk_soft_decoding_loses_is_decoded_hard() {
+        use crate::p25::soft::ideal_level;
+        let mut receiver = DataUnitReceiver::default();
+        for dibit in &make_tsdu_nid_dibits(0x293) {
+            receiver.feed(SoftDibit::hard(*dibit));
+        }
+
+        // Every hard decision right, every soft level at the opposite
+        // symbol (as a slipped or clamped level can be): the soft decode
+        // fails its CRC, and the hard retry gets the TSBK.
+        let payload: [u8; 8] = [0xCC, 0x10, 0xAA, 0xE7, 0x18, 0xD5, 0x73, 0x51];
+        let events: Vec<ReceiverEvent> = make_coded_tsbk(0xBA, &payload)
+            .iter()
+            .filter_map(|&dibit| {
+                let opposite = Dibit::new(dibit.bits() ^ 0b11);
+                receiver.feed(SoftDibit::new(dibit, ideal_level(opposite)))
+            })
+            .collect();
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ReceiverEvent::Tsbk(tsbk) => {
+                assert_eq!(tsbk.header.opcode, TsbkOpcode::RfssStatusBroadcast);
+            }
+            other => panic!("expected Tsbk event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tsbk_both_decodes_lose_reports_the_crc_mismatch() {
+        let mut receiver = DataUnitReceiver::default();
+        for dibit in &make_tsdu_nid_dibits(0x293) {
+            receiver.feed(SoftDibit::hard(*dibit));
+        }
+
+        // Every symbol inverted, hard and soft alike.
+        let payload: [u8; 8] = [0xCC, 0x10, 0xAA, 0xE7, 0x18, 0xD5, 0x73, 0x51];
+        let events: Vec<ReceiverEvent> = make_coded_tsbk(0xBA, &payload)
+            .iter()
+            .filter_map(|&dibit| receiver.feed(SoftDibit::hard(Dibit::new(dibit.bits() ^ 0b11))))
+            .collect();
+
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(
+                events[0],
+                ReceiverEvent::Error(P25Error::CrcMismatch { .. })
+            ),
+            "expected a CRC mismatch, got {:?}",
+            events[0]
+        );
+        assert!(matches!(receiver.state, State::Skip));
+    }
+
+    #[test]
     fn decode_multiple_tsbks_in_tsdu() {
         let mut receiver = DataUnitReceiver::default();
 
         // Feed NID.
         let nid_dibits = make_tsdu_nid_dibits(0x293);
         for dibit in &nid_dibits {
-            receiver.feed(*dibit);
+            receiver.feed(SoftDibit::hard(*dibit));
         }
 
         // First TSBK: last_block=0 (0x3A = opcode, bit 7 = 0 for not-last)
@@ -694,7 +788,7 @@ mod tests {
 
         let mut events = Vec::new();
         for dibit in &coded_tsbk1 {
-            if let Some(event) = receiver.feed(*dibit) {
+            if let Some(event) = receiver.feed(SoftDibit::hard(*dibit)) {
                 events.push(event);
             }
         }
@@ -716,7 +810,7 @@ mod tests {
 
         events.clear();
         for dibit in &coded_tsbk2 {
-            if let Some(event) = receiver.feed(*dibit) {
+            if let Some(event) = receiver.feed(SoftDibit::hard(*dibit)) {
                 events.push(event);
             }
         }
@@ -738,7 +832,7 @@ mod tests {
         // Feed NID and transition to CollectTsbk.
         let nid_dibits = make_tsdu_nid_dibits(0x293);
         for dibit in &nid_dibits {
-            receiver.feed(*dibit);
+            receiver.feed(SoftDibit::hard(*dibit));
         }
         assert!(matches!(receiver.state, State::CollectTsbk));
 
@@ -755,13 +849,13 @@ mod tests {
         // Feed a non-TSDU NID to enter Skip state.
         let nid_dibits = u64_to_dibits(make_nid_word(0x293, 0x3)); // VoiceSimpleTerminator
         for dibit in &nid_dibits {
-            receiver.feed(*dibit);
+            receiver.feed(SoftDibit::hard(*dibit));
         }
         assert!(receiver.is_done());
 
         // Feeding more dibits should produce no events.
         for _ in 0..100 {
-            let event = receiver.feed(Dibit::new(0));
+            let event = receiver.feed(SoftDibit::hard(Dibit::new(0)));
             assert!(event.is_none());
         }
     }
@@ -786,14 +880,14 @@ mod tests {
 
         // Feed NID.
         for dibit in &nid_dibits {
-            if let Some(event) = receiver.feed(*dibit) {
+            if let Some(event) = receiver.feed(SoftDibit::hard(*dibit)) {
                 all_events.push(event);
             }
         }
 
         // Feed TSBK.
         for dibit in &coded_tsbk {
-            if let Some(event) = receiver.feed(*dibit) {
+            if let Some(event) = receiver.feed(SoftDibit::hard(*dibit)) {
                 all_events.push(event);
             }
         }
@@ -820,7 +914,7 @@ mod tests {
 
         let mut events = Vec::new();
         for dibit in &nid_dibits {
-            if let Some(event) = receiver.feed(*dibit) {
+            if let Some(event) = receiver.feed(SoftDibit::hard(*dibit)) {
                 events.push(event);
             }
         }
@@ -845,7 +939,7 @@ mod tests {
 
         let mut events = Vec::new();
         for dibit in &nid_dibits {
-            if let Some(event) = receiver.feed(*dibit) {
+            if let Some(event) = receiver.feed(SoftDibit::hard(*dibit)) {
                 events.push(event);
             }
         }
@@ -886,7 +980,7 @@ mod tests {
 
         let mut events = Vec::new();
         for dibit in &nid_dibits {
-            if let Some(event) = receiver.feed(*dibit) {
+            if let Some(event) = receiver.feed(SoftDibit::hard(*dibit)) {
                 events.push(event);
             }
         }
@@ -913,7 +1007,7 @@ mod tests {
 
         let mut events = Vec::new();
         for dibit in &nid_dibits {
-            if let Some(event) = receiver.feed(*dibit) {
+            if let Some(event) = receiver.feed(SoftDibit::hard(*dibit)) {
                 events.push(event);
             }
         }
@@ -937,7 +1031,7 @@ mod tests {
 
         let mut events = Vec::new();
         for dibit in &nid_dibits {
-            if let Some(event) = receiver.feed(*dibit) {
+            if let Some(event) = receiver.feed(SoftDibit::hard(*dibit)) {
                 events.push(event);
             }
         }
@@ -960,7 +1054,7 @@ mod tests {
 
         let mut events = Vec::new();
         for dibit in &nid_dibits {
-            if let Some(event) = receiver.feed(*dibit) {
+            if let Some(event) = receiver.feed(SoftDibit::hard(*dibit)) {
                 events.push(event);
             }
         }
@@ -997,7 +1091,7 @@ mod tests {
         receiver.reset();
         u64_to_dibits(word)
             .iter()
-            .filter_map(|&dibit| receiver.feed(dibit))
+            .filter_map(|&dibit| receiver.feed(SoftDibit::hard(dibit)))
             .collect()
     }
 
