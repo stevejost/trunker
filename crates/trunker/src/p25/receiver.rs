@@ -4,7 +4,7 @@
 //! P25 data units: TSDU (trunking signaling), LDU1/LDU2 (voice),
 //! and terminator frames.
 
-use crate::p25::consts::{CODING_DIBITS, NID_DIBITS};
+use crate::p25::consts::{CODING_DIBITS, NID_DIBITS, TSBK_DIBITS};
 use crate::p25::error::P25Error;
 use crate::p25::interleave;
 use crate::p25::nid::{
@@ -356,29 +356,19 @@ impl DataUnitReceiver {
     /// Process a complete set of 98 coded TSBK dibits.
     fn process_tsbk(&mut self) -> Option<ReceiverEvent> {
         // Deinterleave the 98 coded symbols, then trellis decode them on
-        // their soft levels: 98 coded dibits -> 48 data dibits.
-        let decoded = trellis::decode_soft(&interleave::deinterleave(&self.buffer));
+        // their soft levels: 98 coded dibits -> 48 data dibits. Soft
+        // decoding is not a superset of hard (a C4FM level clamped at ±4,
+        // or a CQPSK level the calibrated slicer reads differently), so a
+        // block whose CRC fails soft is tried again on the hard decisions.
+        let coded = interleave::deinterleave(&self.buffer);
+        let parsed = decode_tsbk(&trellis::decode_soft(&coded)).or_else(|soft_error| {
+            let hard = coded.map(SoftDibit::dibit);
+            decode_tsbk(&trellis::decode(&hard)).map_err(|_| soft_error)
+        });
 
-        // Convert 48 dibits to 12 bytes.
-        let bytes = match tsbk::dibits_to_bytes(&decoded) {
-            Ok(b) => b,
-            Err(err) => {
-                self.state = State::Skip;
-                return Some(ReceiverEvent::Error(err));
-            }
-        };
-
-        tracing::trace!(
-            bytes = %format!("{:02X?}", bytes),
-            "TSBK raw bytes"
-        );
-
-        // Parse and CRC-verify the TSBK.
-        match tsbk::parse(&bytes) {
+        match parsed {
             Ok(tsbk_msg) => {
-                let is_last = tsbk_msg.header.last_block;
-
-                if is_last {
+                if tsbk_msg.header.last_block {
                     // Last block: done with this data unit.
                     self.state = State::Skip;
                 }
@@ -467,6 +457,13 @@ impl DataUnitReceiver {
             Err(err) => ReceiverEvent::Error(err),
         })
     }
+}
+
+/// The TSBK in 48 trellis-decoded `dibits`, CRC-verified.
+fn decode_tsbk(dibits: &[Dibit; TSBK_DIBITS]) -> Result<Tsbk, P25Error> {
+    let bytes = tsbk::dibits_to_bytes(dibits)?;
+    tracing::trace!(bytes = %format!("{bytes:02X?}"), "TSBK raw bytes");
+    tsbk::parse(&bytes)
 }
 
 /// Whether `access_code` is one of the NACs reserved for receivers and
@@ -717,6 +714,61 @@ mod tests {
             }
             other => panic!("expected Tsbk event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_tsbk_soft_decoding_loses_is_decoded_hard() {
+        use crate::p25::soft::ideal_level;
+        let mut receiver = DataUnitReceiver::default();
+        for dibit in &make_tsdu_nid_dibits(0x293) {
+            receiver.feed(SoftDibit::hard(*dibit));
+        }
+
+        // Every hard decision right, every soft level at the opposite
+        // symbol (as a slipped or clamped level can be): the soft decode
+        // fails its CRC, and the hard retry gets the TSBK.
+        let payload: [u8; 8] = [0xCC, 0x10, 0xAA, 0xE7, 0x18, 0xD5, 0x73, 0x51];
+        let events: Vec<ReceiverEvent> = make_coded_tsbk(0xBA, &payload)
+            .iter()
+            .filter_map(|&dibit| {
+                let opposite = Dibit::new(dibit.bits() ^ 0b11);
+                receiver.feed(SoftDibit::new(dibit, ideal_level(opposite)))
+            })
+            .collect();
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ReceiverEvent::Tsbk(tsbk) => {
+                assert_eq!(tsbk.header.opcode, TsbkOpcode::RfssStatusBroadcast);
+            }
+            other => panic!("expected Tsbk event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tsbk_both_decodes_lose_reports_the_crc_mismatch() {
+        let mut receiver = DataUnitReceiver::default();
+        for dibit in &make_tsdu_nid_dibits(0x293) {
+            receiver.feed(SoftDibit::hard(*dibit));
+        }
+
+        // Every symbol inverted, hard and soft alike.
+        let payload: [u8; 8] = [0xCC, 0x10, 0xAA, 0xE7, 0x18, 0xD5, 0x73, 0x51];
+        let events: Vec<ReceiverEvent> = make_coded_tsbk(0xBA, &payload)
+            .iter()
+            .filter_map(|&dibit| receiver.feed(SoftDibit::hard(Dibit::new(dibit.bits() ^ 0b11))))
+            .collect();
+
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(
+                events[0],
+                ReceiverEvent::Error(P25Error::CrcMismatch { .. })
+            ),
+            "expected a CRC mismatch, got {:?}",
+            events[0]
+        );
+        assert!(matches!(receiver.state, State::Skip));
     }
 
     #[test]
