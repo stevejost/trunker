@@ -209,6 +209,7 @@ test fails when it no longer matches the registry.
 | `c4fm.rrc_span_symbols` | 5 | 1 to 20 | C4FM RRC receive filter span each side, symbols |
 | `c4fm.initial_outer_deviation_hz` | 1800 | 100 to 5000 | C4FM slicer's starting outer-symbol deviation, Hz |
 | `c4fm.search_window_symbols` | 96 | 24 to 10000 | C4FM symbols tried at one sampling phase before the next |
+| `voice.soft_decision` | 1 | 0 or 1 | Voice frame Golay/Hamming decoded by Chase-2 on soft levels (0 = hard decisions, #167) |
 
 ### The CQPSK level plan (#163, #116)
 
@@ -304,6 +305,24 @@ Kaiser flat decimator (`TRUNKER_DEC`), an AGC after the receive filter
 (`TRUNKER_AGC_POST`), an FLL (since #162 the AFC, `afc.*`), and
 receive-filter taps from a file (an MMSE design). They change the structure of the chain, so they stay as
 branches until one wins and becomes the code.
+
+### Soft-decision voice FEC (#167)
+
+Voice frames decode their Golay (23,12) chunks u_0..u_3 and Hamming
+(15,11) chunks u_4..u_6 with Chase-2 on the symbols' soft levels
+(`p25/coding/chase.rs`). Each bit's reliability is its symbol's distance
+from the bit's decision boundary on the phase circle (`p25/soft.rs`),
+taken through the same zigzag as the bit; a bit whose level disagrees
+with the slicer's calibrated decision counts as undecided (0). The error
+count per chunk stays the Hamming distance from the received hard word
+to the chosen codeword, so the BABA repeat and mute rules read it as
+before; Chase-2 can only raise it, and an error-free frame is the same on
+both paths.
+
+`voice.soft_decision=0` restores the hard decoders for an A/B on the
+bench (`p25 debug probe --set voice.soft_decision=0`, or a sweep point).
+Production always decodes soft; there is no `p25 trunk` option. For a
+full-recording A/B, compare against a binary built before #167.
 
 ## The probe
 

@@ -468,6 +468,11 @@ static REGISTRY: &[ParamSpec] = &[
         10_000.0,
         "C4FM symbols tried at one sampling phase before the next"
     ),
+    flag!(
+        "voice.soft_decision",
+        voice.soft_decision,
+        "Voice frame Golay/Hamming decoded by Chase-2 on soft levels (0 = hard decisions, #167)"
+    ),
 ];
 
 /// Every receiver parameter, by stage in signal order.

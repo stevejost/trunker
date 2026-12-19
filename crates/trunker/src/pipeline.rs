@@ -526,7 +526,8 @@ impl ChannelPipeline {
             total_decimation,
             demod_path: DemodPath::new(config.modulation, params, output_rate),
             status_deinterleaver: StatusDeinterleaver::new(),
-            receiver: DataUnitReceiver::new(config.nid_integrity),
+            receiver: DataUnitReceiver::new(config.nid_integrity)
+                .with_voice_decoding(params.voice.decoding()),
             framing: Framing::Idle,
             flywheel: SyncFlywheel::new(
                 params.framing.sync_tolerance_symbols,

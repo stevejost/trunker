@@ -16,6 +16,7 @@ pub mod registry;
 use crate::dsp::cqpsk_rx_filter::{self, CqpskRxFilter};
 use crate::dsp::{afc, agc, costas, cqpsk_demod, dc_block, gardner, sync, timing};
 use crate::p25::consts;
+use crate::p25::voice::frame::VoiceDecoding;
 use crate::pipeline;
 
 /// Every tunable of the receive chain, one struct per stage.
@@ -39,6 +40,8 @@ pub struct ReceiverParams {
     pub framing: FramingParams,
     /// C4FM demodulation.
     pub c4fm: C4fmParams,
+    /// Voice frame FEC decoding.
+    pub voice: VoiceParams,
 }
 
 impl ReceiverParams {
@@ -316,6 +319,33 @@ impl Default for C4fmParams {
     }
 }
 
+/// Voice frame FEC decoding (#167).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoiceParams {
+    /// Decode the IMBE Golay and Hamming chunks with Chase-2 on the soft
+    /// levels; false decodes the hard decisions only, as before #167.
+    pub soft_decision: bool,
+}
+
+impl Default for VoiceParams {
+    fn default() -> Self {
+        Self {
+            soft_decision: VoiceDecoding::default() == VoiceDecoding::Soft,
+        }
+    }
+}
+
+impl VoiceParams {
+    /// How voice frames are decoded.
+    pub fn decoding(&self) -> VoiceDecoding {
+        if self.soft_decision {
+            VoiceDecoding::Soft
+        } else {
+            VoiceDecoding::Hard
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +392,7 @@ mod tests {
         assert_eq!(params.framing.cc_sync_timeout_samples, 24_000);
         assert_eq!(params.framing.voice_sync_timeout_samples, 12_000);
         assert_eq!(params.c4fm.search_window_symbols, 96);
+        assert_eq!(params.voice.decoding(), VoiceDecoding::Soft);
     }
 
     #[test]
