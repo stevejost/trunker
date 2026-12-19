@@ -12,9 +12,7 @@
 //!   simulcast fade, #151), into the real receiver. Every sent voice frame
 //!   and TSBK is decoded hard and soft from the very same received symbols
 //!   and checked against what was sent; the receiver's own voice frames
-//!   are decoded once with `voice.soft_decision` on and once off. It
-//!   also tries one variant the decoder does not use: reliabilities
-//!   scaled by each symbol's IF amplitude ([`decode_weighted`]).
+//!   are decoded once with `voice.soft_decision` on and once off.
 //! - [`clip_frame_pairs`]: decodes IF clips twice, `voice.soft_decision`
 //!   on and off, and writes one JSON line per voice frame with both
 //!   decodes and the vocoder's class of each, for the garbage check on
@@ -33,6 +31,10 @@ use trunker::decode::quality::VoiceQualityTap;
 use trunker::dsp::cqpsk_mod::{TransmitPulse, cqpsk_modulate_with};
 use trunker::dsp::probe::Probe;
 use trunker::p25::coding::{golay, hamming};
+use trunker::p25::consts::{
+    CODING_DIBITS, DIBITS_PER_STATUS_UPDATE, FRAME_SYNC, NID_DIBITS, SYNC_SYMBOLS, TSBK_DIBITS,
+    VOICE_FRAME_DIBITS,
+};
 use trunker::p25::crc::crc16;
 use trunker::p25::interleave::deinterleave;
 use trunker::p25::nid::{DataUnit, NidIntegrityPolicy, NidWord};
@@ -40,7 +42,7 @@ use trunker::p25::receiver::ReceiverEvent;
 use trunker::p25::soft::SoftDibit;
 use trunker::p25::trellis;
 use trunker::p25::types::{Dibit, Frequency, Nac};
-use trunker::p25::voice::descramble::{descramble, reliabilities};
+use trunker::p25::voice::descramble::descramble;
 use trunker::p25::voice::frame::{VoiceDecoding, VoiceFrame};
 use trunker::p25::voice::pn::PseudoRandom;
 use trunker::params::ReceiverParams;
@@ -51,13 +53,6 @@ use trunker::vocoder::{FrameClass, FrameClassifier, ReceivedFrame};
 const IF_RATE: u32 = 24_000;
 /// IF samples per symbol (4800 baud).
 const SAMPLES_PER_SYMBOL: usize = 5;
-/// Every 36th symbol from the start of frame sync is a status symbol.
-const STATUS_PERIOD: usize = 36;
-/// Frame sync, 24 dibits (TIA-102.BAAA-B §7.2).
-const FRAME_SYNC: u64 = 0x5575_F5FF_77FF;
-/// Dibits of frame sync and of the NID.
-const SYNC_DIBITS: usize = 24;
-const NID_DIBITS: usize = 32;
 /// Symbols of an LDU (status symbols included) and of a one-TSBK TSDU
 /// as a control channel spaces them.
 const LDU_SYMBOLS: usize = 864;
@@ -67,8 +62,6 @@ const TSDU_SYMBOLS: usize = 360;
 const LDU_PAYLOAD_DIBITS: usize = 784;
 /// Where the nine voice frames start among those payload dibits.
 const VOICE_FRAME_OFFSETS: [usize; 9] = [0, 72, 164, 256, 348, 440, 532, 624, 712];
-/// Dibits of one voice frame.
-const VOICE_FRAME_DIBITS: usize = 72;
 /// Coded bits of the chunks u_0..u_7.
 const CHUNK_BITS: [usize; 8] = [23, 23, 23, 23, 15, 15, 15, 7];
 /// Data bits of the chunks u_0..u_7.
@@ -87,10 +80,6 @@ const TEST_NAC: u16 = 0x293;
 const WARMUP_SYMBOLS: usize = 2000;
 /// Octet 0 of the synthetic TSBKs: last block, opcode 0x3A.
 const TSBK_OCTET0: u8 = 0x80 | 0x3A;
-/// TSBK data dibits (12 octets).
-const TSBK_DIBITS: usize = 48;
-/// Coded TSBK dibits.
-const TSBK_CODED_DIBITS: usize = 98;
 /// Voice LDUs and TSDUs per sweep point.
 const LDUS_PER_POINT: usize = 400;
 const TSDUS_PER_POINT: usize = 1000;
@@ -112,7 +101,7 @@ struct SentFrame {
 /// 98 coded dibits.
 struct SentTsbk {
     data: [Dibit; TSBK_DIBITS],
-    symbols: [usize; TSBK_CODED_DIBITS],
+    symbols: [usize; CODING_DIBITS],
 }
 
 /// A transmitted symbol stream and the frames and TSBKs in it.
@@ -148,13 +137,13 @@ impl Stream {
     /// Returns the stream index of each payload dibit.
     fn push_unit(&mut self, duid: u8, payload: &[Dibit], symbols: usize) -> Vec<usize> {
         let nid = NidWord::encode(Nac::new(TEST_NAC), DataUnit::from_bits(duid)).value();
-        let header: Vec<Dibit> = word_dibits(FRAME_SYNC, SYNC_DIBITS)
+        let header: Vec<Dibit> = word_dibits(FRAME_SYNC, SYNC_SYMBOLS)
             .chain(word_dibits(nid, NID_DIBITS))
             .collect();
         let mut data = header.iter().chain(payload).copied().enumerate();
         let mut positions = Vec::with_capacity(payload.len());
         for position in 0..symbols {
-            let dibit = if (position + 1).is_multiple_of(STATUS_PERIOD) {
+            let dibit = if (position + 1).is_multiple_of(DIBITS_PER_STATUS_UPDATE) {
                 Dibit::new(0b11)
             } else if let Some((index, dibit)) = data.next() {
                 if index >= header.len() {
@@ -332,40 +321,22 @@ fn channel(signal: &[Complex<f32>], fading: Fading, esn0_db: f64, seed: u64) -> 
 // The receiver
 // ---------------------------------------------------------------------------
 
-/// Records every symbol decision with the IF sample it was made at, and
-/// the symbol's amplitude weight: the geometric mean of the IF power
-/// (before the AGC) over its span and the previous symbol's, the scale of
-/// a differential product |z_k|·|z_k−1|.
+/// Records every symbol decision with the IF sample it was made at.
 #[derive(Default)]
 struct SymbolLog {
     now: u64,
     symbols: Vec<(u64, SoftDibit)>,
-    weights: Vec<f32>,
-    span_power: f32,
-    span_samples: u32,
-    previous_power: f32,
 }
 
 impl Probe for SymbolLog {
-    fn if_sample(&mut self, sample: Complex<f32>) {
-        self.span_power += sample.norm_sqr();
-        self.span_samples += 1;
-    }
-
     fn slicer(&mut self, level: f32, dibit: Dibit) {
         self.symbols.push((self.now, SoftDibit::new(dibit, level)));
-        let power = self.span_power / self.span_samples.max(1) as f32;
-        self.weights.push((power * self.previous_power).sqrt());
-        self.previous_power = power;
-        self.span_power = 0.0;
-        self.span_samples = 0;
     }
 }
 
 /// What the receiver made of a stream.
 struct Reception {
     symbols: Vec<(u64, SoftDibit)>,
-    weights: Vec<f32>,
     frames: Vec<VoiceFrame>,
     tsbks: usize,
 }
@@ -399,7 +370,6 @@ fn receive(samples: &[Complex<f32>], soft: bool) -> Reception {
     }
     Reception {
         symbols: log.symbols,
-        weights: log.weights,
         frames,
         tsbks,
     }
@@ -442,62 +412,6 @@ fn align(stream: &Stream, reception: &Reception, delay: i64) -> Vec<Option<SoftD
         }
     }
     aligned
-}
-
-/// The amplitude weight of the symbol at each stream index (1 where the
-/// receiver made no decision).
-fn align_weights(stream: &Stream, reception: &Reception, delay: i64) -> Vec<f32> {
-    let mut aligned = vec![1.0; stream.dibits.len()];
-    for (&(sample, _), &weight) in reception.symbols.iter().zip(&reception.weights) {
-        if let Ok(index) = usize::try_from(stream_index(sample, delay))
-            && index < aligned.len()
-        {
-            aligned[index] = weight;
-        }
-    }
-    aligned
-}
-
-/// A voice frame decoded as [`VoiceDecoding::Soft`] does, but with each
-/// bit's reliability scaled by its symbol's amplitude weight: an
-/// experiment (#167 follow-up), not what the decoder does.
-fn decode_weighted(
-    symbols: &[SoftDibit; VOICE_FRAME_DIBITS],
-    weights: &[f32; VOICE_FRAME_DIBITS],
-    map: &InterleaveMap,
-) -> VoiceFrame {
-    let dibits = symbols.map(SoftDibit::dibit);
-    let weigh = |chunk: usize, reliabilities: &mut [f32]| {
-        for (bit, reliability) in reliabilities.iter_mut().enumerate() {
-            *reliability *= weights[map.0[chunk][bit].0];
-        }
-    };
-    let golay = |chunk: usize, mask: u32| {
-        let mut reliabilities = reliabilities::<23>(symbols, chunk);
-        weigh(chunk, &mut reliabilities);
-        golay::standard::decode_soft(descramble(&dibits, chunk) ^ mask, &reliabilities)
-    };
-    let hamming = |chunk: usize, mask: u32| {
-        let mut reliabilities = reliabilities::<15>(symbols, chunk);
-        weigh(chunk, &mut reliabilities);
-        let word = (descramble(&dibits, chunk) ^ mask) as u16;
-        hamming::standard::decode_soft(word, &reliabilities)
-    };
-    let mut chunks = [0u32; 8];
-    let mut errors = [0usize; 7];
-    let (seed, error) = golay(0, 0);
-    (chunks[0], errors[0]) = (u32::from(seed), error);
-    let mut pn = PseudoRandom::new(seed);
-    for chunk in 1..=3 {
-        let (data, error) = golay(chunk, pn.next_23());
-        (chunks[chunk], errors[chunk]) = (u32::from(data), error);
-    }
-    for chunk in 4..=6 {
-        let (data, error) = hamming(chunk, pn.next_15());
-        (chunks[chunk], errors[chunk]) = (u32::from(data), error);
-    }
-    chunks[7] = descramble(&dibits, 7);
-    VoiceFrame { chunks, errors }
 }
 
 // ---------------------------------------------------------------------------
@@ -686,33 +600,6 @@ fn score_disagreements(stream: &Stream, aligned: &[Option<SoftDibit>]) -> Disagr
     tally
 }
 
-/// [`score_fec`] with [`decode_weighted`].
-fn score_weighted(
-    stream: &Stream,
-    aligned: &[Option<SoftDibit>],
-    weights: &[f32],
-    map: &InterleaveMap,
-) -> VoiceTally {
-    let mut tally = VoiceTally::default();
-    let mut classifier = FrameClassifier::new();
-    for sent in &stream.frames {
-        let symbols: Option<Vec<SoftDibit>> = sent.symbols.iter().map(|&i| aligned[i]).collect();
-        let Some(symbols) = symbols else {
-            continue;
-        };
-        let frame = decode_weighted(
-            &std::array::from_fn(|i| symbols[i]),
-            &std::array::from_fn(|i| weights[sent.symbols[i]]),
-            map,
-        );
-        tally.sent += 1;
-        let class = classify(&mut classifier, &frame);
-        tally.add(protected_right(&frame.chunks, &sent.chunks), class);
-        tally.add_chunks(&frame.chunks, &sent.chunks, class);
-    }
-    tally
-}
-
 /// The receiver's own voice frames, matched to the sent ones by content
 /// (88 random bits a frame, so a wrong frame never matches by chance).
 fn score_receiver(stream: &Stream, frames: &[VoiceFrame]) -> VoiceTally {
@@ -746,7 +633,7 @@ fn score_tsbks(stream: &Stream, aligned: &[Option<SoftDibit>]) -> (u64, u64, u64
             skipped += 1;
             continue;
         };
-        let coded: [SoftDibit; TSBK_CODED_DIBITS] = std::array::from_fn(|i| symbols[i]);
+        let coded: [SoftDibit; CODING_DIBITS] = std::array::from_fn(|i| symbols[i]);
         let coded = deinterleave(&coded);
         hard += u64::from(trellis::decode(&coded.map(SoftDibit::dibit)) == sent.data);
         soft += u64::from(trellis::decode_soft(&coded) == sent.data);
@@ -764,7 +651,6 @@ struct Point {
     esn0_db: f64,
     fec_hard: VoiceTally,
     fec_soft: VoiceTally,
-    fec_weighted: VoiceTally,
     receiver_hard: VoiceTally,
     receiver_soft: VoiceTally,
     tsbks_sent: u64,
@@ -810,7 +696,6 @@ fn modulate(stream: &Stream, pulse: TransmitPulse) -> (Vec<Complex<f32>>, i64) {
 
 fn sweep_point(
     case: &Case,
-    map: &InterleaveMap,
     esn0_db: f64,
     voice: &(Stream, Vec<Complex<f32>>, i64),
     tsbk: &(Stream, Vec<Complex<f32>>, i64),
@@ -827,8 +712,6 @@ fn sweep_point(
     let aligned = align(stream, &soft, *delay);
     let (fec_hard, skipped) = score_fec(stream, &aligned, VoiceDecoding::Hard);
     let (fec_soft, _) = score_fec(stream, &aligned, VoiceDecoding::Soft);
-    let weights = align_weights(stream, &soft, *delay);
-    point.fec_weighted = score_weighted(stream, &aligned, &weights, map);
     point.fec_hard = fec_hard;
     point.fec_soft = fec_soft;
     point.skipped = skipped;
@@ -898,13 +781,12 @@ fn print_point(out: &mut impl std::io::Write, p: &Point) {
     };
     writeln!(
         out,
-        "      | raw BER {} | chunk WER u0..u6 hard {} | soft {} | u0..u3 FER {} {} weighted {} | garb {} {}",
+        "      | raw BER {} | chunk WER u0..u6 hard {} | soft {} | u0..u3 FER {} {} | garb {} {}",
         percent(p.fec_hard.bit_error_rate()),
         chunks(&p.fec_hard),
         chunks(&p.fec_soft),
         percent(p.fec_hard.golay_error_rate()),
         percent(p.fec_soft.golay_error_rate()),
-        percent(p.fec_weighted.golay_error_rate()),
         percent(p.fec_hard.golay_garbage_rate()),
         percent(p.fec_soft.golay_garbage_rate()),
     )
@@ -913,7 +795,7 @@ fn print_point(out: &mut impl std::io::Write, p: &Point) {
 
 fn print_crossings(out: &mut impl std::io::Write, name: &str, points: &[Point]) {
     type Rate = fn(&Point) -> f64;
-    let curves: [(&str, Rate, Rate); 10] = [
+    let curves: [(&str, Rate, Rate); 8] = [
         (
             "voice FER (FEC)",
             |p| p.fec_hard.frame_error_rate(),
@@ -923,16 +805,6 @@ fn print_crossings(out: &mut impl std::io::Write, name: &str, points: &[Point]) 
             "voice u0..u3 FER (FEC)",
             |p| p.fec_hard.golay_error_rate(),
             |p| p.fec_soft.golay_error_rate(),
-        ),
-        (
-            "u0..u3 FER, soft / weighted",
-            |p| p.fec_soft.golay_error_rate(),
-            |p| p.fec_weighted.golay_error_rate(),
-        ),
-        (
-            "FER, soft / weighted",
-            |p| p.fec_soft.frame_error_rate(),
-            |p| p.fec_weighted.frame_error_rate(),
         ),
         (
             "voice garbage (FEC)",
@@ -1034,7 +906,7 @@ fn synthetic_sweep() {
         let points: Vec<Point> = case
             .esn0_db
             .iter()
-            .map(|&esn0| sweep_point(case, &map, esn0, &voice, &tsbk))
+            .map(|&esn0| sweep_point(case, esn0, &voice, &tsbk))
             .collect();
         for point in &points {
             print_point(&mut out, point);

@@ -344,6 +344,11 @@ soft (17 to 3) but u_1..u_3 favoured hard (68 to 51). On the C4FM path
 impaired 8.49→9.47%. Re-decide once a real-signal arbiter with ground
 truth exists (#147, #151).
 
+A tried variant, reliabilities scaled by each symbol's IF amplitude
+(the scale of a differential product), gained nothing on the synthetic
+sweep (−0.11 to +0.14 dB) and was removed; it is in the history of
+`crates/trunker/tests/soft_decision.rs`.
+
 Untested cases: C4FM voice on a constant-envelope channel (no
 recording); there a confident outer symbol that overshoots past ±4 is
 clamped to ±4 and gets MSB reliability 0. A soft level referenced to
