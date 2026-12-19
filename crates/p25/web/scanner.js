@@ -165,8 +165,11 @@ export class Scanner {
     this.recent = [];
     this.currentId = null;
     this.manual = false;
+    /** 'scan', 'hold' (one talkgroup) or 'dept' (every talkgroup in one department). */
     this.mode = 'scan';
     this.holdTalkgroup = null;
+    /** Department (talkgroup category) held in 'dept' mode, else null. */
+    this.holdDept = null;
     this.lastTalkgroup = null;
     /** Delay after a played call ends: { talkgroup, emergency, until } or null. */
     this.wait = null;
@@ -332,7 +335,9 @@ export class Scanner {
   isPlayable(call, now) {
     if (call.encrypted || this.dismissed.has(call.id)) return false;
     if (!this.isScannable(call.talkgroup, now)) return false;
-    if (this.mode === 'hold' && call.talkgroup !== this.holdTalkgroup && !call.emergency) return false;
+    if (call.emergency) return true; // emergencies bust either hold
+    if (this.mode === 'hold') return call.talkgroup === this.holdTalkgroup;
+    if (this.mode === 'dept') return this.listOf(call.talkgroup) === this.holdDept;
     return true;
   }
 
@@ -419,16 +424,20 @@ export class Scanner {
     this.dismissed.delete(callId);
     this.play(call, true);
     if (this.mode === 'hold') this.holdTalkgroup = call.talkgroup;
+    if (this.mode === 'dept' && this.deptOf(call.talkgroup) !== null) this.holdDept = this.deptOf(call.talkgroup);
     this.reselect(now);
     return true;
   }
 
-  /** Continue: stop this call, skip its talkgroup for a while, scan on. */
+  /**
+   * Continue: stop this call, skip its talkgroup for a while, scan on.
+   * A talkgroup hold ends; a department hold stays, so Continue moves on to
+   * the department's other talkgroups.
+   */
   continueScan(now) {
     const playing = this.current();
     const waiting = this.activeWait(now);
-    this.mode = 'scan';
-    this.holdTalkgroup = null;
+    if (this.mode === 'hold') this.setScan();
     this.wait = null;
     const talkgroup = playing?.talkgroup ?? waiting?.talkgroup;
     if (talkgroup !== undefined) this.skips.set(talkgroup, now + this.settings.continueSeconds * 1000);
@@ -439,24 +448,51 @@ export class Scanner {
     this.reselect(now);
   }
 
-  /** Switch between 'scan' and 'hold'. Hold needs a talkgroup to hold on. */
+  /**
+   * Switch between 'scan', 'hold' and 'dept'. Hold needs a talkgroup to hold
+   * on; dept needs one whose department is known.
+   */
   setMode(mode, now) {
+    const talkgroup = this.holdCandidate();
     if (mode === 'hold') {
-      const talkgroup = this.current()?.talkgroup ?? this.lastTalkgroup;
       if (talkgroup === null) return false;
+      this.setScan();
       this.holdTalkgroup = talkgroup;
       this.mode = 'hold';
+    } else if (mode === 'dept') {
+      const dept = this.deptCandidate();
+      if (dept === null) return false;
+      this.setScan();
+      this.holdDept = dept;
+      this.mode = 'dept';
     } else {
-      this.mode = 'scan';
-      this.holdTalkgroup = null;
+      this.setScan();
     }
     this.reselect(now);
     return true;
   }
 
+  setScan() {
+    this.mode = 'scan';
+    this.holdTalkgroup = null;
+    this.holdDept = null;
+  }
+
   /** Talkgroup Hold would lock to now, or null. */
   holdCandidate() {
     return this.current()?.talkgroup ?? this.lastTalkgroup;
+  }
+
+  /** A talkgroup's department (its table category), or null when it has none. */
+  deptOf(talkgroup) {
+    const list = this.listOf(talkgroup);
+    return list === OTHER_LIST ? null : list;
+  }
+
+  /** Department Hold dept. would lock to now, or null. */
+  deptCandidate() {
+    const talkgroup = this.holdCandidate();
+    return talkgroup === null ? null : this.deptOf(talkgroup);
   }
 
   avoid(talkgroup, key, now) {
