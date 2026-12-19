@@ -75,6 +75,15 @@
 //! The global LO correction (#162) is part of the channel's offset: the
 //! caller tunes a channel to its nominal offset plus the LO error there,
 //! and the bin choice and the rotation apply it.
+//!
+//! # DC blocker
+//!
+//! Before a sample goes into a block, [`IqDcBlocker`] removes the
+//! receiver's own DC from it (#169): every source's samples pass through
+//! here, and a channel tuned to the capture's centre has that DC on its
+//! carrier. The blocker is the only thing ahead of the filter bank; the
+//! equivalence with the DDC above is the filter bank's, and its tests
+//! feed the bank directly.
 
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -82,6 +91,7 @@ use std::sync::Arc;
 use num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
+use crate::dsp::dc_block::{IQ_DC_BLOCK_CORNER_HZ, IqDcBlocker};
 use crate::params::DecimationParams;
 use crate::pipeline::{CHANNEL_RATE, DecimationConfig, DecimationError};
 
@@ -98,6 +108,8 @@ const FOLD_FLOOR: f32 = 1e-6;
 /// The shared half of the channelizer: the blocks of the wideband stream
 /// and their spectra.
 pub struct Channelizer {
+    /// Removes the receiver's DC from each sample before it is blocked.
+    dc_blocker: IqDcBlocker,
     /// Input sample rate, hertz.
     sample_rate: f64,
     /// Input samples per IF sample (D).
@@ -146,6 +158,7 @@ impl Channelizer {
         let sample_rate = f64::from(sample_rate);
         let response = shifted_response(&prototype, forward.as_ref(), sample_rate, 0.0);
         Ok(Self {
+            dc_blocker: IqDcBlocker::new(sample_rate, IQ_DC_BLOCK_CORNER_HZ),
             sample_rate,
             decimation,
             channel_bins,
@@ -162,10 +175,19 @@ impl Channelizer {
         })
     }
 
-    /// Add one wideband sample. Returns `true` when it completes a block,
-    /// whose spectrum the channels' [`ChannelTap::extract`] then read.
+    /// Add one wideband sample, its DC removed. Returns `true` when it
+    /// completes a block, whose spectrum the channels'
+    /// [`ChannelTap::extract`] then read.
     #[inline]
     pub fn push(&mut self, sample: Complex<f32>) -> bool {
+        let sample = self.dc_blocker.process(sample);
+        self.push_to_filter_bank(sample)
+    }
+
+    /// [`push`](Self::push) without the DC blocker: the sample goes
+    /// straight into the block.
+    #[inline]
+    fn push_to_filter_bank(&mut self, sample: Complex<f32>) -> bool {
         let overlap = self.window.len() - self.new_per_block;
         self.window[overlap + self.filled] = sample;
         self.filled += 1;
@@ -494,13 +516,14 @@ mod tests {
         sum.norm()
     }
 
-    /// Run `samples` through one tap at `offset_hz`; all IF samples out.
+    /// Run `samples` through the filter bank (without the DC blocker) and
+    /// one tap at `offset_hz`; all IF samples out.
     fn run(sample_rate: u32, offset_hz: f64, samples: &[Complex<f32>]) -> Vec<Complex<f32>> {
         let mut channelizer = channelizer(sample_rate);
         let mut tap = channelizer.tap(offset_hz);
         let mut out = Vec::new();
         for &sample in samples {
-            if channelizer.push(sample) {
+            if channelizer.push_to_filter_bank(sample) {
                 tap.extract(&channelizer, &mut out);
             }
         }
@@ -742,6 +765,8 @@ mod tests {
         }
     }
 
+    /// A single channel is the DC blocker, then the filter bank and its
+    /// tap.
     #[test]
     fn a_single_channel_is_its_tap() {
         let input = noise(3 * channelizer(RATE_6M).samples_per_block());
@@ -752,7 +777,36 @@ mod tests {
         for &sample in &input {
             out.extend_from_slice(single.push(sample));
         }
-        assert_eq!(out, run(RATE_6M, OFFSETS_HZ[1], &input));
+        let mut blocker = IqDcBlocker::new(f64::from(RATE_6M), IQ_DC_BLOCK_CORNER_HZ);
+        let blocked: Vec<Complex<f32>> = input.iter().map(|&s| blocker.process(s)).collect();
+        assert_eq!(out, run(RATE_6M, OFFSETS_HZ[1], &blocked));
+    }
+
+    /// A channel at the capture's centre loses the receiver's DC (#169):
+    /// a constant offset under a tone 1 kHz up is gone from its IF once
+    /// the blocker has settled, where the filter bank alone passes it.
+    #[test]
+    fn a_channel_at_the_centre_loses_the_receivers_dc() {
+        const SECONDS: usize = 4;
+        let rate = 48_000;
+        let dc = Complex::new(0.05_f32, -0.02);
+        let input: Vec<Complex<f32>> = tone(rate, 1_000.0, SECONDS * rate as usize)
+            .into_iter()
+            .map(|s| s + dc)
+            .collect();
+        let mut single = SingleChannel::new(rate, 0.0, &DecimationParams::default()).unwrap();
+        let mut blocked = Vec::new();
+        for &sample in &input {
+            blocked.extend_from_slice(single.push(sample));
+        }
+        let unblocked = run(rate, 0.0, &input);
+        // The last second: whole cycles of the tone, which average out.
+        let mean = |samples: &[Complex<f32>]| {
+            let tail = &samples[samples.len() - CHANNEL_RATE as usize..];
+            tail.iter().sum::<Complex<f32>>().norm() / tail.len() as f32
+        };
+        assert!((mean(&unblocked) - dc.norm()).abs() < 1e-3 * dc.norm());
+        assert!(mean(&blocked) < 1e-3 * dc.norm(), "{}", mean(&blocked));
     }
 
     /// Blocks in a year of live input at 6 MS/s.
