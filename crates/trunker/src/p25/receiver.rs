@@ -17,7 +17,7 @@ use crate::p25::tsbk::{self, Tsbk};
 use crate::p25::types::{Dibit, Nac};
 use crate::p25::voice::control::LinkControlFields;
 use crate::p25::voice::crypto::CryptoControlFields;
-use crate::p25::voice::frame::VoiceFrame;
+use crate::p25::voice::frame::{VoiceDecoding, VoiceFrame};
 use crate::p25::voice::frame_group::{FrameGroupEvent, FrameGroupReceiver, FrameGroupType};
 use crate::p25::voice::header::{VoiceHeaderFields, VoiceHeaderReceiver};
 use crate::p25::voice::terminator::VoiceLcTerminatorReceiver;
@@ -116,6 +116,8 @@ pub struct DataUnitReceiver {
     integrity_policy: NidIntegrityPolicy,
     /// Voice channel (with its NAC) or control channel, once known.
     channel: ChannelKind,
+    /// How voice frames are decoded: soft or hard decisions.
+    voice_decoding: VoiceDecoding,
 }
 
 impl DataUnitReceiver {
@@ -132,6 +134,16 @@ impl DataUnitReceiver {
             terminator_receiver: None,
             integrity_policy,
             channel: ChannelKind::Unknown,
+            voice_decoding: VoiceDecoding::default(),
+        }
+    }
+
+    /// This receiver, decoding voice frames as `decoding` says (soft
+    /// decisions unless told otherwise).
+    pub fn with_voice_decoding(self, decoding: VoiceDecoding) -> Self {
+        Self {
+            voice_decoding: decoding,
+            ..self
         }
     }
 
@@ -314,11 +326,17 @@ impl DataUnitReceiver {
                 self.target = CODING_DIBITS;
             }
             DataUnit::VoiceLcFrameGroup => {
-                self.frame_group = Some(FrameGroupReceiver::new(FrameGroupType::LinkControl));
+                self.frame_group = Some(FrameGroupReceiver::new(
+                    FrameGroupType::LinkControl,
+                    self.voice_decoding,
+                ));
                 self.state = State::DecodeLcFrameGroup;
             }
             DataUnit::VoiceCcFrameGroup => {
-                self.frame_group = Some(FrameGroupReceiver::new(FrameGroupType::CryptoControl));
+                self.frame_group = Some(FrameGroupReceiver::new(
+                    FrameGroupType::CryptoControl,
+                    self.voice_decoding,
+                ));
                 self.state = State::DecodeCcFrameGroup;
             }
             DataUnit::VoiceHeader => {
@@ -386,7 +404,7 @@ impl DataUnitReceiver {
             }
         };
 
-        let event = fg.feed(symbol.dibit())?;
+        let event = fg.feed(symbol)?;
 
         // Check if the frame group is finished after this event.
         if fg.is_done() {
