@@ -631,6 +631,61 @@ fn score_fec(
     (tally, skipped)
 }
 
+/// Frames the two decodings of the same symbols disagree on.
+#[derive(Debug, Default, Clone, Copy)]
+struct Disagreements {
+    /// Hard right, soft wrong: soft decoding's own mistakes.
+    soft_broke: u64,
+    /// Of those, the ones the vocoder plays as voice when decoded soft.
+    soft_broke_played: u64,
+    /// Hard wrong, soft right.
+    soft_fixed: u64,
+    /// Both wrong, differently.
+    both_wrong: u64,
+}
+
+impl std::ops::AddAssign for Disagreements {
+    fn add_assign(&mut self, other: Self) {
+        self.soft_broke += other.soft_broke;
+        self.soft_broke_played += other.soft_broke_played;
+        self.soft_fixed += other.soft_fixed;
+        self.both_wrong += other.both_wrong;
+    }
+}
+
+/// Every sent frame decoded hard and soft from the same symbols.
+fn score_disagreements(stream: &Stream, aligned: &[Option<SoftDibit>]) -> Disagreements {
+    let mut tally = Disagreements::default();
+    let mut classifier = FrameClassifier::new();
+    for sent in &stream.frames {
+        let symbols: Option<Vec<SoftDibit>> = sent.symbols.iter().map(|&i| aligned[i]).collect();
+        let Some(symbols) = symbols else {
+            continue;
+        };
+        let symbols: [SoftDibit; VOICE_FRAME_DIBITS] = std::array::from_fn(|i| symbols[i]);
+        let hard = VoiceFrame::decode(&symbols, VoiceDecoding::Hard);
+        let soft = VoiceFrame::decode(&symbols, VoiceDecoding::Soft);
+        let class = classify(&mut classifier, &soft);
+        let hard_right = protected_right(&hard.chunks, &sent.chunks);
+        let soft_right = protected_right(&soft.chunks, &sent.chunks);
+        match (hard_right, soft_right) {
+            (true, false) => {
+                tally.soft_broke += 1;
+                tally.soft_broke_played +=
+                    u64::from(matches!(class, FrameClass::Clean | FrameClass::Corrected));
+            }
+            (false, true) => tally.soft_fixed += 1,
+            (false, false)
+                if hard.chunks[..PROTECTED_CHUNKS] != soft.chunks[..PROTECTED_CHUNKS] =>
+            {
+                tally.both_wrong += 1;
+            }
+            _ => {}
+        }
+    }
+    tally
+}
+
 /// [`score_fec`] with [`decode_weighted`].
 fn score_weighted(
     stream: &Stream,
@@ -717,6 +772,7 @@ struct Point {
     tsbks_soft: u64,
     tsbks_receiver: u64,
     skipped: u64,
+    disagreements: Disagreements,
 }
 
 /// A transmit pulse and a channel: one curve family.
@@ -776,6 +832,7 @@ fn sweep_point(
     point.fec_hard = fec_hard;
     point.fec_soft = fec_soft;
     point.skipped = skipped;
+    point.disagreements = score_disagreements(stream, &aligned);
     point.receiver_soft = score_receiver(stream, &soft.frames);
     point.receiver_hard = score_receiver(stream, &hard.frames);
 
@@ -1001,6 +1058,20 @@ fn synthetic_sweep() {
             let (garbage, wrong_clean, sent) = total(f);
             writeln!(out, "{}: {label}: wrong frames played as voice {garbage} of {sent} sent, {wrong_clean} of them reported error-free", case.name).expect("stderr");
         }
+        let mut disagreements = Disagreements::default();
+        for point in &points {
+            disagreements += point.disagreements;
+        }
+        writeln!(
+            out,
+            "{}: same symbols, hard right and soft wrong {} ({} of them played as voice), hard wrong and soft right {}, both wrong differently {}",
+            case.name,
+            disagreements.soft_broke,
+            disagreements.soft_broke_played,
+            disagreements.soft_fixed,
+            disagreements.both_wrong
+        )
+        .expect("stderr");
     }
 }
 
