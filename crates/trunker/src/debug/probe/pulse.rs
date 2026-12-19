@@ -384,7 +384,7 @@ pub(super) fn word_dibits(word: u64, count: usize) -> impl Iterator<Item = Dibit
 /// The CRC-checked bytes of 98 received TSBK dibits, if they decode.
 fn decode_tsbk(received: &[Dibit]) -> Option<[u8; 12]> {
     let coded: &[Dibit; CODING_DIBITS] = received.try_into().ok()?;
-    let decoded = trellis::decode(&deinterleave(coded)).ok()?;
+    let decoded = trellis::decode(&deinterleave(coded));
     let bytes = tsbk::dibits_to_bytes(&decoded).ok()?;
     crate::p25::crc::verify_tsbk_crc(&bytes).then_some(bytes)
 }

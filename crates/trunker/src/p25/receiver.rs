@@ -337,18 +337,9 @@ impl DataUnitReceiver {
 
     /// Process a complete set of 98 coded TSBK dibits.
     fn process_tsbk(&mut self) -> Option<ReceiverEvent> {
-        // Deinterleave the 98 coded dibits.
-        let hard: [Dibit; CODING_DIBITS] = std::array::from_fn(|i| self.buffer[i].dibit());
-        let deinterleaved = interleave::deinterleave(&hard);
-
-        // Trellis decode: 98 coded dibits -> 48 data dibits.
-        let decoded = match trellis::decode(&deinterleaved) {
-            Ok(d) => d,
-            Err(err) => {
-                self.state = State::Skip;
-                return Some(ReceiverEvent::Error(err));
-            }
-        };
+        // Deinterleave the 98 coded symbols, then trellis decode them on
+        // their soft levels: 98 coded dibits -> 48 data dibits.
+        let decoded = trellis::decode_soft(&interleave::deinterleave(&self.buffer));
 
         // Convert 48 dibits to 12 bytes.
         let bytes = match tsbk::dibits_to_bytes(&decoded) {
@@ -679,6 +670,35 @@ mod tests {
         }
 
         assert!(receiver.is_done());
+    }
+
+    #[test]
+    fn tsbks_are_trellis_decoded_on_their_soft_levels() {
+        use crate::p25::soft::{SymbolGeometry, ideal_level};
+        let mut receiver = DataUnitReceiver::default();
+        for dibit in &make_tsdu_nid_dibits(0x293) {
+            receiver.feed(SoftDibit::hard(*dibit));
+        }
+
+        // Every coded dibit's hard decision inverted, its soft level
+        // right: only a decoder that reads the soft levels gets the TSBK.
+        let payload: [u8; 8] = [0xCC, 0x10, 0xAA, 0xE7, 0x18, 0xD5, 0x73, 0x51];
+        let events: Vec<ReceiverEvent> = make_coded_tsbk(0xBA, &payload)
+            .iter()
+            .filter_map(|&dibit| {
+                let wrong = Dibit::new(dibit.bits() ^ 0b11);
+                let symbol = SoftDibit::new(wrong, ideal_level(dibit), SymbolGeometry::Circular);
+                receiver.feed(symbol)
+            })
+            .collect();
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ReceiverEvent::Tsbk(tsbk) => {
+                assert_eq!(tsbk.header.opcode, TsbkOpcode::RfssStatusBroadcast);
+            }
+            other => panic!("expected Tsbk event, got {other:?}"),
+        }
     }
 
     #[test]
