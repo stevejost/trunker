@@ -79,6 +79,20 @@ pub const ROTATED_SYNC_GUARD_SYMBOLS: u32 = 4 * LDU_SYMBOLS;
 /// At +/-pi/4 and +/-3pi/4, this maps to +/-1 and +/-3.
 const RESCALE: f32 = 1.0 / FRAC_PI_4;
 
+/// A CQPSK demodulator's loop state, for logging
+/// ([`CqpskDemodulator::diagnostics`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CqpskDiagnostics {
+    /// AGC gain (linear).
+    pub agc_gain: f32,
+    /// Costas loop phase, in radians.
+    pub costas_phase: f32,
+    /// Costas loop frequency, in radians per symbol.
+    pub costas_frequency: f32,
+    /// Whether a frame sync has been found since the last (re)start.
+    pub locked: bool,
+}
+
 /// CQPSK demodulator for P25 simulcast signals.
 ///
 /// Processes complex IQ samples at the IF rate and produces
@@ -193,7 +207,8 @@ impl CqpskDemodulator {
 
     /// Return the current Costas loop phase and frequency estimates.
     ///
-    /// Returns `(phase_radians, frequency_radians_per_sample)`.
+    /// Returns `(phase_radians, frequency_radians_per_symbol)`: the loop
+    /// updates once per symbol.
     pub fn costas_state(&self) -> (f32, f32) {
         (self.costas.phase(), self.costas.frequency())
     }
@@ -248,12 +263,15 @@ impl CqpskDemodulator {
         self.clock_error_ppm
     }
 
-    /// Return diagnostic state for logging before a reset.
-    ///
-    /// Returns `(agc_gain, costas_phase, costas_freq, is_locked)`.
-    pub fn diagnostics(&self) -> (f32, f32, f32, bool) {
-        let (phase, freq) = self.costas_state();
-        (self.agc.gain(), phase, freq, self.locked)
+    /// Diagnostic state, for logging before a reset.
+    pub fn diagnostics(&self) -> CqpskDiagnostics {
+        let (costas_phase, costas_frequency) = self.costas_state();
+        CqpskDiagnostics {
+            agc_gain: self.agc.gain(),
+            costas_phase,
+            costas_frequency,
+            locked: self.locked,
+        }
     }
 
     /// Replace the entire demodulator with a fresh cold-start instance.
@@ -496,15 +514,19 @@ mod tests {
         let mut demod = CqpskDemodulator::new();
         run_on_weak_tone(&mut demod);
         demod.costas.step(0.5);
-        let (gain_before, ..) = demod.diagnostics();
+        let gain_before = demod.diagnostics().agc_gain;
         assert!(gain_before > 10.0, "weak tone gain: {gain_before}");
 
         demod.reset_tracking_keep_agc();
 
-        let (gain_after, phase, frequency, locked) = demod.diagnostics();
-        assert_eq!(gain_after, gain_before, "AGC estimate is kept");
-        assert_eq!((phase, frequency), (0.0, 0.0), "Costas restarts cold");
-        assert!(!locked);
+        let after = demod.diagnostics();
+        assert_eq!(after.agc_gain, gain_before, "AGC estimate is kept");
+        assert_eq!(
+            (after.costas_phase, after.costas_frequency),
+            (0.0, 0.0),
+            "Costas restarts cold"
+        );
+        assert!(!after.locked);
     }
 
     #[test]
@@ -514,10 +536,14 @@ mod tests {
 
         demod.reset_tracking();
 
-        let (gain, phase, frequency, locked) = demod.diagnostics();
-        assert!((gain - 1.0).abs() < 1e-6, "cold AGC gain: {gain}");
-        assert_eq!((phase, frequency), (0.0, 0.0));
-        assert!(!locked);
+        let after = demod.diagnostics();
+        assert!(
+            (after.agc_gain - 1.0).abs() < 1e-6,
+            "cold AGC gain: {}",
+            after.agc_gain
+        );
+        assert_eq!((after.costas_phase, after.costas_frequency), (0.0, 0.0));
+        assert!(!after.locked);
     }
 
     /// Run random dibits from a transmitter with `pulse`, with white

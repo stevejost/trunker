@@ -910,16 +910,16 @@ impl ChannelPipeline {
         }
         match &self.demod_path {
             DemodPath::Cqpsk { demod } => {
-                let (agc_gain, costas_phase, costas_freq, locked) = demod.diagnostics();
+                let diagnostics = demod.diagnostics();
                 let carrier_offset_hz = demod.carrier_offset_hz();
                 tracing::info!(
                     sample = self.sample_count,
                     unsynced_samples = self.unsynced_samples,
-                    agc_gain = format_args!("{agc_gain:.2}"),
-                    costas_phase = format_args!("{costas_phase:.4}"),
-                    costas_freq = format_args!("{costas_freq:.6}"),
+                    agc_gain = format_args!("{:.2}", diagnostics.agc_gain),
+                    costas_phase = format_args!("{:.4}", diagnostics.costas_phase),
+                    costas_freq = format_args!("{:.6}", diagnostics.costas_frequency),
                     carrier_offset_hz = format_args!("{carrier_offset_hz:.1}"),
-                    locked,
+                    locked = diagnostics.locked,
                     "control channel sync timeout: resetting demodulator"
                 );
             }
@@ -1581,7 +1581,7 @@ mod tests {
     /// AGC gain of a CQPSK pipeline.
     fn agc_gain(pipeline: &ChannelPipeline) -> f32 {
         match &pipeline.demod_path {
-            DemodPath::Cqpsk { demod } => demod.diagnostics().0,
+            DemodPath::Cqpsk { demod } => demod.diagnostics().agc_gain,
             DemodPath::C4fm { .. } => panic!("C4FM pipeline has no AGC"),
         }
     }
