@@ -6,6 +6,8 @@
 //! then feeds the IQ samples through ChannelPipeline and verifies the
 //! decoded TSBK fields match the originals.
 
+mod synthetic;
+
 use num_complex::Complex;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -13,12 +15,10 @@ use rand_distr::{Distribution, Normal};
 use std::f32::consts::PI;
 
 use trunker::dsp::cqpsk_mod::cqpsk_modulate;
-use trunker::p25::consts::{CODING_DIBITS, SYNC_SYMBOLS};
-use trunker::p25::crc;
-use trunker::p25::nid::{DataUnit, NidIntegrityPolicy, NidWord};
+use trunker::p25::nid::NidIntegrityPolicy;
 use trunker::p25::receiver::ReceiverEvent;
 use trunker::p25::tsbk::{TsbkOpcode, TsbkPayload};
-use trunker::p25::types::{Dibit, Nac};
+use trunker::p25::types::Dibit;
 use trunker::pipeline::{ChannelPipeline, Modulation, PipelineConfig};
 
 // ---------------------------------------------------------------------------
@@ -55,188 +55,19 @@ const NOISE_SEED: u64 = 0xDEAD_BEEF_CAFE_1234;
 const TEST_NAC: u16 = 0x293;
 
 // ---------------------------------------------------------------------------
-// Trellis encoder (duplicated from decode_pipeline.rs since the crate-internal
-// TrellisEncoder is #[cfg(test)] only and not available to integration tests)
+// Signal construction
 // ---------------------------------------------------------------------------
 
-const CONSTELLATION_PAIRS: [(u8, u8); 16] = [
-    (0b00, 0b10),
-    (0b10, 0b10),
-    (0b01, 0b11),
-    (0b11, 0b11),
-    (0b11, 0b10),
-    (0b01, 0b10),
-    (0b10, 0b11),
-    (0b00, 0b11),
-    (0b11, 0b01),
-    (0b01, 0b01),
-    (0b10, 0b00),
-    (0b00, 0b00),
-    (0b00, 0b01),
-    (0b10, 0b01),
-    (0b01, 0b00),
-    (0b11, 0b00),
-];
-
-const PAIR_INDEX: [[usize; 4]; 4] = [[0, 15, 12, 3], [4, 11, 8, 7], [13, 2, 1, 14], [9, 6, 5, 10]];
-
-/// Trellis-encode input dibits with a trailing flush symbol.
-fn trellis_encode(input: &[Dibit]) -> Vec<Dibit> {
-    let mut state: usize = 0;
-    let mut output = Vec::with_capacity((input.len() + 1) * 2);
-
-    for &dibit in input.iter().chain(std::iter::once(&Dibit::new(0))) {
-        let next = dibit.bits() as usize;
-        let idx = PAIR_INDEX[state][next];
-        let (hi, lo) = CONSTELLATION_PAIRS[idx];
-        output.push(Dibit::new(hi));
-        output.push(Dibit::new(lo));
-        state = next;
-    }
-    output
-}
-
-// ---------------------------------------------------------------------------
-// Interleave table (inverse of deinterleave)
-// ---------------------------------------------------------------------------
-
-const INTERLEAVE_TABLE: [usize; CODING_DIBITS] = [
-    0, 1, 8, 9, 16, 17, 24, 25, 32, 33, 40, 41, 48, 49, 56, 57, 64, 65, 72, 73, 80, 81, 88, 89, 96,
-    97, 2, 3, 10, 11, 18, 19, 26, 27, 34, 35, 42, 43, 50, 51, 58, 59, 66, 67, 74, 75, 82, 83, 90,
-    91, 4, 5, 12, 13, 20, 21, 28, 29, 36, 37, 44, 45, 52, 53, 60, 61, 68, 69, 76, 77, 84, 85, 92,
-    93, 6, 7, 14, 15, 22, 23, 30, 31, 38, 39, 46, 47, 54, 55, 62, 63, 70, 71, 78, 79, 86, 87, 94,
-    95,
-];
-
-fn interleave(original: &[Dibit; CODING_DIBITS]) -> [Dibit; CODING_DIBITS] {
-    let mut output = [Dibit::new(0); CODING_DIBITS];
-    for (output_index, &input_index) in INTERLEAVE_TABLE.iter().enumerate() {
-        output[output_index] = original[input_index];
-    }
-    output
-}
-
-// ---------------------------------------------------------------------------
-// Signal construction helpers
-// ---------------------------------------------------------------------------
-
-/// Build a NID word for the given NAC and DUID, as transmitted: BCH
-/// codeword and TIA-102.BAAA-B Table 18 P bit.
-fn make_nid_word(nac: u16, duid: u8) -> u64 {
-    NidWord::encode(Nac::new(nac), DataUnit::from_bits(duid)).value()
-}
-
-/// Convert a 64-bit word to 32 dibits (MSB first).
-fn u64_to_dibits(word: u64) -> Vec<Dibit> {
-    (0..32)
-        .map(|i| {
-            let shift = 62 - i * 2;
-            Dibit::new(((word >> shift) & 0x03) as u8)
-        })
-        .collect()
-}
-
-/// Build NID dibits for a TSDU with the given NAC.
-fn make_tsdu_nid_dibits(nac: u16) -> Vec<Dibit> {
-    u64_to_dibits(make_nid_word(nac, 0x7))
-}
-
-/// Build a TSBK with valid CRC, trellis-encode, and interleave.
-fn make_coded_tsbk(opcode_byte: u8, payload: &[u8; 8]) -> Vec<Dibit> {
-    let mut data = [0u8; 10];
-    data[0] = opcode_byte;
-    data[1] = 0x00; // manufacturer ID
-    data[2..10].copy_from_slice(payload);
-
-    let crc_val = crc::crc16(&data);
-    let mut tsbk_bytes = [0u8; 12];
-    tsbk_bytes[..10].copy_from_slice(&data);
-    tsbk_bytes[10] = (crc_val >> 8) as u8;
-    tsbk_bytes[11] = crc_val as u8;
-
-    let dibits: Vec<Dibit> = tsbk_bytes
+/// A TSDU carrying `tsbks` (opcode octet and 8 argument octets each; MFID
+/// 0), between idle warm-up and tail padding.
+fn build_tsdu_dibit_stream(nac: u16, tsbks: &[(u8, [u8; 8])]) -> Vec<Dibit> {
+    let blocks: Vec<_> = tsbks
         .iter()
-        .flat_map(|&byte| {
-            [
-                Dibit::new((byte >> 6) & 0x03),
-                Dibit::new((byte >> 4) & 0x03),
-                Dibit::new((byte >> 2) & 0x03),
-                Dibit::new(byte & 0x03),
-            ]
-        })
+        .map(|&(octet0, arguments)| synthetic::tsbk_data(octet0, arguments))
         .collect();
-
-    let encoded = trellis_encode(&dibits);
-    let encoded_array: [Dibit; CODING_DIBITS] = encoded.try_into().unwrap();
-    interleave(&encoded_array).to_vec()
-}
-
-/// Build the frame sync pattern as dibits.
-fn sync_pattern_dibits() -> Vec<Dibit> {
-    let sync: u64 = 0x5575_F5FF_77FF;
-    (0..24)
-        .map(|i| {
-            let shift = (23 - i) * 2;
-            Dibit::new(((sync >> shift) & 0x03) as u8)
-        })
-        .collect()
-}
-
-/// Insert status symbols into a data dibit stream.
-///
-/// Status symbols appear at multiples of 36 from the start of frame sync.
-/// Since frame sync consumes 24 symbols, the first status after sync is
-/// at position 12 (24 + 12 = 36).
-fn insert_status_symbols(data_dibits: &[Dibit]) -> Vec<Dibit> {
-    let mut output = Vec::new();
-    let mut data_idx = 0;
-    let mut position = SYNC_SYMBOLS;
-
-    while data_idx < data_dibits.len() {
-        position += 1;
-        position %= 36;
-
-        if position == 0 {
-            // Insert a status symbol (InboundIdle = 0b11).
-            output.push(Dibit::new(0b11));
-        } else {
-            output.push(data_dibits[data_idx]);
-            data_idx += 1;
-        }
-    }
-    output
-}
-
-/// Assemble a complete P25 TSDU dibit stream with warm-up and tail padding.
-///
-/// Structure: warm-up idle | frame sync | NID | status-interleaved TSBKs | tail
-fn build_tsdu_dibit_stream(nac: u16, tsbk_specs: &[(u8, [u8; 8])]) -> Vec<Dibit> {
-    let mut stream = Vec::new();
-
-    // Warm-up: random-ish idle dibits for demodulator convergence.
-    // Use alternating 01/11 (outer constellation points only, like sync).
-    for i in 0..WARMUP_SYMBOLS {
-        stream.push(Dibit::new(if i % 2 == 0 { 0b01 } else { 0b11 }));
-    }
-
-    // Frame sync pattern.
-    stream.extend(sync_pattern_dibits());
-
-    // NID + coded TSBKs (with status symbols inserted).
-    let nid_dibits = make_tsdu_nid_dibits(nac);
-    let mut payload_dibits = Vec::new();
-    payload_dibits.extend_from_slice(&nid_dibits);
-    for (opcode_byte, payload) in tsbk_specs {
-        payload_dibits.extend(make_coded_tsbk(*opcode_byte, payload));
-    }
-    let with_status = insert_status_symbols(&payload_dibits);
-    stream.extend(with_status);
-
-    // Tail padding: idle dibits so the pipeline drains.
-    for i in 0..TAIL_SYMBOLS {
-        stream.push(Dibit::new(if i % 2 == 0 { 0b01 } else { 0b11 }));
-    }
-
+    let mut stream = synthetic::idle_dibits(WARMUP_SYMBOLS);
+    stream.extend(synthetic::tsdu(nac, &blocks));
+    stream.extend(synthetic::idle_dibits(TAIL_SYMBOLS));
     stream
 }
 
