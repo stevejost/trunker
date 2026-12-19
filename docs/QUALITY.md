@@ -40,7 +40,7 @@ A dash means there was nothing to measure.
 ## `call_quality`
 
 ```jsonl
-{"type":"call_quality","call_id":12,"frequency":851.625,"talkgroup":3277,"source":1001,"encrypted":false,"grant_options":{"service_options":4,"emergency":false,"encrypted":false,"duplex":false,"packet":false,"priority":4},"frames_expected":640,"clean":300,"corrected":250,"repeated":40,"muted":0,"silence":2,"lost":48,"clean_pct":46.88,"corrected_pct":39.06,"repeated_pct":6.25,"muted_pct":0.0,"lost_pct":7.5,"impaired_pct":13.75,"corrected_bits_mean":1.66,"fec_ber_pct":1.21,"symbols":1000,"evm_pct":23.56,"evm_db":-12.6,"phase_error_rms_deg":13.5,"deviation_error_rms_hz":null,"snr_est_db":14.1,"power_dbfs":-40.0,"sync_losses":4,"ldus_missed":5}
+{"type":"call_quality","call_id":12,"frequency":851.625,"talkgroup":3277,"source":1001,"encrypted":false,"grant_options":{"service_options":4,"emergency":false,"encrypted":false,"duplex":false,"packet":false,"priority":4},"frames_expected":640,"clean":300,"corrected":250,"repeated":40,"muted":0,"silence":2,"lost":48,"clean_pct":46.88,"corrected_pct":39.06,"repeated_pct":6.25,"muted_pct":0.0,"lost_pct":7.5,"impaired_pct":13.75,"corrected_bits_mean":1.66,"fec_ber_pct":1.21,"symbols":1000,"evm_pct":23.56,"evm_db":-12.6,"phase_error_rms_deg":13.5,"deviation_error_rms_hz":null,"snr_est_db":14.1,"power_dbfs":-40.0,"sync_losses":4,"ldus_missed":5,"mos_estimate":1.5}
 ```
 
 | Field | Unit | Meaning |
@@ -71,6 +71,7 @@ A dash means there was nothing to measure.
 | `power_dbfs` | dBFS | Mean received power while synced: the IF power (channel filtered, before any AGC) averaged over each measured symbol's period. 0 dBFS is \|x\|² = 1. |
 | `sync_losses` | | Transmissions that missed at least one whole LDU. |
 | `ldus_missed` | LDUs | Whole LDUs missed (each is 9 frames, 180 ms). |
+| `mos_estimate` | MOS | Estimated mean opinion score from the ITU-T G.107 E-model, 1.0 to 4.5 (IMBE tops out at 3.6), 1 decimal. An estimate from the frame counts, not a listener score: see [Estimated MOS](#estimated-mos-mos_estimate). Null with no frames expected, and for an encrypted call. |
 
 Figures are null when there is nothing to measure. For example, the
 percentages are null with no frames expected, and the symbol figures are
@@ -80,13 +81,14 @@ percentages and means to 2.
 ## `channel_quality`
 
 ```jsonl
-{"type":"channel_quality","frequency":851.625,"role":"voice","calls":7,"frames_expected":640,...,"ldus_missed":5,"idle_power_dbfs":-70.0}
+{"type":"channel_quality","frequency":851.625,"role":"voice","calls":7,"frames_expected":640,...,"ldus_missed":5,"mos_estimate_mean":3.21,"idle_power_dbfs":-70.0}
 ```
 
 | Field | Unit | Meaning |
 |-------|------|---------|
 | `role` | | `voice` or `control`. |
 | `calls` | | Calls that ended on the channel. |
+| `mos_estimate_mean` | MOS | Mean `mos_estimate` of the channel's calls that have one, each call counting once whatever its length; 2 decimals. Null when no call has one, and on control channels. |
 | `idle_power_dbfs` | dBFS | Mean IF power while the channel was idle and unsynced. Measurement runs from 100 ms after a voice terminator until the next transmission. Null on control channels and on channels never idle after a terminator. |
 | `carrier_offset_hz` | Hz | Control channels (CQPSK) only: the carrier's offset from the tuned frequency at the end of the run, as the AFC settled on it (#162). Absent while unknown. |
 | `lo_ppm` | ppm | With `carrier_offset_hz`, when the channel's frequency is known: the receiver's LO error it implies. |
@@ -99,6 +101,87 @@ The idle power is the floor the channel's calls have to beat. If it is high
 else is on the frequency, such as another site's co-channel transmitter or
 local interference. A weak signal shows as low `power_dbfs` with a normal
 idle power.
+
+## Estimated MOS (`mos_estimate`)
+
+`mos_estimate` puts the frame counts on the familiar 1 to 5 opinion
+scale with the E-model of ITU-T G.107 (06/2015). **It is an estimate,
+not a listener MOS.** Nobody rated these calls: the figure is what the
+E-model predicts for an IMBE call that lost the share of frames this one
+did, and the two IMBE constants below are engineering estimates, not
+published values. It is meant to be calibrated against listeners'
+ratings of real calls. G.107's own MOS is a *conversational* estimate
+(MOS<sub>CQE</sub>); a scanner listener only listens.
+
+The calculation (`crates/trunker/src/decode/mos.rs`):
+
+1. **Loss** Ppl, in percent, is `impaired_pct`: repeated, muted and lost
+   frames over the frames expected.
+2. **Effective equipment impairment** (G.107 Eq 7-29):
+   Ie-eff = Ie + (95 − Ie) · Ppl / (Ppl / BurstR + Bpl).
+3. **Rating factor**: R = 93.2 − Ie-eff. 93.2 is R with every G.107
+   parameter at its default (G.107 §7.7, Table 3), so loudness, noise,
+   echo and delay are taken as a default handset: trunker cannot know
+   the listener's playback path. Delay matters only in a conversation,
+   and the advantage factor A is 0 (G.107 Table 2 allows up to 10 for
+   mobile users; that is the planner's choice, and 0 does not inflate
+   the figure).
+4. **MOS** (G.107 Eq B-4): 1 + 0.035 R + R (R − 60)(100 − R) · 7·10⁻⁶,
+   held to 1.0 to 4.5. The equation dips just below 1 for R under 6.5,
+   where it also falls as R rises; holding it at 1 keeps the MOS on its
+   scale and never rising with more loss.
+
+| Constant | Value | Source |
+|----------|-------|--------|
+| R with all defaults | 93.2 | G.107 (06/2015) §7.7 and Table 3. |
+| Ie of IMBE (4.4 kbit/s voice, 7.2 kbit/s with FEC) | 23 | **Engineering estimate.** G.113 (09/2024) Appendix I lists no IMBE value. Its Table I.1 codecs nearest in bit rate span 19 to 24: G.723.1 ACELP 5.3 kbit/s 19, GSM half-rate VSELP 5.6 kbit/s 23, Japanese PDC VSELP 6.7 kbit/s 24. IMBE is below all of them in rate; this takes GSM half-rate's 23, the nearest. |
+| Bpl of IMBE's repeat and mute rules | 10.0 | **Engineering estimate.** G.113 Table I.4 lists no IMBE value. Its codec with the closest concealment is GSM-EFR (20 ms frames, like IMBE, with native concealment, GSM 06.61, that substitutes the last good frame's parameters and mutes after more bad frames): 10.0. G.711 without concealment is 4.3, and with G.711 Appendix I concealment 25.1. |
+| BurstR | 1 (random loss) | G.113 Appendix I recommends the BurstR term only for codecs with an efficient codec-state concealment, Bpl ≥ 16, which IMBE's estimate is not. P25 loss is in fact bursty (a missed LDU loses 9 frames at once); the E-model offers no validated way to rate that for this kind of codec. |
+| 95 | | The ceiling of Ie-eff, G.107 Eq 7-29. |
+| 0.035, 7·10⁻⁶, 1.0, 4.5 | | G.107 Eq B-4. |
+
+With these constants a call with no loss scores 3.6 (R = 70.2), the top
+of the "some users dissatisfied" band of G.107 Table B.1. 1% loss gives
+3.3, 2.5% 2.9, 5% 2.4, 10% 1.8, and 20% 1.3. Beyond 20% the E-model is
+extrapolated (G.107 Table 3 allows Ppl up to 20%), and the estimate
+rounds to 1.0 from about 47%.
+
+**Which frames count as lost.** The E-model counts packets the decoder
+did not get, with Bpl rating how well the codec hides them. In IMBE
+terms:
+
+- *Repeated* frames are lost: the decoder discarded the frame and
+  concealed it by repeating the previous one. That concealment is what
+  Bpl rates.
+- *Muted* frames are lost: the decoder replaced them with comfort noise.
+- *Lost* frames are lost: they never arrived.
+- *Clean*, *corrected* and *silence* frames are received. A corrected
+  frame decodes as sent, except for errors in the 7 unprotected bits and
+  beyond what the codes correct; the vocoder's own repeat rule catches
+  frames with many errors. The residual errors of the frames it plays
+  are not rated (G.113 Table I.3 shows they matter for GSM codecs:
+  their Ie rises by 2 to 19 at 10 dB C/I), so on a noisy channel the
+  estimate errs high.
+
+One E-model Bpl covers all three kinds of loss, so a muted or lost
+frame counts the same as a repeated one. As a result `mos_estimate` is
+a fixed, falling function of `impaired_pct`; what it adds is the
+opinion scale.
+
+An encrypted call has no estimate: trunker plays no audio for it, and
+on late entry its first frames are classified from ciphertext.
+
+On the rush-hour capture the weak four channels average 2.97 (median
+2.9) over 57 calls, against 3.35 (median 3.6) over 263 calls on the
+other channels; on RUSH1M 2.91 against 3.46. Most low scores on the
+good channels come from short calls that end in a few repeated frames
+after their last real one: frames that all decode to the same invalid
+pattern (u_0 = 0xFC0, every other chunk 0, 15 bits corrected). On the
+rush-hour capture they are 206 of the good channels' 275 impaired
+frames. A listener may not hear them, as the vocoder repeats the frame
+before, often a silence frame; if so, these calls look worse on both
+`impaired_pct` and `mos_estimate` than they sound. Without them the good
+channels would average 3.56.
 
 ## Reading the figures
 

@@ -28,7 +28,7 @@ pub const IMBE_EQUIPMENT_IMPAIRMENT: f64 = 23.0;
 /// Packet-loss robustness factor of IMBE's frame repeat and mute rules.
 /// Engineering estimate: G.113 (09/2024) Table I.4 lists no IMBE value.
 /// Its codec with the closest concealment is GSM-EFR (20 ms frames,
-/// native concealment that substitutes the last good frame's parameters
+/// native concealment (GSM 06.61) that substitutes the last good frame's parameters
 /// and mutes after more bad frames): Bpl = 10.0.
 pub const IMBE_PACKET_LOSS_ROBUSTNESS: f64 = 10.0;
 
