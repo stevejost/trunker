@@ -72,6 +72,17 @@ const DRIFT_GAIN: f32 = 0.02;
 /// sample per symbol, `follow_drift` holds the offset within ±½.
 const MAX_DRIFT_SAMPLES_PER_SYMBOL: f32 = 0.01;
 
+/// Most bit errors a frame sync may have, of 48, for the slicer to be
+/// calibrated from it. A sync is detected with up to 3, but each is a
+/// symbol on the wrong level, often an outer symbol wrapped past ±4: one
+/// +3 read as −3.9 moves the mid about 0.3 levels and compresses the
+/// spread about 10% for the whole data unit. The levels are absolute (±3
+/// is 1800 Hz, BAAA-B §8.6), so a sync skipped costs little. Measured
+/// through the C4FM path: the weak four's impaired share 1.60 → 1.49%
+/// on RUSH, 851.85's 9.16 → 8.95% on OLD, the control channel capture
+/// unchanged at every carrier offset tried.
+const CALIBRATION_MAX_SYNC_BIT_ERRORS: u32 = 0;
+
 /// Share of each sample's distance from the slicer mid that moves the mid
 /// before the first frame sync (per sample, so about 100 symbols): a
 /// carrier offset moves every level, and the slicer must follow it to
@@ -362,8 +373,12 @@ impl SymbolTiming {
     }
 
     /// Calibrate the slicer from the latest frame sync's levels at
-    /// `instant` samples from its scheduled sample.
+    /// `instant` samples from its scheduled sample, if the sync was read
+    /// with no bit errors (see [`CALIBRATION_MAX_SYNC_BIT_ERRORS`]).
     fn calibrate_from_sync(&mut self, instant: f32) {
+        if self.sync_detectors[0].error_count() > CALIBRATION_MAX_SYNC_BIT_ERRORS {
+            return;
+        }
         let Some(levels) = self.sync_levels(instant) else {
             return;
         };
@@ -561,6 +576,36 @@ mod tests {
         assert_eq!(timing.history.len(), 2 + DECISION_DELAY_SAMPLES);
         let level = timing.level_at(0.5).expect("the history holds it");
         assert!((level - 3.95).abs() < 0.05, "{level}");
+    }
+
+    /// A sync read with a bit error does not calibrate the slicer: here
+    /// one of its +3 symbols arrives wrapped, at −3.9 levels.
+    #[test]
+    fn a_sync_with_a_bit_error_does_not_calibrate() {
+        let spread_after = |wrapped: bool| {
+            let mut timing = SymbolTiming::new();
+            timing.set_initial_thresholds(3.0, -3.0);
+            let mut levels: Vec<f32> = sync_dibits()
+                .iter()
+                .map(|dibit| if dibit.bits() == 0b01 { 2.7 } else { -2.7 })
+                .collect();
+            if wrapped {
+                levels[SYNC_POSITIVE_INDICES[5]] = -3.9;
+            }
+            levels.push(1.0);
+            let samples = levels
+                .iter()
+                .flat_map(|&level| std::iter::repeat_n(level, SAMPLES_PER_SYMBOL));
+            for sample in samples {
+                timing.process(sample);
+            }
+            assert!(timing.is_locked());
+            let (upper, _, lower) = timing.slicer_thresholds();
+            upper - lower
+        };
+        // 0.9 of the nominal levels: a clean sync calibrates to it.
+        assert!((spread_after(false) - 3.6).abs() < 1e-3);
+        assert!((spread_after(true) - 4.0).abs() < 1e-3);
     }
 
     #[test]

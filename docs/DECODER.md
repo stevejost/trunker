@@ -285,8 +285,8 @@ Symbol Timing ─────► Before lock: all 5 sampling phases are sliced a
     │                 between instants), the result around the slicer mid
     ▼
 4-Level Slicer ────► Maps the level to dibit {0, 1, 2, 3}
-    │                 Thresholds calibrated from each frame sync, at the
-    │                 new decision instant
+    │                 Thresholds calibrated from each frame sync read
+    │                 with no bit errors, at the new decision instant
     ▼
 Frame Sync ────────► Compares the 48-bit sync word bit by bit
                       Threshold: ≤ 3 of 48 bits differ
