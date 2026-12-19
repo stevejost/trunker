@@ -164,6 +164,11 @@ per stage. Its defaults are the stages' own constants, so production
 decodes exactly as before; each stage constructor takes its struct. A
 registry names every tunable with a dotted key, a range and a meaning.
 
+Production has one set per channel role. The defaults (and the table
+below) are the control channel's; a voice channel's
+(`ReceiverParams::production_voice`) differ in the two tracking loops of
+the fade retune (#201): `agc.alpha` 0.001 and `gardner.gain_mu` 0.003.
+
 Only `p25 debug` subcommands accept parameters: `probe` and `params`
 (`--set`, `--params`), `filter` (the `decimation.*` keys a clip is cut
 with) and `sweep` (its plan):
@@ -171,11 +176,16 @@ with) and `sweep` (its plan):
 ```text
 p25 debug params                          # every key, value, range, meaning
 p25 debug params --set agc.alpha=0.01     # values after a change
+p25 debug params --role voice             # a voice channel's values
 p25 debug params --format json > p.json   # a --params file to edit
 p25 debug params --format markdown        # the table below
 ```
 
 `--set KEY=VALUE` may be repeated and is applied after `--params FILE`.
+Both apply on top of the production parameters of the role (`--role`,
+`control` by default; a sweep, each clip's role), so a key set
+explicitly has the same value for either role, and a key left alone
+keeps its role's production value.
 A params file is one JSON object, flat (`{"agc.alpha": 0.01}`) or nested
 (`{"agc": {"alpha": 0.01}}`); flags take `true`/`false` or 0/1. Every
 error names the key and the value: an unknown key gets the nearest keys
@@ -239,8 +249,8 @@ receive filter's taps; `costas.normalize_detector` uses it.
   of ramping for about 80 ms from unity (#116). With the cold start
   fixed, 0.0005 to 0.005 were equal within the noise on the #163 clips
   (voice impaired 2.8 to 3.0%), and a slower AGC follows a keyup more
-  slowly; `agc.alpha` stayed 0.005 until the fade retune below set it
-  to 0.001.
+  slowly; `agc.alpha` stays 0.005 on the control channel, and the fade
+  retune below set it to 0.001 on voice channels.
 - **Timing loop.** The Gardner error is divided by a mean of |on-time
   symbol|² (`gardner.power_alpha`, about 100 symbols), so its gains are in
   samples per unit of normalised error and do not depend on the level.
@@ -249,7 +259,8 @@ receive filter's taps; `costas.normalize_detector` uses it.
   acquires at `gardner.acquisition_gain_mu` (0.1: within 0.25 sample in
   about 35 symbols from half a symbol off) with omega held at its centre;
   after it, it tracks at `gardner.gain_mu` and `gardner.gain_omega`
-  (0.003 and 2e-6 since the fade retune below).
+  (0.012 and 2e-6; on voice channels 0.003 since the fade retune
+  below).
   Omega's centre is 5 samples per symbol, or a clock-error seed
   (`ChannelPipeline::seed_clock_error_ppm`), and `gardner.omega_limit`
   (100 ppm) bounds it around that centre. Every trunk pipeline after the
@@ -268,13 +279,13 @@ receive filter's taps; `costas.normalize_detector` uses it.
   measured neutral on the clips and on RUSH1M and OLD.
 
 Before #163 the error was not normalised: the old proportional gain
-0.025 was 0.076 in normalised units at the nominal level (six times the
-#163 gain, 25 times today's), and the integral gain about 170 times
-today's. On the weak voice clips that swung omega across its whole
-±0.002 clamp (pinned at 10 to 17% of the frame syncs) and clipped 9 to
-16% of the timing errors, with 4 symbol slips a minute on two of them;
-on the branch none is pinned, 2 to 3.4% clip, and the probe finds no
-slips.
+0.025 was 0.076 in normalised units at the nominal level (six times
+today's control channel gain, 25 times the voice channels'), and the
+integral gain about 170 times today's. On the weak voice clips that
+swung omega across its whole ±0.002 clamp (pinned at 10 to 17% of the
+frame syncs) and clipped 9 to 16% of the timing errors, with 4 symbol
+slips a minute on two of them; on the branch none is pinned, 2 to 3.4%
+clip, and the probe finds no slips.
 
 `tools/bench/gardner_gain_plan.json` is the gain sweep, 165 decodes in
 3 s over every clip of the SRRCS set:
@@ -293,17 +304,17 @@ point  gardner.gain_mu  gardner.gain_omega  impaired_pct(voice)  tsbks(control) 
 ```
 
 The proportional gain is flat from 0.006 to 0.018 and worse above; the
-default then, 0.012, was in the middle of the flat range (a finer grid,
-0.006 to 0.016 in steps of 0.002, spanned 2.8 to 3.2%; #201 has since
-set 0.003, see the fade retune below). The integral gain is equal within
-the noise from 0 to 1e-5 (8e-5 was worse); 2e-6 keeps a small integrator
-for a receiver whose clock is off, time constant 1.25 s at the #163 gain
-(0.31 s since #201). `gardner.omega_limit` (1e-4 to 2e-3) and
-`gardner.acquisition_gain_mu` (0.012 to 0.2) make no difference on the
-clips, which decode continuously; the acquisition gain is set by the
-tests of a cold burst in `pipeline.rs` instead, which on the old gains
-found a -44 dBFS burst's first NID only 240 to 600 symbols in, and now
-within the first frame at every sampling phase.
+default, 0.012, is in the middle of the flat range (a finer grid, 0.006
+to 0.016 in steps of 0.002, spanned 2.8 to 3.2%; #201 has since set
+0.003 on voice channels, see the fade retune below). The integral gain
+is equal within the noise from 0 to 1e-5 (8e-5 was worse); 2e-6 keeps a
+small integrator for a receiver whose clock is off, time constant 1.25 s
+at 0.012 (0.31 s at the voice channels' 0.003). `gardner.omega_limit`
+(1e-4 to 2e-3) and `gardner.acquisition_gain_mu` (0.012 to 0.2) make no
+difference on the clips, which decode continuously; the acquisition gain
+is set by the tests of a cold burst in `pipeline.rs` instead, which on
+the old gains found a -44 dBFS burst's first NID only 240 to 600 symbols
+in, and now within the first frame at every sampling phase.
 
 One clip moves the other way: the OLD 853.1625 holdout decodes 333
 voice frames at every point of the plan, against 405 before #163. A
@@ -326,18 +337,20 @@ becomes the code.
 
 ### The fade retune (#201)
 
-`gardner.gain_mu` 0.012 → 0.003 and `agc.alpha` 0.005 → 0.001: a timing
-loop of about 100 ms (about 3.3 Hz noise bandwidth: 2.5 Hz from the
-proportional path, the rest from the integrator at damping 0.87) instead
-of 25 ms (10 Hz), and an AGC of 42 ms instead of 8 ms. The #163 sweeps
-scored all impaired voice, which is dominated by noise-like errors, and
-found both flat (0.006 was already the best timing gain it tried). What
-separated trunker from SDRTrunk on RUSH was a different population: 81
-voice codewords that only trunker lost, nearly all single codewords
-inside short frequency-selective simulcast nulls (they decorrelate in
-about 20 ms) on the weak four. In a null the timing detector's output is
-mostly noise; slow loops ride through it. Both loops serve every CQPSK
-channel, control and voice; the C4FM path uses neither.
+On voice channels, `gardner.gain_mu` 0.012 → 0.003 and `agc.alpha`
+0.005 → 0.001 (`gardner::VOICE_GAIN_MU`, `agc::VOICE_ALPHA`, applied by
+`ReceiverParams::for_voice`): a timing loop of about 100 ms (about 3.3
+Hz noise bandwidth: 2.5 Hz from the proportional path, the rest from the
+integrator at damping 0.87) instead of 25 ms (10 Hz), and an AGC of 42
+ms instead of 8 ms. The #163 sweeps scored all impaired voice, which is
+dominated by noise-like errors, and found both flat (0.006 was already
+the best timing gain it tried). What separated trunker from SDRTrunk on
+RUSH was a different population: 81 voice codewords that only trunker
+lost, nearly all single codewords inside short frequency-selective
+simulcast nulls (they decorrelate in about 20 ms) on the weak four. In a
+null the timing detector's output is mostly noise; slow loops ride
+through it. The control channel keeps 0.012 and 0.005 (the live check
+below); the C4FM path uses neither loop.
 
 Variants on 24 kHz IF clips around those events (round/eq-sync, not
 merged), with good channels as controls and RUSH1M as holdout:
@@ -354,16 +367,17 @@ merged), with good channels as controls and RUSH1M as holdout:
 | narrower rx filter | 70 (12.7) | 6 | 296 | 102 |
 
 The grid of the two keys is a flat plateau over 0.002 to 0.006 ×
-0.0005 to 0.002; the defaults sit inside it.
+0.0005 to 0.002; the voice values sit inside it.
 
-Full decodes against main 1c9a3bf, and each constant alone:
+Full decodes against main 1c9a3bf of a first round that set both loops
+on every CQPSK channel, and of each constant alone:
 
 | Decode | weak four impaired, RUSH | voice frames, RUSH | weak four impaired, RUSH1M | voice frames, RUSH1M | OLD 851.85 impaired (LDUs missed) |
 |---|---|---|---|---|---|
 | main | 1.62% | 59,305 | 2.69% | 16,027 | 6.13% (1) |
 | `gain_mu` 0.003 alone | 1.40% | +9 | 2.36% | +18 | 6.64% (2) |
 | `agc.alpha` 0.001 alone | 1.36% | +9 | 2.78% | +0 | 6.28% (1) |
-| both (the defaults) | 1.25% | +18 | 2.33% | +18 | 6.64% (2) |
+| both | 1.25% | +18 | 2.33% | +18 | 6.64% (2) |
 
 - **RUSH:** +18 frames, two LDUs found (852.7375 and 853.6125; LDUs
   missed 3 → 1); 851.625 0.80 → 0.49%, 851.825 1.76 → 1.28%, 852.7375
@@ -381,24 +395,47 @@ Full decodes against main 1c9a3bf, and each constant alone:
   this has. All 9,906 TSBKs in place, and the same on the U8 twin.
 - **CC capture:** CQPSK 1,226 TSBKs, byte-identical but for the quality
   line (EVM 9.10 → 9.05%); C4FM byte-identical.
-- **Costs.** Hang-time TDULC link control lines on the weak channels:
-  −12 of 9,249 on RUSH (−4 on RUSH1M, −1 on OLD), all repeats within a
-  run except one CALL_TERM on 852.7375; calls are unchanged. The slower
-  AGC follows a downward step in level more slowly: a control channel at
-  0 Hz under a DC 20 dB above it gets its first TSBK two TSDUs later
-  once the blocker switches on (`tests/dc_start_synthetic.rs`: 0.398 →
-  0.465 s; one TSDU at +15 dB, four at +35 dB). The RTL-SDR captures' DC
-  is far below that (−21 dBc in the CC capture's dongle bytes, −39 dBc
-  on the wideband capture), and their TSBKs are unchanged, the live one
-  (`srrcs_live.u8`, 2,541) included. The slower timing loop follows a
-  timing step after lock more slowly: one sample back within 0.25 sample
-  after 526 symbols (110 ms) against 171, and within 0.1 after 0.57 s
-  past a 0.17-sample overshoot of the integrator (test
-  `recovers_from_a_timing_step_while_tracking`). Without a clock seed
-  (`p25 cc`, the trunk CC before its LO estimate) its static error at 50
-  ppm is 0.12 sample until the integrator removes it (0.03 before). The
-  recordings are all within 0.6 ppm and exercise neither. User CPU on
-  RUSH is flat (ABBA: main 30.4 and 30.1 s, this 30.0 and 29.5 s).
+
+**Live, and the scope.** On the CI lab's RSPdx-R2 (8 × 60 s slices in
+ABBA order, main against the first round), voice confirmed the
+recordings: impaired 0.31 → 0.13%, LDUs missed 2 → 0, sync losses 2 → 0.
+The control channel did not: in 3 of the 4 adjacent pairs the first
+round decoded fewer TSBKs (−103, −175, −119, +18; about −4.5%) at a
+slightly higher phase error (8.4 to 11.3° against 9.4 to 12.2°), which no
+recording had shown. No TSBK may be lost, so the slow loops are scoped
+to voice pipelines (`ChannelPipeline::for_voice_channelizer`, built by
+the channel manager); `p25 cc`, the trunk decoder's control channel and
+every other pipeline keep the defaults.
+
+Scoped, against main 1c9a3bf: every TSBK line and every control
+channel quality line is byte-identical on RUSH, RUSH1M, OLD and its U8
+twin, and the whole output is byte-identical on the CC capture (CQPSK
+and C4FM) and the live RTL-SDR capture (`srrcs_live.u8`, `p25 cc`, 2,541
+TSBKs). The voice is the first round's: on RUSH every voice, link
+control and quality line is identical (4 TSBK lines sit one to four
+lines away among them, so the digest differs); on RUSH1M one link
+control line more on 851.625 (a GRP_V_CH_USR) and on OLD one FEC error
+fewer in one frame on 851.85. Those come from the voice pipelines'
+seed: the control channel's LO estimate, which differed in the fourth
+digit with its loops slowed.
+
+- **Costs.** Link control lines on the weak channels: net −11 on RUSH,
+  −3 on RUSH1M, −2 on OLD (hang-time TDULC repeats, one CALL_TERM on
+  852.7375, and on OLD the lost LDU1's); calls are unchanged. A voice
+  pipeline's slower AGC follows a downward step in level more slowly:
+  from 20 dB above the signal to within 2x of its amplitude in 0.15 s
+  against 0.03 s, as after the DC blocker switches on in the first 0.32
+  s of a decode (`tests/dc_start_synthetic.rs` measures this on a control
+  channel, which keeps 0.005). The slower timing loop follows a timing
+  step after lock more slowly: one sample back within 0.25 sample after
+  526 symbols (110 ms) against 171, and within 0.1 after 0.57 s past a
+  0.17-sample overshoot of the integrator (test
+  `recovers_from_a_timing_step_while_tracking`). Without a clock seed (a
+  voice pipeline started before the control channel's first LO estimate,
+  and the bench's voice clips) its static error at 50 ppm is 0.12 sample
+  until the integrator removes it (0.03 at 0.012). The recordings are all
+  within 0.6 ppm and exercise neither. User CPU on RUSH was flat for the
+  first round (ABBA: main 30.4 and 30.1 s, it 30.0 and 29.5 s).
 
 ### Soft-decision TSBK trellis (#167)
 
@@ -502,8 +539,10 @@ p25 debug probe --clip DIR/tp1_if.cf32 [same options]
   recording's first sample, so `--start` skips IF samples, not the
   channelizer's input, and the IF is a clip's of the same range.
 - **Framing.** `--role` says what the channel carries, `control`
-  (default) or `voice`, and the probe frames it as `p25 trunk` frames
-  that channel: strict NID, and the sync timeout of
+  (default) or `voice`, and the probe decodes it with that role's
+  production parameters (`--set` and `--params` apply on top) and frames
+  it as `p25 trunk` frames that channel: strict NID, and the sync
+  timeout of
   `framing.cc_sync_timeout_samples` (24,000 IF samples, production's) or
   `framing.voice_sync_timeout_samples` (12,000, production's voice
   timeout). Two differences stay: a voice channel is decoded continuously
@@ -776,8 +815,9 @@ no holdout clip vetoes. Missing or stale clips are cut first (the plan's
 base decimator is the one checked). Each (point, clip) pair is one decode
 on a thread pool of `--jobs` threads (half the cores by default); the
 results do not depend on the number of threads. A clip decodes as the
-probe decodes it with the clip's role: strict NID, the control or voice
-sync timeout (`framing.cc_sync_timeout_samples`,
+probe decodes it with the clip's role: that role's production
+parameters, strict NID, the control or voice sync timeout
+(`framing.cc_sync_timeout_samples`,
 `framing.voice_sync_timeout_samples`), no decimator. This is the bench's
 sweep runner; there is no need for a script that runs probes in
 parallel.
@@ -806,9 +846,9 @@ parallel.
 - `clip_set` is relative to the plan. `clips` picks clips by name (all
   of the set if absent). `modulation` is `cqpsk` (default) or `c4fm`.
 - `base` is a parameter object (flat or nested, as a `--params` file)
-  applied to the production parameters; every point starts from it. It
-  may set `decimation.*` keys: the clips are then cut again with that
-  decimator.
+  applied to the production parameters of each clip's role; every point
+  starts from it. It may set `decimation.*` keys: the clips are then cut
+  again with that decimator.
 - `grid` gives values per key and the points are every combination (the
   first key in alphabetical order varies slowest); or `points` lists
   key-value objects. Not both. Keys and values go through the registry,
@@ -816,8 +856,17 @@ parallel.
   the range. `decimation.*` keys cannot be swept: clips are cut after the
   decimator. Tune those on full decodes.
 - Point 0 is always the base. A grid point equal to the base, or to an
-  earlier point, is dropped, so the base's own value in a grid is not
-  decoded twice.
+  earlier point, on every role the plan's clips have, is dropped, so the
+  base's own value in a grid is not decoded twice.
+- A point's keys apply to both roles, so the voice and control clips
+  differ only in keys no point sets. A swept key whose production value
+  differs by role (`agc.alpha`, `gardner.gain_mu`) differs only at the
+  base, which the label and table show as `0.005(voice:0.001)`; a grid
+  point at either production value is then a new point for the other
+  role. A plan whose clips all have one role uses that role's production
+  parameters for both, so nothing is split or labelled by the other. To
+  tune one role's value, sweep clips of that role (`clips`, or terms and
+  guards on that `role`) and move that role's constant.
 
 **Metrics** (each knows which way is better): `impaired_pct` (lower),
 `voice_frames` (higher), `tsbks` (higher), `ldus_missed` (lower),
@@ -852,7 +901,8 @@ refused.
 Standard output gets JSON lines: one `sweep_result` per (point, clip)
 with `tsbks`, `voice_frames`, `calls` and the clip's `quality` figures as
 `--quality` prints them; then one `sweep_point` per point with its
-`label`, `changed` (keys that differ from production), `objective`, each
+`label`, `changed` (keys of the control clips' parameters that differ
+from the defaults), `objective`, each
 term's value, `tie_break`, `rejected`, `violations` and `rank` (1 is the
 best accepted point; `null` if rejected). Standard error gets the table.
 
@@ -880,6 +930,21 @@ This agrees with the receiver audit's direction (0.002 better than
 0.005, 0.05 worse on every clip), on the current receiver rather than
 the audit's prototype. It is one minute of one recording: a candidate for
 full decodes, not yet a default.
+
+Since #201 the same plan has five points: the base decodes its voice
+clips at the voice channels' 0.001 and its control clip at 0.005, and
+the grid's 0.005 is a new point for the voice clips. On the scoped
+retune's receiver (all four clips start from production for their role,
+so the voice clips also track at `gardner.gain_mu` 0.003):
+
+```text
+point  rank  agc.alpha           objective  impaired_pct(voice)  tsbks(control)  tie:phase_error_rms_deg  holdout
+0      1     0.005(voice:0.001)  -21.813    2.37                 2418.00         8.29                     ok
+1      2     0.001               -21.813    2.37                 2418.00         8.29                     ok
+2      3     0.002               -21.709    2.47                 2418.00         8.30                     ok
+3      4     0.005               -21.604    2.58                 2418.00         8.32                     ok
+4      5     0.05                -21.569    2.61                 2418.00         8.35                     ok
+```
 
 **Clips against full decodes.** At the base point a clip's figures match
 the same channel in the full decode, with differences that come from
@@ -963,7 +1028,8 @@ holdouts, `agc.alpha` and `gardner.gain_omega` were flat, and
 `gardner.gain_mu` from 0.005 to 0.014 scored 2.11 to 2.31% pooled with
 no consistent winner per clip (0.018 was worse), so the defaults stayed
 (`agc.alpha` 0.005, `gardner.gain_mu` 0.012, `gardner.gain_omega` 2e-6,
-`costas.alpha` 0.008) until the fade retune (#201) moved the first two.
+`costas.alpha` 0.008). The fade retune (#201) later moved the first two
+on voice channels only.
 
 ## Workflow: from a sweep to a default
 

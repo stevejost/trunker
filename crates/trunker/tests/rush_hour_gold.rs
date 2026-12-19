@@ -83,25 +83,27 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// #201 (fade retune: Gardner tracking gain 0.012 -> 0.003, AGC alpha
-// 0.005 -> 0.001). Voice frames 59,305 -> 59,323: an LDU found mid-call
-// on 852.7375 and on 853.6125 (+9 each; LDUs missed 3 -> 1). The weak
-// four's impaired share 1.62% -> 1.25% (851.625 0.80 -> 0.49, 851.825
-// 1.76 -> 1.28, 852.7375 2.77 -> 2.14, 853.1625 2.13 -> 1.97), 853.6125
-// 0.50 -> 0.17%, 851.85 0.51 -> 0.63% (one codeword). 490 frames change
-// in place, all on channels with 6 degrees or more of phase error. Lines
-// 94,403 -> 94,411: the 18 frames, an HDU on 853.1625, and link control
-// -11 (+4 on 853.6125 and 853.1625; -15 on 852.7375, 851.825 and
-// 851.625, hang-time TDULC repeats but one CALL_TERM on 852.7375); LSD
-// words net 0. Fill 311 -> 312 (851.825). Calls (331), talkgroups,
-// voice frequencies and all 12,151 TSBKs (in place) are unchanged.
-// docs/DECODER.md has the details and the earlier changes.
+// #201 (fade retune of the voice channels: Gardner tracking gain 0.012
+// -> 0.003, AGC alpha 0.005 -> 0.001; the control channel keeps both,
+// and its TSBK lines and quality line are byte-identical to main's).
+// Voice frames 59,305 -> 59,323: an LDU found mid-call on 852.7375 and
+// on 853.6125 (+9 each; LDUs missed 3 -> 1). The weak four's impaired
+// share 1.62% -> 1.25% (851.625 0.80 -> 0.49, 851.825 1.76 -> 1.28,
+// 852.7375 2.77 -> 2.14, 853.1625 2.13 -> 1.97), 853.6125 0.50 -> 0.17%,
+// 851.85 0.51 -> 0.63% (one codeword). 490 frames change in place, all on
+// channels with 6 degrees or more of phase error. Lines 94,403 -> 94,411:
+// the 18 frames, an HDU on 853.1625, and link control -11 (+4 on
+// 853.6125 and 853.1625; -15 on 852.7375, 851.825 and 851.625, hang-time
+// TDULC repeats but one CALL_TERM on 852.7375); LSD words net 0. Fill
+// 311 -> 312 (851.825). Calls (331), talkgroups, voice frequencies and
+// all 12,151 TSBKs (in place) are unchanged. docs/DECODER.md has the
+// details and the earlier changes.
 
 /// FNV-1a digest of the default JSON output (every line), on an x86_64
 /// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for
 /// the CPU at run time, and another CPU's rounding may change a few
 /// marginal frames.
-const EXPECTED_DECODE_DIGEST: u64 = 0x10d0_9381_eb65_0127;
+const EXPECTED_DECODE_DIGEST: u64 = 0x81fd_9138_5610_5405;
 /// JSON lines in the default output.
 const EXPECTED_LINES: usize = 94_411;
 

@@ -258,16 +258,12 @@ with the CC at its centre (`samples/iq/srrcs_live.u8`, 64 s) every TSBK is
 kept (2,541) and the CC's EVM falls 6.72 → 4.15%, its SNR 24.6 → 29.4 dB.
 DC of any size is gone 0.32 s after the start: the synthetic control
 channel acquires at 0.364 s under DC as strong as its carrier and at
-0.465 s under DC 20 dB stronger (`tests/dc_start_synthetic.rs`; 0.038 s
-with no DC). At +20 dB the AGC's catch-up adds two TSDUs: its estimate
-held the DC until the switch and falls to the carrier at its rate (0.398 s
-before #201's slower AGC). At +6 dB the receiver, not the blocker, is the
-limit (#234): frame syncs found under the DC confirm the AFC with the
-Costas loop pulled off by it, and the loop is then held between data
-units, so it acquires at 1.06 s (0.99 s before #201; 0.86 s from zero,
-0.038 s with the mean subtracted from the first sample, both measured
-before #201). The test bounds that case at 1.1 s, against regression
-only.
+0.398 s under DC 20 dB stronger (`tests/dc_start_synthetic.rs`; 0.038 s
+with no DC). At +6 dB the receiver, not the blocker, is the limit (#234):
+frame syncs found under the DC confirm the AFC with the Costas loop pulled
+off by it, and the loop is then held between data units, so it acquires at
+0.99 s (0.86 s from zero, 0.038 s with the mean subtracted from the first
+sample). The test bounds that case at 1.1 s, against regression only.
 
 It costs about 1.4 ns a sample on the main thread (the channelizer's push
 2.43 → 3.9 ns at 6 MS/s, `target-cpu=native`), under 1% of a core live at
@@ -397,7 +393,8 @@ AFC rotator ───────► Removes the carrier offset estimate (#162):
     ▼
 AGC ───────────────► Automatic gain control (normalizes power)
     │                 Running mean from the first sample, then an EMA
-    │                 (α = 0.001 per sample, #201)
+    │                 (α = 0.005 per sample; 0.001 on voice
+    │                 channels, #201)
     ▼
 Receive Filter ────► Flat to 4000 Hz, cosine taper to zero at 6000 Hz
     │                 51 taps, Blackman window, operates on I+jQ
@@ -406,7 +403,8 @@ Gardner TED ───────► Gardner timing error detector
     │                 Interpolates between samples to find symbol center
     │                 Uses 4-point Lagrange (cubic) interpolation
     │                 Error normalised by symbol power; acquisition
-    │                 gain 0.1 until the first sync, then 0.003
+    │                 gain 0.1 until the first sync, then 0.012
+    │                 (0.003 on voice channels, #201)
     ▼
 Differential ──────► Decodes phase transitions (not absolute phase)
     Decoder            π/4 DQPSK differential mapping
@@ -618,27 +616,30 @@ not depend on that level:
   max(α, 1/(n+1)): the running mean until that would weight a sample
   less than α, then the EMA. A channel at −44 dBFS gets its gain from
   the first sample, where the old EMA, seeded at full scale, took about
-  80 ms to forget the seed (most of a header data unit). α = 0.001 (a
-  42 ms time constant, #201) holds the gain through simulcast fades
-  instead of raising the noise in them; see the fade retune below.
-- **Gardner.** The error Re{(last − on) · conj(mid)} is divided by an EMA
-  of |on|² (0.01 per symbol) and clipped to ±1, so its slope is about 0.68
-  per sample of timing error at any level. The proportional gain 0.003
-  corrects 0.2% of a timing error per symbol (time constant about 100 ms,
-  noise bandwidth about 3.3 Hz with the integrator, 2.5 Hz from the
-  proportional path alone; 0.012, 25 ms and 10 Hz before #201); the
-  integral gain 2e-6 gives the integrator a time constant of 0.31 s, close
-  to critical damping (0.87). Until the first frame sync the loop acquires
-  at 0.1 (within 0.25 sample in about 35 symbols from half a symbol off)
-  with omega held at its centre. Omega is bounded to ±100 ppm of that
-  centre, which is 5 samples per symbol or a clock-error seed
-  (`ChannelPipeline::seed_clock_error_ppm`). Before #163 the error was not
-  normalised and the effective gains were 25 and about 170 times these: on
-  weak channels omega swung across its whole clamp and the loop slipped
-  symbols. On the measured pulse at 8 dB Es/N0 the loop now holds 100 000
-  symbols without a slip, its jitter at 12 dB is 0.018 sample (0.03 at the
-  #163 gain), and it follows a 50 ppm clock to the right omega (tests in
-  `dsp/gardner.rs`).
+  80 ms to forget the seed (most of a header data unit). Voice
+  channels use α = 0.001 (a 42 ms time constant, #201), which holds the
+  gain through simulcast fades instead of raising the noise in them; see
+  the fade retune below.
+- **Gardner.** The error Re{(last − on) · conj(mid)} is divided by an
+  EMA of |on|² (0.01 per symbol) and clipped to ±1, so its slope is
+  about 0.68 per sample of timing error at any level. The proportional
+  gain 0.012 corrects 0.8% of a timing error per symbol (time constant
+  about 25 ms, noise bandwidth about 10 Hz); the integral gain 2e-6
+  gives the integrator a time constant of 1.25 s. Until the first frame
+  sync the loop acquires at 0.1 (within 0.25 sample in about 35 symbols
+  from half a symbol off) with omega held at its centre. Omega is
+  bounded to ±100 ppm of that centre, which is 5 samples per symbol or
+  a clock-error seed (`ChannelPipeline::seed_clock_error_ppm`). Before
+  #163 the error was not normalised and the effective gains were 6 and
+  about 170 times these: on weak channels omega swung across its whole
+  clamp and the loop slipped symbols. On the measured pulse at 8 dB
+  Es/N0 the loop now holds 100 000 symbols without a slip, its jitter
+  at 12 dB is 0.03 sample, and it follows a 50 ppm clock to the right
+  omega (tests in `dsp/gardner.rs`). Voice channels track at 0.003
+  (#201): 0.2% a symbol, a time constant of about 100 ms and a noise
+  bandwidth of about 3.3 Hz (2.5 Hz from the proportional path), with
+  the integrator's time constant 0.31 s, close to critical damping
+  (0.87).
 - **Costas.** The detector sgn(I)·Q − sgn(Q)·I is about √2·|z|·φ for a
   small phase error φ, so its slope is √2 times the mean |z|, about 4.3
   per radian at the nominal level. With α = 0.008 that is a proportional
@@ -652,18 +653,23 @@ not depend on that level:
   neutral. The detector is not normalised by default, so the gain scales
   with the level the AGC delivers.
 
-**Fade retune (#201).** What the weak simulcast channels lost against
-SDRTrunk was single voice codewords inside short frequency-selective
-nulls (they decorrelate in about 20 ms), not acquisition and not
-bursts. Inside a null the timing detector's output is mostly noise and
-the symbols are weak. Slower loops ride through it: the timing loop
-(0.003) averages over the null instead of following its noise, and the
-slower AGC (α 0.001) keeps the gain of the surrounding signal, so the
-weak symbols in the null steer the Costas loop, whose detector is not
-normalised, less than strong ones. A fade gate, a sync-trained
-equalizer and sync re-anchoring of timing were tried and did no better
-(TUNING.md has the table). Both loops serve the control channel and the
-voice channels alike; the C4FM path uses neither.
+**Fade retune (#201), voice channels only.** What the weak simulcast
+channels lost against SDRTrunk was single voice codewords inside short
+frequency-selective nulls (they decorrelate in about 20 ms), not
+acquisition and not bursts. Inside a null the timing detector's output is
+mostly noise and the symbols are weak. Slower loops ride through it: the
+timing loop (0.003) averages over the null instead of following its
+noise, and the slower AGC (α 0.001) keeps the gain of the surrounding
+signal, so the weak symbols in the null steer the Costas loop, whose
+detector is not normalised, less than strong ones. A fade gate, a
+sync-trained equalizer and sync re-anchoring of timing were tried and did
+no better (TUNING.md has the table). The voice pipelines get these
+loops from `ReceiverParams::production_voice`, through
+`ChannelPipeline::for_voice_channelizer`. The control channel keeps
+0.012 and α 0.005: with the slow loops on it too, the recordings' TSBKs
+did not change, but live on the CI lab SDR the control channel decoded
+about 4.5% fewer TSBKs at a higher phase error in 3 of 4 ABBA pairs, and
+no TSBK may be lost. The C4FM path uses neither loop.
 
 The hidden option `--cqpsk-rx-filter rrc` brings the RRC back, for live
 A/B comparison only. It reverts the receive filter alone: the sync
@@ -1509,34 +1515,42 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   (59,305 voice frames, 94,403 lines, all 12,151 TSBKs in place; every
   non-TSBK line, `--quality` lines included, byte-identical). RUSH1M
   changes as listed above and only so.
-- **#201 (fade retune: `gardner.gain_mu` 0.012 → 0.003, `agc.alpha` 0.005
-  → 0.001):** voice frames 59,305 → 59,323 (+18): 852.7375 +9 and 853.6125
-  +9, an LDU found mid-call on each (LDUs missed 1 → 0 on both, 3 → 1 in
-  all). The weak four's impaired share 1.62% → 1.25% (851.625 0.80 → 0.49,
-  851.825 1.76 → 1.28, 852.7375 2.77 → 2.14, 853.1625 2.13 → 1.97), the
-  good channels' 0.04% → 0.02% (853.6125 0.50 → 0.17); 851.85 0.51 → 0.63%
-  (one codeword of 792 more impaired). 490 frames change in place, all on
-  channels with 6° or more of phase error (851.625 133, 851.825 110,
-  852.7375 120, 853.1625 92, 853.6125 30, 851.85 5); FEC errors 13,985 →
-  13,809. Calls (331), talkgroups, voice frequencies and all 12,151 TSBKs
-  (in place) are unchanged. Lines 94,403 → 94,411: the 18 frames, an HDU
-  found on 853.1625, and link control −11 (853.6125 +3 with its recovered
-  LDU1 and a TDULC, 853.1625 +1; 852.7375 −8, 851.825 −6 and 851.625 −1,
-  all TDULCs repeated in hang-time runs but one CALL_TERM TDULC on
-  852.7375); low-speed data words move ±1 or 2 on 851.625, 851.825 and
-  852.7375 (net 0). One end-of-transmission frame on 851.825 that decoded
-  as silence now decodes as the fill (fill 311 → 312, frames expected −1).
-  RUSH1M: voice frames 16,027 → 16,045, 852.7375 +9 and 853.1625 +9 (LDUs
-  missed 2 → 0; 853.1625 4.05 → 1.01% impaired), weak 2.69% → 2.33%, good
-  unchanged at 0.09%; 213 frames change in place (852.7375 139); FEC
-  errors 5,041 → 5,073 (the light errors on 852.7375); lines 24,629 →
-  24,645: the 18 frames, link control −4 (TDULC repeats on 851.625 and
-  851.825), ESS +3 (852.7375 +2, 853.1625 +1) and low-speed data words
-  net −1 (851.625 +1, 852.7375 −3, 853.1625 +1); all
-  2,418 TSBKs in place. OLD: see the wideband capture below. The control
-  channel capture keeps its 1,226 TSBKs byte-identical (CQPSK); its
-  quality line reads EVM 9.10 → 9.05%. The C4FM path uses neither loop:
-  byte-identical.
+- **#201 (fade retune of the voice channels: `gardner.gain_mu` 0.012 →
+  0.003, `agc.alpha` 0.005 → 0.001; the control channel keeps both):**
+  every TSBK line and the control channel's quality line are
+  byte-identical to main's. Voice frames 59,305 → 59,323 (+18): 852.7375
+  +9 and 853.6125 +9, an LDU found mid-call on each (LDUs missed 1 → 0 on
+  both, 3 → 1 in all). The weak four's impaired share 1.62% → 1.25%
+  (851.625 0.80 → 0.49, 851.825 1.76 → 1.28, 852.7375 2.77 → 2.14,
+  853.1625 2.13 → 1.97), the good channels' 0.04% → 0.02% (853.6125 0.50
+  → 0.17); 851.85 0.51 → 0.63% (one codeword of 792 more impaired). 490
+  frames change in place, all on channels with 6° or more of phase error
+  (851.625 133, 851.825 110, 852.7375 120, 853.1625 92, 853.6125 30,
+  851.85 5); FEC errors 13,985 → 13,809. Calls (331), talkgroups and
+  voice frequencies are unchanged. Lines 94,403 → 94,411: the 18 frames,
+  an HDU found on 853.1625, and link control −11 (853.6125 +3 with its
+  recovered LDU1 and a TDULC, 853.1625 +1; 852.7375 −8, 851.825 −6 and
+  851.625 −1, all TDULCs repeated in hang-time runs but one CALL_TERM
+  TDULC on 852.7375); low-speed data words move ±1 or 2 on 851.625,
+  851.825 and 852.7375 (net 0). One end-of-transmission frame on 851.825
+  that decoded as silence now decodes as the fill (fill 311 → 312,
+  frames expected −1). Digest 0x81fd_9138_5610_5405. A first round that
+  slowed the control channel's loops too gave the same voice lines (and
+  digest 0x10d0_9381_eb65_0127: its control channel's LO estimate, which
+  seeds the voice pipelines, differed in the fourth digit, and 4 TSBK
+  lines sat one to four lines away among the voice lines).
+  RUSH1M: TSBK lines and the control channel's quality line
+  byte-identical; voice frames 16,027 → 16,045, 852.7375 +9 and 853.1625
+  +9 (LDUs missed 2 → 0; 853.1625 4.05 → 1.01% impaired), weak 2.69% →
+  2.33%, good unchanged at 0.09%; 213 frames change in place (852.7375
+  139); FEC errors 5,041 → 5,073 (the light errors on 852.7375); lines
+  24,629 → 24,646: the 18 frames, link control −3 (TDULC repeats: 851.625
+  −1, 851.825 −2), ESS +3 (852.7375 +2, 853.1625 +1) and low-speed data
+  words net −1 (851.625 +1, 852.7375 −3, 853.1625 +1). (The first round
+  had one link control line fewer on 851.625, a GRP_V_CH_USR.) OLD: see
+  the wideband capture below. The control channel capture (CQPSK and
+  C4FM) and the live RTL-SDR capture (`srrcs_live.u8`, `p25 cc`) are
+  byte-identical, quality lines included.
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 
@@ -1597,16 +1611,20 @@ Voice frames:
   identical).
 - **#169 (wideband DC blocker):** unchanged (11,637, every line
   identical).
-- **#201 (fade retune):** 11,637 → 11,628: one LDU1 on 851.85 MHz at about
-  22 s, missed at a sync loss (LDUs missed 1 → 2, impaired 6.13% → 6.64%);
-  the probe shows its NID failing. The LDU is marginal: every cold
-  `p25 debug probe` of the channel, from eight start times and with main's
-  loops too, loses it. On the frames both decode, 851.85 has 9 codewords
-  of 11 or more bits that only main has and 5 that only this has; 131
-  frames change in place (851.85 126, 853.1625 5). TSBKs unchanged (9,906,
-  in place), and the same on the U8 twin. On 851.85 link control −2 (the
+- **#201 (fade retune of the voice channels):** 11,637 → 11,628: one
+  LDU1 on 851.85 MHz at about 22 s, missed at a sync loss (LDUs missed 1
+  → 2, impaired 6.13% → 6.64%); the probe shows its NID failing. The LDU
+  is marginal: every cold `p25 debug probe` of the channel, from eight
+  start times and with main's loops too, loses it. On the frames both
+  decode, 851.85 has 9 codewords of 11 or more bits that only main has
+  and 5 that only this has; 131 frames change in place (851.85 126,
+  853.1625 5); FEC errors 4,243 → 4,209. TSBK lines and the control
+  channel's quality line are byte-identical, and the same on the U8 twin
+  (whose voice changes the same way). On 851.85 link control −2 (the
   lost LDU1's GRP_V_CH_UPDT and one adjacent-site TDULC in a hang-time
-  run), ESS +1 (two gained, one lost) and LSD −1 (the lost LDU1's).
+  run), ESS +1 (two gained, one lost) and LSD −1 (the lost LDU1's). (The
+  first round, with the control channel's loops slowed too, had one more
+  FEC error on 851.85, in a frame decoded the same.)
 
 ### C4FM path (`--modulation c4fm`; no gold test)
 
