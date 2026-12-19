@@ -223,11 +223,7 @@ test fails when it no longer matches the registry.
 | `framing.max_coasted_syncs` | 2 | 0 to 100 | Most consecutive frame syncs the flywheel coasts through |
 | `framing.cc_sync_timeout_samples` | 24000 | 240 to 2400000 | Bench only: control channel IF samples without frame sync before a restart |
 | `framing.voice_sync_timeout_samples` | 12000 | 240 to 2400000 | Bench only: voice channel IF samples without frame sync before a restart |
-| `c4fm.dc_block_alpha` | 0.999 | 0.9 to 0.99999 | C4FM DC blocker pole |
-| `c4fm.rrc_rolloff` | 0.2 | 0.05 to 1 | C4FM RRC receive filter roll-off |
-| `c4fm.rrc_span_symbols` | 5 | 1 to 20 | C4FM RRC receive filter span each side, symbols |
 | `c4fm.initial_outer_deviation_hz` | 1800 | 100 to 5000 | C4FM slicer's starting outer-symbol deviation, Hz |
-| `c4fm.search_window_symbols` | 96 | 24 to 10000 | C4FM symbols tried at one sampling phase before the next |
 | `voice.soft_decision` | 0 | 0 or 1 | Voice frame Golay/Hamming decoded by Chase-2 on soft levels (0 = hard decisions, #167) |
 
 ### The CQPSK level plan (#163, #116)
@@ -337,7 +333,10 @@ control-channel recording through the C4FM path, hard decisions decoded
 the C4FM path gains 135 TSBKs and, with the hard retry, loses none.
 Synthetic constant-envelope C4FM favours the circle too. Through the
 CQPSK path the output of RUSH, RUSH1M and the control-channel recording
-is byte-identical to hard decoding.
+is byte-identical to hard decoding. (Those C4FM figures are from the old
+receiver: discriminator, RRC filter. The §8.6 integrate-and-dump (#158)
+reads the phase change over a symbol, which lies on the circle by
+construction, and decodes 1,226 TSBKs there.)
 
 ### Soft-decision voice FEC (#167)
 
@@ -504,7 +503,7 @@ TP10) write one record per IF sample, so record *n* is `if_index` *n*.
 | TP7 | `slicer` | symbol | Soft `level` (±1, ±3 ideal) and the `dibit` decided (u8) |
 | TP8 | `sync` | event | Every frame sync: `bit_errors`, slicer thresholds `upper`, `mid`, `lower`, `spacing_symbols` since the last, `ignored` (inside an open data unit) |
 | TP9 | `framing` | event | `nid` (NAC, DUID, integrity), `tsbk` (opcode, last block), `voice_frame` (FEC corrections per codeword), `link_control`, `crypto_control`, `voice_header`, `data_fragment`, `error`, and the flywheel's `coast`, `coast_rejected`, `sync_timeout_reset` |
-| TP10 | `c4fm` | 24 kHz | C4FM `discriminator` output and the matched-filtered `baseband` (the eye, at every sampling phase) |
+| TP10 | `c4fm` | 24 kHz | C4FM integrate-and-dump output `baseband`, in levels (the eye, at every sampling phase) |
 
 TP2, TP3, TP4, TP5 and TP6 exist on CQPSK only, TP10 on C4FM only;
 `--tap all` selects the taps of the modulation decoded.

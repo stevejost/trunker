@@ -52,11 +52,14 @@ pub const CQPSK_MAX_SYNC_BIT_ERRORS: u32 = 6;
 /// Most bit errors, of the 48 frame sync bits, for a C4FM frame sync to
 /// be detected: 3.
 ///
-/// C4FM symbol timing (`SymbolTiming`) keeps the first of its five
+/// C4FM symbol timing (`SymbolTiming`) locks the first of its five
 /// sampling phases whose frame sync is detected, so a loose rule lets a
 /// neighbouring phase win. With 6, the CC sample (CQPSK, read as C4FM)
 /// locked one sample early for 9 s and lost 29 of its 741 TSBK lines,
-/// though it gained 80; with 3 its output is unchanged (#156).
+/// though it gained 80; with 3 its output is unchanged (#156). That was
+/// measured on the old receiver (RRC filter, one sampling phase searched
+/// at a time); the timing now also moves to the eye's optimum at every
+/// frame sync (#158), and the limit has not been measured again.
 pub const C4FM_MAX_SYNC_BIT_ERRORS: u32 = 3;
 
 /// Frame sync detector: a 48-bit shift register compared bit by bit with

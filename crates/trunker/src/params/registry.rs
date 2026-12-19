@@ -434,39 +434,11 @@ static REGISTRY: &[ParamSpec] = &[
         "Bench only: voice channel IF samples without frame sync before a restart"
     ),
     real!(
-        "c4fm.dc_block_alpha",
-        c4fm.dc_block_alpha,
-        0.9,
-        0.99999,
-        "C4FM DC blocker pole"
-    ),
-    real!(
-        "c4fm.rrc_rolloff",
-        c4fm.rrc_rolloff,
-        0.05,
-        1.0,
-        "C4FM RRC receive filter roll-off"
-    ),
-    integer!(
-        "c4fm.rrc_span_symbols",
-        c4fm.rrc_span_symbols,
-        1.0,
-        20.0,
-        "C4FM RRC receive filter span each side, symbols"
-    ),
-    real!(
         "c4fm.initial_outer_deviation_hz",
         c4fm.initial_outer_deviation_hz,
         100.0,
         5_000.0,
         "C4FM slicer's starting outer-symbol deviation, Hz"
-    ),
-    integer!(
-        "c4fm.search_window_symbols",
-        c4fm.search_window_symbols,
-        24.0,
-        10_000.0,
-        "C4FM symbols tried at one sampling phase before the next"
     ),
     flag!(
         "voice.soft_decision",

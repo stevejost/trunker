@@ -10,15 +10,12 @@ use num_complex::Complex;
 
 use crate::dsp::afc::LoError;
 use crate::dsp::cqpsk_demod::CqpskDemodulator;
-use crate::dsp::dc_block::DcBlocker;
 use crate::dsp::filter::{self, DecimatingFilter};
-use crate::dsp::fir_filter::FirFilter;
-use crate::dsp::fm_demod::FmDemodulator;
+use crate::dsp::fm_demod::{FmDemodulator, HERTZ_PER_LEVEL};
 use crate::dsp::probe::{NoProbe, Probe, SyncTap};
 use crate::dsp::quality::{PowerMeter, SymbolQuality, level_error};
 use crate::dsp::sync::{HDU_SYMBOLS, LDU_SYMBOLS, SyncFlywheel};
 use crate::dsp::timing::{SymbolEvent, SymbolTiming};
-use crate::p25::consts::SYMBOL_RATE;
 use crate::p25::error::P25Error;
 use crate::p25::nid::{DataUnit, NetworkId, NidIntegrityPolicy};
 use crate::p25::receiver::{DataUnitReceiver, ReceiverEvent};
@@ -95,12 +92,6 @@ pub const CHANNEL_CUTOFF_HZ: f32 = 6_250.0;
 /// better or worse. The stages are linear-phase FIRs, so phase distortion
 /// is not a reason for it.
 pub const MAX_STAGE_FACTOR: usize = 10;
-
-/// Roll-off of the C4FM RRC receive filter.
-pub const C4FM_RRC_ROLLOFF: f32 = 0.2;
-
-/// Span of the C4FM RRC receive filter on each side, in symbols.
-pub const C4FM_RRC_SPAN_SYMBOLS: usize = 5;
 
 /// Error type for decimation configuration.
 #[derive(Debug, thiserror::Error)]
@@ -320,11 +311,9 @@ pub enum Modulation {
               boxing the CQPSK variant would add a pointer chase per sample"
 )]
 enum DemodPath {
-    /// C4FM: FM discriminator -> DC block -> RRC receive filter -> symbol timing.
+    /// C4FM: frequency detector and integrate-and-dump -> symbol timing.
     C4fm {
         demod: FmDemodulator,
-        dc_block: DcBlocker,
-        rrc: FirFilter,
         timing: SymbolTiming,
     },
     /// CQPSK: coherent demodulation (AGC, receive filter, Gardner, diff decoder).
@@ -333,24 +322,15 @@ enum DemodPath {
 
 impl DemodPath {
     /// The demodulator for `modulation`, built from `params`, after
-    /// decimation to `output_rate` (hertz).
-    fn new(modulation: Modulation, params: &ReceiverParams, output_rate: f32) -> Self {
+    /// decimation to the 24 kHz IF.
+    fn new(modulation: Modulation, params: &ReceiverParams) -> Self {
         match modulation {
             Modulation::C4fm => {
-                let c4fm = &params.c4fm;
                 let mut timing = SymbolTiming::with_params(params);
-                let expected_outer =
-                    2.0 * std::f32::consts::PI * c4fm.initial_outer_deviation_hz / output_rate;
-                timing.set_initial_thresholds(expected_outer, -expected_outer);
+                let outer = params.c4fm.initial_outer_deviation_hz / HERTZ_PER_LEVEL;
+                timing.set_initial_thresholds(outer, -outer);
                 Self::C4fm {
                     demod: FmDemodulator::new(),
-                    dc_block: DcBlocker::new(c4fm.dc_block_alpha),
-                    rrc: FirFilter::rrc(
-                        SYMBOL_RATE as f32,
-                        output_rate,
-                        c4fm.rrc_rolloff,
-                        c4fm.rrc_span_symbols,
-                    ),
                     timing,
                 }
             }
@@ -519,12 +499,11 @@ impl ChannelPipeline {
         filters: Vec<DecimatingFilter>,
         total_decimation: usize,
     ) -> Self {
-        let output_rate = config.sample_rate as f32 / total_decimation as f32;
         Self {
             params: *params,
             filters,
             total_decimation,
-            demod_path: DemodPath::new(config.modulation, params, output_rate),
+            demod_path: DemodPath::new(config.modulation, params),
             status_deinterleaver: StatusDeinterleaver::new(),
             receiver: DataUnitReceiver::new(config.nid_integrity)
                 .with_voice_decoding(params.voice.decoding()),
@@ -586,15 +565,9 @@ impl ChannelPipeline {
 
         // Demodulate through the selected path.
         let event = match &mut self.demod_path {
-            DemodPath::C4fm {
-                demod,
-                dc_block,
-                rrc,
-                timing,
-            } => {
-                let discriminator = demod.process(filtered);
-                let baseband = rrc.process(dc_block.process(discriminator));
-                probe.c4fm(discriminator, baseband);
+            DemodPath::C4fm { demod, timing } => {
+                let baseband = demod.process(filtered);
+                probe.c4fm(baseband);
                 timing.process_probed(baseband, probe)
             }
             DemodPath::Cqpsk { demod } => {
@@ -860,15 +833,8 @@ impl ChannelPipeline {
         match &mut self.demod_path {
             DemodPath::Cqpsk { demod } if self.carrier_seeded => demod.reset_tracking_keep_agc(),
             DemodPath::Cqpsk { demod } => demod.reset_tracking(),
-            DemodPath::C4fm {
-                demod: _,
-                dc_block,
-                rrc,
-                timing,
-            } => {
-                *dc_block = DcBlocker::new(self.params.c4fm.dc_block_alpha);
-                rrc.reset();
-                *timing = SymbolTiming::with_params(&self.params);
+            DemodPath::C4fm { .. } => {
+                self.demod_path = DemodPath::new(Modulation::C4fm, &self.params);
             }
         }
         self.unsynced_samples = 0;
@@ -1066,7 +1032,7 @@ impl ChannelPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::p25::consts::DEVIATION_OUTER_HZ;
+    use crate::p25::consts::SYMBOL_RATE;
     use crate::p25::nid::NidWord;
     use crate::p25::types::Dibit;
 
@@ -1413,66 +1379,89 @@ mod tests {
         .expect("48 kHz is a valid rate")
     }
 
-    /// C4FM baseband (unit amplitude) of the synthetic frames: each dibit's
-    /// level (01 → +3, 00 → +1, 10 → -1, 11 → -3) as an RRC-shaped
-    /// frequency, with the outer levels near ±1800 Hz.
-    fn synthetic_c4fm_frames() -> Vec<Complex<f32>> {
-        let mut shaping = FirFilter::rrc(
-            SYMBOL_RATE as f32,
-            TEST_RATE as f32,
-            C4FM_RRC_ROLLOFF,
-            C4FM_RRC_SPAN_SYMBOLS,
-        );
-        let levels = synthetic_dibits(WARMUP_SYMBOLS)
+    /// A C4FM pipeline that takes the 24 kHz IF directly, with no
+    /// decimation filter to distort the FM spectrum's outer sidebands.
+    fn c4fm_if_pipeline() -> ChannelPipeline {
+        ChannelPipeline::with_params_at_if(
+            PipelineConfig {
+                sample_rate: CHANNEL_RATE,
+                modulation: Modulation::C4fm,
+                nid_integrity: NidIntegrityPolicy::default(),
+                sync_timeout_samples: None,
+            },
+            &ReceiverParams::production(),
+        )
+        .expect("the IF rate is the IF rate")
+    }
+
+    /// BAAA-B §8.4 C4FM of `dibits` at the 24 kHz IF, from a transmitter
+    /// whose symbol clock is `clock_error_ppm` fast, received `offset_hz`
+    /// off frequency. The symbol instants fall where a 5-sample
+    /// integrate-and-dump reads them exactly, or (`half_sample`) halfway
+    /// between two such samples.
+    fn spec_c4fm_if(
+        dibits: &[Dibit],
+        clock_error_ppm: f64,
+        offset_hz: f64,
+        half_sample: bool,
+    ) -> Vec<Complex<f32>> {
+        let samples_per_symbol =
+            f64::from(CHANNEL_RATE) / f64::from(SYMBOL_RATE) / (1.0 + clock_error_ppm * 1e-6);
+        let first_sample_symbols = if half_sample { 0.0 } else { 0.1 };
+        let rotation = std::f64::consts::TAU * offset_hz / f64::from(CHANNEL_RATE);
+        crate::dsp::c4fm_mod::c4fm_modulate(dibits, samples_per_symbol, first_sample_symbols)
             .into_iter()
-            .flat_map(|dibit| {
-                let level = [1.0, 3.0, -1.0, -3.0][usize::from(dibit.bits())];
-                std::iter::once(level).chain(std::iter::repeat_n(0.0, SAMPLES_PER_SYMBOL - 1))
-            });
-        let shaped: Vec<f32> = levels.map(|level| shaping.process(level)).collect();
-        let peak = shaped
-            .iter()
-            .fold(0.0f32, |peak, value| peak.max(value.abs()));
-        let radians_per_hz = std::f32::consts::TAU / TEST_RATE as f32;
-        let mut phase = 0.0f32;
-        shaped
-            .into_iter()
-            .map(|value| {
-                phase += value / peak * DEVIATION_OUTER_HZ * radians_per_hz;
-                Complex::from_polar(1.0, phase)
-            })
+            .enumerate()
+            .map(|(n, sample)| sample * Complex::from_polar(1.0, (rotation * n as f64) as f32))
             .collect()
     }
 
-    /// Largest RMS deviation error on the clean synthetic frames, in hertz:
-    /// a third of one 600 Hz level step. The demodulator's own floor on
-    /// this signal (filters and fixed-phase timing) is about 135 Hz.
-    const C4FM_CLEAN_MAX_DEVIATION_ERROR_HZ: f64 = 200.0;
+    /// Largest RMS deviation error on clean spec C4FM frames, in hertz.
+    /// The integrate-and-dump leaves no inter-symbol interference at the
+    /// symbol instants, and the timing interpolates to them wherever they
+    /// fall between IF samples. What is left, a few hertz, is the
+    /// modulator's numerical pulse. Before #158 the RRC receive filter
+    /// left about 135 Hz on a signal shaped to suit it.
+    const C4FM_CLEAN_MAX_DEVIATION_ERROR_HZ: f64 = 20.0;
 
-    /// RMS deviation error (Hz) measured by a fresh C4FM pipeline on the
-    /// synthetic frames with white Gaussian noise of RMS `noise_rms`.
-    fn c4fm_deviation_error_hz(noise_rms: f32) -> f64 {
+    /// Largest RMS deviation error on clean spec C4FM frames from a
+    /// transmitter whose symbol clock is 100 ppm off, in hertz: the timing
+    /// loop lags the moving instants a little (about 65 Hz).
+    const C4FM_CLOCK_ERROR_MAX_DEVIATION_ERROR_HZ: f64 = 80.0;
+
+    /// The IF C4FM pipeline's NID count and RMS deviation error (Hz) on
+    /// `signal` plus white Gaussian noise of RMS `noise_rms`.
+    fn c4fm_decode(signal: Vec<Complex<f32>>, noise_rms: f32) -> (usize, f64) {
         use rand::SeedableRng;
         use rand::rngs::SmallRng;
         use rand_distr::{Distribution, Normal};
         let mut rng = SmallRng::seed_from_u64(135);
         let noise = Normal::new(0.0, noise_rms / std::f32::consts::SQRT_2).unwrap();
-        let signal = synthetic_c4fm_frames()
+        let signal = signal
             .into_iter()
             .map(|sample| sample + Complex::new(noise.sample(&mut rng), noise.sample(&mut rng)))
             .collect();
-        let mut pipeline = c4fm_pipeline();
+        let mut pipeline = c4fm_if_pipeline();
         let nids = count_nids(&mut pipeline, signal);
-        assert!(nids >= FRAMES - 2, "noise {noise_rms}: decoded {nids} NIDs");
         let metrics = pipeline.take_symbol_quality().metrics(Modulation::C4fm);
-        metrics.deviation_error_rms_hz.unwrap()
+        (nids, metrics.deviation_error_rms_hz.unwrap_or(f64::NAN))
+    }
+
+    /// The synthetic frames as clean spec C4FM, symbol instants on IF
+    /// samples or (`half_sample`) halfway between them.
+    fn clean_c4fm_frames(half_sample: bool) -> Vec<Complex<f32>> {
+        spec_c4fm_if(&synthetic_dibits(WARMUP_SYMBOLS), 0.0, 0.0, half_sample)
     }
 
     #[test]
     fn c4fm_deviation_error_is_small_when_clean_and_grows_with_noise() {
         let errors: Vec<f64> = [0.0, 0.1, 0.2]
             .into_iter()
-            .map(c4fm_deviation_error_hz)
+            .map(|noise_rms| {
+                let (nids, error) = c4fm_decode(clean_c4fm_frames(false), noise_rms);
+                assert!(nids >= FRAMES - 1, "noise {noise_rms}: decoded {nids} NIDs");
+                error
+            })
             .collect();
         assert!(
             errors[0] < C4FM_CLEAN_MAX_DEVIATION_ERROR_HZ,
@@ -1483,6 +1472,72 @@ mod tests {
             errors[0] < errors[1] && errors[1] < errors[2],
             "deviation error must grow with noise: {errors:.1?} Hz"
         );
+    }
+
+    /// Where the capture starts does not matter (#158): every start over
+    /// two symbols decodes the frames cleanly, both with the symbol
+    /// instants on IF samples and halfway between them.
+    #[test]
+    fn c4fm_decodes_alike_from_any_start_sample() {
+        for half_sample in [false, true] {
+            let signal = clean_c4fm_frames(half_sample);
+            for skip in 0..2 * crate::dsp::fm_demod::SAMPLES_PER_SYMBOL {
+                let (nids, error) = c4fm_decode(signal[skip..].to_vec(), 0.0);
+                assert!(nids >= FRAMES - 1, "start {skip}: decoded {nids} NIDs");
+                assert!(
+                    error < C4FM_CLEAN_MAX_DEVIATION_ERROR_HZ,
+                    "start {skip}, half sample {half_sample}: deviation error {error:.1} Hz"
+                );
+            }
+        }
+    }
+
+    /// A carrier offset moves every level alike; the slicer follows it
+    /// before the first sync, and the outer symbols, pushed towards ±180°
+    /// of phase change, are unwrapped around it.
+    #[test]
+    fn c4fm_decodes_carrier_offsets() {
+        for offset_hz in [-700.0, -350.0, 350.0, 700.0] {
+            let signal = spec_c4fm_if(&synthetic_dibits(WARMUP_SYMBOLS), 0.0, offset_hz, false);
+            let (nids, error) = c4fm_decode(signal, 0.0);
+            assert!(nids >= FRAMES - 1, "{offset_hz} Hz: decoded {nids} NIDs");
+            assert!(
+                error < C4FM_CLEAN_MAX_DEVIATION_ERROR_HZ,
+                "{offset_hz} Hz: deviation error {error:.1} Hz"
+            );
+        }
+    }
+
+    /// The decision instant follows a transmitter clock that is off: at
+    /// 100 ppm the symbol instants move by about 3 IF samples over the run.
+    #[test]
+    fn c4fm_follows_a_symbol_clock_error() {
+        for clock_error_ppm in [-100.0, 100.0] {
+            let signal = spec_c4fm_if(
+                &synthetic_dibits(WARMUP_SYMBOLS),
+                clock_error_ppm,
+                0.0,
+                false,
+            );
+            let (nids, error) = c4fm_decode(signal, 0.0);
+            assert!(
+                nids >= FRAMES - 1,
+                "{clock_error_ppm} ppm: decoded {nids} NIDs"
+            );
+            assert!(
+                error < C4FM_CLOCK_ERROR_MAX_DEVIATION_ERROR_HZ,
+                "{clock_error_ppm} ppm: deviation error {error:.1} Hz"
+            );
+        }
+    }
+
+    /// The receiver BAAA-B §8.6 describes takes either transmitter (§8.1):
+    /// the C4FM path decodes CQPSK too.
+    #[test]
+    fn c4fm_decodes_cqpsk() {
+        let mut pipeline = c4fm_pipeline();
+        let nids = count_nids(&mut pipeline, synthetic_frames());
+        assert!(nids >= FRAMES - 1, "decoded {nids} NIDs");
     }
 
     #[test]

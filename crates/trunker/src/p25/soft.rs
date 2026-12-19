@@ -25,17 +25,17 @@
 //! measured the shorter way round.
 //!
 //! On CQPSK the level is the differential phase itself. On C4FM it is the
-//! discriminator's, and the discriminator slips a whole turn (an FM click,
-//! 8 levels) when noise or the CQPSK envelope takes the signal near the
-//! origin, so a line metric (+3 and −3 six levels apart) reads a slip as
-//! the worst possible error. On the recordings through the C4FM path the
-//! circle decodes far more TSBKs than the line (docs/TUNING.md).
+//! phase change over one symbol period too: the §8.6 integrate-and-dump
+//! of the frequency, taken as the angle between samples a symbol apart
+//! (`fm_demod`), so it is known modulo a turn like CQPSK's, and noise or
+//! the CQPSK envelope near the origin wraps it rather than adding a
+//! click. A line metric (+3 and −3 six levels apart) reads a wrap as the
+//! worst possible error; through the C4FM path the circle decodes far
+//! more TSBKs than the line (#167, docs/TUNING.md).
 //!
-//! A C4FM level beyond ±4 (an outer symbol's overshoot, or a slip) cannot
-//! tell an overshooting ±3 from a wrapped ∓3, so it is clamped to ±4,
-//! halfway between them. A confident overshoot thus gets most significant
-//! bit reliability 0; on a constant-envelope C4FM voice channel this is
-//! not yet measured.
+//! A C4FM level beyond ±4 (an outer symbol read with a calibrated outer
+//! level below 3, or a wrap) cannot tell an overshooting ±3 from a
+//! wrapped ∓3, so it is clamped to ±4, halfway between them.
 //!
 //! # Soft level and hard decision
 //!

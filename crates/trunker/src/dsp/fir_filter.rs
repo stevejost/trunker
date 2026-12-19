@@ -1,15 +1,12 @@
 //! Real-coefficient FIR filters for the IF: [`FirFilter`] for real
 //! samples and [`ComplexFirFilter`] for I/Q.
 //!
-//! The C4FM path uses a root raised cosine ([`FirFilter::rrc`]) as its
-//! receive filter, after the FM discriminator. That is not the receiver
-//! TIA-102.BAAA-B §8.6 describes (an integrate-and-dump filter), and with
-//! the spec's C4FM transmit filter (the §8.3 raised cosine and the §8.4
-//! shaping filter, which the §8.6 integrate-and-dump undoes) it is not a
-//! matched pair: it leaves some inter-symbol interference at the sampling
-//! instants. The CQPSK demodulator's receive filter is designed in
+//! No receive path uses a root raised cosine any more: the C4FM path
+//! integrates and dumps as TIA-102.BAAA-B §8.6 describes (`fm_demod`,
+//! #158), and the CQPSK demodulator's receive filter is designed in
 //! `cqpsk_rx_filter` (#155) and built with
-//! [`ComplexFirFilter::from_coefficients`].
+//! [`ComplexFirFilter::from_coefficients`]. [`FirFilter::rrc`] remains as
+//! the old design that filter's tests compare against.
 
 use std::f32::consts::PI;
 

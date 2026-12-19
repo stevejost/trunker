@@ -35,7 +35,7 @@ pub enum TapId {
     Sync,
     /// TP9: NIDs, flywheel and decoded data units.
     Framing,
-    /// TP10: the C4FM discriminator and baseband.
+    /// TP10: the C4FM integrate-and-dump output.
     C4fm,
 }
 
@@ -77,7 +77,7 @@ pub const TAPS: [(TapId, &str, &str); 10] = [
     (
         TapId::C4fm,
         "c4fm",
-        "C4FM discriminator and baseband, per IF sample",
+        "C4FM integrate-and-dump output (levels), per IF sample",
     ),
 ];
 
@@ -201,7 +201,7 @@ pub fn fields(tap: TapId) -> &'static [Field] {
             ("afc_hz", F32),
         ],
         TapId::Slicer => &[("level", F32), ("dibit", U8)],
-        TapId::C4fm => &[("discriminator", F32), ("baseband", F32)],
+        TapId::C4fm => &[("baseband", F32)],
         TapId::Pulse | TapId::Sync | TapId::Framing => &[],
     }
 }

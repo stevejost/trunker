@@ -42,10 +42,10 @@ IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
 │  C4FM Demodulation Path       │ │  CQPSK Demodulation Path               │
 │  (fm_demod.rs, timing.rs)     │ │  (cqpsk_demod.rs)                      │
 │                               │ │                                        │
-│  IQ ──► FM Discriminator      │ │  IQ ──► AFC rotator ──► AGC            │
-│     ──► DC Blocker            │ │     ──► Receive Filter (flat to 4000)  │
-│     ──► RRC Matched Filter    │ │     ──► Gardner TED + Interpolator     │
-│     ──► Symbol Timing (M&M)   │ │     ──► Differential Decoder           │
+│  IQ ──► Integrate-and-Dump    │ │  IQ ──► AFC rotator ──► AGC            │
+│         (phase change over    │ │     ──► Receive Filter (flat to 4000)  │
+│          one symbol, §8.6)    │ │     ──► Gardner TED + Interpolator     │
+│     ──► Sync-led Timing       │ │     ──► Differential Decoder           │
 │     ──► 4-Level Slicer        │ │     ──► Costas PLL                     │
 │                               │ │     ──► arg() ──► Rescale              │
 │                               │ │     ──► 4-Level Slicer                 │
@@ -251,32 +251,49 @@ After decimation, the signal is at 24 kHz — 5 samples per P25 symbol (4800 bau
 
 #### 3a. C4FM Path
 
-**Files:** `dsp/fm_demod.rs`, `dsp/dc_block.rs`, `dsp/fir_filter.rs`, `dsp/timing.rs`, `dsp/slicer.rs`
+**Files:** `dsp/fm_demod.rs`, `dsp/timing.rs`, `dsp/interpolator.rs`, `dsp/slicer.rs`
+
+This is the receiver BAAA-B §8.6 describes: an FM detector, then an
+integrate-and-dump filter over one symbol period, then clock recovery.
+The transmitter (§8.4) shapes the frequency with the §8.3 raised cosine
+(roll-off 0.2) times the shaping filter P(f) = (πf/4800)/sin(πf/4800);
+the integrate-and-dump's response D(f) = sin(πf/4800)/(πf/4800) undoes
+P, so the cascade is the Nyquist raised cosine, free of inter-symbol
+interference at the symbol instants. `dsp/c4fm_mod.rs` is that
+transmitter, for the tests.
 
 ```
 IQ @ 24 kHz
     │
     ▼
-FM Discriminator ──► atan2(cross, dot) between successive samples
-    │                 Output: instantaneous frequency deviation
+Integrate-and-Dump ► arg(z[n]·conj(z[n−5])) × 4/π: the phase change over
+    │                 one symbol, which is the frequency integrated over
+    │                 it, in levels (±1 = ±45° = ±600 Hz). Known modulo
+    │                 a turn (8 levels), like CQPSK's; no FM clicks
     ▼
-DC Blocker ────────► Single-pole IIR high-pass (α = 0.999)
-    │                 Removes DC offset from discriminator output
+Symbol Timing ─────► Before lock: all 5 sampling phases are sliced and
+    │                 searched for the frame sync at once, the slicer mid
+    │                 following the mean level (carrier offset)
+    │                 After lock: one decision per symbol, interpolated
+    │                 (4-point Lagrange) at the decision instant; every
+    │                 frame sync scores the instants within ±2.5 samples
+    │                 (tenth-sample grid) by how tightly its 24 levels
+    │                 sit on ±3, and a second-order loop (gains 0.3 and
+    │                 0.02) moves the instant towards the best
+    │                 Samples are unwrapped against each other before
+    │                 interpolating (the raised cosine overshoots ±4
+    │                 between instants), the result around the slicer mid
     ▼
-RRC Filter ────────► Root raised cosine, α = 0.2, 5 symbols each side
-    │                 Not matched to the BAAA-B pulse (§8.6 specifies
-    │                 integrate-and-dump), so some ISI remains
-    ▼
-Symbol Timing ─────► Fixed sampling phase, no clock recovery loop:
-    │                 tries each of the 5 phases until a frame sync is
-    │                 found there, then keeps it
-    ▼
-4-Level Slicer ────► Maps baseband level to dibit {0, 1, 2, 3}
-    │                 Adaptive thresholds from sync pattern
+4-Level Slicer ────► Maps the level to dibit {0, 1, 2, 3}
+    │                 Thresholds calibrated from each frame sync, at the
+    │                 new decision instant
     ▼
 Frame Sync ────────► Compares the 48-bit sync word bit by bit
                       Threshold: ≤ 3 of 48 bits differ
 ```
+
+There is no DC blocker: a carrier offset adds the same level to every
+symbol, and the slicer's mid, calibrated from the sync, removes it.
 
 #### 3b. CQPSK Path
 
@@ -432,7 +449,8 @@ matches. `dsp/afc.rs` puts an AFC ahead of it:
   kept as the #108 safeguard for long idle gaps, on which an unheld loop
   random-walks.
 
-C4FM has no AFC: its discriminator does not care which quadrant.
+C4FM has no AFC: its integrate-and-dump does not care which quadrant,
+and the slicer mid takes out the carrier offset.
 
 **LO error.** With the tuner and the sample clock on one reference, a
 channel at `f` arrives `ppm × f` off. In `p25 trunk` the control
@@ -557,8 +575,10 @@ errors, one bit each). On random data that is a false sync about once
 every 70 minutes, and a false sync only starts a data unit if its NID
 also decodes. The sync shifted by one or two dibits differs in at least 9
 bits, so it cannot be found at the wrong position. C4FM keeps 3: its
-fixed-phase symbol timing keeps the first of its five sampling phases to
-see a sync, and a looser rule let a neighbouring phase win.
+symbol timing locks the first of its five sampling phases to see a
+sync, and on the old receiver (#156) a looser rule let a neighbouring
+phase win. The timing now moves to the eye's optimum at every sync
+(#158); the limit has not been measured again.
 
 Once a data unit's NID is accepted, a sync detected before the unit ends
 is treated as data. Before that, a new sync replaces the unit (a sync is

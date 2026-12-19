@@ -59,10 +59,10 @@ pub trait Probe {
     #[inline]
     fn carrier(&mut self, _product: Complex<f32>, _costas: &CostasLoop, _afc_offset_hz: f64) {}
 
-    /// C4FM: one discriminator sample (rad/sample) and the baseband after
-    /// the DC blocker and receive filter.
+    /// TP10: one C4FM integrate-and-dump output sample: the phase change
+    /// over the symbol period ending at this IF sample, in levels.
     #[inline]
-    fn c4fm(&mut self, _discriminator: f32, _baseband: f32) {}
+    fn c4fm(&mut self, _baseband: f32) {}
 
     /// TP7: one symbol decision: the soft level (±1 and ±3 ideal) and the
     /// dibit sliced from it.

@@ -6,9 +6,10 @@
 //!
 //! - CQPSK: `arg(z) · 4/π` of the differential symbol, so one level is
 //!   45° of phase.
-//! - C4FM: the FM discriminator output at the decision point, scaled so
-//!   the outer levels calibrated from the frame sync sit at ±3; one level
-//!   is 600 Hz of deviation.
+//! - C4FM: the integrate-and-dump output (the phase change over one
+//!   symbol) at the decision instant, scaled so the outer levels
+//!   calibrated from the frame sync sit at ±3; one level is 600 Hz of
+//!   deviation.
 //!
 //! [`SymbolQuality`] sums the squared distance of each soft level from
 //! the nearest ideal level, and the channel power, so EVM, RMS phase or
