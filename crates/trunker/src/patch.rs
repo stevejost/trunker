@@ -407,10 +407,7 @@ mod tests {
         // A standard grant of a member, not a supergroup: no change.
         assert!(take(&mut table, MFID_STANDARD, standard_grant(3565), 1.0).is_empty());
         let ended = take(&mut table, MFID_STANDARD, standard_grant(3571), 2.0);
-        assert_eq!(
-            ended,
-            [PatchEvent::Ended(change(3571, &[3565, 3571], 2.0))]
-        );
+        assert_eq!(ended, [PatchEvent::Ended(change(3571, &[3565, 3571], 2.0))]);
         assert!(table.members(tg(3571)).is_empty());
         assert_eq!(table.members(tg(3705)), tgs(&[3705, 3707]));
         // Announced again: a new patch.
