@@ -62,6 +62,20 @@ fn open_pty() -> (OwnedFd, OwnedFd) {
         "openpty failed: {}",
         std::io::Error::last_os_error()
     );
+    // openpty does not set close-on-exec, and the tests run in parallel
+    // threads: without it, another test's child would inherit this pair and
+    // hold the slave open past our child's exit. Stdio::from(slave) still
+    // dup2s the slave onto the child's stderr, which clears the flag there.
+    for fd in [master, slave] {
+        // SAFETY: fd is an open descriptor that openpty just returned.
+        let result = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        assert_eq!(
+            result,
+            0,
+            "fcntl(FD_CLOEXEC) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
     // SAFETY: openpty succeeded, so both are open descriptors owned by us.
     unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
 }
