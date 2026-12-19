@@ -1,1 +1,148 @@
-<!-- Placeholder: the scanner page replaces this file. -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>trunker scanner</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-name">trunker</span>
+      <span class="system" id="system-name">Connecting…</span>
+    </div>
+    <div class="status" id="conn-status" role="status" aria-live="polite">
+      <span class="dot" aria-hidden="true"></span><span id="conn-text">Connecting</span>
+    </div>
+    <div class="mode" role="group" aria-label="Scanner mode">
+      <button type="button" id="mode-scan" class="seg" aria-pressed="true">Scan</button>
+      <button type="button" id="mode-hold" class="seg" aria-pressed="false">Hold</button>
+    </div>
+    <div class="volume">
+      <button type="button" id="mute" class="icon-btn" aria-pressed="false" aria-label="Mute all audio">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false">
+          <path fill="currentColor" d="M4 9h4l5-4v14l-5-4H4z"/>
+          <path id="mute-waves" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M16 9a4 4 0 0 1 0 6M18.5 6.5a7.5 7.5 0 0 1 0 11"/>
+          <path id="mute-cross" hidden fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M16 9l5 6M21 9l-5 6"/>
+        </svg>
+      </button>
+      <label for="volume" class="sr-only">Volume</label>
+      <input type="range" id="volume" min="0" max="100" step="1" value="80">
+    </div>
+  </header>
+
+  <div class="audio-gate" id="audio-gate">
+    <button type="button" id="audio-start" class="primary">Click to start audio</button>
+    <span class="muted">Browsers need a click before a page can play sound.</span>
+  </div>
+
+  <div class="emergency" id="emergency" role="alert" hidden>
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false">
+      <path fill="currentColor" d="M12 2 1 21h22L12 2zm1 15h-2v-2h2v2zm0-4h-2V9h2v4z"/>
+    </svg>
+    <span id="emergency-text"></span>
+    <button type="button" id="emergency-ack" class="ack">Acknowledge</button>
+  </div>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Scanner settings">
+      <section class="panel">
+        <h2>Scan lists</h2>
+        <ul class="plain" id="scan-lists"></ul>
+      </section>
+      <section class="panel">
+        <h2>Priority</h2>
+        <ul class="plain" id="priority-list"></ul>
+        <p class="muted empty" id="priority-empty">Mark a talkgroup P1 or P2 from Now playing or Active calls.</p>
+      </section>
+      <section class="panel">
+        <h2>Avoided</h2>
+        <ul class="plain" id="avoid-list"></ul>
+        <p class="muted empty" id="avoid-empty">No avoided talkgroups.</p>
+      </section>
+      <section class="panel">
+        <h2>Settings</h2>
+        <label class="field" for="continue-seconds">Continue skips a talkgroup for
+          <span class="inline"><input type="number" id="continue-seconds" min="1" max="60" step="1" value="5"> seconds</span>
+        </label>
+      </section>
+    </aside>
+
+    <main class="content">
+      <section class="panel now" aria-labelledby="now-heading">
+        <div class="now-head">
+          <h2 id="now-heading">Now playing</h2>
+          <span class="mode-note muted" id="mode-note">Scanning</span>
+        </div>
+        <div class="now-body">
+          <div class="now-title">
+            <span class="live-dot" id="now-live" aria-hidden="true"></span>
+            <span id="now-name" class="now-name">Waiting for calls</span>
+            <span id="now-badges" class="badges"></span>
+          </div>
+          <dl class="now-meta">
+            <div><dt>Talkgroup</dt><dd id="now-tg">—</dd></div>
+            <div><dt>Unit</dt><dd id="now-unit">—</dd></div>
+            <div><dt>Frequency</dt><dd id="now-freq">—</dd></div>
+            <div><dt>Duration</dt><dd id="now-dur">—</dd></div>
+          </dl>
+          <p class="replay-note" id="replay-note" hidden>
+            <span id="replay-text">Replaying</span>
+            <button type="button" id="replay-stop" class="small">Stop replay</button>
+          </p>
+        </div>
+        <div class="now-actions">
+          <button type="button" id="continue" class="primary">Continue</button>
+          <div class="menu-wrap">
+            <button type="button" id="avoid-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="avoid-menu">
+              Avoid
+              <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false"><path fill="currentColor" d="M6 9l6 6 6-6z"/></svg>
+            </button>
+            <div class="menu" id="avoid-menu" role="menu" aria-label="Avoid talkgroup for" hidden></div>
+          </div>
+          <label class="prio-field">
+            <span>Priority</span>
+            <select id="now-priority" aria-label="Priority of the playing talkgroup">
+              <option value="0">None</option>
+              <option value="1">P1</option>
+              <option value="2">P2</option>
+            </select>
+          </label>
+          <button type="button" id="replay10">Replay 10 s</button>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="active-heading">
+        <h2 id="active-heading">Active calls <span class="count" id="active-count">0</span></h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th scope="col">Talkgroup</th><th scope="col">Unit</th><th scope="col">MHz</th>
+                <th scope="col">Duration</th><th scope="col">Priority</th><th scope="col"><span class="sr-only">Actions</span></th></tr>
+            </thead>
+            <tbody id="active-body"></tbody>
+          </table>
+          <p class="muted empty" id="active-empty">No active calls.</p>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="recent-heading">
+        <h2 id="recent-heading">Recent calls</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th scope="col">Time</th><th scope="col">Talkgroup</th><th scope="col">Unit</th>
+                <th scope="col">Duration</th><th scope="col"><span class="sr-only">Actions</span></th></tr>
+            </thead>
+            <tbody id="recent-body"></tbody>
+          </table>
+          <p class="muted empty" id="recent-empty">No calls yet.</p>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>
