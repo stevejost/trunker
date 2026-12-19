@@ -835,6 +835,14 @@ Overlap-Add ─────► Window and combine voiced + unvoiced
 160 PCM samples @ 8 kHz (20ms)
 ```
 
+The vocoder follows TIA-102.BABA-A, including its repeat and mute rules,
+and knows nothing of any system. Playback (`output/playback.rs`) feeds it
+the received frames, except the transmitter's end-of-transmission fill
+(`p25/voice/frame.rs`, `TRANSMITTER_FILL_VECTORS`, #221): those frames
+are fed as the IMBE silence frame `040CFD7BFB7DF27B3D9E44`, so the last
+speech frame fades out instead of being repeated. See
+[QUALITY.md](QUALITY.md#the-end-of-transmission-fill-221).
+
 ### 9. Frequency Resolution
 
 **File:** `p25/ident.rs` — `IdentTable`
@@ -1138,6 +1146,29 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   39 voice_header), and so do those calls' 42 call_quality lines.
   `tools/score.py --extends` against #180: no TSBK missing, moved, extra
   or changed.
+- **#221 (end-of-transmission fill):** the default output is unchanged
+  (digest, voice frames, calls, every TSBK), and so is every `--quality`
+  line but `call_quality` and `channel_quality`. Those gain `fill`: 302
+  frames in 71 of the 320 clear calls, 227 counted repeated before (all
+  `FC0`) and 75 silence (all `D80`), move out of every figure, so
+  `frames_expected` falls by 302 and no other count but repeated and
+  silence changes. Clear calls' mean `mos_estimate` 3.29 → 3.47, calls
+  below 3.0 69 → 32, impaired share 0.93 → 0.53%. Per voice channel
+  (fill, impaired %): 851.05 11, 0.96 → 0.57; 851.2625 16, 0.61 → 0;
+  851.325 13, 0.50 → 0.24; 851.3875 40, 0.92 → 0; 851.4375 11, 0.35 →
+  0; 851.625 1 (silence), 0.99 unchanged; 851.65 4, 0.19 → 0; 851.8 31,
+  1.14 → 0; 851.825 23, 2.68 → 2.06; 852.25 5, 0.17 → 0; 852.3 13, 0.81
+  → 0.53; 852.4625 3, 0.22 → 0; 852.575 21, 0.61 → 0; 852.6875 25, 0.49
+  → 0; 852.7375 4, 3.20 → 3.12; 853.1625 2, 2.43 → 2.35; 853.2625 3
+  (silence), 0 unchanged; 853.6125 31, 1.34 → 0.50; 853.7125 18, 0.50 →
+  0; 853.8 16, 0.31 → 0; 853.9 11, 0.44 → 0; 851.75 and 851.85 none.
+  The channels left above 0 on the good side (851.05, 851.325, 852.3,
+  853.6125) hold the mid-transmission `FC0` runs, which stay repeated.
+  The weak four stay weak by phase error and SNR. RUSH1M moves 35
+  frames (22 repeated, 13 silence) and OLD 98 (75, 23), with every other
+  line identical. One figure rises: RUSH1M 853.1625's impaired share
+  4.04 → 4.05%, as its only fill frame was a silence frame, so only the
+  denominator fell (`fec_ber_pct` 0.73 → 0.74% likewise).
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 

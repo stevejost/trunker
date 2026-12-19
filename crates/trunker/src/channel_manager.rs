@@ -48,6 +48,7 @@ use crate::decode::quality::{EventQuality, VoiceQualityTap};
 use crate::dsp::afc::LoError;
 use crate::dsp::channelizer::{ChannelTap, Channelizer};
 use crate::dsp::quality::PowerMeter;
+use crate::output::playback::playback_frame;
 use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::types::{Frequency, Nac, SourceId, TalkgroupId};
@@ -56,7 +57,7 @@ use crate::pipeline::{
     ChannelPipeline, DecimationError, Modulation, PipelineConfig, VOICE_SYNC_TIMEOUT_SAMPLES,
 };
 use crate::sdr::passband::{Passband, UsableBand};
-use crate::vocoder::{AudioBuffer, ImbeDecoder, ReceivedFrame, SAMPLES_PER_FRAME};
+use crate::vocoder::{AudioBuffer, ImbeDecoder, SAMPLES_PER_FRAME};
 
 /// A voice channel event with call context.
 #[derive(Debug)]
@@ -489,12 +490,13 @@ impl VoiceChannel {
     }
 
     /// Decode a voice frame event to PCM, if audio decoding is enabled.
+    /// The transmitter's fill plays as silence ([`playback_frame`], #221).
     fn decode_audio(&mut self, event: &ReceiverEvent) -> Option<Vec<f32>> {
         let (Some(decoder), ReceiverEvent::VoiceFrame(vf)) = (self.decoder.as_mut(), event) else {
             return None;
         };
         let mut buffer: AudioBuffer = [0.0; SAMPLES_PER_FRAME];
-        decoder.decode(ReceivedFrame::from(vf), &mut buffer);
+        decoder.decode(playback_frame(vf), &mut buffer);
         Some(buffer.to_vec())
     }
 }

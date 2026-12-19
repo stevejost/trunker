@@ -49,8 +49,9 @@ pub enum Bootstrap {
 impl Bootstrap {
     /// Parse a `Bootstrap` value from the given chunks.
     ///
-    /// Period values 0..=207 are valid voice frames, 216..=219 indicate
-    /// silence, and all other values are invalid per TIA-102.BABA [p46].
+    /// Period values 0..=207 are valid voice frames (TIA-102.BABA [p46]),
+    /// 216..=219 encode silence (TIA-102.BAAA-B §3), and all other values
+    /// are invalid.
     pub fn new(chunks: &Chunks) -> Self {
         match period(chunks) {
             p @ 0..=207 => Self::Period(p),

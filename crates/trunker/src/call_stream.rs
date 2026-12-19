@@ -980,7 +980,7 @@ fn call_priority(call: &Call) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode::quality::{EventQuality, FrameQuality};
+    use crate::decode::quality::{EventQuality, FillFrames, FrameQuality};
     use crate::p25::ident::ChannelType;
     use crate::p25::nid::NetworkId;
     use crate::p25::tsbk::{TsbkHeader, TsbkOpcode};
@@ -1914,6 +1914,33 @@ mod tests {
         assert_eq!((ended[0].quality.clean, ended[0].quality.lost), (2, 7));
         assert!(!stream.has_ended_call_quality());
         assert_eq!(stream.drain_call_quality().count(), 0, "drained once");
+    }
+
+    /// The terminator's proven fill (#221) reaches the call it ends: the
+    /// call counts quality before the terminator ends it.
+    #[test]
+    fn ended_call_quality_includes_the_terminator_fill() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant(100, 4242), &mut out);
+        stream.handle_voice_event(&clean_frame(), &mut out);
+        for _ in 0..3 {
+            let repeated = with_quality(frame_with_audio(), Some(FrameClass::Repeated), 0);
+            stream.handle_voice_event(&repeated, &mut out);
+        }
+        let mut end = with_quality(terminator(), None, 0);
+        if let Some(quality) = &mut end.quality {
+            quality.fill = FillFrames {
+                repeated: 3,
+                ..FillFrames::default()
+            };
+        }
+        stream.handle_voice_event(&end, &mut out);
+
+        let ended: Vec<_> = stream.drain_call_quality().collect();
+        assert_eq!(ended.len(), 1);
+        let quality = &ended[0].quality;
+        assert_eq!((quality.clean, quality.repeated, quality.fill), (1, 0, 3));
     }
 
     #[test]
