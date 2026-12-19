@@ -18,6 +18,9 @@ IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
 ┌──────────────────────────────────────────────────────────────────────────┐
 │  Channelizer (dsp/channelizer.rs, #145)                                  │
 │                                                                          │
+│  DC blocker (dsp/dc_block.rs, #169): one pole at 0.5 Hz removes the      │
+│  receiver's own DC from every sample first.                              │
+│                                                                          │
 │  One FFT per block of the wideband stream, shared by every channel.      │
 │  Each channel takes its bins (offset = channel frequency − capture       │
 │  centre + LO correction), weights them with the channel filter, folds    │
@@ -155,11 +158,17 @@ IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
 | SoapySDR (live) | CF32 via driver auto-convert | Direct: `Complex<f32>` pairs |
 | CF32 file | 8 bytes/sample (f32 I, f32 Q) | Direct read as `Complex<f32>` |
 | WAV file (SDRconnect, RIFF / RF64 / BW64) | 16-bit stereo PCM, left = I | `/ 32768` per component; sample rate from the header, centre frequency from a `_<digits>HZ` filename |
-| U8 file (RTL-SDR native) | 2 bytes/sample (u8 I, u8 Q) | `(byte - 127.5) / 127.5` per component |
+| U8 file (RTL-SDR native) | 2 bytes/sample (u8 I, u8 Q) | `(byte - 127.5) / 128` per component (SoapyRTLSDR's step) |
 
 SDRplay RSPdx native format is CS16; RTL-SDR native is CS8. SoapySDR auto-converts both to CF32. Hardware settings (`rfgain_sel`, `biasT_ctrl`, etc.) must be applied **after** `stream.activate()`.
 
 A 200ms settling discard is applied after stream activation to allow the hardware PLL and AGC to converge.
+
+No source removes its DC: the channelizer does, for all of them (next
+section). So the U8 midpoint is the byte range's, 127.5, and not tuned to
+a dongle. An RTL-SDR's zero sits near 127.4 (the project's captures) and
+moves with the dongle and its temperature; before the DC blocker that 0.1
+step cost a channel at the capture's centre half its SNR (#169).
 
 ### 2. Channel Filter and Decimation
 
@@ -203,6 +212,32 @@ runs one FFT per block, and a channel's work is a few hundred complex
 multiplies and a 128-point inverse FFT per block, then its demodulator at
 24 kHz. The global LO correction (#162) is part of each channel's offset,
 as it was of the NCO's.
+
+#### DC blocker (#169)
+
+Before a sample goes into a block, a one-pole complex high-pass removes the
+receiver's own DC (LO leakage, ADC offset, a U8 midpoint that is not the
+dongle's zero): y[n] = x[n] − m[n−1], m[n] = a·m[n−1] + (1 − a)·x[n],
+a = exp(−2π·0.5 Hz / Fs), with m in f64. Only a channel at the capture's
+centre has that DC on it, but `p25 cc` tuned to the channel (live, or a
+capture centred on it) is exactly that case.
+
+The corner (`IQ_DC_BLOCK_CORNER_HZ`, 0.5 Hz) trades two things. A DC step
+decays at 27 dB a second, so one 10 dB under the carrier is under −60 dBc
+in 1.8 s. And the notch takes about π·f_c / 4800 of a 4800-baud channel
+sitting on 0 Hz, −35 dB at 0.5 Hz. On the CC capture (centred on the CC,
+its DC already set by hand with the dongle's 127.4) CQPSK keeps every TSBK
+at any corner from 0.3 to 2 Hz while its EVM rises 8.90 → 9.10% at 0.5 Hz;
+C4FM (its discriminator probably feels the notch most where the CQPSK
+envelope dips) goes 932 → 921 TSBKs at 0.5 Hz (926 at 0.4, 918 at 0.6,
+902 at 1 Hz, 881 at 2 Hz). Channels off the centre are untouched: the
+blocker's phase shift at 300 Hz is 0.1° and its gain within 0.001 dB.
+
+It costs about 1.35 ns a sample on the main thread (the channelizer's push
+2.43 → 3.78 ns at 6 MS/s, `target-cpu=native`), under 1% of a core live at
+6 MS/s; on RUSH the wall and CPU times stayed within run-to-run noise. The
+debug bench cuts its clips through the same channelizer
+(`DECIMATOR_REVISION` 3), so its IF is production's.
 
 The per-channel DDC was kept behind a hidden option for A/B comparison
 until a live ABBA comparison on the RSPdx-R2 validated the channelizer
@@ -1366,6 +1401,7 @@ TSBKs:
 - **Receiver round (#162, #163, #108):** 9,903 → 9,906: the capture's
   first TSDU (3 TSBKs), which the cold receiver missed while its AGC and
   timing loop settled. No other TSBK changes.
+- **#169 (wideband DC blocker):** unchanged (9,906).
 
 Voice frames:
 

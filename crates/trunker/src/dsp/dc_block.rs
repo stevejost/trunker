@@ -9,8 +9,8 @@ use num_complex::Complex;
 ///
 /// The blocker's step response decays as exp(−2π·f_c·t): 27 dB a second
 /// at 0.5 Hz. A step in the receiver's DC (a gain change, a dongle
-/// warming up) 10 dB under the carrier, twice the U8 midpoint error #169
-/// measured on the CC capture (−21 dBc), is under −60 dBc 1.8 s later.
+/// warming up) 10 dB under the carrier, 11 dB more than the U8 midpoint
+/// error on the CC capture (−21 dBc), is under −60 dBc 1.8 s later.
 ///
 /// A lower corner takes less of a channel that sits on 0 Hz (`p25 cc`
 /// tuned to the channel, live or on a capture centred on it). The notch's
@@ -20,7 +20,7 @@ use num_complex::Complex;
 /// its DC set by hand with the dongle's 127.4 midpoint), CQPSK keeps all
 /// 1226 TSBKs at every corner tried (0.3 to 2 Hz) while its EVM rises
 /// 8.90 → 9.10% at 0.5 Hz (9.31% at 1 Hz); C4FM, whose discriminator
-/// is sensitive to small additions where the envelope is low, falls
+/// probably feels the notch most where the CQPSK envelope dips, falls
 /// 932 → 921 TSBKs at 0.5 Hz (926 at 0.4, 918 at 0.6, 902 at 1 Hz, 881
 /// at 2 Hz). 0.5 Hz is the low end of #169's 0.5 to 1 Hz.
 pub const IQ_DC_BLOCK_CORNER_HZ: f64 = 0.5;
