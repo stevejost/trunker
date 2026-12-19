@@ -196,9 +196,8 @@ mod tests {
 
     #[test]
     fn data_symbols_keep_their_soft_level() {
-        use crate::p25::soft::SymbolGeometry;
         let mut deinterleaver = StatusDeinterleaver::new();
-        let symbol = SoftDibit::new(Dibit::new(0b01), 2.4, SymbolGeometry::Circular);
+        let symbol = SoftDibit::new(Dibit::new(0b01), 2.4);
         assert_eq!(deinterleaver.feed(symbol), StreamSymbol::Data(symbol));
     }
 

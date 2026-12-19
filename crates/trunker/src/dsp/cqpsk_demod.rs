@@ -27,7 +27,7 @@ use super::sync::{
     LDU_SYMBOLS, QuadrantRotation, SYNC_DIBITS, SyncDetector, outer_levels_from_sync,
 };
 use super::timing::SymbolEvent;
-use crate::p25::soft::{SoftDibit, SymbolGeometry};
+use crate::p25::soft::SoftDibit;
 use crate::params::ReceiverParams;
 
 /// Most bit errors in a frame sync whose symbols recalibrate the slicer:
@@ -361,9 +361,9 @@ impl CqpskDemodulator {
         let dibit = self.slicer.slice(level);
         probe.slicer(level, dibit);
         self.sync_samples.push(level);
-        // The phase change in levels, on its circle: unlike the hard
-        // decision, independent of the slicer's calibration.
-        let symbol = SoftDibit::new(dibit, level, SymbolGeometry::Circular);
+        // The phase change in levels: unlike the hard decision,
+        // independent of the slicer's calibration.
+        let symbol = SoftDibit::new(dibit, level);
 
         // Trim sync_samples unconditionally to prevent unbounded growth
         // when the demodulator has not yet locked.
@@ -764,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn symbols_carry_the_rescaled_phase_as_a_circular_soft_level() {
+    fn symbols_carry_the_rescaled_phase_as_their_soft_level() {
         let mut demod = CqpskDemodulator::new();
         for &level in &sync_levels() {
             demod.process_level(level, &mut NoProbe);
@@ -772,7 +772,6 @@ mod tests {
         match demod.process_level(-3.7, &mut NoProbe) {
             Some(SymbolEvent::Symbol(symbol)) => {
                 assert_eq!(symbol.level(), -3.7);
-                assert_eq!(symbol.geometry(), SymbolGeometry::Circular);
                 assert_eq!(symbol.dibit().bits(), 0b11);
             }
             other => panic!("expected a symbol, got {other:?}"),

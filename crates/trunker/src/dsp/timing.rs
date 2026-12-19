@@ -5,7 +5,7 @@
 //! sample offset, symbols are extracted every 5 samples from that point.
 
 use crate::p25::consts::SYMBOL_RATE;
-use crate::p25::soft::{SoftDibit, SymbolGeometry};
+use crate::p25::soft::SoftDibit;
 use crate::p25::types::Dibit;
 
 use super::probe::{NoProbe, Probe};
@@ -173,7 +173,7 @@ impl SymbolTiming {
 
     /// The latest symbol, decided as `dibit`, with its soft level.
     fn soft_symbol(&self, dibit: Dibit) -> SoftDibit {
-        SoftDibit::new(dibit, self.last_soft_level(), SymbolGeometry::Linear)
+        SoftDibit::new(dibit, self.last_soft_level())
     }
 
     /// Calibrate slicer thresholds from the sync pattern samples.
@@ -321,7 +321,6 @@ mod tests {
         let symbol = symbol.expect("one symbol per symbol period");
         assert!((timing.last_soft_level() - 1.2).abs() < 1e-5);
         assert_eq!(symbol.level(), timing.last_soft_level());
-        assert_eq!(symbol.geometry(), SymbolGeometry::Linear);
         assert_eq!(symbol.dibit(), Dibit::new(0b00));
     }
 

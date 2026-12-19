@@ -3,8 +3,7 @@
 //! Encoding maps each input dibit to a pair of output dibits using a 4-state
 //! finite state machine (TIA-102.BAAA-B §6.1). Decoding runs the Viterbi
 //! algorithm over the whole block with a pluggable branch metric: Hamming
-//! distance on hard dibits, or squared Euclidean distance on soft levels
-//! (#167).
+//! distance on hard dibits, or squared distance on soft levels (#167).
 
 use crate::p25::consts::{CODING_DIBITS, TSBK_DIBITS};
 use crate::p25::soft::SoftDibit;
@@ -121,10 +120,10 @@ pub fn decode(received: &[Dibit; CODING_DIBITS]) -> [Dibit; TSBK_DIBITS] {
 }
 
 /// Decode 98 received soft dibits (deinterleaved) into the 48 data
-/// dibits, by Viterbi with the squared Euclidean distance (in levels²)
-/// between the soft levels and the ideal levels of the branch's dibit
-/// pair as branch metric; on CQPSK measured round the phase circle (see
-/// [`SoftDibit::squared_distance`]).
+/// dibits, by Viterbi with the squared distance (in levels², round the
+/// phase circle, see [`SoftDibit::squared_distance`]) between the soft
+/// levels and the ideal levels of the branch's dibit pair as branch
+/// metric.
 pub fn decode_soft(received: &[SoftDibit; CODING_DIBITS]) -> [Dibit; TSBK_DIBITS] {
     viterbi(|step, hi, lo| {
         let pair = &received[step * DIBITS_PER_STEP..][..DIBITS_PER_STEP];
@@ -179,7 +178,7 @@ fn trace_back(traceback: &Traceback) -> [Dibit; TSBK_DIBITS] {
 mod tests {
     use super::*;
     use crate::dsp::slicer::DibitSlicer;
-    use crate::p25::soft::{SymbolGeometry, ideal_level};
+    use crate::p25::soft::ideal_level;
 
     #[test]
     fn constellation_pairs_table_has_16_entries() {
@@ -253,27 +252,15 @@ mod tests {
         std::array::from_fn(|i| Dibit::new((i * 7 / 3 % 4) as u8))
     }
 
-    /// `coded` received at its ideal levels plus `offsets`, on a scale
-    /// with `geometry` (CQPSK levels wrap into [-4, 4)), each sliced as
-    /// the demodulator's slicer does: at 0 and ±2.
-    fn received(
-        coded: &[Dibit; CODING_DIBITS],
-        offsets: &[(usize, f32)],
-        geometry: SymbolGeometry,
-    ) -> [SoftDibit; CODING_DIBITS] {
+    /// `coded` received at its ideal levels plus `offsets`, wrapped round
+    /// the phase circle into [-4, 4), each sliced as the demodulator's
+    /// slicer does: at 0 and ±2.
+    fn received(coded: &[Dibit; CODING_DIBITS], offsets: &[f32]) -> [SoftDibit; CODING_DIBITS] {
         let mut slicer = DibitSlicer::new();
         slicer.calibrate(3.0, -3.0);
         std::array::from_fn(|i| {
-            let offset: f32 = offsets
-                .iter()
-                .filter(|(at, _)| *at == i)
-                .map(|(_, o)| o)
-                .sum();
-            let mut level = ideal_level(coded[i]) + offset;
-            if geometry == SymbolGeometry::Circular {
-                level = (level + 4.0).rem_euclid(8.0) - 4.0;
-            }
-            SoftDibit::new(slicer.slice(level), level, geometry)
+            let level = (ideal_level(coded[i]) + offsets[i] + 4.0).rem_euclid(8.0) - 4.0;
+            SoftDibit::new(slicer.slice(level), level)
         })
     }
 
@@ -306,9 +293,8 @@ mod tests {
     fn soft_decode_of_a_clean_block_returns_its_payload() {
         let input = payload();
         let coded = encode(&input);
-        for geometry in [SymbolGeometry::Linear, SymbolGeometry::Circular] {
-            assert_eq!(decode_soft(&received(&coded, &[], geometry)), input);
-        }
+        let symbols = received(&coded, &[0.0; CODING_DIBITS]);
+        assert_eq!(decode_soft(&symbols), input);
     }
 
     #[test]
@@ -318,38 +304,73 @@ mod tests {
         // errors, but ten near-ties on the soft levels.
         let input = payload();
         let coded = encode(&input);
-        let offsets: Vec<(usize, f32)> = (40..50)
-            .map(|at| {
-                let level = ideal_level(coded[at]);
-                let toward_inner = if level.abs() > 2.0 { -1.0 } else { 1.0 };
-                (at, 1.05 * toward_inner * level.signum())
-            })
-            .collect();
-        for geometry in [SymbolGeometry::Linear, SymbolGeometry::Circular] {
-            let symbols = received(&coded, &offsets, geometry);
-            assert_ne!(decode(&hard(&symbols)), input, "{geometry:?}: hard fails");
-            assert_eq!(decode_soft(&symbols), input, "{geometry:?}: soft decodes");
-        }
+        let offsets: [f32; CODING_DIBITS] = std::array::from_fn(|at| {
+            let level = ideal_level(coded[at]);
+            let toward_inner = if level.abs() > 2.0 { -1.0 } else { 1.0 };
+            if (40..50).contains(&at) {
+                1.05 * toward_inner * level.signum()
+            } else {
+                0.0
+            }
+        });
+        let symbols = received(&coded, &offsets);
+        assert_ne!(decode(&hard(&symbols)), input, "hard decoding fails");
+        assert_eq!(decode_soft(&symbols), input, "soft decoding succeeds");
     }
 
     #[test]
-    fn soft_decode_on_cqpsk_takes_the_short_way_round_the_circle() {
+    fn soft_decode_takes_the_short_way_round_the_circle() {
         // Every +3 received at -3.4, a phase error of 0.6 levels across
-        // +-pi: near on the circle, though 6.4 levels away on a line.
+        // ±π: near on the circle, though 6.4 levels away on a line.
         let input = payload();
         let coded = encode(&input);
-        let outer: Vec<(usize, f32)> = (0..CODING_DIBITS)
-            .filter(|&i| coded[i] == Dibit::new(0b01))
-            .map(|i| (i, 1.6))
-            .collect();
-        assert!(outer.len() >= 10, "the payload sends +3 often");
-        let circular = received(&coded, &outer, SymbolGeometry::Circular);
-        assert_eq!(decode_soft(&circular), input);
-        let on_a_line: [SoftDibit; CODING_DIBITS] = std::array::from_fn(|i| {
-            let symbol = circular[i];
-            SoftDibit::new(symbol.dibit(), symbol.level(), SymbolGeometry::Linear)
+        let offsets: [f32; CODING_DIBITS] = std::array::from_fn(|i| {
+            if coded[i] == Dibit::new(0b01) {
+                1.6
+            } else {
+                0.0
+            }
         });
-        assert_ne!(decode_soft(&on_a_line), input);
+        assert!(
+            offsets.iter().filter(|&&o| o > 0.0).count() >= 10,
+            "+3 is sent often"
+        );
+        let symbols = received(&coded, &offsets);
+        assert!(
+            symbols.iter().any(|s| s.level() < -3.0),
+            "the levels wrapped"
+        );
+        assert_eq!(decode_soft(&symbols), input);
+    }
+
+    #[test]
+    fn soft_decoding_gains_on_gaussian_noise() {
+        use rand::SeedableRng;
+        use rand::rngs::SmallRng;
+        use rand_distr::{Distribution, Normal};
+        // Gaussian phase noise of 0.7 levels (31.5°) on every symbol: about
+        // half the blocks fail hard decoding, almost none fail soft.
+        const BLOCKS: usize = 200;
+        let mut rng = SmallRng::seed_from_u64(167);
+        let noise = Normal::new(0.0f32, 0.7).expect("a valid deviation");
+        let (mut hard_ok, mut soft_ok) = (0, 0);
+        for block in 0..BLOCKS {
+            let input: [Dibit; TSBK_DIBITS] =
+                std::array::from_fn(|i| Dibit::new(((i * 13 + block * 7) % 4) as u8));
+            let coded = encode(&input);
+            let offsets: [f32; CODING_DIBITS] = std::array::from_fn(|_| noise.sample(&mut rng));
+            let symbols = received(&coded, &offsets);
+            hard_ok += usize::from(decode(&hard(&symbols)) == input);
+            soft_ok += usize::from(decode_soft(&symbols) == input);
+        }
+        assert!(
+            hard_ok < BLOCKS * 6 / 10,
+            "hard decoded {hard_ok} of {BLOCKS}"
+        );
+        assert!(
+            soft_ok >= BLOCKS * 97 / 100,
+            "soft decoded {soft_ok} of {BLOCKS}"
+        );
     }
 
     #[test]

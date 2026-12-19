@@ -674,7 +674,7 @@ mod tests {
 
     #[test]
     fn tsbks_are_trellis_decoded_on_their_soft_levels() {
-        use crate::p25::soft::{SymbolGeometry, ideal_level};
+        use crate::p25::soft::ideal_level;
         let mut receiver = DataUnitReceiver::default();
         for dibit in &make_tsdu_nid_dibits(0x293) {
             receiver.feed(SoftDibit::hard(*dibit));
@@ -687,7 +687,7 @@ mod tests {
             .iter()
             .filter_map(|&dibit| {
                 let wrong = Dibit::new(dibit.bits() ^ 0b11);
-                let symbol = SoftDibit::new(wrong, ideal_level(dibit), SymbolGeometry::Circular);
+                let symbol = SoftDibit::new(wrong, ideal_level(dibit));
                 receiver.feed(symbol)
             })
             .collect();
