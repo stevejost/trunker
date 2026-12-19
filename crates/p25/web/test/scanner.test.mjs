@@ -954,3 +954,37 @@ test('investigate: a request is built only when the server can save', () => {
   assert.equal(investigateRequest(on, -1), null);
   assert.equal(investigateRequest(on, '7'), null);
 });
+
+test('investigate: a call is asked for once; a refusal can be retried', () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  const call = s.calls.get(1);
+  assert.equal(s.canInvestigate(call), false, 'buffer off before the hello');
+  assert.equal(s.askInvestigate(call), null);
+  s.setInvestigate({ type: 'hello', investigate: { enabled: true, window_s: 120 } });
+  assert.equal(s.canInvestigate(call), true);
+  assert.deepEqual(JSON.parse(s.askInvestigate(call)), { type: 'investigate', call_id: 1 });
+  assert.deepEqual(s.investigation(1), { state: 'asking', reason: null });
+  assert.equal(s.askInvestigate(call), null, 'no second request while asking');
+  assert.equal(s.handleInvestigateReply({ type: 'investigate_reply', call_id: 1, accepted: false, reason: 'busy' }), true);
+  assert.deepEqual(s.investigation(1), { state: 'refused', reason: 'busy' });
+  assert.notEqual(s.askInvestigate(call), null, 'a refused save can be asked for again');
+  s.handleInvestigateReply({ type: 'investigate_reply', call_id: 1, accepted: true, bundle: 'b' });
+  assert.deepEqual(s.investigation(1), { state: 'saved', reason: null });
+  assert.equal(s.canInvestigate(call), false, 'saved once is enough');
+});
+
+test('investigate: encrypted calls, stray replies and reconnects', () => {
+  const s = scanner();
+  s.setInvestigate({ type: 'hello', investigate: { enabled: true, window_s: 120 } });
+  start(s, 1, 5201, T0, { encrypted: true });
+  assert.equal(s.canInvestigate(s.calls.get(1)), false, 'encrypted calls are never saved');
+  assert.equal(s.canInvestigate(null), false);
+  assert.equal(s.handleInvestigateReply({ type: 'investigate_reply', call_id: 9, accepted: true }), false,
+    'a reply to nothing asked for is ignored');
+  start(s, 2, 5202, T0);
+  s.askInvestigate(s.calls.get(2));
+  s.setInvestigate(null);
+  assert.equal(s.investigation(2), null, 'a disconnect forgets the saves asked for');
+  assert.equal(s.canInvestigate(s.calls.get(2)), false, 'and the buffer is off until the next hello');
+});
