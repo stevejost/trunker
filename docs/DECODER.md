@@ -1169,6 +1169,25 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   line identical. One figure rises: RUSH1M 853.1625's impaired share
   4.04 → 4.05%, as its only fill frame was a silence frame, so only the
   denominator fell (`fec_ber_pct` 0.73 → 0.74% likewise).
+- **#170 (Reed-Solomon erasure decoding):** voice frames, calls,
+  talkgroups, voice frequencies, every TSBK (in place) and every
+  `--quality` line are unchanged; lines 94,407 → 94,384, all
+  `link_control` and `crypto_control`. 27 ESS lines are gone, each an
+  all-zero ESS (algorithm ID 0x00, an encrypted vote on a clear call)
+  that the errors-only decoder made of an LDU2 whose parity hexbits, or
+  nearly all of whose hexbits, failed their Hamming words and were read
+  as 0; no call's encryption verdict changed. 13 link control lines are
+  gone, each an all-zero LC (talkgroup 0, not the grant's) from an LDU1
+  with 20 of 24 hexbits erased. 17 link control lines are new, from LDU1s
+  with their last 8 hexbits (16) or 4 (1) erased: the 8 GRP_V_CH_USR
+  name their grant's talkgroup, 4 are GRP_V_CH_UPDT and 5 adjacent-site
+  broadcasts. The test's comment lists them by channel. RUSH1M: 4 ESS
+  and 1 LC gone (all zero), 2 GRP_V_CH_UPDT new. OLD: 9 ESS and 3 LC
+  gone (all zero), 5 LC new (3 GRP_V_CH_USR naming their grant's
+  talkgroup, 2 GRP_V_CH_UPDT), and one right GRP_V_CH_USR on 851.85 is
+  lost: a word beyond both new rules that the old decoder reached by
+  reading its erased hexbits as 0. The CC capture's output is
+  byte-identical.
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 

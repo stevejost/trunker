@@ -6,6 +6,7 @@
 //! - Each word decodes to 12 data bits = 2 hexbits (high 6, low 6)
 //! - 24 hexbits -> RS short(24,12,13) -> 12 data hexbits -> 9 bytes LC
 
+use crate::p25::coding::reed_solomon::Erasures;
 use crate::p25::coding::{golay, reed_solomon};
 use crate::p25::consts::{EXTRA_HEXBITS, LC_TERM_WORD_DIBITS};
 use crate::p25::error::P25Error;
@@ -23,6 +24,8 @@ pub struct VoiceLcTerminatorReceiver {
     hexbits: [Hexbit; EXTRA_HEXBITS],
     /// Number of hexbits collected so far.
     hexbit_count: usize,
+    /// Hexbits whose Golay word failed to decode (#170).
+    erasures: Erasures,
     /// Dibit accumulator for the current 12-dibit word.
     word_accumulator: u32,
     /// Number of dibits in the current word.
@@ -35,6 +38,7 @@ impl VoiceLcTerminatorReceiver {
         Self {
             hexbits: [Hexbit::default(); EXTRA_HEXBITS],
             hexbit_count: 0,
+            erasures: Erasures::new(),
             word_accumulator: 0,
             word_dibit_count: 0,
         }
@@ -61,20 +65,17 @@ impl VoiceLcTerminatorReceiver {
         self.word_accumulator = 0;
         self.word_dibit_count = 0;
 
-        let data = match golay::extended::decode(word) {
-            Some((data, _errors)) => data,
-            // Let RS attempt to fix; store 0 for both hexbits.
-            None => 0,
-        };
-
-        // Each 12-bit result splits into 2 hexbits (high 6, low 6).
-        if self.hexbit_count < EXTRA_HEXBITS {
-            self.hexbits[self.hexbit_count] = Hexbit::new((data >> 6) as u8);
-            self.hexbit_count += 1;
-        }
-        if self.hexbit_count < EXTRA_HEXBITS {
-            self.hexbits[self.hexbit_count] = Hexbit::new((data & 0x3F) as u8);
-            self.hexbit_count += 1;
+        // Each 12-bit result splits into 2 hexbits (high 6, low 6). A word
+        // Golay cannot decode makes both erasures for RS to fill in.
+        let data = golay::extended::decode(word).map(|(data, _errors)| data);
+        for hexbit in [data.map(|data| data >> 6), data.map(|data| data & 0x3F)] {
+            if self.hexbit_count < EXTRA_HEXBITS {
+                if hexbit.is_none() {
+                    self.erasures.insert(self.hexbit_count);
+                }
+                self.hexbits[self.hexbit_count] = Hexbit::new(hexbit.unwrap_or(0) as u8);
+                self.hexbit_count += 1;
+            }
         }
 
         if self.hexbit_count < EXTRA_HEXBITS {
@@ -82,7 +83,7 @@ impl VoiceLcTerminatorReceiver {
         }
 
         // All 24 hexbits collected -- RS short decode.
-        let (_data, _errors) = match reed_solomon::short::decode(&mut self.hexbits) {
+        let (_data, _errors) = match reed_solomon::short::decode(&mut self.hexbits, self.erasures) {
             Some(result) => result,
             None => return Some(Err(P25Error::RsShortUnrecoverable)),
         };
@@ -192,6 +193,37 @@ mod tests {
 
         let lc = result.unwrap().unwrap();
         assert_eq!(lc.opcode(), LinkControlOpcode::GroupVoiceTraffic);
+    }
+
+    #[test]
+    fn erased_golay_words_are_filled_in_by_reed_solomon() {
+        // Four erased words are 8 erased hexbits: within the RS (24,12,13)
+        // erasure budget (12 of 12); read as errors, beyond its 6.
+        let lc_bytes: [u8; LINK_CONTROL_BYTES] =
+            [0x00, 0x00, 0x00, 0x00, 0x00, 0x42, 0xDE, 0xAD, 0xBE];
+        let mut dibits = build_tdulc_dibits(&lc_bytes);
+        let receive = |dibits: &[Dibit]| {
+            let mut recv = VoiceLcTerminatorReceiver::new();
+            dibits.iter().filter_map(|dibit| recv.feed(*dibit)).last()
+        };
+        // Four bit errors in a word: beyond Golay's 3, so an erasure.
+        let erase = |dibits: &mut [Dibit], word: usize| {
+            for dibit in &mut dibits[word * LC_TERM_WORD_DIBITS..][..2] {
+                *dibit = Dibit::new(dibit.bits() ^ 0x03);
+            }
+        };
+        for word in [0, 3, 7, 11] {
+            erase(&mut dibits, word);
+        }
+        let lc = receive(&dibits).expect("complete").expect("decodes");
+        assert_eq!(lc.raw(), &lc_bytes);
+
+        // A fifth is beyond the budget.
+        erase(&mut dibits, 5);
+        assert!(matches!(
+            receive(&dibits),
+            Some(Err(P25Error::RsShortUnrecoverable))
+        ));
     }
 
     #[test]

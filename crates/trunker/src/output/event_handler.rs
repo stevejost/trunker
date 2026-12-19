@@ -9,7 +9,7 @@ use std::io::Write;
 
 use crate::decode::quality::EncryptionVotes;
 use crate::output::json;
-use crate::output::playback::playback_frame;
+use crate::output::playback;
 use crate::output::wav::WavWriter;
 use crate::p25::ident::IdentTable;
 use crate::p25::receiver::ReceiverEvent;
@@ -28,7 +28,7 @@ use crate::vocoder::{AudioBuffer, ImbeDecoder, SAMPLES_PER_FRAME};
 /// with no hold buffer here, a clear transmission joined late (no header)
 /// is silent until its first link control or ESS.
 ///
-/// The transmitter's fill plays as silence ([`playback_frame`], #221).
+/// The transmitter's fill plays as silence ([`playback::play`], #221).
 #[derive(Default)]
 pub struct GatedVocoder {
     decoder: ImbeDecoder,
@@ -53,8 +53,7 @@ impl GatedVocoder {
             return None;
         }
         let mut buffer: AudioBuffer = [0.0; SAMPLES_PER_FRAME];
-        self.decoder
-            .decode(playback_frame(voice_frame), &mut buffer);
+        playback::play(&mut self.decoder, voice_frame, &mut buffer);
         Some(buffer)
     }
 }

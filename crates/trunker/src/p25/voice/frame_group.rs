@@ -16,6 +16,7 @@
 //! hexbits are Reed-Solomon decoded into either Link Control (9 bytes,
 //! RS short) or Crypto Control (12 bytes, RS medium).
 
+use crate::p25::coding::reed_solomon::Erasures;
 use crate::p25::coding::{cyclic, hamming, reed_solomon};
 use crate::p25::consts::{
     DATA_FRAG_DIBITS, EXTRA_HEXBITS, EXTRA_PIECE_DIBITS, EXTRA_WORD_DIBITS, VOICE_FRAME_DIBITS,
@@ -61,6 +62,8 @@ struct ExtraReceiver {
     hexbits: [Hexbit; EXTRA_HEXBITS],
     /// Number of hexbits collected.
     hexbit_count: usize,
+    /// Hexbits whose Hamming word failed to decode (#170).
+    erasures: Erasures,
     /// Dibit accumulator for the current 5-dibit word.
     word_accumulator: u16,
     /// Number of dibits in the current word.
@@ -72,6 +75,7 @@ impl ExtraReceiver {
         Self {
             hexbits: [Hexbit::default(); EXTRA_HEXBITS],
             hexbit_count: 0,
+            erasures: Erasures::new(),
             word_accumulator: 0,
             word_dibit_count: 0,
         }
@@ -92,14 +96,13 @@ impl ExtraReceiver {
         self.word_accumulator = 0;
         self.word_dibit_count = 0;
 
-        let hexbit_value = match hamming::shortened::decode(word) {
-            Some((data, _errors)) => data,
-            // Let RS attempt to fix this; store 0.
-            None => 0,
-        };
-
+        // A word Hamming cannot decode is an erasure for RS to fill in.
+        let hexbit = hamming::shortened::decode(word).map(|(data, _errors)| data);
         if self.hexbit_count < EXTRA_HEXBITS {
-            self.hexbits[self.hexbit_count] = Hexbit::new(hexbit_value);
+            if hexbit.is_none() {
+                self.erasures.insert(self.hexbit_count);
+            }
+            self.hexbits[self.hexbit_count] = Hexbit::new(hexbit.unwrap_or(0));
             self.hexbit_count += 1;
         }
 
@@ -114,8 +117,8 @@ impl ExtraReceiver {
 
     /// Decode as Link Control (RS short). Consumes the accumulated hexbits.
     fn decode_link_control(&mut self) -> Result<LinkControlFields, P25Error> {
-        let (_data, _errors) =
-            reed_solomon::short::decode(&mut self.hexbits).ok_or(P25Error::RsShortUnrecoverable)?;
+        let (_data, _errors) = reed_solomon::short::decode(&mut self.hexbits, self.erasures)
+            .ok_or(P25Error::RsShortUnrecoverable)?;
 
         // Convert first 12 hexbits (72 bits) to 9 bytes.
         let mut bytes = [0u8; LINK_CONTROL_BYTES];
@@ -125,7 +128,7 @@ impl ExtraReceiver {
 
     /// Decode as Crypto Control (RS medium). Consumes the accumulated hexbits.
     fn decode_crypto_control(&mut self) -> Result<CryptoControlFields, P25Error> {
-        let (_data, _errors) = reed_solomon::medium::decode(&mut self.hexbits)
+        let (_data, _errors) = reed_solomon::medium::decode(&mut self.hexbits, self.erasures)
             .ok_or(P25Error::RsMediumUnrecoverable)?;
 
         // Convert first 16 hexbits (96 bits) to 12 bytes.
@@ -594,6 +597,58 @@ mod tests {
         // One piece should trigger one piece_done.
         assert_eq!(piece_done_count, 1);
         assert_eq!(extra.hexbit_count, 4);
+    }
+
+    /// A 10-bit word the Hamming (10,6,3) decoder cannot decode: `hexbit`'s
+    /// codeword with two bits flipped onto an unused syndrome.
+    fn uncorrectable_hamming(hexbit: u8) -> u16 {
+        let codeword = hamming_code::shortened::encode(hexbit);
+        (0..10)
+            .flat_map(|a| (0..a).map(move |b| codeword ^ (1 << a) ^ (1 << b)))
+            .find(|&word| hamming_code::shortened::decode(word).is_none())
+            .expect("the shortened code has unused syndromes")
+    }
+
+    /// Feed an LC's 24 hexbits to a fresh extra receiver, with the words
+    /// at `erased` replaced by uncorrectable ones, and decode it.
+    fn decode_with_erased_words(
+        hexbits: &[Hexbit; 24],
+        erased: &[usize],
+    ) -> Result<LinkControlFields, P25Error> {
+        let mut extra = ExtraReceiver::new();
+        for (index, hexbit) in hexbits.iter().enumerate() {
+            let word = if erased.contains(&index) {
+                uncorrectable_hamming(hexbit.bits())
+            } else {
+                hamming_code::shortened::encode(hexbit.bits())
+            };
+            for i in (0..5).rev() {
+                extra.feed(Dibit::new(((word >> (i * 2)) & 0x03) as u8));
+            }
+        }
+        assert!(extra.complete());
+        extra.decode_link_control()
+    }
+
+    #[test]
+    fn erased_hamming_words_are_filled_in_by_reed_solomon() {
+        let lc_bytes = [0x00u8, 0x00, 0xB5, 0x00, 0x00, 0x01, 0xDE, 0xAD, 0xBE];
+        let mut hexbits = [Hexbit::default(); 24];
+        bytes_to_hexbits(&lc_bytes, &mut hexbits[..12]);
+        reed_solomon::short::encode(&mut hexbits);
+
+        // Eight erasures fit the RS (24,12,13) erasure budget (12 of 12);
+        // read as errors (zeros), eight are beyond its 6.
+        let erased = [0, 2, 5, 9, 13, 17, 20, 23];
+        let lc = decode_with_erased_words(&hexbits, &erased).expect("decodes");
+        assert_eq!(lc.raw(), &lc_bytes);
+
+        // A ninth is beyond the budget.
+        let erased = [0, 2, 5, 9, 13, 17, 20, 23, 1];
+        assert!(matches!(
+            decode_with_erased_words(&hexbits, &erased),
+            Err(P25Error::RsShortUnrecoverable)
+        ));
     }
 
     #[test]
