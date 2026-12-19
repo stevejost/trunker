@@ -57,7 +57,7 @@ A dash means there was nothing to measure.
 | `frames_expected` | frames | Decoded plus lost, fill excluded. One frame is 20 ms of audio. |
 | `clean` | frames | Decoded with no bit errors corrected. |
 | `corrected` | frames | FEC corrected some bit errors, and the vocoder played the frame. |
-| `repeated` | frames | The vocoder repeats the previous frame instead. This happens when the frame is invalid (b0 is not 0 to 207, or 216 to 219), or when it has too many errors (e0 ≥ 2 and eT ≥ 10 + 40·εR). The listener hears a stutter. A run of the transmitter's `FC0` vector that is not proven to be the end-of-transmission fill stays here. |
+| `repeated` | frames | The vocoder repeats the previous frame instead. This happens when the frame is invalid (b0 is not 0 to 207, or 216 to 219), or when it has too many errors (e0 ≥ 2 and eT ≥ 10 + 40·εR). The listener hears a stutter. A run of the transmitter's `FC0` vector that is not proven to be the end-of-transmission fill stays here, but trunker plays it as silence (see [Playback](#the-end-of-transmission-fill-221)): for those frames the figure counts source loss, not a heard repeat. |
 | `muted` | frames | Muted, because the error rate εR is above 0.0875. |
 | `silence` | frames | Silence frames: b0 is 216 to 219, the values TIA-102.BAAA-B §3 reserves to encode silence. Not damage. |
 | `fill` | frames | The transmitter's end-of-transmission fill (#221): decoded, but not speech, so it is in no other count or figure, including `frames_expected`, the percentages, `corrected_bits_mean`, `fec_ber_pct` and `mos_estimate`. See [below](#the-end-of-transmission-fill-221). |
@@ -182,8 +182,9 @@ silence for the voice" (TIA-102.BAAA-B §7.2.3), then sends the
 terminator. SRRCS mostly does that with ordinary low-level voice frames,
 but 15 to 35% of its clear transmissions in our recordings end with
 fixed vectors instead: zero to two `D800000000000000000000` frames (b0 =
-216, a BAAA-B §3 silence value, no bit errors), then
-`FC00000000000000000000` frames (b0 = 252) up to the LDU's ninth frame.
+216, a BAAA-B §3 silence value; a clean encoding, nearly always received
+with no bit errors), then usually `FC00000000000000000000` frames (b0 =
+252), up to the LDU's ninth frame. Some tails are `D80` only.
 The `FC0` frame's received bits are identical on every recording and are
 no IMBE codeword: they decode to this vector with every Golay and
 Hamming word at its correction limit, 15 bits, every time. Channel noise
@@ -196,7 +197,8 @@ counted every `FC0` frame as repeated: as loss.
 only when it is proven to be the end-of-transmission fill:
 
 - every frame of the run is one of the two vectors after FEC, in a clear
-  transmission;
+  transmission, in any order (both are non-speech, so the rule does not
+  check that the `D80` frames come first);
 - the run ends at the ninth frame of an LDU that decoded all 9 frames;
 - the next NID is a terminator (TDU or TDULC) that decoded, one LDU
   period after that LDU's NID, so no LDU was missed in between.
@@ -224,10 +226,14 @@ Playback cannot look ahead, so this also applies to the rare runs in
 mid-transmission (about 50 frames in 4 transmissions of the rush-hour
 capture), where the source sent no voice: they play as silence where
 BABA-A §7.7 would repeat. The quality figures still count those as
-repeated.
+repeated: there the `repeated` count, and so `impaired_pct` and
+`mos_estimate`, describe what a BABA-A vocoder plays, not what trunker
+plays. Whether mid-transmission runs should instead be held and
+repeated is the maintainer's call (#221).
 
-**Effect**, on the decodes of round/imbe-tail (2026-12-19) against main
-9bfab6f. Every other line is byte-identical.
+**Effect**, on the decodes of round/imbe-tail (2026-12-19) against
+9bfab6f (the decoder on main 09a9ad1). Every other line is
+byte-identical.
 
 | Recording | Fill frames (were repeated / silence) | Clear calls' mean `mos_estimate` | Calls below 3.0 | Impaired share of clear calls |
 |---|---|---|---|---|
