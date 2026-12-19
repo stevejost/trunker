@@ -85,15 +85,19 @@ pub const IQ_DC_BLOCK_CORNER_HZ: f64 = 0.5;
 /// a dongle whose zero is not the byte midpoint) lands on 0 Hz, which is
 /// a channel's centre whenever the capture is tuned to one. This removes
 /// it before the channelizer, for every source: y[n] = x[n] − m[n−1],
-/// m[n] = m[n−1] + k·y[n], where m is the running DC estimate. That is
-/// H(z) = (1 − z⁻¹) / (1 − (1 − k)·z⁻¹): a zero on DC and a pole at
-/// 1 − k = exp(−2π·f_c / Fs), so a step decays as exp(−2π·f_c·t).
+/// with the running DC estimate m[n] = a·m[n−1] + (1 − a)·x[n]. That is
+/// H(z) = (1 − z⁻¹) / (1 − a·z⁻¹): a zero on DC and a pole at
+/// a = exp(−2π·f_c / Fs), so a step decays as exp(−2π·f_c·t).
 ///
-/// The estimate is kept in f64: at 6 MS/s, k is about 5e-7, and its
-/// updates would round away against an f32 estimate.
+/// Written so, the only dependence from one sample to the next is one
+/// multiply-add per component (the estimate's), about 1 ns a sample.
+/// The estimate is kept in f64: at 6 MS/s, 1 − a is about 5e-7, and an
+/// f32 estimate would round its updates away.
 #[derive(Debug, Clone)]
 pub struct IqDcBlocker {
-    /// Share of each output added to the DC estimate (k).
+    /// The pole a.
+    pole: f64,
+    /// Share of each input added to the DC estimate, 1 − a.
     gain: f64,
     /// The DC estimate m, in the input's units.
     dc: Complex<f64>,
@@ -103,8 +107,10 @@ impl IqDcBlocker {
     /// A blocker for IQ at `sample_rate` hertz with its −3 dB corner at
     /// `corner_hz` hertz, starting from a DC estimate of zero.
     pub fn new(sample_rate: f64, corner_hz: f64) -> Self {
+        let pole = (-std::f64::consts::TAU * corner_hz / sample_rate).exp();
         Self {
-            gain: 1.0 - (-std::f64::consts::TAU * corner_hz / sample_rate).exp(),
+            pole,
+            gain: 1.0 - pole,
             dc: Complex::default(),
         }
     }
@@ -112,11 +118,9 @@ impl IqDcBlocker {
     /// Remove the DC estimate from one sample and update the estimate.
     #[inline]
     pub fn process(&mut self, sample: Complex<f32>) -> Complex<f32> {
-        let output = Complex::new(
-            f64::from(sample.re) - self.dc.re,
-            f64::from(sample.im) - self.dc.im,
-        );
-        self.dc += output * self.gain;
+        let input = Complex::new(f64::from(sample.re), f64::from(sample.im));
+        let output = input - self.dc;
+        self.dc = self.dc * self.pole + input * self.gain;
         Complex::new(output.re as f32, output.im as f32)
     }
 }
@@ -289,9 +293,9 @@ mod tests {
     }
 
     /// The estimate converges on a small DC at 6 MS/s, where each update
-    /// is 5e-7 of the residual: an f32 estimate of 1e-3 would stop moving
-    /// once the residual fell under about 2e-4 (its resolution, 1.2e-10,
-    /// over k), 14 dB down.
+    /// moves it by 5e-7 of the residual: an f32 estimate of 1e-3 would
+    /// stop moving once the residual fell under about 2e-4 (its
+    /// resolution, 1.2e-10, over 5e-7), 14 dB down.
     #[test]
     fn the_iq_blocker_converges_on_a_small_dc_at_6_ms() {
         let sample_rate = 6_000_000.0;
