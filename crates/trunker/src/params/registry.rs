@@ -394,18 +394,6 @@ static REGISTRY: &[ParamSpec] = &[
         "Most bit errors (of 48) in a C4FM frame sync"
     ),
     integer!(
-        "sync.calibration_max_bit_errors",
-        sync.calibration_max_bit_errors,
-        0.0,
-        48.0,
-        "Most bit errors of a CQPSK sync that recalibrates the slicer"
-    ),
-    flag!(
-        "sync.calibrate_slicer",
-        sync.calibrate_slicer,
-        "Recalibrate the CQPSK slicer from sync symbols (0 = fixed +/-2, 0)"
-    ),
-    integer!(
         "framing.sync_tolerance_symbols",
         framing.sync_tolerance_symbols,
         0.0,

@@ -39,13 +39,13 @@
 //!
 //! # Soft level and hard decision
 //!
-//! The two need not agree. On C4FM the level is scaled by the slicer's
-//! calibrated thresholds, so it always lies on the side of each boundary
-//! the dibit says. On CQPSK the level is the raw phase change times 4/π,
-//! measured from the nominal boundaries (0, ±2 and ±4), while the dibit
-//! comes from the slicer calibrated on the frame sync: near a boundary
-//! they can fall on opposite sides. A bit on which they disagree is
-//! undecided: its reliability is 0.
+//! The two agree. On C4FM the level is scaled by the slicer's calibrated
+//! thresholds, so it always lies on the side of each boundary the dibit
+//! says. On CQPSK the level is the raw phase change times 4/π, and the
+//! dibit is decided at the same nominal boundaries (0, ±2 and ±4; before
+//! #171 the slicer was calibrated on the frame sync, and near a boundary
+//! the two could fall on opposite sides). A bit on which they disagree
+//! would be undecided: its reliability is 0.
 
 use crate::p25::types::Dibit;
 
@@ -65,9 +65,9 @@ const OUTER_INNER_BOUNDARY: f32 = 2.0;
 /// ±4 is ±π).
 ///
 /// The hard decision is the slicer's, exactly as decoded before soft
-/// decisions existed. On CQPSK the soft level is not calibrated as the
-/// slicer is, and can lie across a boundary from it (see the
-/// [module](self) notes); the bit reliabilities read 0 for such a bit.
+/// decisions existed. Should the soft level lie across a boundary from
+/// it (see the [module](self) notes), the bit reliabilities read 0 for
+/// such a bit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SoftDibit {
     /// The slicer's decision.
@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn a_bit_whose_level_contradicts_the_hard_decision_is_undecided() {
-        // The calibrated slicer says 00, the level says just below 0: the
+        // The slicer says 00, the level says just below 0: the
         // sign is undecided, the inner decision is not.
         let symbol = SoftDibit::new(Dibit::new(0b00), -0.2);
         assert_eq!(symbol.msb_reliability(), 0.0);

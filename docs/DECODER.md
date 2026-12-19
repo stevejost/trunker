@@ -333,9 +333,10 @@ Costas PLL ────────► Carrier recovery loop at symbol rate
 arg() + Rescale ───► Converts complex point to angle (radians)
     │                 Rescale: 1/(π/4) maps ±π/4, ±3π/4 to ±1, ±3
     ▼
-4-Level Slicer ────► Maps to dibit {0, 1, 2, 3}
-    │                 Same adaptive slicer as C4FM path, recalibrated
-    │                 only from syncs with ≤ 3 bit errors
+4-Level Slicer ────► Maps to dibit {0, 1, 2, 3} at the nominal
+    │                 boundaries, 0 and ±2 levels (0°, ±90°), where the
+    │                 Costas loop holds the constellation; never
+    │                 recalibrated (#171)
     ▼
 Frame Sync ────────► Same 48-bit comparison as C4FM
                       Threshold: ≤ 6 of 48 bits differ (#156)
@@ -1301,6 +1302,36 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   on all three: 302, 35 and 98. Limiting the terminator's proof to the
   run's part in the last LDU (#224 review) changes no output line on the
   three recordings.
+- **#171 item 3 (CQPSK decisions at the fixed boundaries):** the CQPSK
+  slicer decides at 0 and ±2 levels (0°, ±90°), where the Costas loop
+  holds the constellation, instead of thresholds recalibrated on each
+  frame sync (`sync.calibrate_slicer` and
+  `sync.calibration_max_bit_errors` are gone). Calls (331), talkgroups,
+  voice frequencies and all 12,151 TSBKs (in place) are unchanged. Voice
+  frames 59,296 → 59,305: 851.625 +9, an LDU found mid-call (LDUs
+  missed 1 → 0; lost frames 36 → 27). 474 frames change in place, all
+  on channels with 6° or more of phase error (851.625 93, 851.825 101,
+  851.85 18, 852.7375 128, 853.1625 110, 853.6125 24); the decode's
+  FEC errors 14,496 → 13,985. Lines 94,384 → 94,403: the 9 frames, 3
+  ESS more (4 gained on 851.625, 851.825 and 851.85, 1 lost on
+  853.1625), 5 LSD words more (2 others change in place), one
+  GRP_V_CH_USR naming its grant's talkgroup and one adjacent-site LC
+  gained (852.7375, 853.1625), and one adjacent-site LC on 852.7375 now
+  attributed to another call. The fill rises 302 → 311 in three calls
+  whose last LDU now decodes exactly (851.825 +1 and +3, 852.7375 +5).
+  Weak four impaired 1.88% → 1.62% (851.625 0.99 → 0.80, 851.825 2.06
+  → 1.76, 852.7375 3.12 → 2.77, 853.1625 2.35 → 2.13); good channels
+  unchanged. RUSH1M: the same frames, calls and TSBKs; 232 frames
+  change in place (852.7375 143, 851.675 28, 851.625 15, 853.1625 15,
+  851.825 14, 851.85 9, 853.6125 8); 6 lines more, all gained (2 ESS, 3
+  LSD words, one GRP_V_CH_UPDT; 851.675 and 852.7375); 851.675 4.28% →
+  2.41% and 852.7375 3.33% → 3.05% impaired, 851.625 0.98% → 1.15% (one
+  frame of 610 more impaired); weak 2.84% → 2.69%, good 0.14% → 0.09%.
+  OLD: see the wideband capture below; 12 lines more, all on 851.85 (9
+  frames, an ESS, an LSD word and a GRP_V_CH_USR naming its grant's
+  talkgroup), 199 frames changed in place (851.85 196, 853.1625 3). The
+  control channel capture's output is byte-identical (CQPSK). The C4FM
+  path does not use this slicer; its output is unchanged.
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 
@@ -1340,6 +1371,10 @@ Voice frames:
   acquires (at 1 s, against 3 s).
 - **Receiver round (#162, #163, #108):** unchanged (11,628); 851.85 MHz
   impaired 8.30% → 7.43%.
+- **#171 item 3 (CQPSK decisions at the fixed boundaries):** 11,628 →
+  11,637, all on 851.85 MHz: one more LDU found (LDUs missed 2 → 1,
+  impaired 7.43% → 6.13%). TSBKs unchanged (9,906, every line
+  identical).
 
 ### C4FM path (`--modulation c4fm`; no gold test)
 

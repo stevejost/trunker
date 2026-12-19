@@ -44,9 +44,6 @@ const SYNC_MASK: u64 = (1 << FRAME_SYNC_BITS) - 1;
 ///   at least 7.
 /// - **Miss rate:** at a 10% symbol error rate the old rule missed 21% of
 ///   syncs; this one misses 0.75%.
-///
-/// The CQPSK demodulator recalibrates its slicer only from syncs with at
-/// most 3 bit errors; see `CALIBRATION_MAX_SYNC_BIT_ERRORS` there.
 pub const CQPSK_MAX_SYNC_BIT_ERRORS: u32 = 6;
 
 /// Most bit errors, of the 48 frame sync bits, for a C4FM frame sync to

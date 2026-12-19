@@ -237,19 +237,13 @@ impl Default for AfcParams {
     }
 }
 
-/// Frame sync detection, and slicer calibration from the sync symbols.
+/// Frame sync detection.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SyncParams {
     /// Most bit errors (of 48) for a CQPSK frame sync.
     pub cqpsk_max_bit_errors: u32,
     /// Most bit errors (of 48) for a C4FM frame sync.
     pub c4fm_max_bit_errors: u32,
-    /// Most bit errors of a CQPSK sync whose symbols recalibrate the
-    /// slicer.
-    pub calibration_max_bit_errors: u32,
-    /// Recalibrate the CQPSK slicer from sync symbols at all (off: the
-    /// fixed ±2/0 thresholds).
-    pub calibrate_slicer: bool,
 }
 
 impl Default for SyncParams {
@@ -257,8 +251,6 @@ impl Default for SyncParams {
         Self {
             cqpsk_max_bit_errors: sync::CQPSK_MAX_SYNC_BIT_ERRORS,
             c4fm_max_bit_errors: sync::C4FM_MAX_SYNC_BIT_ERRORS,
-            calibration_max_bit_errors: cqpsk_demod::CALIBRATION_MAX_SYNC_BIT_ERRORS,
-            calibrate_slicer: true,
         }
     }
 }
@@ -382,7 +374,6 @@ mod tests {
     fn the_experiments_are_off_by_default() {
         let params = ReceiverParams::default();
         assert!(!params.costas.normalize_detector);
-        assert!(params.sync.calibrate_slicer);
     }
 
     #[test]

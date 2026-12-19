@@ -217,8 +217,6 @@ test fails when it no longer matches the registry.
 | `afc.costas_hold_symbols` | 360 | 0 to 1000000 | Consecutive symbols outside a data unit before a confirmed Costas loop is held; 0 = never |
 | `sync.cqpsk_max_bit_errors` | 6 | 0 to 24 | Most bit errors (of 48) in a CQPSK frame sync |
 | `sync.c4fm_max_bit_errors` | 3 | 0 to 24 | Most bit errors (of 48) in a C4FM frame sync |
-| `sync.calibration_max_bit_errors` | 3 | 0 to 48 | Most bit errors of a CQPSK sync that recalibrates the slicer |
-| `sync.calibrate_slicer` | 1 | 0 or 1 | Recalibrate the CQPSK slicer from sync symbols (0 = fixed +/-2, 0) |
 | `framing.sync_tolerance_symbols` | 1 | 0 to 100 | Symbols a voice frame sync may be late before the flywheel coasts |
 | `framing.max_coasted_syncs` | 2 | 0 to 100 | Most consecutive frame syncs the flywheel coasts through |
 | `framing.cc_sync_timeout_samples` | 24000 | 240 to 2400000 | Bench only: control channel IF samples without frame sync before a restart |
@@ -345,8 +343,8 @@ chunks u_0..u_3 and Hamming (15,11) chunks u_4..u_6 with Chase-2 on the
 symbols' soft levels (`p25/coding/chase.rs`). Each bit's reliability is
 its symbol's distance from the bit's decision boundary on the phase
 circle (`p25/soft.rs`), taken through the same zigzag as the bit; a bit
-whose level disagrees with the slicer's calibrated decision counts as
-undecided (0). The error count per chunk stays the Hamming distance from
+whose level disagrees with the hard decision would count as undecided
+(0); since #171 that happens on neither path. The error count per chunk stays the Hamming distance from
 the received hard word to the chosen codeword, so the BABA repeat and
 mute rules read it as before. Per chunk Chase-2 can only raise it, and a
 chunk received as a codeword decodes the same on both paths. Per frame
@@ -371,9 +369,7 @@ sweep (−0.11 to +0.14 dB) and was removed; it is in the history of
 
 Untested cases: C4FM voice on a constant-envelope channel (no
 recording); there a confident outer symbol that overshoots past ±4 is
-clamped to ±4 and gets MSB reliability 0. A soft level referenced to
-the CQPSK slicer's calibrated mid (a pure rotation) would make the hard
-and soft decisions agree on every bit; not yet measured.
+clamped to ±4 and gets MSB reliability 0.
 
 **Benchmark caveat.** Soft decoding reports error counts above the hard
 radius (up to 7 per Golay and 5 per Hamming chunk); hard decoders,
