@@ -201,6 +201,7 @@ tr.is-emergency td:first-child { box-shadow: inset 3px 0 0 var(--red-border); }
 .tg-num { color: var(--muted); font-size: 13px; }
 .no-audio { color: var(--muted); font-size: 13px; }
 td.actions { text-align: right; white-space: nowrap; }
+td.actions button + button { margin-left: 6px; }
 
 @media (max-width: 820px) {
   .layout { grid-template-columns: minmax(0, 1fr); padding: 12px; }

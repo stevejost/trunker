@@ -66,7 +66,8 @@ function send(socket, opcode, payload) {
 const sendJson = (socket, value) => send(socket, 1, Buffer.from(JSON.stringify(value)));
 const broadcast = (value) => { for (const s of clients) sendJson(s, value); };
 
-// Minimal client frame parser: answers ping and close, ignores everything else.
+// Minimal client frame parser: answers ping, close and investigate requests
+// (#236), ignores everything else.
 function onClientData(socket, chunk) {
   socket.buf = Buffer.concat([socket.buf, chunk]);
   for (;;) {
@@ -85,7 +86,22 @@ function onClientData(socket, chunk) {
     const opcode = b[0] & 0x0f;
     if (opcode === 8) { send(socket, 8, payload.subarray(0, 2)); socket.end(); clients.delete(socket); return; }
     if (opcode === 9) send(socket, 10, payload);
+    if (opcode === 1) onClientText(socket, payload.toString());
   }
+}
+
+// Saves are not written anywhere: every second request is refused, so the
+// page's refusal and retry show too.
+let investigateCount = 0;
+function onClientText(socket, text) {
+  let message;
+  try { message = JSON.parse(text); } catch { return; }
+  if (message?.type !== 'investigate' || !Number.isInteger(message.call_id)) return;
+  investigateCount += 1;
+  const reply = { type: 'investigate_reply', call_id: message.call_id };
+  if (investigateCount % 2 === 1) Object.assign(reply, { accepted: true, bundle: `investigation-mock-${investigateCount}` });
+  else Object.assign(reply, { accepted: false, reason: 'mock: every second save is refused' });
+  setTimeout(() => sendJson(socket, reply), 300);
 }
 
 const server = createServer((req, res) => {
@@ -107,7 +123,7 @@ server.on('upgrade', (req, socket) => {
   socket.on('error', () => clients.delete(socket));
   sendJson(socket, { type: 'hello', protocol: 'trunker-web', version: 1, system: SYSTEM,
     audio: { codec: 'pcm_s16le', sample_rate: 8000, channels: 1, frame_ms: 20 },
-    investigate: { enabled: false, window_s: 0 } });
+    investigate: { enabled: true, window_s: 120 } });
   sendJson(socket, { type: 'talkgroups', talkgroups: TALKGROUPS });
   sendJson(socket, PATCH);
   for (const call of active.values()) sendJson(socket, call.start);

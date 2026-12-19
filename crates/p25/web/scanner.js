@@ -217,16 +217,62 @@ export class Scanner {
     this.serverOffset = null;
     /** The server's investigate buffer (see parseInvestigate); off until a hello says otherwise. */
     this.investigate = parseInvestigate(null);
+    /**
+     * Saves asked for on this connection, by call id: { state, reason }, where
+     * state is 'asking' (no reply yet), 'saved' or 'refused'.
+     */
+    this.investigations = new Map();
   }
 
-  /** Take the investigate buffer from a `hello` frame; null (disconnected) turns it off. */
+  /**
+   * Take the investigate buffer from a `hello` frame; null (disconnected)
+   * turns it off. Either way the saves asked for so far are forgotten: call
+   * ids restart with the decoder, and a reply never comes on a new socket.
+   */
   setInvestigate(hello) {
     this.investigate = parseInvestigate(hello);
+    this.investigations.clear();
   }
 
-  /** Whether the server can save a conversation now (a later Investigate button's state). */
+  /** Whether the server can save a conversation now. */
   investigateAvailable() {
     return this.investigate.enabled;
+  }
+
+  /** The save asked for call `callId` on this connection, or null. */
+  investigation(callId) {
+    return this.investigations.get(callId) ?? null;
+  }
+
+  /**
+   * Whether the Investigate button of `call` can be pressed: the buffer is
+   * on, the call is not encrypted (never saved), and no save of it was asked
+   * for yet or the last one was refused.
+   */
+  canInvestigate(call) {
+    if (!call || !this.investigateAvailable() || call.encrypted) return false;
+    const asked = this.investigation(call.id);
+    return asked === null || asked.state === 'refused';
+  }
+
+  /**
+   * Ask to save the conversation of `call`: the text frame to send, or null
+   * when it cannot be asked (see canInvestigate).
+   */
+  askInvestigate(call) {
+    if (!this.canInvestigate(call)) return null;
+    const request = investigateRequest(this.investigate, call.id);
+    if (request) this.investigations.set(call.id, { state: 'asking', reason: null });
+    return request;
+  }
+
+  /** Apply an `investigate_reply`; false if it answers nothing asked for. */
+  handleInvestigateReply(message) {
+    if (!this.investigations.has(message.call_id)) return false;
+    const accepted = message.accepted === true;
+    const reason = !accepted && typeof message.reason === 'string' ? message.reason : null;
+    this.investigations.set(message.call_id, { state: accepted ? 'saved' : 'refused', reason });
+    return true;
   }
 
   /** Replace the talkgroup table from a `talkgroups` frame. */
