@@ -83,28 +83,36 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// #224 (source erasures). The default output is unchanged: digest, lines
-// (94,384), voice frames (59,296), calls (331), talkgroups, voice
-// frequencies and all 12,151 TSBKs. Every call_quality and
-// channel_quality line gains `source_erasure`; it is 0 on all but 4 calls
-// and their channels, where 50 FC0 frames that clean speech follows move
-// from `repeated` to it, with their 15 corrected bits each. Per frequency
-// (MHz: frames, channel impaired %): 851.05 13, 0.57 -> 0; 851.325 12,
-// 0.24 -> 0; 851.75 4, 0.18 -> 0; 852.3 21, 0.53 -> 0. Those channels'
-// repeated_pct, corrected_bits_mean and fec_ber_pct fall with it; nothing
-// else changes, mos_estimate included (it still counts the erasures as
-// loss). docs/DECODER.md has the earlier changes.
+// #171 item 3 (CQPSK decisions at the fixed boundaries, 0 and ±2 levels,
+// instead of a slicer calibrated on each frame sync). Calls (331),
+// talkgroups, voice frequencies and all 12,151 TSBKs (in place) are
+// unchanged. Voice frames 59,296 -> 59,305: 851.625 MHz +9, an LDU found
+// mid-call (LDUs missed 1 -> 0, lost frames 36 -> 27 in all). 474 frames
+// change in place, all on channels with 6 degrees or more of phase error
+// (MHz: 851.625 93, 851.825 101, 851.85 18, 852.7375 128, 853.1625 110,
+// 853.6125 24); the decode's FEC errors 14,496 -> 13,985. Lines
+// 94,384 -> 94,403: those 9 frames; 3 ESS more (4 gained on 851.625,
+// 851.825 and 851.85, 1 lost on 853.1625); 5 LSD words more (851.625,
+// 851.825, 853.1625; 2 others change in place); one GRP_V_CH_USR naming
+// its grant's talkgroup and one adjacent-site LC gained (852.7375,
+// 853.1625), and one adjacent-site LC on 852.7375 is now attributed to
+// another call on that channel. The fill rises 302 -> 311, in three
+// calls whose last LDU now decodes exactly (851.825 +1 and +3, 852.7375
+// +5). The weak four's impaired share 1.88 -> 1.62 % (851.625 0.99 ->
+// 0.80, 851.825 2.06 -> 1.76, 852.7375 3.12 -> 2.77, 853.1625 2.35 ->
+// 2.13); the good channels' is unchanged. docs/DECODER.md has the
+// earlier changes.
 
 /// FNV-1a digest of the default JSON output (every line), on an x86_64
 /// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for
 /// the CPU at run time, and another CPU's rounding may change a few
 /// marginal frames.
-const EXPECTED_DECODE_DIGEST: u64 = 0x2594_8af9_a3b6_9dfa;
+const EXPECTED_DECODE_DIGEST: u64 = 0x41b1_8e42_2cea_4e78;
 /// JSON lines in the default output.
-const EXPECTED_LINES: usize = 94_384;
+const EXPECTED_LINES: usize = 94_403;
 
 /// `voice_frame` lines in the decode.
-const EXPECTED_VOICE_FRAMES: usize = 59_296;
+const EXPECTED_VOICE_FRAMES: usize = 59_305;
 /// Distinct voice channel frequencies carrying voice frames.
 const EXPECTED_VOICE_FREQUENCIES: usize = 23;
 /// Distinct talkgroups carrying voice frames.
@@ -113,10 +121,11 @@ const EXPECTED_TALKGROUPS: usize = 42;
 const EXPECTED_CALLS: usize = 331;
 /// Voice frames proven to be the end-of-transmission fill (#221), summed
 /// over the call_quality lines and over the voice channel_quality lines:
-/// 227 that the classifier counts repeated (FC0) and 75 silence (D80).
+/// at #221, 227 that the classifier counts repeated (FC0) and 75 silence
+/// (D80); #171 added 9 in three calls whose last LDU now decodes exactly.
 /// None is in an encrypted call. Fewer means the rule stopped matching;
 /// more, that it may be taking real RF repeats out of the loss figures.
-const EXPECTED_FILL_FRAMES: u64 = 302;
+const EXPECTED_FILL_FRAMES: u64 = 311;
 /// Voice frames proven to be source erasures (#224), summed over the
 /// call_quality lines and over the voice channel_quality lines: `FC0`
 /// runs with clean speech after them, all counted repeated before, in 4
@@ -143,13 +152,14 @@ const GOOD_CHANNELS_MHZ: [f64; 3] = [851.05, 853.9, 853.2625];
 
 // Quality thresholds sit in the gaps between the two groups, with margin
 // on both sides. Measured on the current decode: the weak channels
-// 7.2-11.0 degrees, 15.1-18.8 dB, 0.99-3.12 % impaired; the good ones
-// 1.8-3.2 degrees, 26.5-32.9 dB, 0.0 % impaired. (#224 took 851.05's
+// 7.2-11.0 degrees, 15.1-18.8 dB, 0.80-2.77 % impaired; the good ones
+// 1.8-3.2 degrees, 26.5-32.9 dB, 0.0 % impaired. (#171 took the weak
+// channels from 0.99-3.12 %. #224 took 851.05's
 // source erasures out of the impaired share: it was 0.57 %. #221 took the
 // end-of-transmission fill out: the weak channels were 0.99-3.2 %, the
 // good ones 0.0-0.96 %. #165 moved both groups: the weak channels from
 // 11.3-13.4 degrees and 5.1-9.2 %, the good ones from 4.1-6.3 degrees.)
-// The receiver round decodes 851.625 with only 0.99 % impaired, so the
+// The receiver decodes 851.625 with only 0.80 % impaired, so the
 // impaired share alone is a thin margin between the groups: the weak
 // channels are told by phase error and SNR, which measure the signal, and
 // the good channels must still stay under GOOD_MAX_IMPAIRED_PCT.
