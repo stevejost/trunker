@@ -83,21 +83,25 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// #169 (wideband DC blocker). The default output is unchanged: digest,
-// lines (94,403), voice frames (59,305), calls (331), talkgroups, voice
-// frequencies and all 12,151 TSBKs. With --quality one figure moves:
-// 853.8 MHz idle_power_dbfs -65.9 -> -65.8, across a rounding edge: the
-// blocker's passband power gain 1/a is +2.27e-6 dB at 6 MS/s, and the
-// unrounded figure was measured 3.5e-7 dB from the edge (-65.8500004 dB,
-// on the main #169 was first measured against). The WAV's DC is -85 dBFS,
-// and no decoded channel is on it. docs/DECODER.md has the earlier
-// changes.
+// #183 and #182 (TSBK field meanings, eleven more TSBKs, withheld
+// arguments), merged onto main after #169. The decode is the same: voice
+// frames (59,305), calls (331), talkgroups, voice frequencies, lines
+// (94,403) and all 12,151 TSBKs in place; every non-TSBK line, --quality
+// lines included, is byte-identical. 3,137 TSBK lines change, exactly as
+// on the branch's older base: 735 + 662 SNDCP renames, 524 ADJ_STS_BCST,
+// 523 RFSS_STS_BCST and 523 NET_STS_BCST gain their flag fields, 16
+// DENY_RSP decode octets 4-6, 30 UNKNOWN 0x2A become GRP_AFF_Q, 8 UNKNOWN
+// 0x15 become SN-DATA_PAGE_REQ, and the 116 UNKNOWN 0x2B lose `data`.
+// tools/score.py --extends: 1,435 missing and 1,435 extra (renames and
+// newly named lines), 132 changed (116 UNKNOWN.data, 16
+// DENY_RSP.additional), none moved. docs/DECODER.md has the details and
+// the earlier changes.
 
 /// FNV-1a digest of the default JSON output (every line), on an x86_64
 /// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for
 /// the CPU at run time, and another CPU's rounding may change a few
 /// marginal frames.
-const EXPECTED_DECODE_DIGEST: u64 = 0x41b1_8e42_2cea_4e78;
+const EXPECTED_DECODE_DIGEST: u64 = 0x6f13_18e5_9aed_da47;
 /// JSON lines in the default output.
 const EXPECTED_LINES: usize = 94_403;
 

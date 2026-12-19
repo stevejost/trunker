@@ -217,11 +217,52 @@ def _iden_up_vu_tdma(b, tdma):
 
 
 def _ack_rsp_fne(b):
-    extended = b[2] & 0x40
-    wacn, system = _wacn_system(b) if extended else (None, None)
-    return {"additional_info_valid": bool(b[2] & 0x80), "service_type": b[2] & 0x3F,
-            "source": None if extended else _u24(b, 4), "wacn": wacn, "system_id": system,
-            "target": _u24(b, 7)}
+    valid, extended = bool(b[2] & 0x80), b[2] & 0x40
+    wacn, system = _wacn_system(b) if valid and extended else (None, None)
+    return {"additional_info_valid": valid, "service_type": b[2] & 0x3F,
+            "source": _u24(b, 4) if valid and not extended else None, "wacn": wacn,
+            "system_id": system, "target": _u24(b, 7)}
+
+
+# DENY_RSP and QUE_RSP Additional Information by service type (AABC-E
+# §6.2.5, §6.2.14): group services, unit-to-unit services, telephone.
+GROUP_AUDIENCE_SERVICES = (0x00, 0x11)
+UNIT_AUDIENCE_SERVICES = (0x04, 0x05, 0x10)
+TELEPHONE_SERVICES = (0x08, 0x09, 0x0A)
+
+
+def _service_response(b, queued=False):
+    valid, service = bool(b[2] & 0x80), b[2] & 0x3F
+    fields = {"additional_info_valid": valid, "service_type": service, "reason": b[3],
+              "call_options": None, "talkgroup": None, "call_target": None, "additional": None,
+              "target": _u24(b, 7)}
+    if queued:
+        fields["queue_time_s"] = None
+    if not valid:
+        return fields
+    if service in GROUP_AUDIENCE_SERVICES:
+        fields.update(call_options=b[4], talkgroup=_u16(b, 5))
+    elif service in UNIT_AUDIENCE_SERVICES:
+        fields["call_target"] = _u24(b, 4)
+    elif queued and service in TELEPHONE_SERVICES:
+        fields["queue_time_s"] = _u24(b, 4) * 5
+    else:
+        fields["additional"] = b[4:7].hex().upper()
+    return fields
+
+
+def _unit_to_unit_grant(b):
+    return {"channel": _u16(b, 2), "target": _u24(b, 4), "source": _u24(b, 7)}
+
+
+def _target_and_source(b):
+    return {"target": _u24(b, 4), "source": _u24(b, 7)}
+
+
+def _telephone_grant(b):
+    timer = _u16(b, 5)
+    return {"service_options": b[2], "channel": _u16(b, 3),
+            "call_timer_ms": timer * 100 if timer else None, "unit": _u24(b, 7)}
 
 
 def _sync_bcst(b):
@@ -250,32 +291,49 @@ STANDARD_FIELDS = {
                      "talkgroup_b": _u16(b, 8)},
     0x03: lambda b: {"service_options": b[2], "transmit_channel": _u16(b, 4),
                      "receive_channel": _u16(b, 6), "talkgroup": _u16(b, 8)},
+    0x04: _unit_to_unit_grant,
     0x05: lambda b: {"service_options": b[2], "target": _u24(b, 4), "source": _u24(b, 7)},
-    0x09: lambda b: {"service_options": b[2], "channel": _u16(b, 3), "call_timer_ms": _u16(b, 5) * 100,
-                     "target": _u24(b, 7)},
+    0x06: _unit_to_unit_grant,
+    0x08: _telephone_grant,
+    0x09: _telephone_grant,
     0x14: lambda b: {"service_options": b[2], "transmit_channel": _u16(b, 3),
                      "receive_channel": _u16(b, 5), "target": _u24(b, 7)},
+    0x15: lambda b: {"service_options": b[2], "data_access_control": _u16(b, 5), "target": _u24(b, 7)},
     0x16: lambda b: {"service_options": b[2], "autonomous_access": bool(b[3] & 0x80),
                      "requested_access": bool(b[3] & 0x40), "transmit_channel": _u16(b, 4),
                      "receive_channel": _u16(b, 6), "data_access_control": _u16(b, 8)},
+    0x1D: lambda b: {"transmit_time_s": b[2], "silent": bool(b[3] & 0x80), "transmit_multiplier": b[3] & 0x03,
+                     "source": _u24(b, 4), "target": _u24(b, 7)},
+    0x1F: _target_and_source,
     0x20: _ack_rsp_fne,
-    0x27: lambda b: {"additional_info_valid": bool(b[2] & 0x80), "service_type": b[2] & 0x3F,
-                     "reason": b[3], "additional": _u24(b, 4), "target": _u24(b, 7)},
+    0x21: lambda b: _service_response(b, queued=True),
+    0x24: lambda b: {"class": b[2], "operand": b[3], "arguments": _u24(b, 4), "target": _u24(b, 7)},
+    0x27: _service_response,
     0x28: lambda b: {"local_global": b[2] >> 7, "group_affiliation_value": b[2] & 0x03,
                      "announcement_group": _u16(b, 3), "group": _u16(b, 5), "target": _u24(b, 7)},
+    0x29: lambda b: {"rfss_id": b[2], "site_id": b[3], "transmit_channel": _u16(b, 4),
+                     "receive_channel": _u16(b, 7), "service_class": "0x%02X" % b[9]},
+    0x2A: _target_and_source,
     0x2C: lambda b: {"response": (b[2] >> 4) & 0x03, "system_id": "0x%03X" % (((b[2] & 0x0F) << 8) | b[3]),
                      "source_id": _u24(b, 4), "source_address": _u24(b, 7)},
     0x2F: lambda b: dict(zip(("wacn", "system_id"), _wacn_system(b)), source=_u24(b, 7)),
     SYNC_BCST: _sync_bcst,
     IDEN_UP_TDMA: lambda b: _iden_up_vu_tdma(b, True),
     IDEN_UP_VU: lambda b: _iden_up_vu_tdma(b, False),
+    0x38: lambda b: {"wuid_validity": b[2], "services_available": "0x%06X" % _u24(b, 3),
+                     "services_supported": "0x%06X" % _u24(b, 6), "request_priority_level": b[9] & 0x07},
     0x39: lambda b: {"rfss_id": b[2], "site_id": b[3], "channel_1": _u16(b, 4),
                      "service_class_1": "0x%02X" % b[6], "channel_2": _u16(b, 7),
                      "service_class_2": "0x%02X" % b[9]},
-    0x3A: lambda b: {"system_id": _system_id(b), "rfss_id": b[5], "site_id": b[6], "channel": _u16(b, 7)},
-    0x3B: lambda b: dict(zip(("wacn", "system_id"), _wacn_system(b)), channel=_u16(b, 7),
+    0x3A: lambda b: {"lra": b[2], "roamer_reaccess_control": bool(b[3] & 0x20),
+                     "network_active": bool(b[3] & 0x10), "system_id": _system_id(b), "rfss_id": b[5],
+                     "site_id": b[6], "channel": _u16(b, 7), "service_class": "0x%02X" % b[9]},
+    0x3B: lambda b: dict(zip(("wacn", "system_id"), _wacn_system(b)), lra=b[2], channel=_u16(b, 7),
                          service_class="0x%02X" % b[9]),
-    0x3C: lambda b: {"system_id": _system_id(b), "rfss_id": b[5], "site_id": b[6], "channel": _u16(b, 7)},
+    0x3C: lambda b: {"lra": b[2], "conventional": bool(b[3] & 0x80), "failure": bool(b[3] & 0x40),
+                     "valid": bool(b[3] & 0x20), "network_active": bool(b[3] & 0x10),
+                     "system_id": _system_id(b), "rfss_id": b[5], "site_id": b[6], "channel": _u16(b, 7),
+                     "service_class": "0x%02X" % b[9]},
     IDEN_UP: _iden_up,
 }
 MOTOROLA_FIELDS = {
@@ -285,16 +343,23 @@ MOTOROLA_FIELDS = {
     0x03: lambda b: {"channel_a": _u16(b, 2), "supergroup_a": _u16(b, 4), "channel_b": _u16(b, 6),
                      "supergroup_b": _u16(b, 8)},
 }
-# Messages trunker parses but this module keys by name only.
-NAME_ONLY = {TIME_DATE_ANN}
+# Standard messages whose arguments trunker withholds (STS_UPDT, MSG_UPDT,
+# LOC_REG_RSP: WITHHELD_STANDARD_OPCODES in p25/tsbk.rs), so no decoder's
+# argument octets are kept for them.
+WITHHELD = {0x18, 0x1C, 0x2B}
+# Messages trunker parses but this module keys by name only, and the
+# withheld ones.
+NAME_ONLY = {TIME_DATE_ANN} | WITHHELD
 # trunker's message names (AABC-E), for showing octet-only decoders' TSBKs.
 STANDARD_NAMES = {
     0x00: "GRP_V_CH_GRANT", 0x02: "GRP_V_CH_GRANT_UPDT", 0x03: "GRP_V_CH_GRANT_UPDT_EXP",
-    0x05: "UNT_TO_UNT_ANS_REQ", 0x09: "TELE_INT_CH_GRANT_UPDT", 0x14: "SNDCP_DATA_CH_GRANT",
-    0x16: "SNDCP_DATA_CH_ANN_EXP", 0x20: "ACK_RSP_FNE", 0x27: "DENY_RSP", 0x28: "GRP_AFF_RSP",
-    0x2C: "U_REG_RSP", 0x2F: "U_DE_REG_ACK", 0x30: "SYNC_BCST", 0x33: "IDEN_UP_TDMA", 0x34: "IDEN_UP_VU",
-    0x35: "TIME_DATE_ANN", 0x39: "SCCB", 0x3A: "RFSS_STS_BCST", 0x3B: "NET_STS_BCST",
-    0x3C: "ADJ_STS_BCST", 0x3D: "IDEN_UP",
+    0x04: "UU_V_CH_GRANT", 0x05: "UU_ANS_REQ", 0x06: "UU_V_CH_GRANT_UPDT", 0x08: "TELE_INT_CH_GRANT",
+    0x09: "TELE_INT_CH_GRANT_UPDT", 0x14: "SN-DATA_CHN_GNT", 0x15: "SN-DATA_PAGE_REQ",
+    0x16: "SN-DATA_CHN_ANN_EXP", 0x1D: "RAD_MON_CMD", 0x1F: "CALL_ALRT", 0x20: "ACK_RSP_FNE",
+    0x21: "QUE_RSP", 0x24: "EXT_FNCT_CMD", 0x27: "DENY_RSP", 0x28: "GRP_AFF_RSP", 0x29: "SCCB_EXP",
+    0x2A: "GRP_AFF_Q", 0x2C: "U_REG_RSP", 0x2F: "U_DE_REG_ACK", 0x30: "SYNC_BCST", 0x33: "IDEN_UP_TDMA",
+    0x34: "IDEN_UP_VU", 0x35: "TIME_DATE_ANN", 0x38: "SYS_SRV_BCST", 0x39: "SCCB", 0x3A: "RFSS_STS_BCST",
+    0x3B: "NET_STS_BCST", 0x3C: "ADJ_STS_BCST", 0x3D: "IDEN_UP",
 }
 MOTOROLA_NAMES = {0x00: "MOT_GRG_ADD_CMD", 0x02: "MOT_GRG_CN_GRANT", 0x03: "MOT_GRG_CN_GRANT_UPDT"}
 

@@ -327,6 +327,7 @@ mod tests {
                 manufacturer_id: 0,
             },
             payload: TsbkPayload::NetworkStatusBroadcast {
+                lra: crate::p25::types::LocationRegistrationArea::new(0),
                 wacn: crate::p25::types::Wacn::new(0),
                 system_id: crate::p25::types::SystemId::new(0),
                 channel: ChannelNumber::new(0),

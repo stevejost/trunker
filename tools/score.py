@@ -73,10 +73,10 @@ def is_frequency_field(name):
 # Keys whose values may be kept as examples: message identity, system and
 # site, talkgroups, channels and frequencies, times, call flags and
 # quality figures. Any other key may carry a unit address (`source`,
-# `target`, DENY_RSP's `additional`) or a raw payload that can embed one
-# (`data` of UNKNOWN and PROTECTED lines, `lc_data`), so its values are
-# never kept (CLAUDE.md privacy rules). Add a key here only if it can
-# never hold a unit address.
+# `target`, `call_target`, `unit`, `arguments`, DENY_RSP's `additional`)
+# or a raw payload that can embed one (`data` of UNKNOWN and PROTECTED
+# lines, `lc_data`), so its values are never kept (CLAUDE.md privacy
+# rules). Add a key here only if it can never hold a unit address.
 SHOWN_KEYS = frozenset((
     "type", "name", "opcode", "manufacturer_id", "last_block", "role",
     "nac", "wacn", "system_id", "rfss_id", "site_id",

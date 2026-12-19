@@ -1,4 +1,4 @@
-//! P25 protocol constants from TIA-102.BAAA and TIA-102.AABF.
+//! P25 protocol constants from TIA-102.BAAA, TIA-102.AABC and TIA-102.AABF.
 
 /// Symbol rate in symbols per second.
 pub const SYMBOL_RATE: u32 = 4800;
@@ -89,11 +89,16 @@ pub const DEVIATION_INNER_HZ: f32 = 600.0;
 pub const CHANNEL_BANDWIDTH_HZ: u32 = 12_500;
 
 /// Standard TIA-102 manufacturer ID ($00): the message uses the standard
-/// layout for its opcode (TIA-102.AABF-D §7.2). Shared by TSBKs and Link
-/// Control.
+/// layout for its opcode (TSBK: TIA-102.AABC-E §2.1; Link Control:
+/// TIA-102.AABF-D §7.2). Shared by TSBKs and Link Control.
 pub const MFID_STANDARD: u8 = 0x00;
 
 /// Alternate standard TIA-102 manufacturer ID ($01), treated like $00.
+///
+/// Not spec-backed: AABC-E §2.1 assumes $00 for every message it defines
+/// and says a message using another standard value, such as $01, states
+/// so in its definition; none of AABC-E's TSBKs does. Treating $01 like
+/// $00 is kept because it is harmless (no SRRCS TSBK carries $01).
 pub const MFID_STANDARD_ALT: u8 = 0x01;
 
 /// Motorola manufacturer ID ($90). In a TSBK the opcode selects a Motorola

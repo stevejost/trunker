@@ -817,40 +817,65 @@ Trellis Decode ──► 1/2 rate trellis code, Viterbi-like decoder
 CRC-16 Check ───► CCITT CRC-16 over first 10 bytes
     │               Bytes 10-11 carry the CRC value
     ▼
-Parse Opcode ───► First byte: opcode (8 bits)
-    │               Bit 8: last_block flag
-    │               Remaining: opcode-specific fields
+Parse Header ───► Octet 0: last block (b7), protected (b6),
+    │               6-bit opcode (b5-0) (TIA-102.AABC-E §2.1)
+    │               Octet 1: MFID; octets 2-9: the arguments
     ▼
 TsbkPayload enum
 ```
 
-**Supported TSBK opcodes** (`p25/tsbk.rs`), standard MFID ($00/$01).
-Names follow TIA-102.AABC; layouts are checked against OP25 `tk_p25.py`
-and SRRCS traffic (#118):
+**Supported TSBK opcodes** (`p25/tsbk.rs`), standard MFID ($00/$01;
+treating $01 like $00 is not backed by AABC-E §2.1, which assumes $00).
+Names are the TIA-102.AABC-E aliases; layouts are the AABC-E figures,
+checked on SRRCS traffic (#118, #183):
 
 | Opcode | JSON name | Key Fields |
 |---|---|---|
 | 0x00 | GRP_V_CH_GRANT | service options, channel, talkgroup, source |
 | 0x02 | GRP_V_CH_GRANT_UPDT | channel_a, talkgroup_a, channel_b, talkgroup_b |
 | 0x03 | GRP_V_CH_GRANT_UPDT_EXP | service options, transmit_channel (T), receive_channel (R), talkgroup |
-| 0x05 | UNT_TO_UNT_ANS_REQ | service options, target, source |
-| 0x09 | TELE_INT_CH_GRANT_UPDT | service options, channel, call_timer_ms, target |
-| 0x14 | SNDCP_DATA_CH_GRANT | data service options (with NSAPI), transmit_channel, receive_channel, target |
-| 0x16 | SNDCP_DATA_CH_ANN_EXP | data service options (with NSAPI), autonomous_access, requested_access, transmit_channel, receive_channel, data_access_control |
-| 0x20 | ACK_RSP_FNE | service_type (emergency_alarm when $27), source or wacn/system_id, target |
-| 0x27 | DENY_RSP | service_type, reason, additional, target |
+| 0x04 | UU_V_CH_GRANT | channel, target, source (no service options; not followed, see below) |
+| 0x05 | UU_ANS_REQ | service options, target, source |
+| 0x06 | UU_V_CH_GRANT_UPDT | as UU_V_CH_GRANT |
+| 0x08 | TELE_INT_CH_GRANT | as TELE_INT_CH_GRANT_UPDT |
+| 0x09 | TELE_INT_CH_GRANT_UPDT | service options, channel, call_timer_ms (null when not provided), unit (source, or target for a PSTN-initiated call) |
+| 0x14 | SN-DATA_CHN_GNT | data service options (with NSAPI), transmit_channel, receive_channel, target |
+| 0x15 | SN-DATA_PAGE_REQ | data service options (with NSAPI), data_access_control, target |
+| 0x16 | SN-DATA_CHN_ANN_EXP | data service options (with NSAPI), autonomous_access, requested_access, transmit_channel, receive_channel, data_access_control |
+| 0x1D | RAD_MON_CMD | transmit_time_s, silent, transmit_multiplier, source (monitoring), target (monitored) |
+| 0x1F | CALL_ALRT | target, source |
+| 0x20 | ACK_RSP_FNE | service_type (emergency_alarm when $27), source or wacn/system_id (null when AIV = 0), target |
+| 0x21 | QUE_RSP | as DENY_RSP, plus queue_time_s (telephone services) |
+| 0x24 | EXT_FNCT_CMD | class, operand, function (RADIO_CHECK, RADIO_INHIBIT, ... or null), arguments, target |
+| 0x27 | DENY_RSP | service_type, reason, call_options and talkgroup (group service) or call_target (individual service) or raw additional, all null when AIV = 0; target |
 | 0x28 | GRP_AFF_RSP | local_global, group_affiliation_value, group, target |
+| 0x29 | SCCB_EXP | rfss_id, site_id, transmit_channel (T), receive_channel (R), service_class (an alternate CC) |
+| 0x2A | GRP_AFF_Q | target, source |
 | 0x2C | U_REG_RSP | response, system_id, source_id, source_address |
 | 0x2F | U_DE_REG_ACK | wacn, system_id, source |
 | 0x30 | SYNC_BCST | system_time (no zone: the time base need not be UTC), microslot, flags (US, IST, MMU, MC, VL, LTO) |
 | 0x33 | IDEN_UP_TDMA | identifier, channel type (bandwidth, slots per carrier), offset, spacing, base_freq |
 | 0x34 | IDEN_UP_VU | identifier, BW VU (6.25 or 12.5 kHz), offset, spacing, base_freq |
 | 0x35 | TIME_DATE_ANN | UTC date, UTC time, local time offset (each only when valid) |
+| 0x38 | SYS_SRV_BCST | wuid_validity (and _minutes), services_available, services_supported, request_priority_level |
 | 0x39 | SCCB | rfss_id, site_id, channel_1/2, service_class_1/2 (alternate CCs) |
-| 0x3A | RFSS_STS_BCST | system_id, rfss_id, site_id, channel (current CC) |
-| 0x3B | NET_STS_BCST | wacn, system_id, channel, service_class |
-| 0x3C | ADJ_STS_BCST | system_id, rfss_id, site_id, channel |
+| 0x3A | RFSS_STS_BCST | lra, roamer_reaccess_control (R), network_active (A), system_id, rfss_id, site_id, channel (current CC), service_class |
+| 0x3B | NET_STS_BCST | lra, wacn, system_id, channel, service_class |
+| 0x3C | ADJ_STS_BCST | lra, conventional (C), failure (F), valid (V), network_active (A), system_id, rfss_id, site_id, channel, service_class |
 | 0x3D | IDEN_UP | identifier, bw, offset, spacing, base_freq |
+
+Trunk mode follows group grants only. Unit-to-unit (UU_V_CH_GRANT,
+_UPDT) and telephone (TELE_INT_CH_GRANT, _UPDT) grants are decoded but
+not followed: a call is identified by its talkgroup everywhere downstream
+(call stream, wire protocol, recorder), and SRRCS sends neither kind in
+any recording (#182). SCCB_EXP's Channel (T) is a control channel
+candidate, as SCCB's channels are.
+
+Not parsed, by choice: STS_UPDT (0x18), MSG_UPDT (0x1C) and LOC_REG_RSP
+(0x2B) wait for a maintainer decision (CLAUDE.md, sensitive data). Until
+then their arguments are withheld: each is emitted as UNKNOWN with its
+opcode and no `data` (`WITHHELD_STANDARD_OPCODES` in `p25/tsbk.rs`).
+RAD_MON_ENH_CMD and the extended (MBT) formats have no single-TSBK form.
 
 Under the Motorola MFID ($90), 0x00, 0x02 and 0x03 are MOT_GRG_ADD_CMD,
 MOT_GRG_CN_GRANT and MOT_GRG_CN_GRANT_UPDT. Every other (MFID, opcode)
@@ -1436,6 +1461,33 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   keeps all 1,226 TSBKs in both modulations too, at CQPSK EVM 9.21% (main
   17.79%) and C4FM 6.12% (main 10.39%). U8 now reads about 0.03 dB quieter
   (a step of 1/128, not 1/127.5), which the AGC absorbs.
+- **#183, #182 (AABC-E field meanings, eleven more TSBKs):** the decode is
+  unchanged (voice frames, calls, talkgroups, voice frequencies, all
+  12,151 TSBKs in place, 94,407 lines); every `--quality` line is
+  byte-identical. 3,021 TSBK lines change: 735 SNDCP_DATA_CH_GRANT and
+  662 SNDCP_DATA_CH_ANN_EXP are renamed SN-DATA_CHN_GNT and
+  SN-DATA_CHN_ANN_EXP and nothing else changes on them; 524 ADJ_STS_BCST
+  gain `lra`, `service_class` and the C/F/V/A flags; 523 RFSS_STS_BCST
+  gain `lra`, `service_class`, `roamer_reaccess_control` and
+  `network_active`; 523 NET_STS_BCST gain `lra`; 16 DENY_RSP decode
+  octets 4–6 by service type (14 group denials gain `call_options` and
+  `talkgroup`, 2 unit-to-unit denials `call_target`, and `additional`
+  goes from a number to null); 30 UNKNOWN 0x2A become GRP_AFF_Q and 8
+  UNKNOWN 0x15 become SN-DATA_PAGE_REQ. No other newly parsed opcode
+  occurs. RUSH1M (3 GRP_AFF_Q, 9 SN-DATA_PAGE_REQ, 8 DENY_RSP), OLD (18,
+  2, 4) and the CC recording (renames and status fields only) change the
+  same way, with voice unchanged.
+- **Withheld arguments (#182 review):** the decode is unchanged (voice
+  frames, calls, all 12,151 TSBKs in place, 94,407 lines); every
+  `--quality` line is byte-identical. The 116 UNKNOWN 0x2B lines (78 with
+  `last_block` false, 38 true) lose `data` and nothing else; no 0x18 or
+  0x1C occurs. RUSH1M (28), OLD (54) and the CC recording (48) change the
+  same way and only so.
+- **#183 and #182 merged onto main after #169:** the same 3,137 TSBK
+  lines change on RUSH as on the branch's older base, and nothing else
+  (59,305 voice frames, 94,403 lines, all 12,151 TSBKs in place; every
+  non-TSBK line, `--quality` lines included, byte-identical). RUSH1M
+  changes as listed above and only so.
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 
