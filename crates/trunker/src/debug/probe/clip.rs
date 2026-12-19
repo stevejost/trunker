@@ -2,7 +2,7 @@
 //!
 //! A clip `x.cf32` has its sidecar at `x.json`. The probe's TP1 writes
 //! exactly this pair, so any TP1 output can be probed again with `--clip`
-//! without the wideband file or the decimator.
+//! without the wideband file or the channelizer.
 
 use std::path::{Path, PathBuf};
 
@@ -20,10 +20,12 @@ pub const CLIP_FORMAT: &str = "cf32";
 /// Bytes per clip sample: two little-endian f32.
 pub const CLIP_SAMPLE_BYTES: u64 = 8;
 
-/// Revision of the decimator's code: bump it whenever the NCO, the
-/// filter design or the filtering itself changes in a way the taps do
-/// not show, so every clip is cut again.
-pub const DECIMATOR_REVISION: u32 = 1;
+/// Revision of the decimator's code: bump it whenever the channelizer,
+/// the filter design or the filtering itself changes in a way the taps
+/// do not show, so every clip is cut again. 2: clips are cut by the
+/// channelizer, as `p25 trunk` cuts its channels, not by an NCO and the
+/// decimation cascade (#194).
+pub const DECIMATOR_REVISION: u32 = 2;
 
 /// FNV-1a offset basis and prime (64 bit).
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
