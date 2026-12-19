@@ -33,8 +33,9 @@ pub const NOMINAL_OMEGA: f32 = 5.0;
 /// of timing error near lock on the measured SRRCS pulse (#164) through
 /// the spec receive filter (test `detector_slope_is_the_documented_one`),
 /// so each symbol corrects 0.003 × 0.68 ≈ 0.2% of a timing error: a time
-/// constant of about 490 symbols (100 ms) and a loop noise bandwidth of
-/// about 2.5 Hz.
+/// constant of about 490 symbols (100 ms) on the proportional path, and a
+/// loop noise bandwidth of about 3.3 Hz (2.5 Hz from the proportional
+/// path; the integrator, [`GAIN_OMEGA`], adds the rest at damping 0.87).
 ///
 /// Slow on purpose (#201). What the weak simulcast channels lose is single
 /// voice codewords inside short frequency-selective nulls, which
@@ -43,9 +44,9 @@ pub const NOMINAL_OMEGA: f32 = 5.0;
 /// 10 Hz) leaves the timing off as the signal comes back, and one that
 /// averages over the null does not. The symbol clock itself needs no
 /// speed: once seeded from the LO error it is off by under a ppm, which
-/// the proportional path alone holds to about 0.001 sample. On 24 kHz IF clips around
-/// the 81 codewords that only trunker lost on RUSH, 0.003 left 47 of
-/// them impaired against 62 at 0.012 (44 with the slower AGC,
+/// the proportional path alone holds to about 0.001 sample. On 24 kHz IF
+/// clips around the 81 codewords that only trunker lost on RUSH, 0.003
+/// left 47 of them impaired against 62 at 0.012 (44 with the slower AGC,
 /// [`agc::DEFAULT_ALPHA`](super::agc::DEFAULT_ALPHA)), and the grid of
 /// both was a flat plateau from 0.002 to 0.006. The #163 sweep, which
 /// scored all impaired voice, was flat from 0.006 to 0.016 and worse
@@ -54,6 +55,22 @@ pub const NOMINAL_OMEGA: f32 = 5.0;
 /// Before #163 the error was not normalised: 0.025 on symbols of the
 /// nominal power (about 3.05 after the AGC and the receive filter) was
 /// 0.076 in these units, 25 times this gain.
+///
+/// The cost is in steps and in clock error. The loop tracks at this gain
+/// from the first frame sync until a sync-timeout reset (0.5 s on a voice
+/// channel, 1 s on a control channel), so a step in timing after lock (a
+/// slip in a deep null, a sync loss shorter than the reset, a change of
+/// the dominant simulcast transmitter) is followed slowly: a one-sample
+/// step is back within 0.25 sample after 526 symbols (110 ms) and within
+/// 0.1 after 2,716 (0.57 s), past an overshoot of 0.17 sample from the
+/// integrator, against 171 and 270 symbols at 0.012 (test
+/// `recovers_from_a_timing_step_while_tracking`). And on a pipeline not
+/// seeded with the clock error (`p25 cc`, and the trunk control channel
+/// before its first LO estimate) the proportional path alone leaves a
+/// static error of 0.12 sample at 50 ppm and 0.25 at the 100 ppm limit
+/// (0.03 and 0.06 before) until the integrator removes it, about 0.5 to
+/// 1 s after lock. Every recording (and the lab's RSPdx-R2) is within
+/// 0.6 ppm, so the gold decodes measure neither cost.
 pub const GAIN_MU: f32 = 0.003;
 
 /// Proportional gain until the first frame sync: each symbol corrects
@@ -748,6 +765,63 @@ mod tests {
             }
         }
         assert!(beyond, "the raw error reached past the clip");
+    }
+
+    /// Run a noise-free signal through the default loop, locked after 200
+    /// symbols, and drop one input sample once it has tracked
+    /// for 2,000 more: the loop's instants step one sample late. Returns
+    /// the symbols until the error, averaged over 8 symbols, stays within
+    /// 0.25 and within 0.1 sample, and the error's largest swing past
+    /// zero (samples early).
+    fn timing_step_recovery() -> (usize, usize, f64) {
+        const STEP_SYMBOL: usize = 2_200;
+        let received = Received::new(8_000, None, 0.0, 0.0, 13);
+        let mut gardner = GardnerTed::new();
+        let mut decisions = Vec::new();
+        let mut skipped = false;
+        for (n, &sample) in received.samples.iter().enumerate() {
+            if decisions.len() == STEP_SYMBOL && !skipped {
+                skipped = true;
+                continue;
+            }
+            if gardner.process(sample).is_some() {
+                let (error, symbol) =
+                    received.timing(n as f64 - f64::from(gardner.on_time_delay()));
+                decisions.push(Decision {
+                    error,
+                    symbol,
+                    omega: gardner.omega(),
+                });
+                if decisions.len() == 200 {
+                    gardner.on_lock();
+                }
+            }
+        }
+        // Skip the 3 symbols whose interpolator straddles the gap.
+        let after = &decisions[STEP_SYMBOL + 3..];
+        assert!(
+            (after[0].error - 1.0).abs() < 0.1,
+            "step {}",
+            after[0].error
+        );
+        let overshoot = after.iter().map(|d| -d.error).fold(0.0, f64::max);
+        (
+            settling_symbols(after, 0.25),
+            settling_symbols(after, 0.1),
+            overshoot,
+        )
+    }
+
+    #[test]
+    fn recovers_from_a_timing_step_while_tracking() {
+        // The cost of the slow tracking gain (see GAIN_MU): 526 symbols to
+        // within 0.25 sample and 2,716 to within 0.1, past an overshoot of
+        // 0.17 sample (at 0.012: 171 and 270, 0.02). The bounds keep a
+        // later retune from making this worse unnoticed.
+        let (quarter, tenth, overshoot) = timing_step_recovery();
+        assert!(quarter <= 600, "within 0.25 sample after {quarter} symbols");
+        assert!(tenth <= 3_200, "within 0.1 sample after {tenth} symbols");
+        assert!(overshoot < 0.2, "overshoot {overshoot} sample");
     }
 
     #[test]

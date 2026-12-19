@@ -118,8 +118,9 @@ const EXPECTED_CALLS: usize = 331;
 /// at #221, 227 that the classifier counts repeated (FC0) and 75 silence
 /// (D80); #171 added 9 in three calls whose last LDU now decodes exactly,
 /// and #201 one more (851.825: a frame of a last LDU that decoded as
-/// silence now decodes exactly as the fill). None is in an encrypted call. Fewer means the rule stopped matching;
-/// more, that it may be taking real RF repeats out of the loss figures.
+/// silence now decodes exactly as the fill). None is in an encrypted
+/// call. Fewer means the rule stopped matching; more, that it may be
+/// taking real RF repeats out of the loss figures.
 const EXPECTED_FILL_FRAMES: u64 = 312;
 /// Voice frames proven to be source erasures (#224), summed over the
 /// call_quality lines and over the voice channel_quality lines: `FC0`

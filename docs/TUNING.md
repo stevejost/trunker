@@ -268,12 +268,13 @@ receive filter's taps; `costas.normalize_detector` uses it.
   measured neutral on the clips and on RUSH1M and OLD.
 
 Before #163 the error was not normalised: the old proportional gain
-0.025 was 0.076 in normalised units at the nominal level (six times
-today's), and the integral gain about 170 times today's. On the weak
-voice clips that swung omega across its whole ±0.002 clamp (pinned at 10
-to 17% of the frame syncs) and clipped 9 to 16% of the timing errors,
-with 4 symbol slips a minute on two of them; on the branch none is
-pinned, 2 to 3.4% clip, and the probe finds no slips.
+0.025 was 0.076 in normalised units at the nominal level (six times the
+#163 gain, 25 times today's), and the integral gain about 170 times
+today's. On the weak voice clips that swung omega across its whole
+±0.002 clamp (pinned at 10 to 17% of the frame syncs) and clipped 9 to
+16% of the timing errors, with 4 symbol slips a minute on two of them;
+on the branch none is pinned, 2 to 3.4% clip, and the probe finds no
+slips.
 
 `tools/bench/gardner_gain_plan.json` is the gain sweep, 165 decodes in
 3 s over every clip of the SRRCS set:
@@ -292,11 +293,12 @@ point  gardner.gain_mu  gardner.gain_omega  impaired_pct(voice)  tsbks(control) 
 ```
 
 The proportional gain is flat from 0.006 to 0.018 and worse above; the
-default, 0.012, is in the middle of the flat range (a finer grid, 0.006
-to 0.016 in steps of 0.002, spanned 2.8 to 3.2%). The integral gain is
-equal within the noise from 0 to 1e-5 (8e-5 was worse); 2e-6 keeps a
-small integrator, time constant 1.25 s, for a receiver whose clock is
-off. `gardner.omega_limit` (1e-4 to 2e-3) and
+default then, 0.012, was in the middle of the flat range (a finer grid,
+0.006 to 0.016 in steps of 0.002, spanned 2.8 to 3.2%; #201 has since
+set 0.003, see the fade retune below). The integral gain is equal within
+the noise from 0 to 1e-5 (8e-5 was worse); 2e-6 keeps a small integrator
+for a receiver whose clock is off, time constant 1.25 s at the #163 gain
+(0.31 s since #201). `gardner.omega_limit` (1e-4 to 2e-3) and
 `gardner.acquisition_gain_mu` (0.012 to 0.2) make no difference on the
 clips, which decode continuously; the acquisition gain is set by the
 tests of a cold burst in `pipeline.rs` instead, which on the old gains
@@ -318,20 +320,22 @@ acquisition (an FLL), not an AGC setting.
 Some experiments of the receiver audit are code changes, not keys: the
 Kaiser flat decimator (`TRUNKER_DEC`), an AGC after the receive filter
 (`TRUNKER_AGC_POST`), an FLL (since #162 the AFC, `afc.*`), and
-receive-filter taps from a file (an MMSE design). They change the structure of the chain, so they stay as
-branches until one wins and becomes the code.
+receive-filter taps from a file (an MMSE design). They change the
+structure of the chain, so they stay as branches until one wins and
+becomes the code.
 
 ### The fade retune (#201)
 
-`gardner.gain_mu` 0.012 → 0.003 and `agc.alpha` 0.005 → 0.001: a
-timing loop of about 100 ms (2.5 Hz noise bandwidth) instead of 25 ms
-(10 Hz), and an AGC of 42 ms instead of 8 ms. The #163 sweeps scored all
-impaired voice, which is dominated by noise-like errors, and found both
-flat (0.006 was already the best timing gain it tried). What separated
-trunker from SDRTrunk on RUSH was a different population: 81 voice
-codewords that only trunker lost, nearly all single codewords inside
-short frequency-selective simulcast nulls (they decorrelate in about
-20 ms) on the weak four. In a null the timing detector's output is
+`gardner.gain_mu` 0.012 → 0.003 and `agc.alpha` 0.005 → 0.001: a timing
+loop of about 100 ms (about 3.3 Hz noise bandwidth: 2.5 Hz from the
+proportional path, the rest from the integrator at damping 0.87) instead
+of 25 ms (10 Hz), and an AGC of 42 ms instead of 8 ms. The #163 sweeps
+scored all impaired voice, which is dominated by noise-like errors, and
+found both flat (0.006 was already the best timing gain it tried). What
+separated trunker from SDRTrunk on RUSH was a different population: 81
+voice codewords that only trunker lost, nearly all single codewords
+inside short frequency-selective simulcast nulls (they decorrelate in
+about 20 ms) on the weak four. In a null the timing detector's output is
 mostly noise; slow loops ride through it. Both loops serve every CQPSK
 channel, control and voice; the C4FM path uses neither.
 
@@ -370,23 +374,31 @@ Full decodes against main 1c9a3bf, and each constant alone:
 - **RUSH1M:** +18 frames (852.7375 and 853.1625, LDUs missed 2 → 0);
   all 2,418 TSBKs in place.
 - **OLD:** −9 frames: one LDU on 851.85 at about 22 s, missed at a sync
-  loss (the probe shows its NID failing). It is marginal: every cold `p25 debug probe`
-  of that channel, from eight start times and main's loops included,
-  loses the same LDU. On the frames both decode, 851.85 has 9 codewords
-  of 11 or more bits that only main has and 5 that only this has. All
-  9,906 TSBKs in place, and the same on the U8 twin.
+  loss (the probe shows its NID failing). It is marginal: every cold
+  `p25 debug probe` of that channel, from eight start times and main's
+  loops included, loses the same LDU. On the frames both decode, 851.85
+  has 9 codewords of 11 or more bits that only main has and 5 that only
+  this has. All 9,906 TSBKs in place, and the same on the U8 twin.
 - **CC capture:** CQPSK 1,226 TSBKs, byte-identical but for the quality
   line (EVM 9.10 → 9.05%); C4FM byte-identical.
 - **Costs.** Hang-time TDULC link control lines on the weak channels:
   −12 of 9,249 on RUSH (−4 on RUSH1M, −1 on OLD), all repeats within a
   run except one CALL_TERM on 852.7375; calls are unchanged. The slower
-  AGC follows a downward step in level more slowly: a control channel
-  at 0 Hz under a DC 20 dB above it gets its first TSBK two TSDUs later
+  AGC follows a downward step in level more slowly: a control channel at
+  0 Hz under a DC 20 dB above it gets its first TSBK two TSDUs later
   once the blocker switches on (`tests/dc_start_synthetic.rs`: 0.398 →
-  0.465 s; one TSDU at +15 dB, four at +35 dB). The RTL-SDR captures'
-  DC is far below that (−21 dBc in the dongle's bytes) and their TSBKs
-  are unchanged. User CPU on RUSH is flat (ABBA: main 30.4 and 30.1 s,
-  this 30.0 and 29.5 s).
+  0.465 s; one TSDU at +15 dB, four at +35 dB). The RTL-SDR captures' DC
+  is far below that (−21 dBc in the CC capture's dongle bytes, −39 dBc
+  on the wideband capture), and their TSBKs are unchanged, the live one
+  (`srrcs_live.u8`, 2,541) included. The slower timing loop follows a
+  timing step after lock more slowly: one sample back within 0.25 sample
+  after 526 symbols (110 ms) against 171, and within 0.1 after 0.57 s
+  past a 0.17-sample overshoot of the integrator (test
+  `recovers_from_a_timing_step_while_tracking`). Without a clock seed
+  (`p25 cc`, the trunk CC before its LO estimate) its static error at 50
+  ppm is 0.12 sample until the integrator removes it (0.03 before). The
+  recordings are all within 0.6 ppm and exercise neither. User CPU on
+  RUSH is flat (ABBA: main 30.4 and 30.1 s, this 30.0 and 29.5 s).
 
 ### Soft-decision TSBK trellis (#167)
 

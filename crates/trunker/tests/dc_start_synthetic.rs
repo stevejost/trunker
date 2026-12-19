@@ -6,8 +6,9 @@
 //! carrier. The channelizer's DC blocker averages its first time constant
 //! (0.32 s) and then subtracts that mean, so the DC is gone 0.32 s after
 //! the start, whatever its size. How soon the channel acquires after that
-//! is the receiver's business: at 0 and +20 dBc it is at once, but at
-//! +6 dBc the receiver locks wrongly under the DC first (#234).
+//! is the receiver's business: at 0 dBc it is at once, at +20 dBc after
+//! the AGC catches up with the carrier (#201), and at +6 dBc the receiver
+//! locks wrongly under the DC first (#234).
 //!
 //! The signal is synthetic CQPSK (TIA-102.BAAA-B §8.5), built here, so
 //! the test runs in plain `cargo test`. All IDs are synthetic.
@@ -50,11 +51,14 @@ const SYMBOLS: usize = 9_600;
 /// At +20 dB it is the warm-up and the AGC's catch-up: 0.465 s. Until the
 /// blocker switches, the AGC's power estimate holds the DC, so the
 /// channel comes out 20 dB too quiet after it, and the estimate rises to
-/// the carrier at the AGC's rate (alpha 0.001 since #201: within 2x after
-/// ln(50)/alpha = 3900 IF samples, 0.16 s). That costs two TSDUs of 33 ms
-/// against alpha 0.005 (0.398 s), one at +15 dB and four at +35 dB; real
-/// captures sit far from it (the DC of the two RTL-SDR recordings with
-/// the control channel at 0 Hz is 30 dB below the carrier).
+/// the carrier at the AGC's rate (alpha 0.001 since #201: from 101 times
+/// the carrier's power to within 2x of its amplitude, 4 times its power,
+/// takes ln(100/3)/alpha = 3500 IF samples, 0.15 s). That costs two TSDUs
+/// of 33 ms against alpha 0.005 (0.398 s), one at +15 dB and four at
+/// +35 dB. Real captures sit far below it: the RTL-SDR recordings with
+/// the control channel at 0 Hz carry DC at −21 dBc (the CC capture as
+/// its dongle's bytes) and −39 dBc (the wideband capture), and the live
+/// one (`srrcs_live.u8`) keeps its 2,541 TSBKs byte-identical.
 ///
 /// At +6 dB the receiver, not the blocker, is the limit (#234): frame
 /// syncs found under the DC confirm the AFC's carrier with the Costas loop
