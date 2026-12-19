@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  AudioStore, OTHER_LIST, RECENT_LIMIT, Scanner, avoidExpiry, defaultSettings, formatDuration,
+  AudioStore, DEFAULT_DELAY_SECONDS, OTHER_LIST, RECENT_LIMIT, Scanner, avoidExpiry, defaultSettings, formatDuration,
   formatMHz, nextMorning, parseAudioFrame, parseSettings,
 } from '../scanner.js';
 
@@ -17,8 +17,9 @@ const TABLE = [
   { talkgroup: 5205, alpha_tag: 'Fire Tac 5', category: 'Fire', tag: 'Fire Tac', mode: 'D' },
 ];
 
+/** A scanner with the reply delay off, so a call's end moves on at once. */
 function scanner() {
-  const s = new Scanner(defaultSettings());
+  const s = new Scanner({ ...defaultSettings(), delaySeconds: 0 });
   s.setTalkgroups(TABLE);
   return s;
 }
@@ -491,4 +492,100 @@ test('audio is routed only to known clear calls', () => {
   assert.equal(s.audioCall(1), null, 'call turned encrypted');
   s.handleEvent({ type: 'call_update', call_id: 1, encrypted: false }, T0 + 20);
   assert.equal(s.audioCall(1).talkgroup, 5201, 'call proved clear again');
+});
+
+/** A scanner with the default reply delay. */
+function delayed() {
+  const s = new Scanner(defaultSettings());
+  s.setTalkgroups(TABLE);
+  return s;
+}
+
+test('delay defaults to 2 s and parses within 0-30', () => {
+  assert.equal(DEFAULT_DELAY_SECONDS, 2);
+  assert.equal(defaultSettings().delaySeconds, 2);
+  assert.equal(parseSettings('{"delaySeconds": 99}').delaySeconds, 30);
+  assert.equal(parseSettings('{"delaySeconds": -4}').delaySeconds, 0);
+  assert.equal(parseSettings('{"delaySeconds": "x"}').delaySeconds, 2);
+});
+
+test('delay: after a call ends the scanner waits for a reply on its talkgroup', () => {
+  const s = delayed();
+  start(s, 1, 5201, T0);
+  start(s, 2, 4101, T0 + 100);
+  end(s, 1, T0 + 1000);
+  assert.equal(s.currentId, null, 'other calls wait during the delay');
+  assert.equal(s.waiting(T0 + 1000).talkgroup, 5201);
+  start(s, 3, 5201, T0 + 2500);
+  assert.equal(s.currentId, 3, 'the reply plays');
+  assert.equal(s.waiting(T0 + 2500), null);
+});
+
+test('delay runs out, then the scanner moves on', () => {
+  const s = delayed();
+  start(s, 1, 5201, T0);
+  start(s, 2, 4101, T0 + 100);
+  end(s, 1, T0 + 1000);
+  s.tick(T0 + 2999);
+  assert.equal(s.currentId, null);
+  s.tick(T0 + 3000);
+  assert.equal(s.currentId, 2);
+});
+
+test('during the delay an emergency or a P1 talkgroup cuts in; P2 waits', () => {
+  const s = delayed();
+  s.setPriority(4102, 2, T0);
+  s.setPriority(4101, 1, T0);
+  start(s, 1, 5201, T0);
+  end(s, 1, T0 + 1000);
+  start(s, 2, 4102, T0 + 1100);
+  assert.equal(s.currentId, null, 'P2 waits');
+  start(s, 3, 4101, T0 + 1200);
+  assert.equal(s.currentId, 3, 'P1 cuts in');
+
+  const e = delayed();
+  start(e, 1, 5201, T0);
+  end(e, 1, T0 + 1000);
+  start(e, 2, 4102, T0 + 1100, { emergency: true });
+  assert.equal(e.currentId, 2, 'emergency cuts in');
+});
+
+test('continue during the delay ends it and skips that talkgroup', () => {
+  const s = delayed();
+  start(s, 1, 5201, T0);
+  start(s, 2, 4101, T0 + 100);
+  end(s, 1, T0 + 1000);
+  s.continueScan(T0 + 1200);
+  assert.equal(s.currentId, 2);
+  assert.ok(s.isSkipped(5201, T0 + 1300));
+});
+
+test('delay 0 is off; avoiding the waiting talkgroup ends the delay', () => {
+  const s = delayed();
+  s.setDelaySeconds(0, T0);
+  start(s, 1, 5201, T0);
+  start(s, 2, 4101, T0 + 100);
+  end(s, 1, T0 + 1000);
+  assert.equal(s.currentId, 2);
+
+  const a = delayed();
+  start(a, 1, 5201, T0);
+  start(a, 2, 4101, T0 + 100);
+  end(a, 1, T0 + 1000);
+  a.avoid(5201, '15m', T0 + 1100);
+  assert.equal(a.currentId, 2);
+});
+
+test('a reconnect clears the delay; a call that never played starts none', () => {
+  const s = delayed();
+  start(s, 1, 5201, T0);
+  end(s, 1, T0 + 1000);
+  s.resetCalls();
+  assert.equal(s.waiting(T0 + 1100), null);
+
+  const n = delayed();
+  start(n, 1, 5201, T0);
+  start(n, 2, 4101, T0 + 100);
+  end(n, 2, T0 + 500);
+  assert.equal(n.currentId, 1, 'only the playing call starts a delay');
 });

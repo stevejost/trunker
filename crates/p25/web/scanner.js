@@ -10,6 +10,9 @@ export const DEFAULT_CONTINUE_SECONDS = 5;
 /** Bounds of the Continue skip window setting, in seconds. */
 export const MIN_CONTINUE_SECONDS = 1;
 export const MAX_CONTINUE_SECONDS = 60;
+/** Delay: how long the scanner waits on a talkgroup after its call ends, for a reply. 0 = off. */
+export const DEFAULT_DELAY_SECONDS = 2;
+export const MAX_DELAY_SECONDS = 30;
 /** Number of ended calls kept in Recent calls. */
 export const RECENT_LIMIT = 50;
 /** Local hour at which an "Until tomorrow" avoid ends. */
@@ -61,15 +64,24 @@ export function defaultSettings() {
     priorities: {},
     avoids: {},
     continueSeconds: DEFAULT_CONTINUE_SECONDS,
+    delaySeconds: DEFAULT_DELAY_SECONDS,
     volume: 0.8,
     muted: false,
   };
 }
 
-function clampContinue(seconds) {
+function clampSeconds(seconds, min, max, fallback) {
   const value = Math.round(Number(seconds));
-  if (!Number.isFinite(value)) return DEFAULT_CONTINUE_SECONDS;
-  return Math.min(MAX_CONTINUE_SECONDS, Math.max(MIN_CONTINUE_SECONDS, value));
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+function clampContinue(seconds) {
+  return clampSeconds(seconds, MIN_CONTINUE_SECONDS, MAX_CONTINUE_SECONDS, DEFAULT_CONTINUE_SECONDS);
+}
+
+function clampDelay(seconds) {
+  return clampSeconds(seconds, 0, MAX_DELAY_SECONDS, DEFAULT_DELAY_SECONDS);
 }
 
 /** Settings from stored JSON text; anything malformed falls back to defaults. */
@@ -92,6 +104,7 @@ export function parseSettings(text) {
     if (expiry === null || Number.isFinite(expiry)) settings.avoids[tg] = expiry;
   }
   if (raw.continueSeconds !== undefined) settings.continueSeconds = clampContinue(raw.continueSeconds);
+  if (raw.delaySeconds !== undefined) settings.delaySeconds = clampDelay(raw.delaySeconds);
   if (Number.isFinite(raw.volume)) settings.volume = Math.min(1, Math.max(0, raw.volume));
   if (typeof raw.muted === 'boolean') settings.muted = raw.muted;
   return settings;
@@ -155,6 +168,8 @@ export class Scanner {
     this.mode = 'scan';
     this.holdTalkgroup = null;
     this.lastTalkgroup = null;
+    /** Delay after a played call ends: { talkgroup, emergency, until } or null. */
+    this.wait = null;
     this.skips = new Map();
     this.dismissed = new Set();
     this.alerts = new Map();
@@ -176,6 +191,7 @@ export class Scanner {
     this.dismissed.clear();
     this.currentId = null;
     this.manual = false;
+    this.wait = null;
   }
 
   /** Display name: alpha tag from the table, else "TG n". */
@@ -215,6 +231,11 @@ export class Scanner {
 
   isSkipped(talkgroup, now) {
     return (this.skips.get(talkgroup) ?? 0) > now;
+  }
+
+  /** The delay being waited out while nothing plays, or null. */
+  waiting(now) {
+    return this.current() ? null : this.activeWait(now);
   }
 
   /** The playing call, or null. */
@@ -276,7 +297,10 @@ export class Scanner {
     this.calls.delete(call.id);
     this.dismissed.delete(call.id);
     this.acknowledged.delete(call.key);
-    if (this.currentId === call.id) this.stop();
+    if (this.currentId === call.id) {
+      this.stop();
+      this.startWait(call, now);
+    }
     this.observeServerTime(event.timestamp_ms, now);
     const endMs = Number.isFinite(event.timestamp_ms) ? event.timestamp_ms : this.serverNow(now);
     this.recent.unshift({ ...call, endMs, frameCount: event.frame_count ?? null });
@@ -305,10 +329,28 @@ export class Scanner {
   /** Whether a call may be picked by the scanner (not by a manual Listen). */
   isPlayable(call, now) {
     if (call.encrypted || this.dismissed.has(call.id)) return false;
-    if (this.isAvoided(call.talkgroup, now) || this.isSkipped(call.talkgroup, now)) return false;
-    if (!this.listEnabled(this.listOf(call.talkgroup))) return false;
+    if (!this.isScannable(call.talkgroup, now)) return false;
     if (this.mode === 'hold' && call.talkgroup !== this.holdTalkgroup && !call.emergency) return false;
     return true;
+  }
+
+  /** Whether the user's choices let the scanner stop on a talkgroup at all. */
+  isScannable(talkgroup, now) {
+    if (this.isAvoided(talkgroup, now) || this.isSkipped(talkgroup, now)) return false;
+    return this.listEnabled(this.listOf(talkgroup));
+  }
+
+  /** Delay: after a played call ends, wait on its talkgroup for a reply. */
+  startWait(call, now) {
+    const ms = this.settings.delaySeconds * 1000;
+    this.wait = ms > 0 ? { talkgroup: call.talkgroup, emergency: call.emergency, until: now + ms } : null;
+  }
+
+  /** The delay in progress, or null once it has run out or no longer applies. */
+  activeWait(now) {
+    const wait = this.wait;
+    if (wait && (wait.until <= now || !this.isScannable(wait.talkgroup, now))) this.wait = null;
+    return this.wait;
   }
 
   /** Selection rank: emergency, then P1, then P2, then everything else. */
@@ -341,13 +383,23 @@ export class Scanner {
     if (!playing || playing.encrypted || (!this.manual && !this.isPlayable(playing, now))) {
       this.stop();
     }
-    const best = this.activeCalls().find((call) => this.isPlayable(call, now));
-    if (!best) return;
+    const playable = this.activeCalls().filter((call) => this.isPlayable(call, now));
     const still = this.current();
-    if (!still || this.preempts(best, still)) this.play(best, false);
+    const wait = still ? null : this.activeWait(now);
+    if (wait) {
+      // During the delay a reply on the same talkgroup plays; otherwise only a
+      // call that would preempt that talkgroup's call (emergency, P1) cuts in.
+      const reply = playable.find((call) => call.talkgroup === wait.talkgroup);
+      const urgent = playable.find((call) => this.preempts(call, { id: null, ...wait }));
+      if (reply || urgent) this.play(reply ?? urgent, false);
+      return;
+    }
+    const best = playable[0];
+    if (best && (!still || this.preempts(best, still))) this.play(best, false);
   }
 
   play(call, manual) {
+    this.wait = null;
     this.currentId = call.id;
     this.manual = manual;
     this.lastTalkgroup = call.talkgroup;
@@ -372,10 +424,13 @@ export class Scanner {
   /** Continue: stop this call, skip its talkgroup for a while, scan on. */
   continueScan(now) {
     const playing = this.current();
+    const waiting = this.activeWait(now);
     this.mode = 'scan';
     this.holdTalkgroup = null;
+    this.wait = null;
+    const talkgroup = playing?.talkgroup ?? waiting?.talkgroup;
+    if (talkgroup !== undefined) this.skips.set(talkgroup, now + this.settings.continueSeconds * 1000);
     if (playing) {
-      this.skips.set(playing.talkgroup, now + this.settings.continueSeconds * 1000);
       this.dismissed.add(playing.id);
       this.stop();
     }
@@ -443,6 +498,12 @@ export class Scanner {
 
   setContinueSeconds(seconds) {
     this.settings.continueSeconds = clampContinue(seconds);
+  }
+
+  setDelaySeconds(seconds, now) {
+    this.settings.delaySeconds = clampDelay(seconds);
+    if (this.settings.delaySeconds === 0) this.wait = null;
+    this.reselect(now);
   }
 
   /** Drop expired avoids and skip windows; true if settings changed. */

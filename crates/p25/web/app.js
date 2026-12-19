@@ -262,21 +262,29 @@ function renderEmergency() {
   setText($('emergency-text'), `EMERGENCY: ${scanner.label(first.talkgroup)} (TG ${first.talkgroup})${who}${more}`);
 }
 
+function modeNote(hold, wait, t) {
+  if (hold) return `Holding on ${scanner.label(scanner.holdTalkgroup)}`;
+  if (wait) return `Delay: waiting for a reply, ${Math.ceil((wait.until - t) / 1000)} s`;
+  return scanner.manual ? 'Manual pick' : 'Scanning';
+}
+
 function renderNowPlaying(t) {
   const call = scanner.current();
+  const wait = scanner.waiting(t);
   const hold = scanner.mode === 'hold';
   const note = $('mode-note');
-  setText(note, hold ? `Holding on ${scanner.label(scanner.holdTalkgroup)}` : (scanner.manual ? 'Manual pick' : 'Scanning'));
+  setText(note, modeNote(hold, wait, t));
   note.classList.toggle('holding', hold);
   $('now-live').classList.toggle('on', call !== null);
-  setText($('now-name'), call ? scanner.label(call.talkgroup) : 'Waiting for calls');
+  setText($('now-name'), call ? scanner.label(call.talkgroup) : (wait ? scanner.label(wait.talkgroup) : 'Waiting for calls'));
   if (call) fillBadges($('now-badges'), call);
   else $('now-badges').replaceChildren();
   setText($('now-tg'), call ? String(call.talkgroup) : '—');
   setText($('now-unit'), call ? unit(call.source) : '—');
   setText($('now-freq'), call ? `${formatMHz(call.frequencyHz)} MHz` : '—');
   setText($('now-dur'), call ? formatDuration(scanner.duration(call, t)) : '—');
-  for (const id of ['continue', 'avoid-btn', 'now-priority']) $(id).disabled = call === null;
+  for (const id of ['avoid-btn', 'now-priority']) $(id).disabled = call === null;
+  $('continue').disabled = call === null && wait === null;
   const select = $('now-priority');
   if (call && document.activeElement !== select) select.value = String(scanner.priority(call.talkgroup));
   const lastTg = call?.talkgroup ?? scanner.lastTalkgroup;
@@ -364,6 +372,8 @@ function renderSidebar(t) {
 
   const seconds = $('continue-seconds');
   if (document.activeElement !== seconds) seconds.value = String(scanner.settings.continueSeconds);
+  const delay = $('delay-seconds');
+  if (document.activeElement !== delay) delay.value = String(scanner.settings.delaySeconds);
 }
 
 /** Re-sync audio and redraw everything that may have changed. */
@@ -376,6 +386,16 @@ function update() {
   renderActive(t);
   renderRecent();
   renderSidebar(t);
+  scheduleWaitEnd(t);
+}
+
+let waitTimer = null;
+
+/** Re-select the moment a delay runs out, rather than on the next 1 s tick. */
+function scheduleWaitEnd(t) {
+  clearTimeout(waitTimer);
+  const wait = scanner.waiting(t);
+  if (wait) waitTimer = setTimeout(() => act((x) => scanner.tick(x)), wait.until - t);
 }
 
 // ---------- avoid menu ----------
@@ -455,6 +475,7 @@ function bindControls() {
   $('replay-stop').addEventListener('click', () => player.stopClip());
   $('emergency-ack').addEventListener('click', () => act(() => scanner.acknowledge()));
   $('continue-seconds').addEventListener('change', () => act(() => scanner.setContinueSeconds($('continue-seconds').value)));
+  $('delay-seconds').addEventListener('change', () => act((x) => scanner.setDelaySeconds($('delay-seconds').value, x)));
   buildAvoidMenu();
 }
 
