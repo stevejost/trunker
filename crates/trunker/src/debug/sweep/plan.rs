@@ -423,8 +423,8 @@ pub struct Plan {
     pub clips: Vec<ClipEntry>,
     /// Modulation the clips are decoded with.
     pub modulation: Modulation,
-    /// The base parameters of control clips (the clips are cut with
-    /// their decimator, the same for both roles).
+    /// The base point's control parameters (the clips are cut with their
+    /// decimator, which no role changes).
     pub base: ReceiverParams,
     /// The points; the first is the base.
     pub points: Vec<Point>,
