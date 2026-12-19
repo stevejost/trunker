@@ -306,6 +306,8 @@ fn write_response(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     /// The RFC 6455 §1.3 example key and its accept value.
@@ -341,6 +343,64 @@ mod tests {
             };
             assert_eq!(file.content_type, content_type, "{path}");
             assert!(!file.body.is_empty(), "{path}");
+        }
+    }
+
+    /// Paths a page file loads: `src="/…"` and `href="/…"` in HTML, and
+    /// `from './…'` module imports in scripts.
+    fn loaded_paths(text: &str) -> Vec<String> {
+        let mut paths = Vec::new();
+        for (opener, quote) in [("src=\"", '"'), ("href=\"", '"'), ("from './", '\'')] {
+            for (start, _) in text.match_indices(opener) {
+                let rest = &text[start + opener.len()..];
+                let target = &rest[..rest.find(quote).unwrap()];
+                if opener.starts_with("from") {
+                    paths.push(format!("/{target}"));
+                } else if target.starts_with('/') {
+                    paths.push(target.to_owned());
+                }
+            }
+        }
+        paths
+    }
+
+    #[test]
+    fn every_file_the_page_loads_is_served() {
+        let served: Vec<&str> = STATIC_FILES.iter().map(|file| file.path).collect();
+        let mut checked = 0;
+        for file in &STATIC_FILES {
+            for path in loaded_paths(std::str::from_utf8(file.body).unwrap()) {
+                assert!(
+                    served.contains(&path.as_str()),
+                    "{} loads {path}",
+                    file.path
+                );
+                checked += 1;
+            }
+        }
+        // index.html loads the style sheet and app.js; app.js imports the
+        // other two scripts; audio.js imports scanner.js.
+        assert!(checked >= 5, "only {checked} references found");
+    }
+
+    #[test]
+    fn every_page_file_in_the_web_directory_is_embedded() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            // Node's module marker and the unit tests are not part of the page.
+            if name == "package.json" || name == "test" {
+                continue;
+            }
+            let path = if name == "index.html" {
+                "/".to_owned()
+            } else {
+                format!("/{name}")
+            };
+            assert!(
+                STATIC_FILES.iter().any(|file| file.path == path),
+                "{name} is in crates/p25/web/ but not served"
+            );
         }
     }
 
