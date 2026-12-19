@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::call_stream::EndedCallQuality;
 use crate::channel_manager::DroppedCall;
 use crate::decode::cc_follow::{CcAcquired, CcLost};
+use crate::decode::mos::mos_estimate;
 use crate::decode::quality::{CallQuality, ChannelQuality, PROTECTED_BITS_PER_FRAME, percent};
 use crate::dsp::afc::LoError;
 use crate::p25::ident::{ChannelType, IdentTable};
@@ -1481,6 +1482,10 @@ pub struct CallQualityJson {
     /// Counters and figures.
     #[serde(flatten)]
     pub figures: QualityFiguresJson,
+    /// Estimated MOS from the ITU-T G.107 E-model, 1.0 to 4.5 (1
+    /// decimal); null with no frames expected or for an encrypted call.
+    /// An estimate from frame loss, not a listener score (#136).
+    pub mos_estimate: Option<f64>,
 }
 
 /// Serialize an ended call's quality to a single JSON line.
@@ -1501,6 +1506,7 @@ pub fn call_quality_line(
         encrypted: ended.quality.is_encrypted(),
         grant_options: ended.service_options.map(ServiceOptionsJson::from),
         figures: QualityFiguresJson::new(&ended.quality, modulation),
+        mos_estimate: rounded(mos_estimate(&ended.quality), 1),
     };
     // Numbers, options and static strings: serialization cannot fail.
     serde_json::to_string(&line).unwrap_or_default()
@@ -2563,7 +2569,7 @@ mod tests {
                 r#""lost_pct":7.5,"impaired_pct":13.75,"corrected_bits_mean":1.66,"#,
                 r#""fec_ber_pct":1.21,"symbols":1000,"evm_pct":23.56,"evm_db":-12.6,"#,
                 r#""phase_error_rms_deg":13.5,"deviation_error_rms_hz":null,"snr_est_db":13.3,"#,
-                r#""power_dbfs":-40.0,"sync_losses":4,"ldus_missed":5}"#
+                r#""power_dbfs":-40.0,"sync_losses":4,"ldus_missed":5,"mos_estimate":1.5}"#
             )
         );
     }
@@ -2591,6 +2597,7 @@ mod tests {
             "evm_db",
             "snr_est_db",
             "power_dbfs",
+            "mos_estimate",
         ] {
             assert!(value[field].is_null(), "{field} should be null: {value}");
         }
