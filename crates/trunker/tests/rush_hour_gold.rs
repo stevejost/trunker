@@ -83,25 +83,15 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// #171 item 3 (CQPSK decisions at the fixed boundaries, 0 and ±2 levels,
-// instead of a slicer calibrated on each frame sync). Calls (331),
-// talkgroups, voice frequencies and all 12,151 TSBKs (in place) are
-// unchanged. Voice frames 59,296 -> 59,305: 851.625 MHz +9, an LDU found
-// mid-call (LDUs missed 1 -> 0, lost frames 36 -> 27 in all). 474 frames
-// change in place, all on channels with 6 degrees or more of phase error
-// (MHz: 851.625 93, 851.825 101, 851.85 18, 852.7375 128, 853.1625 110,
-// 853.6125 24); the decode's FEC errors 14,496 -> 13,985. Lines
-// 94,384 -> 94,403: those 9 frames; 3 ESS more (4 gained on 851.625,
-// 851.825 and 851.85, 1 lost on 853.1625); 5 LSD words more (851.625,
-// 851.825, 853.1625; 2 others change in place); one GRP_V_CH_USR naming
-// its grant's talkgroup and one adjacent-site LC gained (852.7375,
-// 853.1625), and one adjacent-site LC on 852.7375 is now attributed to
-// another call on that channel. The fill rises 302 -> 311, in three
-// calls whose last LDU now decodes exactly (851.825 +1 and +3, 852.7375
-// +5). The weak four's impaired share 1.88 -> 1.62 % (851.625 0.99 ->
-// 0.80, 851.825 2.06 -> 1.76, 852.7375 3.12 -> 2.77, 853.1625 2.35 ->
-// 2.13); the good channels' is unchanged. docs/DECODER.md has the
-// earlier changes.
+// #169 (wideband DC blocker). The default output is unchanged: digest,
+// lines (94,403), voice frames (59,305), calls (331), talkgroups, voice
+// frequencies and all 12,151 TSBKs. With --quality one figure moves:
+// 853.8 MHz idle_power_dbfs -65.9 -> -65.8, across a rounding edge: the
+// blocker's passband power gain 1/a is +2.27e-6 dB at 6 MS/s, and the
+// unrounded figure was measured 3.5e-7 dB from the edge (-65.8500004 dB,
+// on the main #169 was first measured against). The WAV's DC is -85 dBFS,
+// and no decoded channel is on it. docs/DECODER.md has the earlier
+// changes.
 
 /// FNV-1a digest of the default JSON output (every line), on an x86_64
 /// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for
