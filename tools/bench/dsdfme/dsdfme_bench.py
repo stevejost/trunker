@@ -265,7 +265,7 @@ LDU = re.compile(r"Sync: [+-]P25p1 .*\b(LDU1|LDU2)\b")
 # DSD-FME prints per IMBE codeword "err = [C0 errors] [total corrected errors, hex]"
 IMBE = re.compile(r"^\s*IMBE [0-9A-F]+ err = \[(\d+)\] \[([0-9A-F]+)\]")
 BENCH = re.compile(r"^BENCHTSBK (\d+) (-?\d+) (-?\d+) ([0-9A-F]{24})$")
-# grant / grant update: "Group [2821] Source [9180201]" or "Group 1 [3975][0F87]",
+# grant / grant update: "Group [1234] Source [1001]" or "Group 1 [4000][0FA0]",
 # followed within two lines by "Frequency: 852.737500 MHz;"
 GROUP = re.compile(r"\bGroup(?: \d)? \[(\d+)\](?:\[[0-9A-F]+\])?(?: Source \[(\d+)\])?")
 FREQ_LINE = re.compile(r"^\s*Frequency: (\d+\.\d+) MHz;")
