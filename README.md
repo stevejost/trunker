@@ -241,6 +241,13 @@ Decimal,Alpha Tag,Category
 5201,Fire Dispatch,Fire
 ```
 
+A call on a patched supergroup is shown with all its talkgroups, the
+supergroup first: "Sheriff Tac 2 + Fire Tac 5". The page treats it as a call
+on each of them. Hold on Fire Tac 5, or Hold dept. on Fire, plays it; a
+priority on any of them counts, the best one winning; it is passed over
+only when every one of its talkgroups is avoided, skipped or in an unticked
+scan list. Avoid and Continue on such a call apply to all of its talkgroups.
+
 With `--web` or `--serve`, `p25 trunk` always logs to stderr (its
 listening address, warnings and errors), so run it under systemd or with
 `2>scanner.log` to keep them.
