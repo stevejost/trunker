@@ -79,8 +79,14 @@ order, locks the first that sends TSBKs, and after 2 s without one probes
 the others (the lost one last). It also learns the alternates the site
 announces (RFSS_STS_BCST, SCCB). After a switch it holds TSBKs back until an
 RFSS_STS_BCST shows the same system, RFSS and site. There is no retuning, so
-every candidate must be inside the usable 80% of the capture; others are
-skipped with a warning. With no `--frequency`, the control channel is
+every candidate must be inside the usable band of the capture; others are
+skipped with a warning. Voice channels outside it are skipped too, and
+counted. The usable band stops 25 kHz inside the SDRplay's filter
+passband (SDRconnect WAVs are taken to use the default filter for their
+rate), and 250 kHz per 2.4 MS/s short of the sampled band's edge, where
+an RTL-SDR folds in channels from beyond the other edge. RTL-SDR
+dongles, and CF32 or U8 files, have only the second limit: ±944 kHz at
+2.4 MS/s. With no `--frequency`, the control channel is
 `--center-freq`. In `--json-output` mode each lock and loss is a line:
 
 ```bash
@@ -276,9 +282,11 @@ p25 trunk --device sdrplay -s 6000000 -f 852453125 --frequency 852350000 \
 
 - Tune a little off the control channel (here 103 kHz): the radio runs
   zero-IF, and its DC spike would land on a channel tuned exactly.
-- `-s` is 2 to 10 MS/s and a multiple of 24 kHz. At 6 MS/s the default
-  5 MHz filter covers 850.05 to 854.85 MHz. At 2.4 MS/s the 1.536 MHz filter
-  attenuates channels near the band edges.
+- `-s` is 2 to 10 MS/s and a multiple of 24 kHz. At 6 MS/s trunker uses
+  channels within about ±2.37 MHz of `-f` (850.08 to 854.82 MHz here).
+  Below 6 MS/s the default 1.536 MHz filter limits it to channels within
+  about ±737 kHz of `-f`; grants outside are skipped and counted. Use
+  6 MS/s to cover all of SRRCS.
 - Gain: `--lna-state` (0 is the most gain, 0-20 at 852 MHz, default 5) and
   `--if-gain-reduction` (20-59 dB, default 40). Hardware AGC is off unless
   `--auto-gain` is given. `--gain` and `--setting` are SoapySDR-only.

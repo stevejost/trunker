@@ -480,7 +480,7 @@ mod tests {
         assert_eq!(state.identifiers[0].unwrap().base_frequency, 851006250);
 
         // Opcode 0x20 is ACK_RSP_FNE; it must not overwrite identifier 0.
-        let raw = r#"{"nac":"0x5FC","opcode":"0x20","name":"ACK_RSP_FNE","last_block":true,"manufacturer_id":0,"additional_info_valid":true,"service_type":35,"source":16777213,"wacn":null,"system_id":null,"target":9060980}"#;
+        let raw = r#"{"nac":"0x5FC","opcode":"0x20","name":"ACK_RSP_FNE","last_block":true,"manufacturer_id":0,"additional_info_valid":true,"service_type":35,"source":16777213,"wacn":null,"system_id":null,"target":1004}"#;
         state.process_message(raw);
         assert_eq!(state.identifiers[0].unwrap().base_frequency, 851006250);
     }
@@ -670,11 +670,11 @@ mod tests {
     #[test]
     fn supergroup_grant_creates_grant() {
         let mut state = default_state();
-        let json = r#"{"name":"MOT_GRG_CN_GRANT","service_options":0,"channel":207,"frequency":852.3,"supergroup":3705,"source":9030523}"#;
+        let json = r#"{"name":"MOT_GRG_CN_GRANT","service_options":0,"channel":207,"frequency":852.3,"supergroup":3705,"source":1002}"#;
         state.process_message(json);
 
         assert_eq!(state.active_grants[&207].talkgroup, 3705);
-        assert_eq!(state.active_grants[&207].source, Some(9030523));
+        assert_eq!(state.active_grants[&207].source, Some(1002));
     }
 
     #[test]

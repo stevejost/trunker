@@ -6,8 +6,10 @@
 //! seconds and then decodes as a single-frequency run does:
 //!
 //! - 853.450 MHz (where SRRCS sat live) is +1.1 MHz from the center,
-//!   outside the usable +/- 960 kHz window at 2.4 MS/s, so it is skipped;
-//! - 853.1875 MHz is inside the window and sends no TSBKs in the
+//!   outside the usable band of this RTL-SDR capture (channel centres
+//!   within +/- 943.75 kHz at 2.4 MS/s, see `sdr/passband.rs`), so it is
+//!   skipped;
+//! - 853.1875 MHz is inside the band and sends no TSBKs in the
 //!   recording, so it is probed for a second and given up;
 //! - 852.350 MHz is acquired once and never lost.
 //!
@@ -49,10 +51,10 @@ const SAMPLE_RATE: u32 = 2_400_000;
 /// Capture center frequency, and the recording's control channel, in Hz.
 const CENTER_FREQUENCY_HZ: u64 = 852_350_000;
 
-/// SRRCS control channel outside the usable window of this capture.
-const OUT_OF_WINDOW_CC_HZ: u64 = 853_450_000;
+/// SRRCS control channel outside the usable band of this capture.
+const OUT_OF_BAND_CC_HZ: u64 = 853_450_000;
 
-/// SRRCS control channel inside the window but silent in the recording.
+/// SRRCS control channel inside the band but silent in the recording.
 const SILENT_CC_HZ: u64 = 853_187_500;
 
 /// One heartbeat per second of signal: a deterministic sample clock.
@@ -177,7 +179,7 @@ fn decoder_config() -> TrunkedDecoderConfig {
         max_voices: None,
         json_output: false,
         heartbeat_seconds: HEARTBEAT_SECONDS,
-        control_channels: vec![OUT_OF_WINDOW_CC_HZ, SILENT_CC_HZ, CENTER_FREQUENCY_HZ],
+        control_channels: vec![OUT_OF_BAND_CC_HZ, SILENT_CC_HZ, CENTER_FREQUENCY_HZ],
         realtime: false,
         front_end: FrontEnd::default(),
     }

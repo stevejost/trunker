@@ -1682,14 +1682,14 @@ mod tests {
         stream.handle_grant(update(3705), &mut out);
         stream.handle_voice_event(&frame_with_audio(), &mut out);
         stream.handle_voice_event(&raw_link_control(0x00, 0x90, 3705, 0xFF_FFFF), &mut out);
-        stream.handle_voice_event(&raw_link_control(0x00, 0x90, 3705, 9_030_523), &mut out);
+        stream.handle_voice_event(&raw_link_control(0x00, 0x90, 3705, 1002), &mut out);
         stream.handle_voice_event(&frame_with_audio(), &mut out);
         assert_eq!(
             describe(&out),
             [
                 "start 1 tg3705 src-",
                 "audio 1 #0",
-                "update 1 src9030523",
+                "update 1 src1002",
                 "audio 1 #1"
             ],
             "no Displaced split, no ALL-unit talker"

@@ -18,6 +18,7 @@ use num_complex::Complex;
 use soapysdr::{Device, Direction, ErrorCode, RxStream};
 
 use super::error::SdrError;
+use super::passband::Passband;
 
 /// Receive channel index (single-channel devices).
 const RX_CHANNEL: usize = 0;
@@ -50,6 +51,8 @@ pub struct SoapySource {
     /// Device error captured when the reader thread reports a fatal failure.
     /// `None` means the stream ended normally (signal or EOF).
     device_error: Option<SdrError>,
+    /// The device's analog passband, as configured.
+    passband: Passband,
 }
 
 impl std::fmt::Debug for SoapySource {
@@ -133,6 +136,11 @@ impl SoapySource {
         // ensures those warnings are visible.
         apply_settings(&device, settings)?;
         log_device_state(&device, antenna);
+        let passband = Passband::for_soapy(
+            &device.driver_key().unwrap_or_default(),
+            device.bandwidth(Direction::Rx, RX_CHANNEL).unwrap_or(0.0),
+            sample_rate_hz,
+        );
 
         // Compute channel capacity from buffer_ms.
         let buffer_ms = buffer_ms.max(1);
@@ -147,6 +155,7 @@ impl SoapySource {
             mtu,
             buffer_ms,
             channel_capacity = capacity,
+            ?passband,
             "SoapySDR device opened"
         );
 
@@ -196,7 +205,14 @@ impl SoapySource {
             chunk_count,
             overflow_count,
             device_error: None,
+            passband,
         })
+    }
+
+    /// The device's analog passband: the bandwidth it reports, or
+    /// [`Passband::Flat`] for an RTL-SDR (see [`Passband::for_soapy`]).
+    pub fn passband(&self) -> Passband {
+        self.passband
     }
 
     /// Total chunks successfully read from hardware since stream start.
@@ -702,6 +718,7 @@ mod tests {
             chunk_count: Arc::new(AtomicU64::new(0)),
             overflow_count: Arc::new(AtomicU64::new(0)),
             device_error: None,
+            passband: Passband::Flat,
         }
     }
 

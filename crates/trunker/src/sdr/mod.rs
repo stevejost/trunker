@@ -3,6 +3,7 @@
 pub mod cf32_reader;
 pub mod error;
 pub mod pacer;
+pub mod passband;
 pub mod sample_source;
 pub mod sdrplay_config;
 #[cfg(feature = "sdrplay")]

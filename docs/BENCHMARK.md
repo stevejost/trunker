@@ -86,9 +86,14 @@ What it shows:
     voice).
   - DSD-FME follows only a few calls, and its CQPSK voice is poor.
 - **Coverage on OLD.** trunker misses 11 of 71 transmissions, all on
-  851.2625, 851.325 and 851.3875 MHz. Those channels sit outside the 80% of
-  the 2.4 MHz band that trunker uses. SDRTrunk uses the whole band and
-  catches them.
+  851.2625, 851.325 and 851.3875 MHz. Those channels lie within 250 kHz of
+  the recording's band edge, where the RTL-SDR folds in channels from
+  beyond the other edge: on this recording a channel 162.5 kHz past the
+  edge shows at its mirror 6.6 dB over the noise floor, and one 62.5 kHz
+  past 20 dB over. trunker skips channels there rather than risk decoding
+  another transmitter's voice (#168). SDRTrunk uses the whole band and
+  catches them; the three channels' own mirrors (853.6625, 853.725 and
+  853.7875 MHz) are not used by SRRCS.
 - **OP25 on OLD.** Two of OP25's voice receivers are sent, early in the
   run, to grants outside the 2.4 MHz recording (853.900 and 853.800 MHz).
   The tune fails, and each receiver and its talkgroup (3769 and 3577) stay
@@ -532,8 +537,10 @@ uses a frozen competitor set.
   resolution of about 0.1 s, so its timing figures are blank.
 - **SDRTrunk can lose the first 10 to 30 ms of a file.** The replay starts
   a moment before the channel does.
-- **trunker uses 80% of the captured band.** That is why it misses the
-  three band-edge channels on OLD.
+- **trunker skips channels within 250 kHz of an RTL-SDR capture's band
+  edge** (#168), where the dongle folds in what lies beyond the other edge.
+  That is why it misses the three band-edge channels on OLD, whose mirrors
+  SRRCS happens not to use.
 - **"Impaired" is an approximation.** It is the total-error part of the
   BABA rules (see Metrics) and does not replace trunker's own `--quality`
   classes.
