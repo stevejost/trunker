@@ -48,6 +48,7 @@ A dash means there was nothing to measure.
 | `call_id` | | The call's identifier, as in its call events (`--serve`). |
 | `frequency` | MHz | Voice channel receive frequency. |
 | `talkgroup` | | Talkgroup of the call. |
+| `patched_talkgroups` | | Only when `talkgroup` is the supergroup of a patch active as the call ended: the patched talkgroups, ascending (see the README). Absent otherwise. |
 | `source` | | Radio ID of the talker, or null if it was never known. |
 | `encrypted` | | True if most frames came from encrypted transmissions. The vote uses the header's ALGID, the LDU2 ALGID and the link control's encryption bit. Encrypted frames are never classed as repeated or silence by their content. On late entry (no header), the frames of the first LDU are classified before any vote arrives and count as clear, so an encrypted call joined late shows some repeated or silence frames from its ciphertext. |
 | `grant_options` | | The service options of the call's latest grant (TIA-102.AABC-E §2.3.24): the raw `service_options` octet and its `emergency`, `encrypted` (protected), `duplex`, `packet` and `priority` fields. Null when the call was set up only by grant updates, which carry no service options. `encrypted` here is what the grant announced; the top-level `encrypted` is what the frames showed. |

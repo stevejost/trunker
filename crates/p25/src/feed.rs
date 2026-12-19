@@ -5,17 +5,21 @@
 //! [`CallBook`] does that bookkeeping once for each server: it maps engine
 //! events to wire events, keeps each open call's `call_start` current with
 //! its updates, decides which calls may carry audio, and levels each
-//! call's audio with its own [`Leveler`]. [`Servers`] hands the decoder's
-//! call events to whichever servers are running.
+//! call's audio with its own [`Leveler`]. It does the same for supergroup
+//! patches (#174), keeping each active patch's `patch_started` current for
+//! late joiners. [`Servers`] hands the decoder's call and patch events to
+//! whichever servers are running.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::SystemTime;
 
 use trunker::call_stream::{CallAudio, CallEnd, CallStart, CallUpdate};
 use trunker::call_tracker::{CallId as EngineCallId, EndReason};
 use trunker::decode::{DecoderEvent, EventSink};
 use trunker::output::level::Leveler;
-use trunker_wire::{AUDIO_FRAME_SAMPLES, CallEndReason, CallId, Event};
+use trunker::p25::types::TalkgroupId;
+use trunker::patch::PatchEvent;
+use trunker_wire::{AUDIO_FRAME_SAMPLES, CallEndReason, CallId, Event, Patch};
 
 use crate::serve::WireSink;
 use crate::web::WebSink;
@@ -25,8 +29,9 @@ struct OpenCall {
     /// The call's start event, kept current by its updates so late joiners
     /// are replayed the latest source and labels.
     start: Event,
-    /// The call's talkgroup, for audio subscriptions.
-    talkgroup: u32,
+    /// The call's talkgroup, then its patch's members if it is on a
+    /// patched supergroup, for audio subscriptions.
+    talkgroups: Vec<u32>,
     /// Whether the call is labelled encrypted; encrypted calls never carry
     /// audio (#161).
     encrypted: bool,
@@ -42,21 +47,27 @@ pub struct AudioBlock<'a> {
     pub call_id: CallId,
     /// The system the call is on, for audio subscriptions.
     pub system: &'a str,
-    /// The call's talkgroup, for audio subscriptions.
-    pub talkgroup: u32,
+    /// The call's talkgroup, then its patch's members, for audio
+    /// subscriptions: a client following any of them gets the audio.
+    pub talkgroups: &'a [u32],
     /// The block's sequence number within its call.
     pub sequence: u32,
     /// 160 leveled 16-bit samples at 8 kHz.
     pub pcm: &'a [i16],
 }
 
-/// The open calls of one server, as wire events.
+/// The open calls and active patches of one server, as wire events.
 pub struct CallBook {
     /// Operator-assigned system name sent in every `call_start`.
     system: String,
     calls: HashMap<CallId, OpenCall>,
+    /// Each active patch as its `patch_started` replay carries it (start
+    /// time, current members), by supergroup.
+    patches: BTreeMap<u32, Patch>,
     /// Reused buffer for the leveled block last released.
     pcm: Vec<i16>,
+    /// The talkgroups of the call that ended last, for its last block.
+    ended_talkgroups: Vec<u32>,
 }
 
 impl CallBook {
@@ -65,7 +76,9 @@ impl CallBook {
         Self {
             system,
             calls: HashMap::new(),
+            patches: BTreeMap::new(),
             pcm: Vec::with_capacity(AUDIO_FRAME_SAMPLES),
+            ended_talkgroups: Vec::new(),
         }
     }
 
@@ -73,6 +86,10 @@ impl CallBook {
     pub fn start(&mut self, start: &CallStart) -> (CallId, Event) {
         let call_id = wire_call_id(start.id);
         let talkgroup = u32::from(start.talkgroup.value());
+        let patched_talkgroups = wire_talkgroups(&start.patched_talkgroups);
+        let talkgroups = std::iter::once(talkgroup)
+            .chain(patched_talkgroups.iter().copied())
+            .collect();
         let event = Event::CallStart {
             call_id,
             system: self.system.clone(),
@@ -85,10 +102,11 @@ impl CallBook {
             encrypted: start.encrypted,
             emergency: start.emergency,
             priority: start.priority,
+            patched_talkgroups,
         };
         let call = OpenCall {
             start: event.clone(),
-            talkgroup,
+            talkgroups,
             encrypted: start.encrypted,
             leveler: Leveler::new(),
             held_sequence: 0,
@@ -151,10 +169,11 @@ impl CallBook {
         );
         let last_block = self.calls.remove(&call_id).and_then(|mut call| {
             let flushed = terminated && !call.encrypted && call.leveler.flush(&mut self.pcm);
+            self.ended_talkgroups = call.talkgroups;
             flushed.then_some(AudioBlock {
                 call_id,
                 system: &self.system,
-                talkgroup: call.talkgroup,
+                talkgroups: &self.ended_talkgroups,
                 sequence: call.held_sequence,
                 pcm: &self.pcm,
             })
@@ -196,10 +215,49 @@ impl CallBook {
             .then_some(AudioBlock {
                 call_id,
                 system: &self.system,
-                talkgroup: call.talkgroup,
+                talkgroups: &call.talkgroups,
                 sequence,
                 pcm: &self.pcm,
             })
+    }
+
+    /// Record a patch change made at `now` and return the event to send
+    /// every client, with the patch's `patch_started` to replay to clients
+    /// that join later, or `None` once it has ended. Both are keyed by the
+    /// supergroup, the first value returned.
+    ///
+    /// A replayed `patch_started` keeps the time the patch started and
+    /// carries its current members.
+    pub fn patch(&mut self, event: &PatchEvent, now: SystemTime) -> (u32, Event, Option<Event>) {
+        let change = event.change();
+        let supergroup = u32::from(change.supergroup.value());
+        let patch = Patch {
+            system: self.system.clone(),
+            supergroup,
+            members: wire_talkgroups(&change.members),
+            timestamp_ms: unix_millis(now),
+        };
+        let (event, replay) = match event {
+            PatchEvent::Started(_) => (Event::PatchStarted(patch.clone()), Some(patch)),
+            PatchEvent::Updated(_) => {
+                // Keep the start time; a patch never started here is
+                // replayed from this update.
+                let replay = self.patches.get(&supergroup).map_or_else(
+                    || patch.clone(),
+                    |started| Patch {
+                        members: patch.members.clone(),
+                        ..started.clone()
+                    },
+                );
+                (Event::PatchUpdated(patch), Some(replay))
+            }
+            PatchEvent::Ended(_) => (Event::PatchEnded(patch), None),
+        };
+        match &replay {
+            Some(started) => self.patches.insert(supergroup, started.clone()),
+            None => self.patches.remove(&supergroup),
+        };
+        (supergroup, event, replay.map(Event::PatchStarted))
     }
 
     /// Number of open calls.
@@ -236,13 +294,24 @@ impl Servers {
 
 impl EventSink for Servers {
     fn handle(&mut self, event: DecoderEvent) -> bool {
-        if let DecoderEvent::Call(call) = &event {
-            if let Some(wire) = self.wire.as_mut() {
-                wire.handle_call(call);
+        match &event {
+            DecoderEvent::Call(call) => {
+                if let Some(wire) = self.wire.as_mut() {
+                    wire.handle_call(call);
+                }
+                if let Some(web) = self.web.as_mut() {
+                    web.handle_call(call);
+                }
             }
-            if let Some(web) = self.web.as_mut() {
-                web.handle_call(call);
+            DecoderEvent::Patch(patch) => {
+                if let Some(wire) = self.wire.as_mut() {
+                    wire.handle_patch(patch);
+                }
+                if let Some(web) = self.web.as_mut() {
+                    web.handle_patch(patch);
+                }
             }
+            _ => {}
         }
         true
     }
@@ -251,6 +320,14 @@ impl EventSink for Servers {
 /// Map the engine's call id to the wire's.
 pub fn wire_call_id(id: EngineCallId) -> CallId {
     CallId(id.value())
+}
+
+/// Talkgroups as the wire's numbers, in order.
+fn wire_talkgroups(talkgroups: &[TalkgroupId]) -> Vec<u32> {
+    talkgroups
+        .iter()
+        .map(|talkgroup| u32::from(talkgroup.value()))
+        .collect()
 }
 
 /// Map the engine's end reason to the wire's.
@@ -274,7 +351,8 @@ pub fn unix_millis(time: SystemTime) -> u64 {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use trunker::p25::types::{Frequency, SourceId, TalkgroupId};
+    use trunker::p25::types::{Frequency, SourceId};
+    use trunker::patch::PatchChange;
 
     const STARTED_MS: u64 = 1_700_000_000_000;
 
@@ -288,6 +366,7 @@ mod tests {
             encrypted,
             emergency: false,
             priority: Some(4),
+            patched_talkgroups: Vec::new(),
         }
     }
 
@@ -343,14 +422,105 @@ mod tests {
     }
 
     #[test]
+    fn a_patched_call_lists_its_members_and_routes_audio_by_them() {
+        let mut book = CallBook::new("srrcs".into());
+        let patched = CallStart {
+            talkgroup: TalkgroupId::new(3571),
+            patched_talkgroups: vec![TalkgroupId::new(3565), TalkgroupId::new(3571)],
+            ..start(7, false)
+        };
+        let (_, event) = book.start(&patched);
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["talkgroup"], 3571);
+        assert_eq!(json["patched_talkgroups"], serde_json::json!([3565, 3571]));
+        assert!(book.level_audio(&audio(7, 0)).is_none());
+        let block = book.level_audio(&audio(7, 1)).unwrap();
+        assert_eq!(block.talkgroups, [3571, 3565, 3571]);
+        let (_, _, last) = book.end(&call_end(7));
+        assert_eq!(
+            last.unwrap().talkgroups,
+            [3571, 3565, 3571],
+            "last block too"
+        );
+    }
+
+    fn patch_change(members: &[u16], seconds: u64) -> PatchChange {
+        PatchChange {
+            supergroup: TalkgroupId::new(3327),
+            members: members.iter().copied().map(TalkgroupId::new).collect(),
+            stream_time: Duration::from_secs(seconds),
+        }
+    }
+
+    fn at_ms(milliseconds: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_millis(milliseconds)
+    }
+
+    #[test]
+    fn patch_events_map_to_wire_events_and_replays() {
+        let mut book = CallBook::new("srrcs".into());
+        let started = PatchEvent::Started(patch_change(&[3327], 0));
+        let (supergroup, event, replay) = book.patch(&started, at_ms(STARTED_MS));
+        assert_eq!(supergroup, 3327);
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({
+                "type": "patch_started", "system": "srrcs", "supergroup": 3327,
+                "members": [3327], "timestamp_ms": STARTED_MS
+            })
+        );
+        assert_eq!(replay.as_ref(), Some(&event));
+
+        let updated = PatchEvent::Updated(patch_change(&[3327, 3329], 1));
+        let (_, event, replay) = book.patch(&updated, at_ms(STARTED_MS + 700));
+        let Event::PatchUpdated(patch) = event else {
+            panic!("not an update: {event:?}");
+        };
+        assert_eq!(
+            (patch.members, patch.timestamp_ms),
+            (vec![3327, 3329], STARTED_MS + 700)
+        );
+        let Some(Event::PatchStarted(replay)) = replay else {
+            panic!("an active patch is replayed as started");
+        };
+        assert_eq!(
+            (replay.members, replay.timestamp_ms),
+            (vec![3327, 3329], STARTED_MS),
+            "current members, original start"
+        );
+
+        let ended = PatchEvent::Ended(patch_change(&[3327, 3329], 40));
+        let (_, event, replay) = book.patch(&ended, at_ms(STARTED_MS + 40_000));
+        assert!(matches!(event, Event::PatchEnded(_)), "{event:?}");
+        assert!(replay.is_none(), "an ended patch is not replayed");
+        assert!(book.patches.is_empty());
+    }
+
+    #[test]
+    fn an_update_of_a_patch_never_started_is_replayed_from_the_update() {
+        let mut book = CallBook::new("srrcs".into());
+        let updated = PatchEvent::Updated(patch_change(&[3327, 3329], 1));
+        let (_, _, replay) = book.patch(&updated, at_ms(5));
+        let Some(Event::PatchStarted(replay)) = replay else {
+            panic!("replayed as started");
+        };
+        assert_eq!((replay.members, replay.timestamp_ms), (vec![3327, 3329], 5));
+    }
+
+    #[test]
     fn audio_is_leveled_one_block_behind_and_flushed_at_the_end() {
         let mut book = CallBook::new("srrcs".into());
         book.start(&start(7, false));
         assert!(book.level_audio(&audio(7, 0)).is_none(), "first block held");
         let block = book.level_audio(&audio(7, 1)).unwrap();
         assert_eq!(
-            (block.call_id, block.system, block.talkgroup, block.sequence),
-            (CallId(7), "srrcs", 4101, 0)
+            (
+                block.call_id,
+                block.system,
+                block.talkgroups,
+                block.sequence
+            ),
+            (CallId(7), "srrcs", &[4101][..], 0)
         );
         assert_eq!(block.pcm, [1600; AUDIO_FRAME_SAMPLES], "fixed gain");
         assert_eq!(released(&mut book, 7, 2), Some((7, 1)));

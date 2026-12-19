@@ -83,7 +83,33 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// Last change (#180, #181: AABC-E protocol fields), on top of #145 below. The decode is the
+// Last change (#174: supergroup patches), on top of #180 below. The decode
+// is the same: voice frames (59,296), calls (331), talkgroups, voice
+// frequencies and all 12,151 TSBKs are unchanged and in place. Lines
+// 94,397 -> 94,407. With the patch lines and the new field removed, the
+// output is byte-identical to before. The changes:
+// - 10 new lines, 5 patch_started and 5 patch_ended. 3571 (3565, 3571),
+//   3705 (3705, 3707) and 3327 (3327, 3329) start at 0.2-0.6 s and last
+//   the whole run. 4013 (4013 alone) runs 19.2-27.9 s and 103.6-107.1 s;
+//   each time it ends at the first of three MOT_GRG_DEL_CMD (0x01/$90)
+//   naming 4013, a few hundred ms after its last announcement. Standard
+//   grants of 4013 follow (the first at 49.4 s and 110.5 s).
+// - The 6 MOT_GRG_DEL_CMD lines, UNKNOWN with raw data 0FAD0FAD0FAD0FAD
+//   before, now carry supergroup 4013 and talkgroups [4013, 4013, 4013].
+// - 6,851 lines of calls granted on an active supergroup gain
+//   patched_talkgroups: 4,878 voice_frame, 1,151 link_control, 524
+//   data_fragment, 259 crypto_control and 39 voice_header (3571 4,005,
+//   3705 1,276, 3327 973, 4013 597). The 42 call_quality lines of those
+//   calls (not in the digest) gain it too. 4013's calls on standard grants
+//   are not labelled.
+// tools/score.py --extends against the #180 decode: the other 12,145
+// TSBKs match in order with no value changed; the 6 delete commands show
+// as 6 missing (UNKNOWN) and 6 extra (MOT_GRG_DEL_CMD) at the same
+// places; line kinds only in B: MOT_GRG_DEL_CMD 6, patch_started 5,
+// patch_ended 5.
+//
+
+// Change before (#180, #181: AABC-E protocol fields), on top of #145. The decode is the
 // same; only TSBK fields change, so voice frames (59,296), calls (331),
 // talkgroups, voice frequencies, TSBK lines (12,151) and lines (94,397)
 // are unchanged, and every TSBK is in its old place. Of the 94,397
@@ -112,34 +138,14 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // grant_options: 11 encrypted, exactly the 11 calls whose frames are
 // encrypted; 51 null (11 calls set up by grant updates only, and the 40
 // supergroup calls set up by MOT_GRG_CN_GRANT, which carry no options).
-//
-
-// Change before (#145: the FFT channelizer replaces the per-channel NCO and
-// decimation cascade; same filter, computed per block). Voice frames
-// (59,296), calls (331), talkgroups, voice frequencies and every TSBK
-// (12,151, in order and unchanged) are the same. 40 lines are new: link
-// control words at the start of calls (35 GRP_V_CH_USR, each naming its
-// call's talkgroup, and 5 UNT_ANS_REQ), because a channel now starts with
-// the channelizer block its grant was decoded in, up to 4.5 ms before the
-// grant, where the DDC started at the grant: 851.2625 +4, 851.325 +4,
-// 851.3875 +1, 851.625 +1, 851.65 +3, 851.75 +2, 851.8 +3, 851.825 +2,
-// 852.3 +4, 852.4625 +1, 852.575 +2, 852.6875 +2, 852.7375 +1, 853.1625
-// +1, 853.2625 +2, 853.6125 +1, 853.7125 +2, 853.8 +3, 853.9 +1. 25 voice
-// frames on weak channels change in place, as each channel's IF is now
-// sampled at fixed instants rather than from its grant (851.625 7,
-// 851.825 11, 851.85 1, 852.7375 3, 853.1625 3; 157 -> 154 bit errors in
-// all, 56,588 -> 56,590 clean frames). 851.825's impaired share moves
-// 2.64% -> 2.68% (one frame); no other channel's moves. Lines 94,357 ->
-// 94,397. docs/DECODER.md ("Gold Baseline History") keeps the receiver
-// round's account.
 
 /// FNV-1a digest of the default JSON output (every line), on an x86_64
 /// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for
 /// the CPU at run time, and another CPU's rounding may change a few
 /// marginal frames.
-const EXPECTED_DECODE_DIGEST: u64 = 0xfe55_7d3d_272e_f2c3;
+const EXPECTED_DECODE_DIGEST: u64 = 0xa7b1_7c34_216c_26eb;
 /// JSON lines in the default output.
-const EXPECTED_LINES: usize = 94_397;
+const EXPECTED_LINES: usize = 94_407;
 
 /// `voice_frame` lines in the decode.
 const EXPECTED_VOICE_FRAMES: usize = 59_296;

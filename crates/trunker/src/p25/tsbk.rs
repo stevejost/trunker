@@ -185,11 +185,22 @@ pub const SERVICE_TYPE_EMERGENCY_ALARM: u8 = 0x27;
 /// Motorola (MFID $90) group regroup messages, the only vendor messages
 /// parsed into typed payloads.
 ///
-/// Layouts follow OP25 `tk_p25.py`, checked against SRRCS traffic.
+/// No public text defines them; the layouts rest on SRRCS traffic (#173,
+/// #174). Every MOT_GRG_ADD_CMD supergroup is the supergroup of later
+/// MOT_GRG_CN_GRANT and _UPDT grants, whose channels carry that
+/// supergroup's calls, and the ADD slots hold only its talkgroups,
+/// repeating an ID to fill unused slots. MOT_GRG_DEL_CMD rests on the RUSH
+/// gold recording (#174): two regroupings of one talkgroup each end with
+/// three 0x01/$90 TSBKs, 0.3 to 0.5 s after the last ADD, in the ADD
+/// layout and naming the same supergroup and talkgroups; the system then
+/// grants that talkgroup with standard grants. Other decoders were
+/// compared on behaviour only (CLAUDE.md clean room).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MotorolaGroupRegroupOpcode {
     /// Group regroup add command, MOT_GRG_ADD_CMD (0x00).
     Add,
+    /// Group regroup delete command, MOT_GRG_DEL_CMD (0x01).
+    Delete,
     /// Group regroup channel grant, MOT_GRG_CN_GRANT (0x02).
     ChannelGrant,
     /// Group regroup channel grant update, MOT_GRG_CN_GRANT_UPDT (0x03).
@@ -202,6 +213,7 @@ impl MotorolaGroupRegroupOpcode {
     fn from_raw(opcode: u8) -> Option<Self> {
         match opcode {
             0x00 => Some(Self::Add),
+            0x01 => Some(Self::Delete),
             0x02 => Some(Self::ChannelGrant),
             0x03 => Some(Self::ChannelGrantUpdate),
             _ => None,
@@ -212,6 +224,7 @@ impl MotorolaGroupRegroupOpcode {
     fn name(self) -> &'static str {
         match self {
             Self::Add => "MOT_GRG_ADD_CMD",
+            Self::Delete => "MOT_GRG_DEL_CMD",
             Self::ChannelGrant => "MOT_GRG_CN_GRANT",
             Self::ChannelGrantUpdate => "MOT_GRG_CN_GRANT_UPDT",
         }
@@ -499,6 +512,16 @@ pub enum TsbkPayload {
         /// talkgroup or hold the supergroup itself.
         talkgroups: [TalkgroupId; 3],
     },
+    /// Motorola group regroup delete command (MOT_GRG_DEL_CMD, 0x01/$90):
+    /// takes talkgroups out of a supergroup. Same layout as the add
+    /// command; carries no channel.
+    MotorolaGroupRegroupDelete {
+        /// Supergroup the talkgroups are taken out of.
+        supergroup: TalkgroupId,
+        /// Talkgroups taken out, exactly as transmitted. Slots may repeat
+        /// a talkgroup or hold the supergroup itself.
+        talkgroups: [TalkgroupId; 3],
+    },
     /// Motorola group regroup channel grant (MOT_GRG_CN_GRANT, 0x02/$90):
     /// a supergroup call keyed up on a channel.
     MotorolaGroupRegroupChannelGrant {
@@ -648,6 +671,7 @@ fn parse_payload(header: &TsbkHeader, data: &[u8; 12]) -> TsbkPayload {
     }
     match header.motorola_opcode() {
         Some(MotorolaGroupRegroupOpcode::Add) => parse_motorola_group_regroup_add(data),
+        Some(MotorolaGroupRegroupOpcode::Delete) => parse_motorola_group_regroup_delete(data),
         Some(MotorolaGroupRegroupOpcode::ChannelGrant) => {
             parse_motorola_group_regroup_channel_grant(data)
         }
@@ -1091,14 +1115,33 @@ fn parse_identifier_update_tdma(data: &[u8; 12]) -> TsbkPayload {
 ///
 /// Layout bytes 2-9: [supergroup(2), tg_1(2), tg_2(2), tg_3(2)]
 fn parse_motorola_group_regroup_add(data: &[u8; 12]) -> TsbkPayload {
+    let (supergroup, talkgroups) = regroup_talkgroups(data);
     TsbkPayload::MotorolaGroupRegroupAdd {
-        supergroup: TalkgroupId::new(u16::from_be_bytes([data[2], data[3]])),
-        talkgroups: [
-            TalkgroupId::new(u16::from_be_bytes([data[4], data[5]])),
-            TalkgroupId::new(u16::from_be_bytes([data[6], data[7]])),
-            TalkgroupId::new(u16::from_be_bytes([data[8], data[9]])),
-        ],
+        supergroup,
+        talkgroups,
     }
+}
+
+/// Parse Motorola group regroup delete command (0x01/$90).
+///
+/// Layout bytes 2-9, as the add command: [supergroup(2), tg_1(2), tg_2(2),
+/// tg_3(2)]
+fn parse_motorola_group_regroup_delete(data: &[u8; 12]) -> TsbkPayload {
+    let (supergroup, talkgroups) = regroup_talkgroups(data);
+    TsbkPayload::MotorolaGroupRegroupDelete {
+        supergroup,
+        talkgroups,
+    }
+}
+
+/// The supergroup (bytes 2-3) and three talkgroup slots (bytes 4-9) of a
+/// regroup add or delete command.
+fn regroup_talkgroups(data: &[u8; 12]) -> (TalkgroupId, [TalkgroupId; 3]) {
+    let talkgroup_at = |i: usize| TalkgroupId::new(u16::from_be_bytes([data[i], data[i + 1]]));
+    (
+        talkgroup_at(2),
+        [talkgroup_at(4), talkgroup_at(6), talkgroup_at(8)],
+    )
 }
 
 /// Parse Motorola group regroup channel grant (0x02/$90).
@@ -1394,6 +1437,24 @@ mod tests {
     }
 
     #[test]
+    fn parse_motorola_group_regroup_delete() {
+        // As on RUSH: every slot names the one-talkgroup supergroup 4013.
+        let body = [0x0F, 0xAD, 0x0F, 0xAD, 0x0F, 0xAD, 0x0F, 0xAD];
+        let parsed = parse(&make_tsbk(0x81, MFID_MOTOROLA, body)).unwrap();
+        assert_eq!(parsed.header.message_name(), "MOT_GRG_DEL_CMD");
+        match parsed.payload {
+            TsbkPayload::MotorolaGroupRegroupDelete {
+                supergroup,
+                talkgroups,
+            } => {
+                assert_eq!(supergroup.value(), 4013);
+                assert_eq!(talkgroups.map(TalkgroupId::value), [4013; 3]);
+            }
+            other => panic!("expected MotorolaGroupRegroupDelete, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn parse_motorola_group_regroup_channel_grant() {
         let body = [0x00, 0x00, 0xCF, 0x0E, 0x79, 0x23, 0x45, 0x67];
         let parsed = parse(&make_tsbk(0x82, MFID_MOTOROLA, body)).unwrap();
@@ -1492,6 +1553,7 @@ mod tests {
                 "GroupVoiceChannelGrantUpdateExplicit"
             }
             TsbkPayload::MotorolaGroupRegroupAdd { .. } => "MotorolaGroupRegroupAdd",
+            TsbkPayload::MotorolaGroupRegroupDelete { .. } => "MotorolaGroupRegroupDelete",
             TsbkPayload::MotorolaGroupRegroupChannelGrant { .. } => {
                 "MotorolaGroupRegroupChannelGrant"
             }
@@ -1524,6 +1586,12 @@ mod tests {
                 MFID_MOTOROLA,
                 "MOT_GRG_ADD_CMD",
                 "MotorolaGroupRegroupAdd",
+            ),
+            (
+                0x01,
+                MFID_MOTOROLA,
+                "MOT_GRG_DEL_CMD",
+                "MotorolaGroupRegroupDelete",
             ),
             (0x00, MFID_OTHER_VENDOR, "UNKNOWN", "Unknown"),
             (

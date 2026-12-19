@@ -162,6 +162,11 @@ pub struct CallStart {
     /// Service priority, 1 (lowest) to 7 (highest), when a grant or link
     /// control carried one (TIA-102.AABC-E §2.3.24).
     pub priority: Option<u8>,
+    /// When the talkgroup is the supergroup of an active patch (#174),
+    /// the patched talkgroups, ascending; otherwise empty. The call
+    /// stream knows no patches and leaves it empty; the trunked decoder
+    /// fills it in from its [`PatchTable`](crate::patch::PatchTable).
+    pub patched_talkgroups: Vec<TalkgroupId>,
 }
 
 /// One 20 ms block of decoded call audio.
@@ -947,6 +952,7 @@ fn call_start(call: &Call) -> CallStart {
         encrypted: call.encrypted,
         emergency: call.emergency,
         priority: call_priority(call),
+        patched_talkgroups: Vec::new(),
     }
 }
 

@@ -295,19 +295,33 @@ fn subscription(config: &ListenConfig) -> Command {
     Command::Subscribe { targets }
 }
 
-/// Where to play a call, or `None` if it was not asked for.
-fn pan_for(config: &ListenConfig, system: &str, talkgroup: u32) -> Option<Pan> {
+/// Where to play a call on `talkgroup`, or `None` if it was not asked
+/// for.
+///
+/// A call on a patched supergroup (#174) is asked for when its talkgroup
+/// or any of its patch's members, `patched_talkgroups`, is. It plays where
+/// its own talkgroup is placed, else where the first `--talkgroup` that
+/// names a member is.
+fn pan_for(
+    config: &ListenConfig,
+    system: &str,
+    talkgroup: u32,
+    patched_talkgroups: &[u32],
+) -> Option<Pan> {
     if config.targets.is_empty() {
         return Some(Pan::CENTER);
     }
     if system != config.system {
         return None;
     }
-    config
-        .targets
-        .iter()
-        .find(|target| target.talkgroup == talkgroup)
-        .map(|target| target.pan)
+    let targets = &config.targets;
+    let own = targets.iter().find(|target| target.talkgroup == talkgroup);
+    let member = || {
+        targets
+            .iter()
+            .find(|target| patched_talkgroups.contains(&target.talkgroup))
+    };
+    own.or_else(member).map(|target| target.pan)
 }
 
 /// Read frames until the connection fails; returns why it stopped.
@@ -397,8 +411,16 @@ fn handle_event(
             call_id,
             system,
             talkgroup,
+            patched_talkgroups,
             ..
-        }) => start_call(mixer, config, call_id, &system, talkgroup),
+        }) => start_call(
+            mixer,
+            config,
+            call_id,
+            &system,
+            talkgroup,
+            &patched_talkgroups,
+        ),
         // Every end reason, known or not, ends the call.
         Ok(Event::CallEnd { call_id, .. }) => lock(mixer).end_call(call_id),
         // The server sends no more audio for a call once it is encrypted.
@@ -413,22 +435,31 @@ fn handle_event(
             tracing::info!(?call_id, "call became encrypted: no more audio");
             lock(mixer).end_call(call_id);
         }
-        // Logged above; the mixer does not need the talker or labels.
-        Ok(Event::CallUpdate { .. } | Event::Unknown) => {}
+        // Logged above; the mixer does not need the talker, labels or
+        // patches (a call carries its patch in its `call_start`).
+        Ok(
+            Event::CallUpdate { .. }
+            | Event::PatchStarted(_)
+            | Event::PatchUpdated(_)
+            | Event::PatchEnded(_)
+            | Event::Unknown,
+        ) => {}
         Err(error) => tracing::warn!(%error, "ignoring malformed event"),
     }
     Ok(())
 }
 
-/// Register a call with the mixer if it was asked for.
+/// Register a call with the mixer if it was asked for: by its talkgroup,
+/// or by a member of its patch, `patched_talkgroups`.
 fn start_call(
     mixer: &Mutex<CallMixer>,
     config: &ListenConfig,
     call_id: CallId,
     system: &str,
     talkgroup: u32,
+    patched_talkgroups: &[u32],
 ) {
-    let Some(pan) = pan_for(config, system, talkgroup) else {
+    let Some(pan) = pan_for(config, system, talkgroup, patched_talkgroups) else {
         return;
     };
     match OpusFrameDecoder::new() {
@@ -580,7 +611,7 @@ mod tests {
     fn no_talkgroups_subscribes_all_centred() {
         let config = config(&[]);
         assert_eq!(subscription(&config), Command::SubscribeAll);
-        assert_eq!(pan_for(&config, "anything", 7), Some(Pan::CENTER));
+        assert_eq!(pan_for(&config, "anything", 7, &[]), Some(Pan::CENTER));
     }
 
     #[test]
@@ -597,9 +628,54 @@ mod tests {
     #[test]
     fn pan_for_matches_talkgroup_and_system() {
         let config = config(&["1:L", "2:R"]);
-        assert_eq!(pan_for(&config, "srrcs", 2), Some(Pan::RIGHT));
-        assert_eq!(pan_for(&config, "srrcs", 3), None, "not subscribed");
-        assert_eq!(pan_for(&config, "other", 1), None, "wrong system");
+        assert_eq!(pan_for(&config, "srrcs", 2, &[]), Some(Pan::RIGHT));
+        assert_eq!(pan_for(&config, "srrcs", 3, &[]), None, "not subscribed");
+        assert_eq!(pan_for(&config, "other", 1, &[]), None, "wrong system");
+    }
+
+    #[test]
+    fn pan_for_a_supergroup_call_matches_a_member() {
+        let members_only = config(&["3565:L", "3329:R"]);
+        // Supergroup 3571 patched with 3565: played where 3565 is.
+        let pan = |system, members: &[u32]| pan_for(&members_only, system, 3571, members);
+        assert_eq!(pan("srrcs", &[3565, 3571]), Some(Pan::LEFT));
+        assert_eq!(pan("srrcs", &[3571]), None, "no member asked for");
+        assert_eq!(pan("other", &[3565]), None, "wrong system");
+        // The call's own talkgroup wins over a member.
+        let own_first = config(&["3565:L", "3571:R"]);
+        assert_eq!(
+            pan_for(&own_first, "srrcs", 3571, &[3565, 3571]),
+            Some(Pan::RIGHT)
+        );
+    }
+
+    #[test]
+    fn member_keyed_listener_plays_supergroup_calls() {
+        let config = config(&["3565:L"]);
+        let mixer = Mutex::new(CallMixer::new(2));
+        let mut events = Vec::new();
+        let mut patched = call_start(5, 3571);
+        if let Event::CallStart {
+            patched_talkgroups, ..
+        } = &mut patched
+        {
+            *patched_talkgroups = vec![3565, 3571];
+        }
+        let patch = Event::PatchStarted(trunker_wire::Patch {
+            system: "srrcs".into(),
+            supergroup: 3571,
+            members: vec![3565, 3571],
+            timestamp_ms: 0,
+        });
+        for event in [patch, call_start(6, 3571), patched] {
+            let payload = serde_json::to_vec(&event).unwrap();
+            handle_event(&payload, &mixer, &config, &mut events).unwrap();
+        }
+        let text = String::from_utf8(events).unwrap();
+        assert_eq!(text.lines().count(), 3, "every event logged: {text}");
+        assert!(text.lines().next().unwrap().contains("\"patch_started\""));
+        // Call 6 is on 3571 without a patch: not asked for.
+        assert_eq!(lock(&mixer).call_count(), 1, "only the patched call plays");
     }
 
     // -- Event handling --
@@ -873,6 +949,7 @@ mod tests {
             encrypted: false,
             emergency: false,
             priority: None,
+            patched_talkgroups: Vec::new(),
         }
     }
 

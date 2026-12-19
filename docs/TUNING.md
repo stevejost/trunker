@@ -61,7 +61,7 @@ the next build overwrites it in place.
 ### Scoring and comparing
 
 ```text
-tools/score.py RUN [RUN_B] [--weak 851.625,851.825,852.7375,853.1625] [--json]
+tools/score.py RUN [RUN_B] [--weak 851.625,851.825,852.7375,853.1625] [--extends] [--json]
 ```
 
 A run is a JSONL file or a cache entry directory. For one run it prints:
@@ -95,10 +95,29 @@ counts as `filled`, not as a difference. It reports:
 | `changed` | Matched, but a frequency changed other than from `null` (A/B line numbers) |
 
 The check passes when nothing is missing, moved or changed; extra lines
-are allowed. The exit status is 2 when it fails, 0 otherwise.
+are allowed. The exit status is 2 when it fails, 0 otherwise. It also
+lists the line kinds (a `type`, or a TSBK's message name) that only one
+run has, so new event lines such as `patch_started` show as added kinds.
+
+For a round that adds JSON fields (#196), `--extends` matches B's TSBKs
+to A's on the keys A uses for that message name only. It lists the keys B
+adds, per message name or line type, with B line counts and example
+values. Unmatched lines of the same name in the same gap are paired, and
+their differing values (a key B dropped shows as `"(absent)"`) are listed
+per key under `values changed`, so an intended change such as a
+`system_time` format stands out; changed values still fail the check.
+Example values are kept only for keys on the allowlist in `score.py`
+(`SHOWN_KEYS`: talkgroups, channels and frequencies, system and site,
+times, call flags and quality figures). Every other key shows
+`(values not shown)`: unit addresses (`source`, `target`, DENY_RSP's
+`additional`), raw payloads that can embed them (`data`, `lc_data`) and
+any key a round adds that is not on the list. A line of A found
+elsewhere in B is `moved` and takes that B line, so it is neither paired
+nor extra.
 
 `--json` prints the same figures as one JSON object (`channels`, `classes`,
-`totals` for one run; `a`, `b`, `delta` and `tsbk` for two) for scripts.
+`totals` for one run; `a`, `b`, `delta`, `kinds` and `tsbk` for two, plus
+`added_keys` with `--extends`) for scripts.
 
 ### Gold tests on a cached decode
 
