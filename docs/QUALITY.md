@@ -11,7 +11,10 @@ The figures fall in two groups:
   corrected, repeated, muted or silence. Frames that never decoded are
   counted as lost. The transmitter's end-of-transmission fill is counted
   apart, as fill, and in no other figure (see
-  [below](#the-end-of-transmission-fill-221)).
+  [below](#the-end-of-transmission-fill-221)). The frames it sends in
+  place of speech mid-transmission are counted apart too, as source
+  erasures: loss for the listener, not for the receiver (see
+  [below](#source-erasures-224)).
 - **Why.** The demodulator measures how far each symbol lands from its
   ideal point (EVM), the phase or deviation error, an SNR estimate, and the
   received power. It does this only while it is synced to a data unit.
@@ -32,7 +35,7 @@ quality: vf=812 impaired=4.2% snr=13.8dB worst=852.7375/18.3%
 
 | Part | Meaning |
 |------|---------|
-| `vf` | Voice frames decoded, fill excluded. |
+| `vf` | Voice frames decoded, source erasures included, fill excluded. |
 | `impaired` | Share of the frames that were impaired (see below). |
 | `snr` | SNR estimate. |
 | `worst` | The channel with the highest impaired share, among channels expecting at least 100 frames. |
@@ -42,7 +45,7 @@ A dash means there was nothing to measure.
 ## `call_quality`
 
 ```jsonl
-{"type":"call_quality","call_id":12,"frequency":851.625,"talkgroup":3277,"source":1001,"encrypted":false,"grant_options":{"service_options":4,"emergency":false,"encrypted":false,"duplex":false,"packet":false,"priority":4},"frames_expected":640,"clean":300,"corrected":250,"repeated":40,"muted":0,"silence":2,"fill":3,"lost":48,"clean_pct":46.88,"corrected_pct":39.06,"repeated_pct":6.25,"muted_pct":0.0,"lost_pct":7.5,"impaired_pct":13.75,"corrected_bits_mean":1.66,"fec_ber_pct":1.21,"symbols":1000,"evm_pct":23.56,"evm_db":-12.6,"phase_error_rms_deg":13.5,"deviation_error_rms_hz":null,"snr_est_db":14.1,"power_dbfs":-40.0,"sync_losses":4,"ldus_missed":5,"mos_estimate":1.5}
+{"type":"call_quality","call_id":12,"frequency":851.625,"talkgroup":3277,"source":1001,"encrypted":false,"grant_options":{"service_options":4,"emergency":false,"encrypted":false,"duplex":false,"packet":false,"priority":4},"frames_expected":640,"clean":300,"corrected":250,"repeated":40,"muted":0,"silence":2,"fill":3,"source_erasure":0,"lost":48,"clean_pct":46.88,"corrected_pct":39.06,"repeated_pct":6.25,"muted_pct":0.0,"lost_pct":7.5,"impaired_pct":13.75,"corrected_bits_mean":1.66,"fec_ber_pct":1.21,"symbols":1000,"evm_pct":23.56,"evm_db":-12.6,"phase_error_rms_deg":13.5,"deviation_error_rms_hz":null,"snr_est_db":14.1,"power_dbfs":-40.0,"sync_losses":4,"ldus_missed":5,"mos_estimate":1.5}
 ```
 
 | Field | Unit | Meaning |
@@ -54,18 +57,19 @@ A dash means there was nothing to measure.
 | `source` | | Radio ID of the talker, or null if it was never known. |
 | `encrypted` | | True if most frames came from encrypted transmissions. The vote uses the header's ALGID, the LDU2 ALGID and the link control's encryption bit. Encrypted frames are never classed as repeated or silence by their content. On late entry (no header), the frames of the first LDU are classified before any vote arrives and count as clear, so an encrypted call joined late shows some repeated or silence frames from its ciphertext. |
 | `grant_options` | | The service options of the call's latest grant (TIA-102.AABC-E §2.3.24): the raw `service_options` octet and its `emergency`, `encrypted` (protected), `duplex`, `packet` and `priority` fields. Null when the call was set up only by grant updates, which carry no service options. `encrypted` here is what the grant announced; the top-level `encrypted` is what the frames showed. |
-| `frames_expected` | frames | Decoded plus lost, fill excluded. One frame is 20 ms of audio. |
+| `frames_expected` | frames | Decoded (source erasures included) plus lost, fill excluded. One frame is 20 ms of audio. |
 | `clean` | frames | Decoded with no bit errors corrected. |
 | `corrected` | frames | FEC corrected some bit errors, and the vocoder played the frame. |
-| `repeated` | frames | The vocoder repeats the previous frame instead. This happens when the frame is invalid (b0 is not 0 to 207, or 216 to 219), or when it has too many errors (e0 ≥ 2 and eT ≥ 10 + 40·εR). The listener hears a stutter. A run of the transmitter's `FC0` vector that is not proven to be the end-of-transmission fill stays here, but trunker plays it as silence (see [Playback](#the-end-of-transmission-fill-221)): for those frames the figure counts source loss, not a heard repeat. |
+| `repeated` | frames | The vocoder repeats the previous frame instead. This happens when the frame is invalid (b0 is not 0 to 207, or 216 to 219), or when it has too many errors (e0 ≥ 2 and eT ≥ 10 + 40·εR). The listener hears a stutter. A run of the transmitter's `FC0` vector that is proven neither the end-of-transmission fill nor a source erasure stays here, but trunker plays it as silence (see [Playback](#the-end-of-transmission-fill-221)): for those frames the figure counts source loss, not a heard repeat. |
 | `muted` | frames | Muted, because the error rate εR is above 0.0875. |
 | `silence` | frames | Silence frames: b0 is 216 to 219, the values TIA-102.BAAA-B §3 reserves to encode silence. Not damage. |
 | `fill` | frames | The transmitter's end-of-transmission fill (#221): decoded, but not speech, so it is in no other count or figure, including `frames_expected`, the percentages, `corrected_bits_mean`, `fec_ber_pct` and `mos_estimate`. See [below](#the-end-of-transmission-fill-221). |
+| `source_erasure` | frames | The transmitter's `FC0` vector sent in place of speech, with clean speech after it (#224): received as sent, so not in `repeated` or `impaired_pct`, but no speech for the listener, so loss in `mos_estimate`. In `frames_expected`. See [below](#source-erasures-224). |
 | `lost` | frames | Never decoded. A frame is lost when its whole LDU was missed between two LDUs of one transmission. It is also lost when its LDU ended before all 9 frames decoded, through a Golay failure or lost sync. LDUs missed before a transmission's first decoded LDU or after its last one are not counted, nor is a final partial LDU when the call ends by timeout with no terminator or next NID. So `lost` is a lower bound, most of all on weak channels. |
 | `*_pct` | % | Each count above as a share of `frames_expected` (2 decimals). |
-| `impaired_pct` | % | (repeated + muted + lost) / frames_expected. This is the headline figure. |
-| `corrected_bits_mean` | bits | Bit errors corrected per decoded frame, fill excluded. |
-| `fec_ber_pct` | % | Corrected bits over the protected bits of the decoded frames (137 per frame), fill excluded. |
+| `impaired_pct` | % | (repeated + muted + lost) / frames_expected: what the receive path damaged or lost. Source erasures arrived as sent, so they are not in it. This is the headline figure. |
+| `corrected_bits_mean` | bits | Bit errors corrected per decoded frame. The fill and the source erasures' own corrected bits (15 per `FC0` frame, not channel errors) are excluded. |
+| `fec_ber_pct` | % | Corrected bits over the protected bits of the decoded frames (137 per frame), fill and source erasures' own bits excluded as above. |
 | `symbols` | symbols | Symbols measured: those inside data units. |
 | `evm_pct`, `evm_db` | %, dB | RMS error vector magnitude relative to the RMS ideal symbol. For CQPSK that is the unit circle (phase EVM). For C4FM it is the RMS of the ideal levels ±1 and ±3, √5 levels. |
 | `phase_error_rms_deg` | degrees | CQPSK: RMS phase error of the differential symbols. Null for C4FM. |
@@ -117,8 +121,9 @@ ratings of real calls. G.107's own MOS is a *conversational* estimate
 
 The calculation (`crates/trunker/src/decode/mos.rs`):
 
-1. **Loss** Ppl, in percent, is `impaired_pct`: repeated, muted and lost
-   frames over the frames expected.
+1. **Loss** Ppl, in percent: repeated, muted and lost frames and source
+   erasures over the frames expected. That is `impaired_pct` plus the
+   source erasures' share.
 2. **Effective equipment impairment** (G.107 Eq 7-29):
    Ie-eff = Ie + (95 − Ie) · Ppl / (Ppl / BurstR + Bpl).
 3. **Rating factor**: R = 93.2 − Ie-eff. 93.2 is R with every G.107
@@ -157,6 +162,9 @@ terms:
   Bpl rates.
 - *Muted* frames are lost: the decoder replaced them with comfort noise.
 - *Lost* frames are lost: they never arrived.
+- *Source erasures* are lost: they arrived, but carry no speech where
+  the talker was speaking (see below). They are no fault of the
+  receiver, which is why `impaired_pct` leaves them out.
 - *Fill* frames count neither way: they are not part of the speech
   sent (see below).
 - *Clean*, *corrected* and *silence* frames are received. A corrected
@@ -167,9 +175,10 @@ terms:
   their Ie rises by 2 to 19 at 10 dB C/I), so on a noisy channel the
   estimate errs high.
 
-One E-model Bpl covers all three kinds of loss, so a muted or lost
-frame counts the same as a repeated one. As a result `mos_estimate` is
-a fixed, falling function of `impaired_pct`; what it adds is the
+One E-model Bpl covers all four kinds of loss, so a muted or lost
+frame or a source erasure counts the same as a repeated one. As a
+result `mos_estimate` is a fixed, falling function of the loss share
+(`impaired_pct` plus the source erasures' share); what it adds is the
 opinion scale.
 
 An encrypted call has no estimate: trunker plays no audio for it, and
@@ -203,14 +212,20 @@ only when it is proven to be the end-of-transmission fill:
 - the next NID is a terminator (TDU or TDULC) that decoded, one LDU
   period after that LDU's NID, so no LDU was missed in between.
 
+A run may span LDUs, if each LDU it runs through decoded all 9 frames
+and the next LDU's NID decoded one LDU period later (none of the three
+recordings has such a run to a terminator).
+
 The frames are counted as usual as they arrive. The terminator moves
 them out of `repeated`, `silence` (and `muted`) and their corrected bits
 out of `corrected_bits`, into `fill`; the vocoder error rate εR is set
 back to its value before the run. A run the proof does not reach stays
 as it was counted: one followed by more speech, one in an LDU that lost
 a frame, one before a missed LDU or no terminator, and the part of a run
-before a frame noise turned into another vector. So the rule never hides
-RF loss; it can only leave some fill counted as loss.
+before a frame noise turned into another vector. A run followed by
+more speech is a source erasure if it qualifies (see below), or stays
+as counted. So the rule never hides RF loss; it can only leave some
+fill counted as loss.
 
 Only the two measured vectors are listed. Other systems may fill
 differently (with the BABA-A erasure, b0 = 240, or other values), and
@@ -223,19 +238,16 @@ decoded as the IMBE silence frame `040CFD7BFB7DF27B3D9E44`, the one
 SRRCS ends most of its other transmissions with, so the vocoder's own
 overlap-add fades the last speech frame out within 20 ms with no step.
 Playback cannot look ahead, so this also applies to the rare runs in
-mid-transmission (about 50 frames in 4 transmissions of the rush-hour
-capture), where the source sent no voice: they play as silence where
-BABA-A §7.7 would repeat. The quality figures still count those as
-repeated: there the `repeated` count, and so `impaired_pct` and
-`mos_estimate`, describe what a BABA-A vocoder plays, not what trunker
-plays. Whether mid-transmission runs should instead be held and
-repeated is the maintainer's call (#221).
+mid-transmission (50 frames in 4 calls of the rush-hour capture), where the transmitter sent no voice: they play as silence
+where BABA-A §7.7 would repeat (decided on #221). The quality figures
+count those as source erasures (below).
 
 The vocoder decides each frame with the classifier's own repeat and mute
 rules and updates εR on every frame it decodes, as BABA-A Eq 96
 specifies (#150). A substituted silence frame was not received, so it
-leaves the vocoder's εR where it was, as the terminator's proof leaves
-the classifier's: a proven fill changes neither. Their εR can still
+leaves the vocoder's εR where it was, as the terminator's proof (or the
+speech after a source erasure) leaves the classifier's: a proven run
+changes neither. Their εR can still
 differ, and with it which frames are `repeated` or `muted`:
 
 - after a fill run the proof does not reach, the classifier's εR
@@ -255,10 +267,75 @@ byte-identical.
 | RUSH1M (61 s) | 35 (22 / 13) | 3.33 → 3.38 | 17 → 14 | 0.87 → 0.73% |
 | OLD | 98 (75 / 23) | 3.12 → 3.50 | 20 → 4 | 1.53 → 0.89% |
 
-Still counted as repeated on the rush-hour capture: about 50 `FC0`
-frames in mid-transmission runs, and about 19 in tails split by a
-corrupted fill frame. The listener calibration of Ie and Bpl (#136)
-should be fitted on figures with the fill excluded.
+Still counted as repeated on the rush-hour capture: 19 `FC0` frames in
+tails split by a corrupted fill frame (#225). The 50 in
+mid-transmission runs are now source erasures. The listener calibration
+of Ie and Bpl (#136) should be fitted on figures with the fill
+excluded.
+
+## Source erasures (#224)
+
+SRRCS also sends the `FC0` vector in the middle of a transmission, in
+place of voice frames: single frames and short runs (1 to 10 frames)
+between clean speech frames. On the rush-hour capture there are 50 such
+frames in 20 runs in 4 clear calls, all on clean channels (851.05,
+851.325, 851.75 and 852.3; 2.0 to 3.9° phase error), and every frame
+next to them decoded with no bit errors. On RUSH1M there are 3 frames
+(851.2625), on OLD none. The speech frames either side often decode to
+nearly the same u_0, which carries the pitch (0x195, then the `FC0`
+frame, then 0x197), so the talker was speaking: the frames were lost
+before the transmitter, on the subscriber's uplink or the
+infrastructure's links, and the transmitter sent the vector in their
+place. The frames are not RF damage: each is the `FC0` pattern,
+received bit for bit. Of the 86,951 voice frames of the three
+recordings, the 399 that decode to the exact vector are all the
+received pattern itself, 0 bits off; 16 more lie 1 to 9 bits off
+(`FC0` frames with bit errors, #225), one 24 bits off, and
+every other frame 48 or more.
+
+The spec has no mid-transmission fill. b0 = 252 is reserved (BAAA-B
+§3) and invalid (BABA-A §7.7, which repeats the previous frame for it),
+and BABA-A §17 (Table 21) uses an invalid frame (b0 = 240, the rest
+zero) for the same purpose when it converts a half-rate erasure to full
+rate: a frame the source never had. So these frames are the transmitter's erasures, and
+the listener misses the speech they replace, whatever the receiver.
+
+**The rule.** A run of `FC0` frames counts as `source_erasure` when:
+
+- every frame of the run is the exact `FC0` vector after FEC, in a
+  clear transmission (a `D80` silence frame in the run makes it not
+  one: `D80` is silence, already no loss);
+- the next voice frame is clean speech: a pitch b0 (0 to 207) and no
+  corrected bits. A fill frame damaged by noise keeps most of its words
+  at their correction limit, so it does not decode clean;
+- no NID but an LDU's comes between them, and the run's LDUs decoded
+  all 9 frames and followed each other one LDU period apart, so the
+  speech is the same transmission's and no frame was lost between.
+
+The speech frame moves the run's frames out of `repeated` and their
+corrected bits out of `corrected_bits`, and sets εR back to its value
+before the run, as playback, which never fed the run to the vocoder,
+left it. A run that does not qualify (followed by a corrected, silence
+or damaged frame, or by a missed LDU, a lost frame or a terminator)
+stays as counted, or is the end-of-transmission fill.
+
+**Effect**, on the decodes of round/fill-edges against 5dba78a (the
+decoder on main d981dc2). Every line but the quality lines is
+byte-identical, and in those only `source_erasure` (new) and the four
+calls' and channels' `repeated`, `repeated_pct`, `impaired_pct`,
+`corrected_bits_mean` and `fec_ber_pct` change. `mos_estimate` does not
+change: it counted those frames as loss before, as repeated, and still
+does.
+
+| Recording | Source erasures | Channels (impaired %) | Impaired share of clear calls |
+|---|---|---|---|
+| Rush hour (304 s) | 50 in 4 calls | 851.05 0.57 → 0, 851.325 0.24 → 0, 851.75 0.18 → 0, 852.3 0.53 → 0 | 0.534 → 0.445% |
+| RUSH1M (61 s) | 3 in 2 calls | 851.2625 0.48 → 0 | 0.731 → 0.712% |
+| OLD | 0 | none | 0.892% unchanged |
+
+With them out, every rush-hour channel with less than 5° phase error
+reads 0.0% impaired; the impaired share is left on the six channels
+with 6.2 to 11° phase error.
 
 ## Reading the figures
 
