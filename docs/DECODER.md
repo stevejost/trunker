@@ -1340,3 +1340,39 @@ Voice frames:
   acquires (at 1 s, against 3 s).
 - **Receiver round (#162, #163, #108):** unchanged (11,628); 851.85 MHz
   impaired 8.30% → 7.43%.
+
+### C4FM path (`--modulation c4fm`; no gold test)
+
+The default is CQPSK, so these decodes are not gold baselines; they are
+kept so that C4FM changes are explained too.
+
+- **#158 (BAAA-B §8.6 integrate-and-dump, sync-led timing):** the CQPSK
+  output of RUSH, RUSH1M, OLD and the control channel capture is
+  byte-identical. Through the C4FM path:
+  - Control channel capture: 932 → 1,226 TSBKs. All 932 are kept, in
+    order and unchanged (46 now carry the frequency their identifier
+    update gives), and the sequence is the CQPSK decode's, line for
+    line. EVM 24.9% → 5.9%, deviation error 334 → 79 Hz.
+  - RUSH: voice frames 46,786 → 59,287, calls 301 → 331, TSBKs 10,195 →
+    12,151 (none missing, moved or changed; the old run's 2 `cc_lost`
+    lines are gone). The weak four's impaired share 56.05% → 1.60%
+    (LDUs missed 241 → 1), the good channels' 11.13% → 0.02% (251 → 0);
+    every channel gains. Against CQPSK (59,296): the same calls and
+    TSBKs; 851.625 +9 (one LDU found), 852.7375 +9 (one LDU), 853.6125
+    +9 (one LDU), 851.825 −9 and 853.1625 −27 (frames at call edges,
+    fewer expected by as many).
+  - RUSH1M: voice frames 12,182 → 16,036, calls 83 → 89, TSBKs 2,151 →
+    2,418 (none missing or changed); weak 55.00% → 2.81% impaired, good
+    21.06% → 0.18%. Against CQPSK (16,027): 852.7375 +9 (one LDU),
+    852.6875 +9 (at a call edge), 851.675 −9 (one LDU missed mid-call
+    on that weak channel, 11° of CQPSK phase error).
+  - OLD: voice frames 10,242 → 11,628, calls 62 → 63, TSBKs 9,504 →
+    9,906 (none missing or changed); 851.85 69.15% → 9.16% impaired
+    (LDUs missed 26 → 2), 853.1625 47.80% → 0%, every other channel 0%.
+    Against CQPSK: the same frames, calls and TSBKs; 851.85 is 9.16%
+    impaired against 7.43%.
+  - The old receiver's figures depended on where the input began (#145
+    entry above); with all five phases searched and the instant
+    interpolated, synthetic spec C4FM decodes alike from any start
+    sample, with symbol instants on or between IF samples, at ±700 Hz
+    of carrier offset and at ±100 ppm of symbol clock error.
