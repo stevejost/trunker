@@ -17,16 +17,12 @@ use num_complex::Complex;
 /// noise bandwidth is π·f_c; a 4800-baud signal has about 1/4800 of its
 /// power per hertz near its centre, so the notch takes π·f_c / 4800 of
 /// it: −35 dB at 0.5 Hz. Measured on the CC capture (centred on the CC,
-/// its DC set by hand with the dongle's 127.4 midpoint), CQPSK keeps all
-/// 1226 TSBKs at every corner tried (0.3 to 2 Hz) while its EVM rises
-/// 8.90 → 9.10% at 0.5 Hz (9.31% at 1 Hz). C4FM, a marginal decode of
-/// the wrong modulation here, churns 27 to 30 of its 932 TSBKs at any
-/// corner (0.3 Hz: still 932, 27 lost and 27 new); its net loss grows
-/// with the corner, the notch's share: 0 at 0.3 Hz, −6 at 0.4, −11 at
-/// 0.5, −14 at 0.6, −30 at 1 Hz, −51 at 2 Hz. 0.5 Hz is the low end of
-/// #169's 0.5 to 1 Hz. These were measured with the estimate started
-/// from zero; the warm start (below) leaves the 0.5 Hz TSBKs as they
-/// were and the CQPSK EVM at 9.12%.
+/// its DC set by hand with the dongle's 127.4 midpoint), both modulations
+/// keep all 1,226 TSBKs, in order, at every corner tried (0.3, 0.5, 1 and
+/// 2 Hz), and only the notch shows: CQPSK EVM 8.90% without the blocker,
+/// 9.01, 9.10, 9.31 and 9.72%; C4FM 5.86%, then 5.90, 5.94, 6.03 and
+/// 6.23%. 0.5 Hz is about the lowest corner that takes the step above
+/// under −60 dBc within 2 s (#169's test needs 25 dB a second).
 pub const IQ_DC_BLOCK_CORNER_HZ: f64 = 0.5;
 
 /// One-pole DC blocker for the raw wideband IQ (#169).
@@ -39,16 +35,27 @@ pub const IQ_DC_BLOCK_CORNER_HZ: f64 = 0.5;
 /// H(z) = (1 − z⁻¹) / (1 − a·z⁻¹): a zero on DC and a pole at
 /// a = exp(−2π·f_c / Fs), so a step decays as exp(−2π·f_c·t).
 ///
-/// The estimate starts warm. For its first 1 / (1 − a) samples (the
-/// pole's time constant, 1 / (2π·f_c) = 0.32 s at 0.5 Hz) it is the mean
-/// of every sample so far, the gain 1 / (n + 1) shifting down to 1 − a,
-/// where the pole takes over with no step. So DC present from the first
-/// sample, the usual case live, is gone within milliseconds instead of
-/// decaying at 27 dB a second; a dongle's DC can sit well above a weak
-/// carrier at the centre. The price is paid by a channel on 0 Hz in the
-/// first tenth of a second: the early mean is mostly that channel's own
-/// signal (on the wideband capture −17 dBc at 20 ms, −31 dBc at 0.1 s),
-/// where a cold estimate would have left only the receiver's DC.
+/// The estimate is warmed up before it is used. For its first
+/// 1 / (1 − a) samples (the pole's time constant, 1 / (2π·f_c) = 0.32 s
+/// at 0.5 Hz) it is the mean of every sample so far, and the samples pass
+/// unchanged. Then the mean is subtracted whole and the pole takes over
+/// with no step in its gain (1 / n has come down to 1 − a). Two starts
+/// were rejected (#169 review):
+///
+/// - Started from zero, DC present from the first sample (every live
+///   start) decays at only 27 dB a second, so DC well above a weak
+///   carrier at the centre stays on it for a second or more.
+/// - Subtracting the mean from the first sample removes that DC at once,
+///   but on a channel at 0 Hz the early mean is mostly the channel's own
+///   signal: its error is about P / (4800·t) for a 4800-baud channel of
+///   power P averaged for t seconds (measured on the wideband capture:
+///   −17 dBc at 20 ms, −31 dBc at 0.1 s), far above the receiver's DC
+///   (−39 dBc there), and it cost that capture its first TSDU.
+///
+/// Held for one time constant, the mean is about as close as the pole's
+/// steady state (−32 against −35 dBc by that formula) when it is first
+/// used, and before that the channel sees its input exactly as without a
+/// blocker. DC of any size is gone 0.32 s after the start.
 ///
 /// Written so, once warm, the only dependence from one sample to the
 /// next is one multiply-add per component (the estimate's): about 1.4 ns
@@ -71,8 +78,8 @@ pub struct IqDcBlocker {
 
 impl IqDcBlocker {
     /// A blocker for IQ at `sample_rate` hertz with its −3 dB corner at
-    /// `corner_hz` hertz, its estimate warmed by the mean of the first
-    /// samples.
+    /// `corner_hz` hertz, its estimate warmed up by the mean of the
+    /// samples in its first time constant.
     pub fn new(sample_rate: f64, corner_hz: f64) -> Self {
         let pole = (-std::f64::consts::TAU * corner_hz / sample_rate).exp();
         let gain = 1.0 - pole;
@@ -88,17 +95,18 @@ impl IqDcBlocker {
     }
 
     /// Remove the DC estimate from one sample and update the estimate.
+    /// During the warm-up the sample passes unchanged.
     #[inline]
     pub fn process(&mut self, sample: Complex<f32>) -> Complex<f32> {
         let input = Complex::new(f64::from(sample.re), f64::from(sample.im));
-        let output = input - self.dc;
         if self.averaged < self.warm_up_samples {
             // The running mean: m[n] = m[n−1] + (x[n] − m[n−1]) / (n + 1).
             self.averaged += 1;
-            self.dc += output / self.averaged as f64;
-        } else {
-            self.dc = self.dc * self.pole + input * self.gain;
+            self.dc += (input - self.dc) / self.averaged as f64;
+            return sample;
         }
+        let output = input - self.dc;
+        self.dc = self.dc * self.pole + input * self.gain;
         Complex::new(output.re as f32, output.im as f32)
     }
 }
@@ -184,20 +192,38 @@ mod tests {
         }
     }
 
-    /// DC present from the first sample, 6 dB above the carrier, is below
-    /// −40 dBc 50 ms in (#169 review): the warm-up mean removes it at once
-    /// rather than the pole over seconds, which would leave it at
-    /// +4.6 dBc here.
+    /// During the warm-up every sample passes exactly as it came, DC and
+    /// all: a channel at 0 Hz starts as it would with no blocker (#169
+    /// review).
     #[test]
-    fn dc_from_the_first_sample_is_below_minus_40_dbc_within_50_ms() {
-        const MEASURE_SECONDS: f64 = 0.05;
+    fn the_warm_up_passes_its_samples_unchanged() {
+        let sample_rate = 24_000.0;
+        let dc = Complex::new(0.3_f32, -0.1);
+        let mut blocker = IqDcBlocker::new(sample_rate, IQ_DC_BLOCK_CORNER_HZ);
+        for n in 0..blocker.warm_up_samples as usize {
+            let sample = tone(sample_rate, 1_000.0, n) + dc;
+            assert_eq!(blocker.process(sample), sample, "sample {n}");
+        }
+        let sample = tone(sample_rate, 1_000.0, 0) + dc;
+        assert_ne!(blocker.process(sample), sample, "after the warm-up");
+    }
+
+    /// DC present from the first sample, 6 dB above the carrier, is below
+    /// −40 dBc as soon as the warm-up's mean is applied (0.32 s; #169
+    /// review). The pole alone, started from zero, would have left it at
+    /// −2.7 dBc there (e^−1 of it), and taken another 1.4 s to −40 dBc.
+    #[test]
+    fn dc_from_the_first_sample_is_gone_after_the_warm_up() {
         // +6 dBc: twice the carrier.
         let dc = Complex::new(1.2_f32, 1.6);
         for sample_rate in [2_400_000.0, 6_000_000.0] {
-            let measure_at = (MEASURE_SECONDS * sample_rate) as usize;
-            let window = measure_at..measure_at + carrier_window(sample_rate);
-            let db = residual_dc_db(sample_rate, |_| dc, &[window])[0];
-            assert!(db < -40.0, "{sample_rate} S/s: {db:.1} dBc at 50 ms");
+            let warm_up = IqDcBlocker::new(sample_rate, IQ_DC_BLOCK_CORNER_HZ).warm_up_samples;
+            let window = carrier_window(sample_rate);
+            let before = warm_up as usize - window..warm_up as usize;
+            let after = warm_up as usize..warm_up as usize + window;
+            let db = residual_dc_db(sample_rate, |_| dc, &[before, after]);
+            assert!(db[0] > 5.5, "{sample_rate} S/s: {:.1} dBc before", db[0]);
+            assert!(db[1] < -40.0, "{sample_rate} S/s: {:.1} dBc after", db[1]);
         }
     }
 
@@ -248,7 +274,7 @@ mod tests {
     /// update moves it by 5e-7 of the residual: an f32 estimate of 1e-3
     /// would stop moving once the residual fell under about 2e-4 (its
     /// resolution, 1.2e-10, over 5e-7), 14 dB down. The step comes after
-    /// the warm-up, which would otherwise take the DC in one sample.
+    /// the warm-up, whose mean would otherwise take the DC whole.
     #[test]
     fn the_iq_blocker_converges_on_a_small_dc_at_6_ms() {
         let sample_rate = 6_000_000.0;

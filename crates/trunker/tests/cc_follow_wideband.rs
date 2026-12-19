@@ -76,16 +76,13 @@ const MAX_ACQUISITION_SECONDS: u32 = 3;
 
 /// TSBKs in a single-frequency run of the whole capture.
 ///
-/// Last changed by #169's warm DC estimate (9,906 -> 9,903): the first
-/// TSDU of the capture, at 0.04 s, is lost again. The control channel
-/// sits on 0 Hz, and in the first tenth of a second the DC blocker's
-/// running mean is mostly the channel's own signal (-17 dBc at 20 ms),
-/// where an estimate started from zero held only the capture's DC
-/// (-39 dBc). Every other TSBK is kept, in order and unchanged. The
-/// receiver round (#162, #163, #108; 9,903 -> 9,906) had won that TSDU;
-/// #156 (9,900 -> 9,903) brought back a TSDU at about 151 s.
-/// docs/DECODER.md ("Gold Baseline History") has the earlier changes.
-const BASELINE_TSBKS: usize = 9_903;
+/// Last changed by the receiver round (#162, #163, #108; 9,903 -> 9,906):
+/// three TSBKs in the first TSDU of the capture, which the cold receiver
+/// used to miss while its AGC and timing loop settled (#163). Every earlier
+/// TSBK is kept, in order and unchanged. #156 (9,900 -> 9,903) brought
+/// back a TSDU at about 151 s. docs/DECODER.md ("Gold Baseline History")
+/// has the earlier changes.
+const BASELINE_TSBKS: usize = 9_906;
 
 /// TSBKs the probes may cost (about 40 per second).
 ///
