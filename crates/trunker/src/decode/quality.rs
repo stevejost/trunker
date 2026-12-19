@@ -93,7 +93,10 @@ pub struct FillFrames {
 
 impl FillFrames {
     /// Add a frame to the run. Returns `false`, counting nothing, for a
-    /// class a fill frame cannot have.
+    /// class a fill frame cannot have. In a clear transmission the
+    /// classifier never makes a fill vector clean or corrected (`FC0`'s b0
+    /// is invalid, `D80`'s is silence), so that arm only guards against a
+    /// change to the classifier.
     fn add(&mut self, frame: &FrameQuality) -> bool {
         let count = match frame.class {
             FrameClass::Repeated => &mut self.repeated,
@@ -523,8 +526,11 @@ impl CallQuality {
 
     /// Move frames proven to be fill out of the classes they were counted
     /// in. Only frames these sums hold can move, so the counts never go
-    /// negative: a stats interval that begins inside a run holds only
-    /// part of it.
+    /// negative. A stats interval (or, in principle, a call) that begins
+    /// inside a run holds only part of it, and then the move can take
+    /// frames of the same class that are not the run's: a real repeat
+    /// counted earlier in the interval. In practice that touches only the
+    /// stats line's `quality:` part, as a call holds its whole run.
     fn move_to_fill(&mut self, fill: &FillFrames) {
         for (count, frames) in [
             (&mut self.repeated, fill.repeated),
@@ -794,7 +800,7 @@ mod tests {
     use crate::p25::types::{Nac, TalkgroupId};
     use crate::p25::voice::control::LinkControlFields;
     use crate::p25::voice::crypto::CryptoControlFields;
-    use crate::p25::voice::frame::TRANSMITTER_FILL_VECTORS;
+    use crate::p25::voice::frame::{D80_FILL, FC0_FILL};
     use crate::p25::voice::header::VoiceHeaderFields;
 
     /// A sample rate where one LDU (180 ms) is 900 samples and 1 s is 5,000.
@@ -1072,7 +1078,7 @@ mod tests {
     /// The `FC0` fill as received: every word at its correction limit.
     fn fc0_fill() -> ReceiverEvent {
         ReceiverEvent::VoiceFrame(VoiceFrame {
-            chunks: TRANSMITTER_FILL_VECTORS[1],
+            chunks: FC0_FILL,
             errors: [3, 3, 3, 3, 1, 1, 1],
         })
     }
@@ -1080,7 +1086,7 @@ mod tests {
     /// The `D80` fill (b0 = 216) as received: no errors.
     fn d80_fill() -> ReceiverEvent {
         ReceiverEvent::VoiceFrame(VoiceFrame {
-            chunks: TRANSMITTER_FILL_VECTORS[0],
+            chunks: D80_FILL,
             errors: [0; 7],
         })
     }
@@ -1160,6 +1166,32 @@ mod tests {
         );
         assert_eq!(speech_only.classifier.error_rate(), 0.0);
         assert_eq!(with_fill.classifier.error_rate(), 0.0);
+    }
+
+    #[test]
+    fn muted_fill_moves_to_fill_and_restores_the_error_rate() {
+        // Speech with 20 corrected bits a frame (e0 = 0, so never
+        // repeated) drives εR over 0.0875, so a D80 is muted, not silence.
+        let noisy = || -> Vec<ReceiverEvent> { (0..9).map(|_| voice_frame(20)).collect() };
+        let speech_end = || -> Vec<ReceiverEvent> { (0..5).map(|_| voice_frame(20)).collect() };
+        let mut fill_ldu = speech_end();
+        fill_ldu.extend([d80_fill(), d80_fill(), fc0_fill(), fc0_fill()]);
+        let ldus = [noisy(), noisy(), noisy(), fill_ldu];
+
+        let (counted, _) = feed_transmission(&ldus, DataUnit::VoiceCcFrameGroup);
+        let (call, tap) = feed_transmission(&ldus, DataUnit::VoiceSimpleTerminator);
+        assert_eq!((counted.fill, call.fill), (0, 4));
+        assert_eq!(call.muted, counted.muted - 2, "the two D80 were muted");
+        assert_eq!(call.repeated, counted.repeated - 2);
+        assert_eq!(call.silence, counted.silence);
+
+        let (_, speech_only) = feed_transmission(
+            &[noisy(), noisy(), noisy(), speech_end()],
+            DataUnit::VoiceSimpleTerminator,
+        );
+        let before_run = speech_only.classifier.error_rate();
+        assert!(before_run > 0.0875, "εR {before_run}");
+        assert_eq!(tap.classifier.error_rate(), before_run);
     }
 
     #[test]
