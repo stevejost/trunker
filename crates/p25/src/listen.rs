@@ -402,6 +402,9 @@ fn handle_event(
         // Every end reason, known or not, ends the call.
         Ok(Event::CallEnd { call_id, .. }) => lock(mixer).end_call(call_id),
         // The server sends no more audio for a call once it is encrypted.
+        // The label is sticky here: a later `encrypted: false` does not
+        // bring the call back (an update carries no talkgroup to pan it
+        // by), so `listen` stays silent where the page may resume.
         Ok(Event::CallUpdate {
             call_id,
             encrypted: Some(true),
@@ -629,34 +632,11 @@ mod tests {
         let config = config(&[]);
         let mixer = Mutex::new(CallMixer::new(2));
         let mut events = Vec::new();
-        let Event::CallStart {
-            call_id,
-            system,
-            talkgroup,
-            source,
-            frequency_hz,
-            slot,
-            timestamp_ms,
-            emergency,
-            priority,
-            ..
-        } = call_start(5, 1)
-        else {
-            unreachable!()
-        };
-        let encrypted = Event::CallStart {
-            call_id,
-            system,
-            talkgroup,
-            source,
-            frequency_hz,
-            slot,
-            timestamp_ms,
-            encrypted: true,
-            emergency,
-            priority,
-        };
-        let payload = serde_json::to_vec(&encrypted).unwrap();
+        let mut start = call_start(5, 1);
+        if let Event::CallStart { encrypted, .. } = &mut start {
+            *encrypted = true;
+        }
+        let payload = serde_json::to_vec(&start).unwrap();
         handle_event(&payload, &mixer, &config, &mut events).unwrap();
 
         let logged: serde_json::Value = serde_json::from_slice(&events).unwrap();
@@ -681,6 +661,9 @@ mod tests {
         }
         let text = String::from_utf8(events).unwrap();
         assert!(text.lines().nth(1).unwrap().contains("\"encrypted\":true"));
+        // An ended call with nothing queued is removed on the next tick.
+        lock(&mixer).next_frame();
+        assert_eq!(lock(&mixer).call_count(), 0, "the mixer ended the call");
     }
 
     #[test]

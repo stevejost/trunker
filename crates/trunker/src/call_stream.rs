@@ -36,16 +36,20 @@
 //! ([`EncryptionVotes`]: header and ESS algorithm IDs, link control's
 //! protected option), and the call's latest grant adds one vote from its
 //! protected service option. The majority labels the call, so one
-//! garbled ALGID does not flip it. Audio is emitted only while the
-//! majority says clear; before the first vote (late entry on a call whose
-//! grant carried no service options) it is held, up to
-//! [`MAX_HELD_AUDIO_FRAMES`], and released once the call proves clear or
-//! dropped if it proves encrypted or ends first. An encrypted call
-//! therefore never produces a [`CallEvent::Audio`].
+//! garbled ALGID does not flip it. Audio is emitted only while clear votes
+//! strictly outnumber encrypted ones. Before the first vote (late entry on
+//! a call whose grant carried no service options) and on a tie it is
+//! held, up to [`MAX_HELD_AUDIO_FRAMES`], and released once the call
+//! proves clear or dropped if it proves encrypted or ends first. A new
+//! transmission (a grant for a new call, or link control displacing the
+//! call) starts its votes afresh. An encrypted transmission therefore
+//! produces no [`CallEvent::Audio`] unless garbled clear votes outnumber
+//! its correct encrypted ones.
 //!
 //! Emergency and priority come from the service options of the call's
-//! latest grant and of its group voice link control; a change of the
-//! emergency or encryption label is reported with [`CallEvent::Updated`].
+//! latest grant and of its standard group voice link control; a change of
+//! the emergency or encryption label is reported with
+//! [`CallEvent::Updated`].
 //!
 //! Inputs must be applied in sample order: every voice event earlier than
 //! a grant must be handled before that grant. The channel manager releases
@@ -498,6 +502,10 @@ impl CallStream {
 
     /// Displace the call on a channel with an announced call for the link
     /// control's talkgroup and source.
+    ///
+    /// The displacing link control belongs to a new transmission whose
+    /// header and terminator were missed, so the channel's votes, which
+    /// describe the old one, start afresh with this link control's vote.
     fn restart_from_link_control(
         &mut self,
         frequency: Frequency,
@@ -505,6 +513,9 @@ impl CallStream {
         out: &mut Vec<CallEvent>,
     ) {
         self.end_call(frequency, EndReason::Displaced, out);
+        let mut votes = EncryptionVotes::default();
+        votes.vote(user.service_options().protected());
+        self.encryption_votes.insert(frequency, votes);
         self.start_call(frequency, user.talkgroup(), user.source());
         if user.source().is_some() {
             self.confirm_source(frequency);
@@ -550,7 +561,14 @@ impl CallStream {
     /// Give an active call of the link control's talkgroup the link
     /// control's service options. Pending calls ignore link control, as
     /// in [`Self::handle_link_control`].
+    ///
+    /// Only the standard link control counts: as with the vendor regroup
+    /// grant, the Motorola regroup link control's octet 2 has no public
+    /// layout, so it raises no emergency or priority.
     fn set_link_control_options(&mut self, frequency: Frequency, user: GroupVoiceTraffic) {
+        if user.is_group_regroup() {
+            return;
+        }
         if let Some(call) = self.tracker.get_call_mut(&frequency)
             && call.state == CallState::Active
             && call.talkgroup == user.talkgroup()
@@ -631,7 +649,8 @@ impl CallStream {
     }
 
     /// Emit, hold or drop a voice frame's audio by the call's encryption
-    /// verdict: clear emits, encrypted drops, unknown holds (bounded).
+    /// verdict: clear emits, encrypted drops, unknown or tied holds
+    /// (bounded).
     fn route_audio(&mut self, frequency: Frequency, samples: &[f32], out: &mut Vec<CallEvent>) {
         match self.encryption_verdict(frequency) {
             Some(false) => self.emit_audio(frequency, samples.to_vec(), out),
@@ -659,7 +678,7 @@ impl CallStream {
 
     /// The encryption verdict for the call on a channel: the channel's
     /// transmission votes plus one vote from the protected option of the
-    /// call's latest grant. `None` before any vote.
+    /// call's latest grant. `None` before any vote and on a tie.
     fn encryption_verdict(&self, frequency: Frequency) -> Option<bool> {
         let mut votes = self
             .encryption_votes
@@ -696,7 +715,7 @@ impl CallStream {
         let emergency = self
             .tracker
             .get_call(&frequency)
-            .is_some_and(|call| call_flags(call).0);
+            .is_some_and(call_emergency);
         self.set_emergency(frequency, emergency, out);
     }
 
@@ -752,7 +771,7 @@ impl CallStream {
         if let Some(call) = self.tracker.get_call_mut(&frequency) {
             call.state = CallState::Active;
             call.encrypted = encrypted;
-            call.emergency = call_flags(call).0;
+            call.emergency = call_emergency(call);
             out.push(CallEvent::Started(call_start(call)));
         }
     }
@@ -927,26 +946,27 @@ fn call_start(call: &Call) -> CallStart {
         timestamp: SystemTime::now(),
         encrypted: call.encrypted,
         emergency: call.emergency,
-        priority: call_flags(call).1,
+        priority: call_priority(call),
     }
 }
 
-/// A call's emergency flag and priority from the service options of its
-/// latest grant and link control (TIA-102.AABC-E §2.3.24).
-///
-/// Either one declaring an emergency makes the call one. The grant's
-/// priority wins over the link control's; the reserved priority 0 and no
-/// options at all give `None`.
-fn call_flags(call: &Call) -> (bool, Option<u8>) {
-    let options = [call.service_options, call.link_control_options];
-    let emergency = options.iter().flatten().any(|options| options.emergency());
-    let priority = options
+/// Whether a call is an emergency: the service options of its latest grant
+/// or its link control declare one (TIA-102.AABC-E §2.3.24).
+fn call_emergency(call: &Call) -> bool {
+    [call.service_options, call.link_control_options]
         .iter()
         .flatten()
+        .any(|options| options.emergency())
+}
+
+/// A call's priority from the service options of its latest grant, else
+/// its link control (TIA-102.AABC-E §2.3.24); the reserved priority 0 and
+/// no options at all give `None`.
+fn call_priority(call: &Call) -> Option<u8> {
+    call.service_options
+        .or(call.link_control_options)
         .map(|options| options.priority())
-        .next()
-        .filter(|&priority| priority != RESERVED_PRIORITY);
-    (emergency, priority)
+        .filter(|&priority| priority != RESERVED_PRIORITY)
 }
 
 #[cfg(test)]
@@ -2214,6 +2234,137 @@ mod tests {
         );
     }
 
+    /// A standard GRP_V_CH_USR link control with service options.
+    fn link_control_with_options(talkgroup: u16, source: u32, options: u8) -> VoiceChannelEvent {
+        let [_, s2, s1, s0] = source.to_be_bytes();
+        let [t1, t0] = talkgroup.to_be_bytes();
+        let bytes = [0x00, 0x00, options, 0, t1, t0, s2, s1, s0];
+        voice_event(
+            ReceiverEvent::LinkControl(LinkControlFields::new(bytes)),
+            None,
+        )
+    }
+
+    /// Feed `superframes` of a transmission whose link control and ESS
+    /// all say `encrypted`, one voice frame each.
+    fn long_transmission(stream: &mut CallStream, superframes: usize, encrypted: bool) {
+        let (options, algorithm) = if encrypted {
+            (ENCRYPTED_OPTIONS, ALGID_AES)
+        } else {
+            (CLEAR_OPTIONS, ALGID_CLEAR)
+        };
+        let mut out = Vec::new();
+        for _ in 0..superframes {
+            stream.handle_voice_event(&frame_with_audio(), &mut out);
+            stream.handle_voice_event(&link_control_with_options(100, 1001, options), &mut out);
+            stream.handle_voice_event(&crypto(algorithm), &mut out);
+        }
+    }
+
+    #[test]
+    fn link_control_displacing_a_clear_call_does_not_inherit_its_votes() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant(100, 1001), &mut out);
+        stream.handle_voice_event(&clear_header(), &mut out);
+        long_transmission(&mut stream, 40, false);
+        out.clear();
+        // Terminator and header missed: an encrypted talkgroup keys up.
+        let displacing = link_control_with_options(200, 1002, ENCRYPTED_OPTIONS);
+        stream.handle_voice_event(&displacing, &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "end 1 Displaced frames40",
+                "start 2 tg200 src1002 encrypted"
+            ]
+        );
+    }
+
+    #[test]
+    fn link_control_displacing_an_encrypted_call_does_not_inherit_its_votes() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant_with_options(100, 1001, ENCRYPTED_OPTIONS), &mut out);
+        stream.handle_voice_event(&header(ALGID_AES), &mut out);
+        long_transmission(&mut stream, 40, true);
+        out.clear();
+        stream.handle_voice_event(&link_control(200, 1002), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "end 1 Displaced frames40",
+                "start 2 tg200 src1002",
+                "audio 2 #0"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tie_holds_audio_a_clear_grant_and_an_encrypted_header() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant(100, 1001), &mut out);
+        stream.handle_voice_event(&header(ALGID_AES), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&crypto(ALGID_AES), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&terminator(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "start 1 tg100 src1001",
+                "update 1 encrypted=true",
+                "end 1 SimpleTerminator frames3"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tie_broken_clear_releases_the_held_audio_in_order() {
+        let mut stream = CallStream::new();
+        let mut out = Vec::new();
+        stream.handle_grant(grant(100, 1001), &mut out);
+        stream.handle_voice_event(&header(ALGID_AES), &mut out); // garbled
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        stream.handle_voice_event(&link_control(100, 1001), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            ["start 1 tg100 src1001", "audio 1 #0", "audio 1 #1"]
+        );
+    }
+
+    #[test]
+    fn a_terminators_clear_link_control_does_not_release_late_entry_encrypted_audio() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        stream.handle_voice_event(&nid(DataUnit::VoiceLcTerminator), &mut out);
+        stream.handle_voice_event(&link_control(100, 4242), &mut out); // TDULC
+        out.clear();
+        // Late entry on an encrypted transmission: no grant, no header.
+        stream.handle_voice_event(&nid(DataUnit::VoiceLcFrameGroup), &mut out);
+        for _ in 0..FRAMES_PER_LDU {
+            stream.handle_voice_event(&frame_with_audio(), &mut out);
+        }
+        let ldu1 = link_control_with_options(100, 1003, ENCRYPTED_OPTIONS);
+        stream.handle_voice_event(&ldu1, &mut out);
+        stream.handle_voice_event(&nid(DataUnit::VoiceCcFrameGroup), &mut out);
+        stream.handle_voice_event(&frame_with_audio(), &mut out);
+        assert_eq!(
+            describe(&out),
+            [
+                "start 2 tg100 src-",
+                "update 2 src1003",
+                "update 2 encrypted=true"
+            ]
+        );
+    }
+
     // -- Emergency and priority --
 
     #[test]
@@ -2274,6 +2425,18 @@ mod tests {
         let lc = LinkControlFields::new([0x00, 0x00, EMERGENCY_OPTIONS, 0, 0, 100, 0, 0x10, 0x92]);
         stream.handle_voice_event(&voice_event(ReceiverEvent::LinkControl(lc), None), &mut out);
         assert_eq!(describe(&out), ["update 1 emergency=true"]);
+    }
+
+    #[test]
+    fn regroup_link_control_raises_no_emergency() {
+        let mut stream = CallStream::new();
+        let mut out = active_call(&mut stream, 1);
+        out.clear();
+        // Motorola $90 GRP_V_CH_USR for the call's talkgroup and source:
+        // its octet 2 has no public layout.
+        let lc = LinkControlFields::new([0x00, 0x90, EMERGENCY_OPTIONS, 0, 0, 100, 0, 0x10, 0x92]);
+        stream.handle_voice_event(&voice_event(ReceiverEvent::LinkControl(lc), None), &mut out);
+        assert!(out.is_empty(), "{:?}", describe(&out));
     }
 
     // -- voice_grants --

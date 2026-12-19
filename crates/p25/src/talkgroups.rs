@@ -66,8 +66,8 @@ pub enum TalkgroupError {
 /// One named talkgroup, as sent to web clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Talkgroup {
-    /// Talkgroup number.
-    pub talkgroup: u16,
+    /// Talkgroup number (serialized as a bare number).
+    pub talkgroup: TalkgroupId,
     /// Short display name ("Alpha Tag").
     pub alpha_tag: String,
     /// Long description.
@@ -154,8 +154,7 @@ impl TalkgroupTable {
     }
 
     fn insert(&mut self, talkgroup: Talkgroup) {
-        self.talkgroups
-            .insert(TalkgroupId::new(talkgroup.talkgroup), talkgroup);
+        self.talkgroups.insert(talkgroup.talkgroup, talkgroup);
     }
 }
 
@@ -199,7 +198,8 @@ impl Columns {
             .trim()
             .parse::<u16>()
             .ok()
-            .filter(|&number| number != 0)?;
+            .filter(|&number| number != 0)
+            .map(TalkgroupId::new)?;
         Some(Talkgroup {
             talkgroup,
             alpha_tag: text(self.alpha_tag),
@@ -262,7 +262,7 @@ Decimal,Hex,Alpha Tag,Mode,Description,Tag,Category
         assert_eq!(
             table.get(TalkgroupId::new(4101)),
             Some(&Talkgroup {
-                talkgroup: 4101,
+                talkgroup: TalkgroupId::new(4101),
                 alpha_tag: "Sheriff Dispatch".into(),
                 description: "Sheriff Dispatch, North".into(),
                 tag: "Law Dispatch".into(),
@@ -272,7 +272,7 @@ Decimal,Hex,Alpha Tag,Mode,Description,Tag,Category
         );
         let fire = table.get(TalkgroupId::new(4201)).unwrap();
         assert_eq!(fire.alpha_tag, "Fire \"Main\"");
-        let numbers: Vec<u16> = table.talkgroups().map(|tg| tg.talkgroup).collect();
+        let numbers: Vec<u16> = table.talkgroups().map(|tg| tg.talkgroup.value()).collect();
         assert_eq!(numbers, [4101, 4102, 4201], "in number order");
     }
 
@@ -303,7 +303,7 @@ abc,Not A Number
 ,Empty
 ";
         let table = parse(text).unwrap();
-        let numbers: Vec<u16> = table.talkgroups().map(|tg| tg.talkgroup).collect();
+        let numbers: Vec<u16> = table.talkgroups().map(|tg| tg.talkgroup.value()).collect();
         assert_eq!(numbers, [4101, 4102]);
     }
 

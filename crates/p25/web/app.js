@@ -2,7 +2,7 @@
 // Selection logic lives in scanner.js and playback in audio.js.
 
 import {
-  AVOID_OPTIONS, AudioStore, BLOCK_MS, Scanner, formatDuration, formatMHz, parseSettings,
+  AVOID_OPTIONS, AudioStore, BLOCK_MS, Scanner, formatDuration, formatMHz, parseAudioFrame, parseSettings,
 } from './scanner.js';
 import { AudioPlayer } from './audio.js';
 
@@ -11,7 +11,6 @@ const RETRY_MIN_MS = 1000;
 const RETRY_MAX_MS = 30000;
 const TICK_MS = 1000;
 const REPLAY_TAIL_BLOCKS = 10000 / BLOCK_MS;
-const AUDIO_HEADER_BYTES = 12;
 const STORAGE_PREFIX = 'trunker.scanner.v1.';
 
 const $ = (id) => document.getElementById(id);
@@ -21,7 +20,6 @@ const scanner = new Scanner();
 const store = new AudioStore();
 const player = new AudioPlayer();
 let systemName = null;
-let socket = null;
 let retryMs = RETRY_MIN_MS;
 let retryTimer = null;
 
@@ -69,7 +67,7 @@ function connect() {
   clearTimeout(retryTimer);
   setStatus('', 'Connecting');
   const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  socket = new WebSocket(`${scheme}//${location.host}/ws`);
+  const socket = new WebSocket(`${scheme}//${location.host}/ws`);
   socket.binaryType = 'arraybuffer';
   socket.onopen = () => {
     scanner.resetCalls();
@@ -80,7 +78,6 @@ function connect() {
     else onAudio(message.data);
   };
   socket.onclose = () => {
-    socket = null;
     scanner.resetCalls();
     update();
     const seconds = Math.round(retryMs / 1000);
@@ -118,17 +115,11 @@ function onHello(message) {
 }
 
 function onAudio(data) {
-  if (!(data instanceof ArrayBuffer) || data.byteLength < AUDIO_HEADER_BYTES) return;
-  const view = new DataView(data);
-  const callId = Number(view.getBigUint64(0, true));
-  const call = scanner.calls.get(callId);
-  if (!call || call.encrypted) return;
-  const samples = new Int16Array((data.byteLength - AUDIO_HEADER_BYTES) >> 1);
-  for (let i = 0; i < samples.length; i += 1) {
-    samples[i] = view.getInt16(AUDIO_HEADER_BYTES + 2 * i, true);
-  }
-  store.add(callId, call.talkgroup, samples);
-  if (callId === scanner.currentId) player.pushLive(callId, samples);
+  const frame = parseAudioFrame(data);
+  const call = frame && scanner.audioCall(frame.callId);
+  if (!call) return;
+  store.add(call.key, call.talkgroup, frame.samples);
+  if (call.id === scanner.currentId) player.pushLive(call.id, frame.samples);
 }
 
 // ---------- audio ----------
@@ -297,7 +288,7 @@ function renderActive(t) {
   const calls = scanner.activeCalls();
   setText($('active-count'), String(calls.length));
   $('active-empty').hidden = calls.length > 0;
-  syncRows($('active-body'), calls, (c) => c.id, (call) => {
+  syncRows($('active-body'), calls, (c) => c.key, (call) => {
     const listen = el('button', { type: 'button', class: 'small', onclick: () => act((x) => scanner.listen(call.id, x)) }, 'Listen');
     listen.setAttribute('aria-label', `Listen to ${scanner.label(call.talkgroup)}`);
     const row = el('tr', {},
@@ -327,11 +318,11 @@ function renderActive(t) {
 function renderRecent() {
   const calls = scanner.recent;
   $('recent-empty').hidden = calls.length > 0;
-  syncRows($('recent-body'), calls, (c) => c.id, (call) => {
+  syncRows($('recent-body'), calls, (c) => c.key, (call) => {
     const label = scanner.label(call.talkgroup);
     const replayButton = el('button', {
       type: 'button', class: 'small', 'aria-label': `Replay ${label} at ${clockTime(call.startMs)}`,
-      onclick: () => replay(store.forCall(call.id), label),
+      onclick: () => replay(store.forCall(call.key), label),
     }, 'Replay');
     const row = el('tr', {}, el('td', {}, clockTime(call.startMs)), el('td', {}, talkgroupCell(call.talkgroup)),
       el('td', {}, unit(call.source)), el('td', {}, formatDuration(call.endMs - call.startMs)),
@@ -339,7 +330,7 @@ function renderRecent() {
     row.replayButton = replayButton;
     return row;
   }, (row, call) => {
-    row.replayButton.disabled = !player.running || !store.has(call.id);
+    row.replayButton.disabled = !player.running || !store.has(call.key);
   });
 }
 

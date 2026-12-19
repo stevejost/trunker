@@ -193,12 +193,16 @@ impl LduTracker {
 /// not trusted: on a weak channel a garbled ESS can decode as any
 /// algorithm. A NID that does not continue a voice superframe (HDU,
 /// terminators, anything else) starts a new transmission and clears the
-/// votes. The voice thread's quality tap and the call stream both run one
-/// per channel over the same events (#161).
+/// votes. The link control after a terminator NID is the TDULC's, which
+/// describes the transmission that just ended, so it does not vote. The
+/// voice thread's quality tap and the call stream both run one per channel
+/// over the same events (#161).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EncryptionVotes {
     encrypted: u16,
     clear: u16,
+    /// The last NID was a terminator.
+    after_terminator: bool,
 }
 
 impl EncryptionVotes {
@@ -213,7 +217,8 @@ impl EncryptionVotes {
 
     /// Apply a voice channel event: a NID outside a voice superframe
     /// clears the votes, and a header, ESS or group voice link control
-    /// votes. Other events change nothing.
+    /// votes, except a terminator's link control. Other events change
+    /// nothing.
     pub fn observe(&mut self, event: &ReceiverEvent) {
         match event {
             ReceiverEvent::Nid(nid) => {
@@ -223,11 +228,17 @@ impl EncryptionVotes {
                 ) {
                     *self = Self::default();
                 }
+                self.after_terminator = matches!(
+                    nid.data_unit,
+                    DataUnit::VoiceSimpleTerminator | DataUnit::VoiceLcTerminator
+                );
             }
             ReceiverEvent::VoiceHeader(header) => self.vote(is_encrypting(header.algorithm())),
             ReceiverEvent::CryptoControl(crypto) => self.vote(is_encrypting(crypto.algorithm())),
             ReceiverEvent::LinkControl(lc) => {
-                if let Some(user) = GroupVoiceTraffic::from_link_control(*lc) {
+                if let Some(user) = GroupVoiceTraffic::from_link_control(*lc)
+                    && !self.after_terminator
+                {
                     self.vote(user.service_options().protected());
                 }
             }
@@ -240,10 +251,20 @@ impl EncryptionVotes {
         self.encrypted > self.clear
     }
 
-    /// The majority verdict, `Some(true)` for encrypted, or `None` before
-    /// any vote. A tie counts as clear, as in [`Self::is_encrypted`].
+    /// The strict-majority verdict for gating audio: `Some(true)` when
+    /// encrypted votes outnumber clear ones, `Some(false)` when clear votes
+    /// outnumber encrypted ones, and `None` before any vote or on a tie.
+    ///
+    /// Unlike [`Self::is_encrypted`], which labels frame quality, a tie is
+    /// not clear: one disagreeing vote must never release audio of an
+    /// encrypted transmission (#161), so callers hold audio until the tie
+    /// breaks.
     pub fn verdict(&self) -> Option<bool> {
-        (self.encrypted > 0 || self.clear > 0).then(|| self.is_encrypted())
+        match self.encrypted.cmp(&self.clear) {
+            std::cmp::Ordering::Greater => Some(true),
+            std::cmp::Ordering::Less => Some(false),
+            std::cmp::Ordering::Equal => None,
+        }
     }
 }
 
@@ -621,6 +642,7 @@ mod tests {
     use crate::call_tracker::CallId;
     use crate::p25::nid::NetworkId;
     use crate::p25::types::{Nac, TalkgroupId};
+    use crate::p25::voice::control::LinkControlFields;
     use crate::p25::voice::crypto::CryptoControlFields;
     use crate::p25::voice::frame::VoiceFrame;
     use crate::p25::voice::header::VoiceHeaderFields;
@@ -779,6 +801,17 @@ mod tests {
         ReceiverEvent::CryptoControl(CryptoControlFields::new(bytes))
     }
 
+    /// A GRP_V_CH_USR link control for synthetic talkgroup 4101 and unit
+    /// 1001, protected or not (service options P bit, $40).
+    fn group_voice_link_control(protected: bool) -> ReceiverEvent {
+        let options = if protected { 0x40 } else { 0x00 };
+        let [t1, t0] = 4101_u16.to_be_bytes();
+        let [_, s2, s1, s0] = 1001_u32.to_be_bytes();
+        ReceiverEvent::LinkControl(LinkControlFields::new([
+            0x00, 0x00, options, 0, t1, t0, s2, s1, s0,
+        ]))
+    }
+
     #[test]
     fn encrypted_transmission_skips_the_b0_rules() {
         let mut tap = VoiceQualityTap::new(SAMPLE_RATE);
@@ -809,17 +842,31 @@ mod tests {
     }
 
     #[test]
-    fn verdict_is_none_until_the_first_vote_and_ties_are_clear() {
+    fn verdict_is_none_until_the_first_vote_and_on_a_tie() {
         let mut votes = EncryptionVotes::default();
         assert_eq!(votes.verdict(), None);
         votes.observe(&crypto(0x84));
         assert_eq!(votes.verdict(), Some(true));
         votes.observe(&header(0x80));
-        assert_eq!(votes.verdict(), Some(false), "a tie is clear");
+        assert_eq!(votes.verdict(), None, "a tie is undecided");
+        assert!(!votes.is_encrypted(), "a tie is clear for quality");
+        votes.observe(&header(0x80));
+        assert_eq!(votes.verdict(), Some(false));
         votes.observe(&nid(DataUnit::VoiceLcFrameGroup));
         assert_eq!(votes.verdict(), Some(false), "an LDU continues the votes");
         votes.observe(&nid(DataUnit::VoiceLcTerminator));
         assert_eq!(votes.verdict(), None, "a terminator clears them");
+    }
+
+    #[test]
+    fn a_terminators_link_control_does_not_vote() {
+        let mut votes = EncryptionVotes::default();
+        votes.observe(&nid(DataUnit::VoiceLcTerminator));
+        votes.observe(&group_voice_link_control(false));
+        assert_eq!(votes.verdict(), None, "the TDULC describes the old call");
+        votes.observe(&nid(DataUnit::VoiceLcFrameGroup));
+        votes.observe(&group_voice_link_control(true));
+        assert_eq!(votes.verdict(), Some(true), "an LDU1's link control votes");
     }
 
     #[test]

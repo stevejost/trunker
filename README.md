@@ -175,15 +175,42 @@ and produce no audio.
 ### `p25 trunk --web` — Scanner in the Browser
 
 `--web HOST:PORT` serves a scanner page and its live call feed to a browser
-on your LAN; open `http://HOST:PORT/`. `--talkgroups FILE` names the
-talkgroups on the page, from a RadioReference talkgroup CSV export. It runs
-alongside or instead of `--serve`. Like `--serve`, it is plain HTTP with no
-authentication: keep it on your LAN.
+on your LAN. It runs alongside or instead of `--serve`. Like `--serve`, it
+is plain HTTP with no authentication: keep it on your LAN.
+
+Live, on the machine with the SDR:
+
+```bash
+p25 trunk --device sdrplay -s 6000000 -f 852453125 --modulation cqpsk \
+  --frequency 853450000 --frequency 852350000 --frequency 853187500 --frequency 853875000 \
+  --web 0.0.0.0:8080 --talkgroups talkgroups.csv --system srrcs
+```
+
+Then, in the browser on your desk PC, open `http://<SDR machine's LAN name
+or IP>:8080/` (not `0.0.0.0`, which only tells the server to listen on every
+interface). A recording works the same way, played in real time:
 
 ```bash
 p25 trunk --input samples/iq/srrcs_wideband_852350000_2400k_cf32.iq \
   -f 852350000 --modulation cqpsk --web 0.0.0.0:8080 --talkgroups talkgroups.csv
 ```
+
+`--talkgroups FILE` is optional. Without it every talkgroup shows as
+`TG <number>` in one scan list, "Other". With it, the page shows each
+talkgroup's Alpha Tag and builds its scan lists from the Category column.
+A RadioReference talkgroup CSV export works as is; a hand-written file needs
+only a `Decimal` column, plus `Alpha Tag` and `Category` to name and group
+talkgroups:
+
+```csv
+Decimal,Alpha Tag,Category
+4101,Sheriff Dispatch,Sheriff
+5201,Fire Dispatch,Fire
+```
+
+With `--web` or `--serve`, `p25 trunk` always logs to stderr (its
+listening address, warnings and errors), so run it under systemd or with
+`2>scanner.log` to keep them.
 
 ---
 
@@ -192,7 +219,11 @@ p25 trunk --input samples/iq/srrcs_wideband_852350000_2400k_cf32.iq \
 ```bash
 cargo build --release -p p25      # binary at target/release/p25
 cargo test
+node --test crates/p25/web/test/  # the web scanner page's tests (Node 18+)
 ```
+
+To work on the scanner page without a radio, `node tools/web_mock.mjs`
+serves it with a scripted loop of synthetic calls.
 
 Linux needs `libopus-dev` and, for live SDR hardware, SoapySDR with the
 module for your radio (`libsoapysdr-dev`, `soapysdr-module-rtlsdr`, ...).
@@ -894,7 +925,7 @@ use_try_shorthand = true
 
 - **SDRplay: disable bias-T unless needed.** Use `--setting biasT_ctrl=false` unless you are powering an external LNA through the antenna port.
 
-- **Viewing logs while piping.** When stdout is piped (e.g., `p25 cc ... | p25 monitor`), stderr is suppressed to avoid corrupting the TUI. To see decode logs: `p25 cc ... 2>decode.log | p25 monitor`. Set `RUST_LOG=debug` for verbose output.
+- **Viewing logs while piping.** When stdout is piped (e.g., `p25 cc ... | p25 monitor`) and stderr is the terminal, stderr is suppressed to avoid corrupting the TUI. To see decode logs: `p25 cc ... 2>decode.log | p25 monitor`. Set `RUST_LOG=debug` for verbose output.
 
 ---
 

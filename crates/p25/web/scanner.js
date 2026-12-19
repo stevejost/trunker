@@ -20,6 +20,8 @@ export const BLOCK_SAMPLES = 160;
 export const BLOCK_MS = 20;
 /** Replay memory cap: about 10 minutes of audio across all calls. */
 export const REPLAY_CAP_BLOCKS = (10 * 60 * 1000) / BLOCK_MS;
+/** Audio frame header: call id (u64 LE), then sequence (u32 LE). */
+export const AUDIO_HEADER_BYTES = 12;
 
 const MINUTE_MS = 60 * 1000;
 
@@ -111,6 +113,36 @@ export function formatDuration(ms) {
 
 const isId = (v) => Number.isSafeInteger(v) && v >= 0;
 
+/**
+ * Parse a v1 binary audio frame: { callId, sequence, samples (Int16Array) },
+ * or null if it is malformed (short, an odd sample byte count, no samples,
+ * or a call id beyond what a JS number holds exactly).
+ */
+export function parseAudioFrame(data) {
+  if (!(data instanceof ArrayBuffer)) return null;
+  const sampleBytes = data.byteLength - AUDIO_HEADER_BYTES;
+  if (sampleBytes <= 0 || sampleBytes % 2 !== 0) return null;
+  const view = new DataView(data);
+  const id = view.getBigUint64(0, true);
+  if (id > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  const samples = new Int16Array(sampleBytes / 2);
+  for (let i = 0; i < samples.length; i += 1) {
+    samples[i] = view.getInt16(AUDIO_HEADER_BYTES + 2 * i, true);
+  }
+  return { callId: Number(id), sequence: view.getUint32(8, true), samples };
+}
+
+/**
+ * A call's identity on the page: its server call id and start time. Call ids
+ * restart at 1 when the decoder restarts, so the id alone would mix up calls
+ * kept across a reconnect (Recent, Replay, alerts); a snapshot replays the
+ * same start time for a call still in progress, so its key survives a
+ * reconnect to the same server.
+ */
+function callKey(id, startMs) {
+  return `${id}@${startMs}`;
+}
+
 /** One scanner: active calls, the playing call, and the user's choices. */
 export class Scanner {
   constructor(settings = defaultSettings()) {
@@ -126,6 +158,7 @@ export class Scanner {
     this.skips = new Map();
     this.dismissed = new Set();
     this.alerts = new Map();
+    this.acknowledged = new Set();
     this.serverOffset = null;
   }
 
@@ -206,12 +239,14 @@ export class Scanner {
 
   startCall(event, now) {
     if (!isId(event.talkgroup)) return false;
+    const startMs = Number.isFinite(event.timestamp_ms) ? event.timestamp_ms : this.serverNow(now);
     const call = {
       id: event.call_id,
+      key: callKey(event.call_id, startMs),
       talkgroup: event.talkgroup,
       source: isId(event.source) ? event.source : null,
       frequencyHz: Number.isFinite(event.frequency_hz) ? event.frequency_hz : null,
-      startMs: Number.isFinite(event.timestamp_ms) ? event.timestamp_ms : this.serverNow(now),
+      startMs,
       emergency: event.emergency === true,
       encrypted: event.encrypted === true,
     };
@@ -240,6 +275,7 @@ export class Scanner {
     if (!call) return false;
     this.calls.delete(call.id);
     this.dismissed.delete(call.id);
+    this.acknowledged.delete(call.key);
     if (this.currentId === call.id) this.stop();
     this.observeServerTime(event.timestamp_ms, now);
     const endMs = Number.isFinite(event.timestamp_ms) ? event.timestamp_ms : this.serverNow(now);
@@ -250,13 +286,20 @@ export class Scanner {
   }
 
   raiseAlert(call, now) {
-    if (this.isAvoided(call.talkgroup, now)) return;
-    this.alerts.set(call.id, { callId: call.id, talkgroup: call.talkgroup, source: call.source });
+    if (this.isAvoided(call.talkgroup, now) || this.acknowledged.has(call.key)) return;
+    this.alerts.set(call.key, { callId: call.id, talkgroup: call.talkgroup, source: call.source });
   }
 
-  /** Dismiss the emergency banner. */
+  /** Dismiss the emergency banner; a reconnect's snapshot does not raise it again. */
   acknowledge() {
+    for (const key of this.alerts.keys()) this.acknowledged.add(key);
     this.alerts.clear();
+  }
+
+  /** The active call an audio frame belongs to, or null to drop it (unknown or encrypted). */
+  audioCall(callId) {
+    const call = this.calls.get(callId);
+    return call && !call.encrypted ? call : null;
   }
 
   /** Whether a call may be picked by the scanner (not by a manual Listen). */
@@ -434,7 +477,7 @@ export class Scanner {
   }
 }
 
-/** Recent audio kept for Replay, capped in blocks; the oldest go first. */
+/** Recent audio kept for Replay by call key, capped in blocks; the oldest go first. */
 export class AudioStore {
   constructor(capBlocks = REPLAY_CAP_BLOCKS) {
     this.capBlocks = capBlocks;
@@ -442,11 +485,11 @@ export class AudioStore {
     this.entries = new Map();
   }
 
-  add(callId, talkgroup, block) {
-    let entry = this.entries.get(callId);
+  add(key, talkgroup, block) {
+    let entry = this.entries.get(key);
     if (!entry) {
       entry = { talkgroup, blocks: [] };
-      this.entries.set(callId, entry);
+      this.entries.set(key, entry);
     }
     entry.blocks.push(block);
     this.total += 1;
@@ -454,20 +497,20 @@ export class AudioStore {
   }
 
   dropOldest() {
-    const [callId, entry] = this.entries.entries().next().value;
+    const [key, entry] = this.entries.entries().next().value;
     entry.blocks.shift();
     this.total -= 1;
-    if (entry.blocks.length === 0) this.entries.delete(callId);
+    if (entry.blocks.length === 0) this.entries.delete(key);
   }
 
-  /** Whether any audio of a call is stored. */
-  has(callId) {
-    return this.entries.has(callId);
+  /** Whether any audio of a call (by key) is stored. */
+  has(key) {
+    return this.entries.has(key);
   }
 
-  /** Stored blocks of one call. */
-  forCall(callId) {
-    return [...(this.entries.get(callId)?.blocks ?? [])];
+  /** Stored blocks of one call (by key). */
+  forCall(key) {
+    return [...(this.entries.get(key)?.blocks ?? [])];
   }
 
   /** The last `count` blocks heard on a talkgroup, oldest first. */

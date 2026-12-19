@@ -34,7 +34,6 @@ use anyhow::{Context, Result};
 use crossbeam_channel::bounded;
 use serde::Serialize;
 use trunker::call_stream::{CallAudio, CallEvent};
-use trunker::decode::{DecoderEvent, EventSink};
 use trunker::output::level::level_vocoder_block;
 use trunker_wire::{
     AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ, CallId, Event,
@@ -220,15 +219,6 @@ impl WebSink {
     }
 }
 
-impl EventSink for WebSink {
-    fn handle(&mut self, event: DecoderEvent) -> bool {
-        if let DecoderEvent::Call(call) = &event {
-            self.handle_call(call);
-        }
-        true
-    }
-}
-
 /// The `hello` text message.
 fn hello_message(system: &str) -> Result<Message> {
     let hello = WebHello {
@@ -378,7 +368,7 @@ fn start_client(
     let writer = thread::Builder::new()
         .name(format!("web-client-{peer}"))
         .spawn(move || {
-            client::run(socket, &queue, &peer_name);
+            client::run(socket, &queue, &peer_name, client::Keepalive::V1);
             if let Ok(id) = id_receiver.recv() {
                 lock(&thread_hub).remove_client(id);
             }

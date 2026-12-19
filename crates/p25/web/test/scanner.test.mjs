@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AudioStore, OTHER_LIST, RECENT_LIMIT, Scanner, avoidExpiry, defaultSettings, formatDuration,
-  formatMHz, nextMorning, parseSettings,
+  formatMHz, nextMorning, parseAudioFrame, parseSettings,
 } from '../scanner.js';
 
 const T0 = Date.UTC(2026, 0, 15, 12, 0, 0);
@@ -384,4 +384,111 @@ test('audio store drops the oldest blocks past its cap and replays by talkgroup'
   assert.deepEqual(store.lastOfTalkgroup(5201, 2).map((b) => b[0]), [5, 6]);
   assert.deepEqual(store.lastOfTalkgroup(5201, 10).map((b) => b[0]), [4, 5, 6]);
   assert.deepEqual(store.forCall(2).map((b) => b[0]), [3, 7]);
+});
+
+// ---------- reconnects ----------
+
+/** Route one audio block the way app.js onAudio does. */
+function deliver(s, store, callId, value) {
+  const call = s.audioCall(callId);
+  if (call) store.add(call.key, call.talkgroup, Int16Array.of(value));
+  return call !== null;
+}
+
+test('a decoder restart reusing a call id does not merge audio or Recent rows', () => {
+  const s = scanner();
+  const store = new AudioStore();
+  start(s, 1, 4101, T0);
+  deliver(s, store, 1, 11);
+  end(s, 1, T0 + 1000);
+  // The decoder restarts: call ids begin at 1 again.
+  s.resetCalls();
+  start(s, 1, 5201, T0 + 60_000);
+  deliver(s, store, 1, 22);
+  end(s, 1, T0 + 61_000);
+
+  const [newer, older] = s.recent;
+  assert.notEqual(newer.key, older.key);
+  assert.equal(newer.talkgroup, 5201);
+  assert.deepEqual(store.forCall(newer.key).map((b) => b[0]), [22]);
+  assert.deepEqual(store.forCall(older.key).map((b) => b[0]), [11]);
+  assert.deepEqual(store.lastOfTalkgroup(4101, 10).map((b) => b[0]), [11]);
+  assert.deepEqual(store.lastOfTalkgroup(5201, 10).map((b) => b[0]), [22]);
+});
+
+test('a reconnect to the same decoder keeps a call in progress as one call', () => {
+  const s = scanner();
+  const store = new AudioStore();
+  start(s, 1, 4101, T0);
+  deliver(s, store, 1, 11);
+  const { key } = s.calls.get(1);
+  s.resetCalls();
+  start(s, 1, 4101, T0); // the snapshot replays the original start
+  deliver(s, store, 1, 12);
+  assert.equal(s.calls.get(1).key, key);
+  assert.deepEqual(store.forCall(key).map((b) => b[0]), [11, 12]);
+});
+
+test('an acknowledged emergency is not raised again by a reconnect snapshot', () => {
+  const s = scanner();
+  start(s, 1, 4102, T0, { emergency: true });
+  s.acknowledge();
+  s.resetCalls();
+  start(s, 1, 4102, T0, { emergency: true });
+  assert.equal(s.alerts.size, 0);
+  start(s, 2, 5201, T0 + 10, { emergency: true });
+  assert.equal(s.alerts.size, 1, 'a new emergency still raises it');
+});
+
+// ---------- audio frames ----------
+
+/** A v1 audio frame: call id bytes (LE), sequence, then i16 LE samples. */
+function frameBytes(idBytes, sequence, samples) {
+  const buffer = new ArrayBuffer(12 + 2 * samples.length);
+  const bytes = new Uint8Array(buffer);
+  bytes.set(idBytes, 0);
+  const view = new DataView(buffer);
+  view.setUint32(8, sequence, true);
+  samples.forEach((v, i) => view.setInt16(12 + 2 * i, v, true));
+  return buffer;
+}
+
+test('audio frame layout matches the server: little-endian id, sequence and samples', () => {
+  // The server's audio_message_layout_is_little_endian bytes, with an id
+  // that fits a JS number: id 0x0001020304050607, sequence 0x0A0B0C0D,
+  // 160 samples of -2.
+  const buffer = frameBytes([7, 6, 5, 4, 3, 2, 1, 0], 0x0a0b0c0d, new Array(160).fill(-2));
+  assert.deepEqual([...new Uint8Array(buffer, 8, 4)], [0x0d, 0x0c, 0x0b, 0x0a]);
+  assert.deepEqual([...new Uint8Array(buffer, 12, 2)], [0xfe, 0xff]);
+  const frame = parseAudioFrame(buffer);
+  assert.equal(frame.callId, 0x0001020304050607);
+  assert.equal(frame.sequence, 0x0a0b0c0d);
+  assert.equal(frame.samples.length, 160);
+  assert.ok(frame.samples.every((v) => v === -2));
+});
+
+test('malformed audio frames are rejected', () => {
+  assert.equal(parseAudioFrame(new ArrayBuffer(11)), null, 'shorter than the header');
+  assert.equal(parseAudioFrame(new ArrayBuffer(12)), null, 'no samples');
+  assert.equal(parseAudioFrame(new ArrayBuffer(15)), null, 'odd sample byte count');
+  assert.equal(parseAudioFrame('text'), null, 'not binary');
+  // The server's own test id, 0x0102030405060708, is beyond 2^53.
+  assert.equal(parseAudioFrame(frameBytes([8, 7, 6, 5, 4, 3, 2, 1], 0, [0])), null);
+  const above = frameBytes([0, 0, 0, 0, 0, 0, 0x20, 0], 0, [0]); // 2^53
+  assert.equal(parseAudioFrame(above), null);
+  const largest = frameBytes([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0], 0, [0]);
+  assert.equal(parseAudioFrame(largest).callId, Number.MAX_SAFE_INTEGER);
+});
+
+test('audio is routed only to known clear calls', () => {
+  const s = scanner();
+  assert.equal(s.audioCall(1), null, 'unknown call');
+  start(s, 1, 5201, T0);
+  start(s, 2, 4101, T0, { encrypted: true });
+  assert.equal(s.audioCall(1).talkgroup, 5201);
+  assert.equal(s.audioCall(2), null, 'encrypted call');
+  s.handleEvent({ type: 'call_update', call_id: 1, encrypted: true }, T0 + 10);
+  assert.equal(s.audioCall(1), null, 'call turned encrypted');
+  s.handleEvent({ type: 'call_update', call_id: 1, encrypted: false }, T0 + 20);
+  assert.equal(s.audioCall(1).talkgroup, 5201, 'call proved clear again');
 });

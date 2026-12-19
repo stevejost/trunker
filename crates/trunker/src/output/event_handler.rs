@@ -2,17 +2,59 @@
 //!
 //! Provides [`handle_receiver_event`] which formats each protocol event as
 //! a JSON line and writes it to any [`Write`] destination. Voice frames are
-//! optionally decoded through an IMBE vocoder and written to a WAV file.
+//! optionally decoded through an IMBE vocoder and written to a WAV file;
+//! encrypted transmissions are never decoded to audio (#161).
 
 use std::io::Write;
 
+use crate::decode::quality::EncryptionVotes;
 use crate::output::json;
 use crate::output::wav::WavWriter;
 use crate::p25::ident::IdentTable;
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::tsbk::TsbkPayload;
 use crate::p25::types::Nac;
+use crate::p25::voice::frame::VoiceFrame;
 use crate::vocoder::{AudioBuffer, ImbeDecoder, ReceivedFrame, SAMPLES_PER_FRAME};
+
+/// The IMBE vocoder of a single-channel decode, gated by the channel's
+/// encryption votes (#161).
+///
+/// A voice frame is decoded only while the current transmission's clear
+/// votes (header and ESS algorithm IDs, link control's protected option)
+/// strictly outnumber its encrypted ones, the rule the trunked call stream
+/// uses. Encrypted, tied and not-yet-voted transmissions give no audio;
+/// with no hold buffer here, a clear transmission joined late (no header)
+/// is silent until its first link control or ESS.
+#[derive(Default)]
+pub struct GatedVocoder {
+    decoder: ImbeDecoder,
+    votes: EncryptionVotes,
+}
+
+impl GatedVocoder {
+    /// A vocoder with no votes yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Count an event's encryption vote, if it carries one.
+    fn observe(&mut self, event: &ReceiverEvent) {
+        self.votes.observe(event);
+    }
+
+    /// Decode a voice frame to one audio block, or `None` unless the
+    /// transmission is known to be clear.
+    fn decode(&mut self, voice_frame: &VoiceFrame) -> Option<AudioBuffer> {
+        if self.votes.verdict() != Some(false) {
+            return None;
+        }
+        let mut buffer: AudioBuffer = [0.0; SAMPLES_PER_FRAME];
+        self.decoder
+            .decode(ReceivedFrame::from(voice_frame), &mut buffer);
+        Some(buffer)
+    }
+}
 
 /// Dispatch a decoded protocol event to JSON output and optional audio.
 ///
@@ -23,7 +65,8 @@ use crate::vocoder::{AudioBuffer, ImbeDecoder, ReceivedFrame, SAMPLES_PER_FRAME}
 /// * `nac` - Network access code from the current NID.
 /// * `ident_table` - Identifier table for resolving channel numbers to frequencies.
 /// * `tsbk_count` - Running count of decoded TSBKs (incremented on each TSBK).
-/// * `decoder` - Optional IMBE vocoder for decoding voice frames to audio.
+/// * `vocoder` - Optional gated IMBE vocoder for decoding clear voice
+///   frames to audio.
 /// * `wav_writer` - Optional WAV writer for decoded audio output.
 /// * `event` - The protocol event to handle.
 /// * `output` - Destination for JSON line output.
@@ -31,11 +74,14 @@ pub fn handle_receiver_event(
     nac: Nac,
     ident_table: &mut IdentTable,
     tsbk_count: &mut u64,
-    decoder: &mut Option<ImbeDecoder>,
+    vocoder: &mut Option<GatedVocoder>,
     wav_writer: Option<&mut WavWriter>,
     event: ReceiverEvent,
     output: &mut impl Write,
 ) {
+    if let Some(vocoder) = vocoder.as_mut() {
+        vocoder.observe(&event);
+    }
     match event {
         ReceiverEvent::Nid(nid) => {
             tracing::debug!(
@@ -54,7 +100,7 @@ pub fn handle_receiver_event(
             *tsbk_count += 1;
         }
         ReceiverEvent::VoiceFrame(vf) => {
-            decode_voice_frame(decoder, wav_writer, &vf);
+            decode_voice_frame(vocoder, wav_writer, &vf);
             let line = json::voice_frame_json_line(nac, &vf);
             let _ = writeln!(output, "{line}");
         }
@@ -80,22 +126,17 @@ pub fn handle_receiver_event(
     }
 }
 
-/// Decode a voice frame through the IMBE vocoder and write audio samples.
+/// Decode a clear voice frame through the vocoder and write its samples.
 fn decode_voice_frame(
-    decoder: &mut Option<ImbeDecoder>,
+    vocoder: &mut Option<GatedVocoder>,
     wav_writer: Option<&mut WavWriter>,
-    voice_frame: &crate::p25::voice::frame::VoiceFrame,
+    voice_frame: &VoiceFrame,
 ) {
-    if let Some(dec) = decoder.as_mut() {
-        let received = ReceivedFrame::from(voice_frame);
-        let mut buffer: AudioBuffer = [0.0; SAMPLES_PER_FRAME];
-        dec.decode(received, &mut buffer);
-
-        if let Some(writer) = wav_writer
-            && let Err(e) = writer.write_samples(&buffer)
-        {
-            tracing::warn!(error = %e, "failed to write WAV samples");
-        }
+    if let Some(buffer) = vocoder.as_mut().and_then(|v| v.decode(voice_frame))
+        && let Some(writer) = wav_writer
+        && let Err(e) = writer.write_samples(&buffer)
+    {
+        tracing::warn!(error = %e, "failed to write WAV samples");
     }
 }
 
@@ -229,6 +270,62 @@ mod tests {
             tsbk_count, 0,
             "voice frames should not increment tsbk_count"
         );
+    }
+
+    /// Bytes of audio a gated vocoder writes to a WAV file for `events`.
+    fn wav_audio_bytes(events: Vec<ReceiverEvent>) -> usize {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audio.wav");
+        let mut writer = WavWriter::create(&path).unwrap();
+        let mut vocoder = Some(GatedVocoder::new());
+        let mut ident_table = IdentTable::new();
+        let mut tsbk_count = 0;
+        for event in events {
+            handle_receiver_event(
+                Nac::new(0x5FC),
+                &mut ident_table,
+                &mut tsbk_count,
+                &mut vocoder,
+                Some(&mut writer),
+                event,
+                &mut std::io::sink(),
+            );
+        }
+        writer.finalize().unwrap();
+        std::fs::metadata(&path).unwrap().len() as usize - WAV_HEADER_BYTES
+    }
+
+    /// Size of the canonical WAV header [`WavWriter`] writes.
+    const WAV_HEADER_BYTES: usize = 44;
+
+    /// A voice header (HDU) naming `algorithm` (0x80 clear, 0x84 AES).
+    fn header(algorithm: u8) -> ReceiverEvent {
+        let mut bytes = [0u8; 15];
+        bytes[10] = algorithm;
+        ReceiverEvent::VoiceHeader(crate::p25::voice::header::VoiceHeaderFields::new(bytes))
+    }
+
+    fn voice_frame() -> ReceiverEvent {
+        ReceiverEvent::VoiceFrame(VoiceFrame {
+            chunks: [0; 8],
+            errors: [0; 7],
+        })
+    }
+
+    #[test]
+    fn encrypted_transmission_writes_no_audio() {
+        assert_eq!(wav_audio_bytes(vec![header(0x84), voice_frame()]), 0);
+    }
+
+    #[test]
+    fn clear_transmission_writes_audio() {
+        let bytes = wav_audio_bytes(vec![header(0x80), voice_frame()]);
+        assert_eq!(bytes, SAMPLES_PER_FRAME * 2, "one 16-bit block");
+    }
+
+    #[test]
+    fn voice_before_any_vote_writes_no_audio() {
+        assert_eq!(wav_audio_bytes(vec![voice_frame()]), 0);
     }
 
     #[test]

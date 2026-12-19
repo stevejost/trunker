@@ -92,7 +92,7 @@ export class AudioPlayer {
     if (!this.ctx) return;
     const gain = this.ctx.createGain();
     gain.connect(this.master);
-    this.live = { callId, gain, queue: [], started: false, nextTime: 0 };
+    this.live = { callId, gain, queue: [], started: false, nextTime: 0, last: null };
   }
 
   /** Cut the live call off now (preemption, Continue, Listen elsewhere). */
@@ -110,6 +110,9 @@ export class AudioPlayer {
     if (!live.started && live.queue.length > 0) this.flush(live);
     this.tailEnd = live.started ? live.nextTime : 0;
     this.live = null;
+    // Release the call's gain node once its last block has played.
+    if (live.last) live.last.onended = () => live.gain.disconnect();
+    else live.gain.disconnect();
   }
 
   /** One 20 ms block of Int16 samples for a call. Ignored unless it is the live call. */
@@ -140,6 +143,7 @@ export class AudioPlayer {
     source.connect(live.gain);
     source.start(live.nextTime);
     live.nextTime += source.buffer.duration;
+    live.last = source;
   }
 
   /** Play stored blocks as one clip; live audio pauses until it ends. */

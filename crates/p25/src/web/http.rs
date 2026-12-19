@@ -459,10 +459,29 @@ mod tests {
         assert_eq!(parsed.rest, [1, 2]);
     }
 
+    /// A reader that returns at most `step` bytes per read, like a slow
+    /// peer whose request arrives in pieces.
+    struct Trickle<'a> {
+        bytes: &'a [u8],
+        step: usize,
+    }
+
+    impl io::Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let count = self.step.min(buf.len()).min(self.bytes.len());
+            buf[..count].copy_from_slice(&self.bytes[..count]);
+            self.bytes = &self.bytes[count..];
+            Ok(count)
+        }
+    }
+
     #[test]
     fn head_split_across_reads_is_reassembled() {
         let text = upgrade_request("");
-        let mut reader = io::Cursor::new(text.into_bytes()).chain(io::empty());
+        let mut reader = Trickle {
+            bytes: text.as_bytes(),
+            step: 7,
+        };
         let parsed = read_request(&mut reader).unwrap();
         assert_eq!(parsed.path, "/ws");
         assert_eq!(parsed.header("sec-websocket-key"), Some(SAMPLE_KEY));

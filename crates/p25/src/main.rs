@@ -545,19 +545,31 @@ enum Command {
 }
 
 fn main() -> Result<()> {
-    // When stdout is piped (e.g., `p25 cc ... | p25 monitor`), suppress all
-    // stderr output. SoapySDR and hardware drivers print directly to stderr
-    // and cannot be individually silenced, corrupting downstream TUI displays.
+    // When stdout is piped (e.g., `p25 cc ... | p25 monitor`) and stderr is
+    // the terminal, suppress all stderr output. SoapySDR and hardware
+    // drivers print directly to stderr and cannot be individually silenced,
+    // corrupting downstream TUI displays. A redirected stderr (a file, the
+    // journal) is kept: `p25 cc ... 2>decode.log | p25 monitor`.
     // Skip suppression if RUST_LOG is set so debug output is visible.
-    // To view logs while piping: `p25 cc ... 2>decode.log | p25 monitor`
     // `p25 listen` is exempt: its stdout is always piped audio and its
     // stderr carries the event stream. So is `p25 debug`: it reads files
     // only, and its output is nearly always redirected, so suppressing
-    // stderr would hide its errors.
+    // stderr would hide its errors. So is `p25 trunk` with `--serve` or
+    // `--web`: it runs as a server, whose clients are not a TUI on this
+    // terminal, and its listening address, warnings and errors must show.
     let cli = Cli::parse();
     let rust_log_set = std::env::var_os("RUST_LOG").is_some();
-    let keeps_stderr = matches!(cli.command, Command::Listen { .. } | Command::Debug { .. });
-    if !std::io::stdout().is_terminal() && !rust_log_set && !keeps_stderr {
+    let serving = matches!(
+        &cli.command,
+        Command::Trunk { serve, web, .. } if serve.is_some() || web.is_some()
+    );
+    let keeps_stderr =
+        serving || matches!(cli.command, Command::Listen { .. } | Command::Debug { .. });
+    if !std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal()
+        && !rust_log_set
+        && !keeps_stderr
+    {
         suppress_stderr();
     }
 
@@ -865,8 +877,9 @@ fn check_device_error(source: &SampleSource) {
 
 /// Permanently redirect stderr to `/dev/null`.
 ///
-/// Called when stdout is piped so that stderr noise from SoapySDR drivers,
-/// tracing output, and overflow indicators doesn't corrupt downstream displays.
+/// Called when stdout is piped and stderr is the terminal, so that stderr
+/// noise from SoapySDR drivers, tracing output, and overflow indicators
+/// doesn't corrupt downstream displays.
 /// A no-op on non-Unix platforms.
 fn suppress_stderr() {
     #[cfg(unix)]
