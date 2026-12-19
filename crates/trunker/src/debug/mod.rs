@@ -760,8 +760,8 @@ mod tests {
         let samples: Vec<_> = source.collect();
 
         assert_eq!(samples.len(), 2);
-        assert_eq!(samples[0].re, -1.0);
-        assert_eq!(samples[0].im, 1.0);
+        // (byte - 127.5) / 128: 0 -> -127.5/128, 255 -> +127.5/128.
+        assert_eq!(samples[0], Complex::new(-0.996_093_75, 0.996_093_75));
     }
 
     #[test]
@@ -794,8 +794,7 @@ mod tests {
         let samples: Vec<_> = source.collect();
 
         assert_eq!(samples.len(), 1);
-        assert_eq!(samples[0].re, 1.0);
-        assert_eq!(samples[0].im, -1.0);
+        assert_eq!(samples[0], Complex::new(0.996_093_75, -0.996_093_75));
     }
 
     #[test]
