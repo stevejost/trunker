@@ -83,9 +83,37 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// Quality lines only (#221: the end-of-transmission fill), on top of #174
-// below. The default output, and so the digest and every count here, is
-// unchanged; the --quality run's other lines are byte-identical. The
+// TSBK fields (#183: AABC-E field meanings and spec names; #182: eleven more
+// outbound TSBKs), on top of #221 below. The decode is the same: voice
+// frames (59,296), calls (331), talkgroups, voice frequencies, TSBK lines
+// (12,151) and lines (94,407) are unchanged, and every TSBK is in its old
+// place. The --quality run's other lines are byte-identical. Of the default
+// lines, 3,021 change, all on TSBKs and each one of these:
+// - 735 SNDCP_DATA_CH_GRANT and 662 SNDCP_DATA_CH_ANN_EXP are renamed
+//   SN-DATA_CHN_GNT and SN-DATA_CHN_ANN_EXP (AABC-E Table 5.2-1); nothing
+//   else on them changes.
+// - 524 ADJ_STS_BCST gain lra, service_class and the C/F/V/A flags (all
+//   LRA 0, class 0x70, conventional and failure false, valid and
+//   network_active true; sites 3, 13, 14).
+// - 523 RFSS_STS_BCST gain lra, service_class, roamer_reaccess_control and
+//   network_active (all LRA 0, class 0x70, R and A set).
+// - 523 NET_STS_BCST gain lra (all 0).
+// - 16 DENY_RSP (all AIV = 1) decode the additional information by service
+//   type: the 14 GRP_V_REQ denials (reasons 0x67 and 0x77) gain
+//   call_options (0) and talkgroup, the 2 UU_V_REQ denials (0x66) gain
+//   call_target; `additional`, the raw octets 4-6 as a number before, is
+//   now null (it is kept, as hex, only for a form with no layout).
+// - 30 UNKNOWN 0x2A become GRP_AFF_Q and 8 UNKNOWN 0x15 become
+//   SN-DATA_PAGE_REQ: `data` gives way to the decoded fields (the page
+//   requests: data service options 0, DAC 0xFFFF).
+// No other opcode of the new set occurs. ACK_RSP_FNE (all AIV = 1) is
+// unchanged. LOC_REG_RSP (0x2B) stays UNKNOWN by choice. tools/score.py
+// --extends: 1,435 missing and 1,435 extra (the renames and the newly named
+// lines), 16 changed (DENY_RSP additional), no line moves.
+//
+// Change before (#221: the end-of-transmission fill, quality lines only), on
+// top of #174 below. The default output, and so the digest and every count
+// here, is unchanged; the --quality run's other lines are byte-identical. The
 // call_quality and channel_quality lines gain `fill`: 302 frames (227
 // counted repeated before, all FC0, and 75 silence, all D80) in 71 of the
 // 320 clear calls move out of every figure, so frames_expected falls by
@@ -93,8 +121,8 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // 69 -> 32, impaired share 0.93 -> 0.53 %. docs/DECODER.md lists the
 // channels. EXPECTED_FILL_FRAMES pins the 302.
 //
-// Change before (#174: supergroup patches), on top of #180 below. The decode
-// is the same: voice frames (59,296), calls (331), talkgroups, voice
+// Change before (#174: supergroup patches), on top of #180 (docs/DECODER.md).
+// The decode is the same: voice frames (59,296), calls (331), talkgroups, voice
 // frequencies and all 12,151 TSBKs are unchanged and in place. Lines
 // 94,397 -> 94,407. With the patch lines and the new field removed, the
 // output is byte-identical to before. The changes:
@@ -119,41 +147,11 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // patch_ended 5.
 //
 
-// Change before (#180, #181: AABC-E protocol fields), on top of #145. The decode is the
-// same; only TSBK fields change, so voice frames (59,296), calls (331),
-// talkgroups, voice frequencies, TSBK lines (12,151) and lines (94,397)
-// are unchanged, and every TSBK is in its old place. Of the 94,397
-// default lines, 3,557 change, all on TSBKs and each one of these:
-// - 785 IDEN_UP_TDMA gain channel_type 3 and slots_per_carrier 2
-//   (identifiers 2, 3 and 5; bandwidth stays 12,500 Hz, now from the
-//   Channel Type instead of the spacing);
-// - 735 SNDCP_DATA_CH_GRANT gain the data service options (raw 0 or 1:
-//   NSAPI 0 or 1, no flag set) and their Channel (R) = $FFFF
-//   receive_frequency, null before, is now the implicit uplink (806.x);
-// - 662 SNDCP_DATA_CH_ANN_EXP gain the data service options from octet 2
-//   (all raw 0); the 649 with AA = 1 likewise fill receive_frequency,
-//   and the 13 with AA = 0 (Channel (T) $FFFF) keep null frequencies;
-// - 568 GRP_V_CH_GRANT gain service_options and its named flags (546
-//   raw 0x04, 22 raw 0x44 = encrypted, all TG 947; no emergency);
-// - 524 SYNC_BCST lose the "Z" from system_time and gain the decoded
-//   flags (all 0x00042A: system_time_unreliable, as IST = 1);
-// - 283 ACK_RSP_FNE gain emergency_alarm (all false);
-// - 80 MOT_GRG_CN_GRANT are unchanged: their octet 2 has no public layout,
-//   so it stays the raw service_options byte and is not interpreted.
-// No TSBK is protected. tools/score.py reports "TSBKs of A in B: NO" with
-// 3,557 missing and 3,557 extra: its match key is every non-frequency
-// field, so a line that gains fields no longer matches. No key is removed
-// and no line moves; the only changed values are system_time's "Z" and
-// receive_frequency going from null to set. The call_quality lines (not in the digest) gain
-// grant_options: 11 encrypted, exactly the 11 calls whose frames are
-// encrypted; 51 null (11 calls set up by grant updates only, and the 40
-// supergroup calls set up by MOT_GRG_CN_GRANT, which carry no options).
-
 /// FNV-1a digest of the default JSON output (every line), on an x86_64
 /// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for
 /// the CPU at run time, and another CPU's rounding may change a few
 /// marginal frames.
-const EXPECTED_DECODE_DIGEST: u64 = 0xa7b1_7c34_216c_26eb;
+const EXPECTED_DECODE_DIGEST: u64 = 0xae20_7235_c226_0684;
 /// JSON lines in the default output.
 const EXPECTED_LINES: usize = 94_407;
 

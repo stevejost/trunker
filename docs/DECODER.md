@@ -1192,6 +1192,22 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   line identical. One figure rises: RUSH1M 853.1625's impaired share
   4.04 → 4.05%, as its only fill frame was a silence frame, so only the
   denominator fell (`fec_ber_pct` 0.73 → 0.74% likewise).
+- **#183, #182 (AABC-E field meanings, eleven more TSBKs):** the decode is
+  unchanged (voice frames, calls, talkgroups, voice frequencies, all
+  12,151 TSBKs in place, 94,407 lines); every `--quality` line is
+  byte-identical. 3,021 TSBK lines change: 735 SNDCP_DATA_CH_GRANT and
+  662 SNDCP_DATA_CH_ANN_EXP are renamed SN-DATA_CHN_GNT and
+  SN-DATA_CHN_ANN_EXP and nothing else changes on them; 524 ADJ_STS_BCST
+  gain `lra`, `service_class` and the C/F/V/A flags; 523 RFSS_STS_BCST
+  gain `lra`, `service_class`, `roamer_reaccess_control` and
+  `network_active`; 523 NET_STS_BCST gain `lra`; 16 DENY_RSP decode
+  octets 4–6 by service type (14 group denials gain `call_options` and
+  `talkgroup`, 2 unit-to-unit denials `call_target`, and `additional`
+  goes from a number to null); 30 UNKNOWN 0x2A become GRP_AFF_Q and 8
+  UNKNOWN 0x15 become SN-DATA_PAGE_REQ. No other newly parsed opcode
+  occurs. RUSH1M (3 GRP_AFF_Q, 9 SN-DATA_PAGE_REQ, 8 DENY_RSP), OLD (18,
+  2, 4) and the CC recording (renames and status fields only) change the
+  same way, with voice unchanged.
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 
