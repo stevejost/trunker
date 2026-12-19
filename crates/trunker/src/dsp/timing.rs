@@ -26,7 +26,9 @@ use super::fm_demod::SAMPLES_PER_SYMBOL;
 use super::interpolator::lagrange4_real;
 use super::probe::{NoProbe, Probe};
 use super::slicer::DibitSlicer;
-use super::sync::{SYNC_DIBITS, SyncDetector, outer_levels_from_sync, sync_pattern_to_dibits};
+use super::sync::{
+    SYNC_DIBITS, SYNC_NEGATIVE_INDICES, SYNC_POSITIVE_INDICES, SyncDetector, outer_levels_from_sync,
+};
 use crate::params::ReceiverParams;
 
 /// Soft levels per unit of slicer threshold spread (`upper - lower`):
@@ -63,6 +65,12 @@ const TIMING_GAIN: f32 = 0.3;
 /// the last one, that adds to the drift: it follows a transmitter symbol
 /// clock that is off (±100 ppm is half a sample every 1000 symbols).
 const DRIFT_GAIN: f32 = 0.02;
+
+/// Largest drift the loop follows, in samples per symbol: 0.01 is 2000
+/// ppm of symbol clock error, twenty times ±100 ppm. The bound keeps the
+/// countdown arithmetic in `measure` sound: with a drift under half a
+/// sample per symbol, `follow_drift` holds the offset within ±½.
+const MAX_DRIFT_SAMPLES_PER_SYMBOL: f32 = 0.01;
 
 /// Share of each sample's distance from the slicer mid that moves the mid
 /// before the first frame sync (per sample, so about 100 symbols): a
@@ -252,10 +260,9 @@ impl SymbolTiming {
     /// Move the slicer mid [`SEARCH_OFFSET_GAIN`] of the way to `level`,
     /// keeping its spread.
     fn follow_offset(&mut self, level: f32) {
-        let (upper, mid, lower) = self.slicer.thresholds();
-        let outer = 0.75 * (upper - lower);
-        let mid = mid + SEARCH_OFFSET_GAIN * (level - mid);
-        self.slicer.calibrate(mid + outer, mid - outer);
+        let (_, mid, _) = self.slicer.thresholds();
+        self.slicer
+            .recentre(mid + SEARCH_OFFSET_GAIN * (level - mid));
     }
 
     /// A frame sync was just decided: score its timing, update the loop,
@@ -267,7 +274,8 @@ impl SymbolTiming {
             if lock.measured {
                 lock.offset += TIMING_GAIN * error;
                 let symbols = lock.symbols_since_measure.max(1) as f32;
-                lock.drift += DRIFT_GAIN * error / symbols;
+                lock.drift = (lock.drift + DRIFT_GAIN * error / symbols)
+                    .clamp(-MAX_DRIFT_SAMPLES_PER_SYMBOL, MAX_DRIFT_SAMPLES_PER_SYMBOL);
             } else {
                 lock.offset = optimum;
                 lock.measured = true;
@@ -276,8 +284,11 @@ impl SymbolTiming {
         }
         let instant = lock.offset;
         let step = instant.round();
-        // |step| <= 3 (SCORE_SPAN_SAMPLES rounded away from zero), and
-        // follow_drift takes at most 1 more: the countdown stays >= 1.
+        // The instant lies within ±SCORE_SPAN_SAMPLES: the optimum does,
+        // and between syncs follow_drift keeps the offset within ±½
+        // because the drift is clamped well below a sample per symbol.
+        // So |step| <= 3 (2.5 rounded away from zero), and follow_drift
+        // takes at most 1 more: the countdown stays >= 1.
         lock.countdown = (lock.countdown as isize + step as isize) as usize;
         lock.offset -= step;
         self.calibrate_from_sync(instant);
@@ -291,7 +302,7 @@ impl SymbolTiming {
         let spread: Vec<f32> = (-points..=points)
             .map(|point| {
                 let levels = self.sync_levels(point as f32 / SCORE_POINTS_PER_SAMPLE)?;
-                Some(sync_spread(&levels))
+                sync_spread(&levels)
             })
             .collect::<Option<_>>()?;
         let best = (0..spread.len()).min_by(|&a, &b| spread[a].total_cmp(&spread[b]))?;
@@ -304,13 +315,13 @@ impl SymbolTiming {
 
     /// The latest frame sync's 24 levels at `instant` samples from its
     /// scheduled sample. `None` if the history does not hold them.
-    fn sync_levels(&self, instant: f32) -> Option<Vec<f32>> {
-        (0..SYNC_DIBITS)
-            .map(|symbol| {
-                let symbols_back = (SYNC_DIBITS - 1 - symbol) * SAMPLES_PER_SYMBOL;
-                self.level_at(instant - symbols_back as f32)
-            })
-            .collect()
+    fn sync_levels(&self, instant: f32) -> Option<[f32; SYNC_DIBITS]> {
+        let mut levels = [0.0; SYNC_DIBITS];
+        for (symbol, level) in levels.iter_mut().enumerate() {
+            let symbols_back = (SYNC_DIBITS - 1 - symbol) * SAMPLES_PER_SYMBOL;
+            *level = self.level_at(instant - symbols_back as f32)?;
+        }
+        Some(levels)
     }
 
     /// The baseband level at `instant` samples from the scheduled sample
@@ -390,33 +401,14 @@ fn wrap(levels: f32) -> f32 {
 /// mean plus that of the −3 levels about theirs, over the squared
 /// distance between the means. Inter-symbol interference and noise raise
 /// it; at the widest point of the eye it is smallest.
-fn sync_spread(levels: &[f32]) -> f32 {
-    let pattern = sync_pattern_to_dibits();
-    let is_positive = |dibit: &Dibit| dibit.bits() == 0b01;
-    let mean = |positive: bool| {
-        let (sum, count) = levels
-            .iter()
-            .zip(&pattern)
-            .filter(|(_, dibit)| is_positive(dibit) == positive)
-            .fold((0.0, 0.0), |(sum, count), (level, _)| {
-                (sum + level, count + 1.0)
-            });
-        sum / count
+fn sync_spread(levels: &[f32; SYNC_DIBITS]) -> Option<f32> {
+    let (positive, negative) = outer_levels_from_sync(levels)?;
+    let scatter = |indices: &[usize], centre: f32| -> f32 {
+        indices.iter().map(|&i| (levels[i] - centre).powi(2)).sum()
     };
-    let (positive, negative) = (mean(true), mean(false));
-    let scatter: f32 = levels
-        .iter()
-        .zip(&pattern)
-        .map(|(level, dibit)| {
-            let centre = if is_positive(dibit) {
-                positive
-            } else {
-                negative
-            };
-            (level - centre).powi(2)
-        })
-        .sum();
-    scatter / (positive - negative).powi(2).max(f32::EPSILON)
+    let total =
+        scatter(&SYNC_POSITIVE_INDICES, positive) + scatter(&SYNC_NEGATIVE_INDICES, negative);
+    Some(total / (positive - negative).powi(2).max(f32::EPSILON))
 }
 
 /// The vertex of the parabola through (−1, `before`), (0, `at`) and
@@ -450,6 +442,7 @@ pub enum SymbolEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dsp::sync::sync_pattern_to_dibits;
 
     /// Build a baseband signal from a dibit sequence at 5 samples/symbol.
     fn dibits_to_baseband(dibits: &[Dibit]) -> Vec<f32> {

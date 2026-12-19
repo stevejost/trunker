@@ -13,11 +13,12 @@ pub const SYNC_DIBITS: usize = FRAME_SYNC_BITS / 2;
 
 /// Positions of the +3 symbols (dibit 01) in the frame sync, first sent
 /// first (TIA-102.BAAA-B §7.3).
-const SYNC_POSITIVE_INDICES: [usize; 11] = [0, 1, 2, 3, 4, 6, 7, 10, 11, 16, 18];
+pub(crate) const SYNC_POSITIVE_INDICES: [usize; 11] = [0, 1, 2, 3, 4, 6, 7, 10, 11, 16, 18];
 
 /// Positions of the -3 symbols (dibit 11) in the frame sync, first sent
 /// first.
-const SYNC_NEGATIVE_INDICES: [usize; 13] = [5, 8, 9, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23];
+pub(crate) const SYNC_NEGATIVE_INDICES: [usize; 13] =
+    [5, 8, 9, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23];
 
 /// Mask of the 48 bits the detector's shift register holds.
 const SYNC_MASK: u64 = (1 << FRAME_SYNC_BITS) - 1;
