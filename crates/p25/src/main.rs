@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process;
@@ -29,6 +29,8 @@ mod hub;
 mod listen;
 mod mixer;
 mod serve;
+mod talkgroups;
+mod web;
 
 /// Lock a mutex, recovering the data if another thread panicked holding it.
 ///
@@ -323,6 +325,7 @@ enum Command {
     },
 
     /// Decode a wideband P25 trunked system (control + voice channels).
+    #[command(group(ArgGroup::new("server").args(["serve", "web"]).multiple(true)))]
     Trunk {
         #[command(flatten)]
         source: InputSource,
@@ -443,10 +446,10 @@ enum Command {
         #[arg(long, conflicts_with_all = ["device", "no_realtime"])]
         realtime: bool,
 
-        /// With --serve and --input, read the file as fast as possible
-        /// instead of at real time. For tests and benchmarks only: live
-        /// listeners cannot keep up and are disconnected.
-        #[arg(long, requires = "serve", conflicts_with = "device")]
+        /// With --serve or --web and --input, read the file as fast as
+        /// possible instead of at real time. For tests and benchmarks
+        /// only: live listeners cannot keep up and are disconnected.
+        #[arg(long, requires = "server", conflicts_with = "device")]
         no_realtime: bool,
 
         /// Serve call events and per-call Opus audio to TCP clients on
@@ -455,8 +458,22 @@ enum Command {
         #[arg(long, value_name = "ADDR")]
         serve: Option<String>,
 
+        /// Serve the scanner web page and its live feed over plain HTTP on
+        /// HOST:PORT (e.g. 0.0.0.0:8080), for a browser on the LAN. No
+        /// authentication: never expose it to the internet. Implies
+        /// --decode-audio, and --realtime for file input unless
+        /// --no-realtime is given.
+        #[arg(long, value_name = "ADDR")]
+        web: Option<String>,
+
+        /// Talkgroup names for the web page: a RadioReference talkgroup
+        /// CSV export (columns Decimal, Alpha Tag, Description, Tag,
+        /// Category, Mode).
+        #[arg(long, value_name = "FILE", requires = "web")]
+        talkgroups: Option<String>,
+
         /// System name used in served events and subscriptions.
-        #[arg(long, default_value = "p25", requires = "serve")]
+        #[arg(long, default_value = "p25", requires = "server")]
         system: String,
 
         /// Report voice quality (#135): what the listener hears (frames
@@ -667,6 +684,8 @@ fn main() -> Result<()> {
             realtime,
             no_realtime,
             serve,
+            web,
+            talkgroups,
             system,
             quality,
             cqpsk_rx_filter,
@@ -700,18 +719,28 @@ fn main() -> Result<()> {
                 running.clone(),
             )?;
 
-            // --output-dir and --serve imply --decode-audio.
-            let decode_audio = decode_audio || output_dir.is_some() || serve.is_some();
+            // --output-dir, --serve and --web imply --decode-audio.
+            let serving = serve.is_some() || web.is_some();
+            let decode_audio = decode_audio || output_dir.is_some() || serving;
             let is_sdr = sample_source.is_live();
-            let paced = pace_file_input(realtime, no_realtime, serve.is_some(), is_sdr);
+            let paced = pace_file_input(realtime, no_realtime, serving, is_sdr);
             if paced && !realtime {
                 tracing::info!("serving file input at real time; --no-realtime reads it unpaced");
             }
             let realtime = paced;
-            // Bind before decoding so a bad address fails fast.
-            let mut wire_sink = serve
-                .map(|address| serve::start(&address, system))
-                .transpose()?;
+            // Load the table and bind before decoding so mistakes fail fast.
+            let talkgroup_table = talkgroups
+                .map(|path| talkgroups::TalkgroupTable::load(Path::new(&path)))
+                .transpose()?
+                .unwrap_or_default();
+            let mut servers = feed::Servers {
+                wire: serve
+                    .map(|address| serve::start(&address, system.clone()))
+                    .transpose()?,
+                web: web
+                    .map(|address| web::start(&address, system, &talkgroup_table))
+                    .transpose()?,
+            };
 
             let heartbeat_seconds =
                 heartbeat::resolve_heartbeat_interval(heartbeat_interval, no_heartbeat, is_sdr);
@@ -754,9 +783,8 @@ fn main() -> Result<()> {
                 realtime,
                 front_end,
             };
-            let event_sink = wire_sink
-                .as_mut()
-                .map(|sink| sink as &mut dyn trunker::decode::EventSink);
+            let event_sink = (!servers.is_empty())
+                .then_some(&mut servers as &mut dyn trunker::decode::EventSink);
             // The writer, and its stdout lock, is dropped when the decode returns.
             let result = trunked::decode_trunked_to(
                 &mut sample_source,
@@ -766,9 +794,7 @@ fn main() -> Result<()> {
                 event_sink,
                 &mut std::io::LineWriter::new(std::io::stdout().lock()),
             );
-            if let Some(sink) = wire_sink {
-                sink.shutdown();
-            }
+            servers.shutdown();
             result?;
             check_device_error(&sample_source);
         }
@@ -809,7 +835,7 @@ fn main() -> Result<()> {
 /// Whether `p25 trunk` paces its input at real time.
 ///
 /// File input is paced when `--realtime` asks for it, or when it is served
-/// to live listeners (`--serve`) unless `--no-realtime` opts out: read
+/// to live listeners (`--serve`, `--web`) unless `--no-realtime` opts out: read
 /// unpaced, a file decodes many times faster than real time and listeners
 /// are disconnected for falling behind. Live SDR input is never paced; it
 /// arrives in real time already.
@@ -2094,7 +2120,10 @@ mod tests {
             "--system",
             "srrcs",
         ]);
-        assert!(cli.is_err(), "--system without --serve should be rejected");
+        assert!(
+            cli.is_err(),
+            "--system without --serve or --web should be rejected"
+        );
     }
 
     #[test]
@@ -2143,6 +2172,55 @@ mod tests {
         ];
         args.extend_from_slice(extra);
         args
+    }
+
+    #[test]
+    fn cli_trunk_web_parses_with_talkgroups_and_system() {
+        let args = trunk_file_args(&[
+            "--web",
+            "0.0.0.0:8080",
+            "--talkgroups",
+            "talkgroups.csv",
+            "--system",
+            "srrcs",
+        ]);
+        match Cli::try_parse_from(args).unwrap().command {
+            Command::Trunk {
+                web,
+                talkgroups,
+                system,
+                serve,
+                ..
+            } => {
+                assert_eq!(web.as_deref(), Some("0.0.0.0:8080"));
+                assert_eq!(talkgroups.as_deref(), Some("talkgroups.csv"));
+                assert_eq!(system, "srrcs");
+                assert!(serve.is_none(), "--web is independent of --serve");
+            }
+            _ => panic!("expected trunk command"),
+        }
+    }
+
+    #[test]
+    fn cli_trunk_web_and_serve_run_together_with_no_realtime() {
+        let args = trunk_file_args(&[
+            "--web",
+            "127.0.0.1:0",
+            "--serve",
+            "127.0.0.1:0",
+            "--no-realtime",
+        ]);
+        assert!(Cli::try_parse_from(args).is_ok());
+        let web_only = trunk_file_args(&["--web", "127.0.0.1:0", "--no-realtime"]);
+        assert!(Cli::try_parse_from(web_only).is_ok());
+    }
+
+    #[test]
+    fn cli_trunk_talkgroups_requires_web() {
+        let args = trunk_file_args(&["--talkgroups", "talkgroups.csv"]);
+        assert!(Cli::try_parse_from(args).is_err());
+        let serve_only = trunk_file_args(&["--serve", "127.0.0.1:0", "--talkgroups", "t.csv"]);
+        assert!(Cli::try_parse_from(serve_only).is_err());
     }
 
     #[test]

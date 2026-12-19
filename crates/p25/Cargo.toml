@@ -22,6 +22,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 trunker = { path = "../trunker", default-features = false }
 trunker-wire = { path = "../wire" }
+# --web: sync WebSocket on std TcpStream (no async runtime). The default
+# "handshake" feature brings httparse and the accept-key helper.
+tungstenite = "0.30"
+httparse = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

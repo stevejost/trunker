@@ -4,14 +4,19 @@
 //! [`Event`]s and replay the calls in progress to clients that join late.
 //! [`CallBook`] does that bookkeeping once for each server: it maps engine
 //! events to wire events, keeps each open call's `call_start` current with
-//! its updates, and says which calls may carry audio.
+//! its updates, and says which calls may carry audio. [`Servers`] hands
+//! the decoder's call events to whichever servers are running.
 
 use std::collections::HashMap;
 use std::time::SystemTime;
 
 use trunker::call_stream::{CallEnd, CallStart, CallUpdate};
 use trunker::call_tracker::{CallId as EngineCallId, EndReason};
+use trunker::decode::{DecoderEvent, EventSink};
 use trunker_wire::{CallEndReason, CallId, Event};
+
+use crate::serve::WireSink;
+use crate::web::WebSink;
 
 /// An open call as its clients know it.
 struct OpenCall {
@@ -126,6 +131,45 @@ impl CallBook {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.calls.len()
+    }
+}
+
+/// The servers `p25 trunk` runs, fed from one event sink.
+pub struct Servers {
+    /// The TCP wire server (`--serve`).
+    pub wire: Option<WireSink>,
+    /// The web server (`--web`).
+    pub web: Option<WebSink>,
+}
+
+impl Servers {
+    /// Whether no server runs.
+    pub fn is_empty(&self) -> bool {
+        self.wire.is_none() && self.web.is_none()
+    }
+
+    /// Shut every server down, flushing what clients have queued.
+    pub fn shutdown(self) {
+        if let Some(wire) = self.wire {
+            wire.shutdown();
+        }
+        if let Some(web) = self.web {
+            web.shutdown();
+        }
+    }
+}
+
+impl EventSink for Servers {
+    fn handle(&mut self, event: DecoderEvent) -> bool {
+        if let DecoderEvent::Call(call) = &event {
+            if let Some(wire) = self.wire.as_mut() {
+                wire.handle_call(call);
+            }
+            if let Some(web) = self.web.as_mut() {
+                web.handle_call(call);
+            }
+        }
+        true
     }
 }
 

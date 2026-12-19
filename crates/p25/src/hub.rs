@@ -127,6 +127,18 @@ pub struct Client<F> {
 }
 
 impl<F> Client<F> {
+    /// A client that receives every call's audio, whose writer thread
+    /// drains `sender`'s queue onto `socket`.
+    pub fn new(peer: String, sender: Sender<F>, socket: TcpStream, writer: JoinHandle<()>) -> Self {
+        Self {
+            peer,
+            sender,
+            filter: Arc::new(Mutex::new(AudioFilter::All)),
+            socket,
+            writer,
+        }
+    }
+
     /// Tear the client down after a failed send.
     fn disconnect(&self, error: &TrySendError<F>) {
         match error {
