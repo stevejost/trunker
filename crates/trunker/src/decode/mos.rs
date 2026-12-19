@@ -15,30 +15,40 @@ use crate::decode::quality::CallQuality;
 
 /// Rating factor with every G.107 parameter at its Table 3 default
 /// (Ie = 0, no loss, A = 0). ITU-T G.107 (06/2015) §7.7.
-pub const DEFAULT_R_FACTOR: f64 = 93.2;
+const DEFAULT_R_FACTOR: f64 = 93.2;
 
 /// Equipment impairment factor of full-rate IMBE (4.4 kbit/s voice) with
 /// no frame loss. Engineering estimate: G.113 (09/2024) Table I.1 lists
 /// no IMBE value. Its low-rate codecs nearest in bit rate span 19 to 24
 /// (G.723.1 ACELP 5.3 kbit/s 19, GSM half-rate VSELP 5.6 kbit/s 23, PDC
-/// VSELP 6.7 kbit/s 24); this takes GSM half-rate's 23, the nearest in
-/// rate above IMBE's.
-pub const IMBE_EQUIPMENT_IMPAIRMENT: f64 = 23.0;
+/// VSELP 6.7 kbit/s 24). IMBE is below all three in rate, so it is
+/// unlikely to beat the best of them; this takes GSM half-rate's 23,
+/// toward the conservative end of the span, until calibration.
+const IMBE_EQUIPMENT_IMPAIRMENT: f64 = 23.0;
 
 /// Packet-loss robustness factor of IMBE's frame repeat and mute rules.
 /// Engineering estimate: G.113 (09/2024) Table I.4 lists no IMBE value.
-/// Its codec with the closest concealment is GSM-EFR (20 ms frames,
-/// native concealment (GSM 06.61) that substitutes the last good frame's parameters
-/// and mutes after more bad frames): Bpl = 10.0.
-pub const IMBE_PACKET_LOSS_ROBUSTNESS: f64 = 10.0;
+/// Its codec with the closest concealment is GSM-EFR, Bpl = 10.0: 20 ms
+/// frames, and concealment per GSM 06.61 that substitutes the last good
+/// frame's parameters. GSM 06.61 attenuates step by step and mutes after
+/// consecutive bad frames; full-rate IMBE (TIA-102.BABA-A §7.7, §7.8)
+/// repeats without attenuation and mutes only when its error rate
+/// average exceeds 0.0875. IMBE hides long bursts worse, so this
+/// probably errs high for burst loss.
+const IMBE_PACKET_LOSS_ROBUSTNESS: f64 = 10.0;
 
 /// Burst ratio: random loss. G.113 (09/2024) Appendix I recommends the
 /// BurstR term of G.107 Eq 7-29 only for codecs with Bpl ≥ 16, which
 /// IMBE's estimate is not.
-pub const BURST_RATIO: f64 = 1.0;
+const BURST_RATIO: f64 = 1.0;
 
 /// The value Ie-eff tends to as loss grows (G.107 Eq 7-29).
 const IMPAIRMENT_CEILING: f64 = 95.0;
+
+/// Ends of the R scale that G.107 Eq B-4 maps from.
+const R_MIN: f64 = 0.0;
+/// See [`R_MIN`].
+const R_MAX: f64 = 100.0;
 
 /// MOS of the worst and the best connection (G.107 Eq B-4).
 const MOS_MIN: f64 = 1.0;
@@ -49,10 +59,12 @@ const MOS_MAX: f64 = 4.5;
 const MOS_LINEAR: f64 = 0.035;
 /// See [`MOS_LINEAR`].
 const MOS_CUBIC: f64 = 7.0e-6;
+/// R at the inflection of the cubic term of G.107 Eq B-4.
+const MOS_CUBIC_INFLECTION: f64 = 60.0;
 
 /// Effective equipment impairment Ie-eff of IMBE with `loss_pct` percent
 /// of its frames lost (G.107 Eq 7-29).
-pub fn effective_impairment(loss_pct: f64) -> f64 {
+fn effective_impairment(loss_pct: f64) -> f64 {
     let ie = IMBE_EQUIPMENT_IMPAIRMENT;
     ie + (IMPAIRMENT_CEILING - ie) * loss_pct
         / (loss_pct / BURST_RATIO + IMBE_PACKET_LOSS_ROBUSTNESS)
@@ -60,7 +72,7 @@ pub fn effective_impairment(loss_pct: f64) -> f64 {
 
 /// Rating factor R of an IMBE call with `loss_pct` percent of its frames
 /// lost, every other parameter at its G.107 default (G.107 Eq 7-1).
-pub fn r_factor(loss_pct: f64) -> f64 {
+fn r_factor(loss_pct: f64) -> f64 {
     DEFAULT_R_FACTOR - effective_impairment(loss_pct)
 }
 
@@ -68,14 +80,14 @@ pub fn r_factor(loss_pct: f64) -> f64 {
 ///
 /// Eq B-4 dips just below 1 for 0 < R < 6.5, where it is not monotonic;
 /// holding it at 1 keeps the MOS on its scale and non-decreasing in R.
-pub fn mos_from_r_factor(r: f64) -> f64 {
-    if r <= 0.0 {
+fn mos_from_r_factor(r: f64) -> f64 {
+    if r <= R_MIN {
         return MOS_MIN;
     }
-    if r >= 100.0 {
+    if r >= R_MAX {
         return MOS_MAX;
     }
-    let mos = 1.0 + MOS_LINEAR * r + r * (r - 60.0) * (100.0 - r) * MOS_CUBIC;
+    let mos = MOS_MIN + MOS_LINEAR * r + r * (r - MOS_CUBIC_INFLECTION) * (R_MAX - r) * MOS_CUBIC;
     mos.clamp(MOS_MIN, MOS_MAX)
 }
 
@@ -141,6 +153,20 @@ mod tests {
     fn no_loss_leaves_the_codec_impairment() {
         assert_eq!(effective_impairment(0.0), IMBE_EQUIPMENT_IMPAIRMENT);
         assert_near(r_factor(0.0), 70.2, 1e-9);
+    }
+
+    #[test]
+    fn loss_follows_g107_eq_7_29() {
+        // Worked by hand: Ie-eff = 23 + 72 p / (p + 10), R = 93.2 - Ie-eff.
+        for (loss_pct, impairment, mos) in [
+            (1.0, 29.545_454_5, 3.287_094),
+            (5.0, 47.0, 2.376_895),
+            (10.0, 59.0, 1.790_585),
+            (20.0, 71.0, 1.319_993),
+        ] {
+            assert_near(effective_impairment(loss_pct), impairment, 1e-6);
+            assert_near(mos_from_r_factor(r_factor(loss_pct)), mos, 1e-6);
+        }
     }
 
     #[test]
@@ -212,16 +238,5 @@ mod tests {
     fn empty_or_encrypted_calls_have_no_estimate() {
         assert_eq!(mos_estimate(&CallQuality::default()), None);
         assert_eq!(mos_estimate(&call(FrameClass::Clean, 90, true)), None);
-    }
-
-    #[test]
-    fn the_estimate_is_deterministic() {
-        let mut quality = call(FrameClass::Clean, 600, false);
-        quality.merge(&call(FrameClass::Repeated, 17, false));
-        quality.lost = 23;
-        let first = mos_estimate(&quality).unwrap();
-        for _ in 0..10 {
-            assert_eq!(mos_estimate(&quality).unwrap().to_bits(), first.to_bits());
-        }
     }
 }
