@@ -93,12 +93,13 @@ const MAX_TSBKS_LOST: usize = 60;
 /// Voice frames in a single-frequency run of the whole capture, which
 /// agrees with `p25 trunk --json-output`.
 ///
-/// Last changed by #171 (11,628 -> 11,637): CQPSK decisions at the fixed
-/// boundaries find one more LDU on the weak 851.85 MHz (impaired 7.43% ->
-/// 6.13%, LDUs missed 2 -> 1). No other channel's frames change, and the
-/// run keeps all 9,906 TSBKs, in order and unchanged. docs/DECODER.md
-/// ("Gold Baseline History") has the earlier changes.
-const BASELINE_VOICE_FRAMES: usize = 11_637;
+/// Last changed by #201 (11,637 -> 11,628): the slower timing loop and
+/// AGC miss one LDU1 on the weak 851.85 MHz at a sync loss (impaired
+/// 6.13% -> 6.64%, LDUs missed 1 -> 2), an LDU that every cold probe of
+/// the channel loses, main's loops included. No other channel's frames
+/// change, and the run keeps all 9,906 TSBKs, in order and unchanged.
+/// docs/DECODER.md ("Gold Baseline History") has the earlier changes.
+const BASELINE_VOICE_FRAMES: usize = 11_628;
 
 /// Largest fraction of voice frames the probe may cost (one call is
 /// granted in the first 1.25 s).
