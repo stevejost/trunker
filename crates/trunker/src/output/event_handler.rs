@@ -9,17 +9,19 @@ use std::io::Write;
 
 use crate::decode::quality::EncryptionVotes;
 use crate::output::json;
+use crate::output::playback::playback_frame;
 use crate::output::wav::WavWriter;
 use crate::p25::ident::IdentTable;
 use crate::p25::receiver::ReceiverEvent;
 use crate::p25::tsbk::TsbkPayload;
 use crate::p25::types::Nac;
 use crate::p25::voice::frame::VoiceFrame;
-use crate::vocoder::{AudioBuffer, ImbeDecoder, ReceivedFrame, SAMPLES_PER_FRAME};
+use crate::vocoder::{AudioBuffer, ImbeDecoder, SAMPLES_PER_FRAME};
 
 /// The IMBE vocoder of a single-channel decode, gated by the channel's
 /// encryption votes (#161).
 ///
+/// The transmitter's fill plays as silence ([`playback_frame`], #221).
 /// A voice frame is decoded only while the current transmission's clear
 /// votes (header and ESS algorithm IDs, link control's protected option)
 /// strictly outnumber its encrypted ones, the rule the trunked call stream
@@ -51,7 +53,7 @@ impl GatedVocoder {
         }
         let mut buffer: AudioBuffer = [0.0; SAMPLES_PER_FRAME];
         self.decoder
-            .decode(ReceivedFrame::from(voice_frame), &mut buffer);
+            .decode(playback_frame(voice_frame), &mut buffer);
         Some(buffer)
     }
 }

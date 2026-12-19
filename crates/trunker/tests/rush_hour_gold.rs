@@ -440,10 +440,11 @@ struct QualityLines {
     channel_decoded_frames: u64,
 }
 
-/// Frame classes that make up a line's decoded frames.
-const DECODED_CLASSES: [&str; 5] = ["clean", "corrected", "repeated", "muted", "silence"];
+/// Counts that make up a line's voice frames: its frame classes and the
+/// end-of-transmission fill (#221), which is in no class.
+const DECODED_CLASSES: [&str; 6] = ["clean", "corrected", "repeated", "muted", "silence", "fill"];
 
-/// Decoded frames of a quality line: the sum of its frame classes.
+/// Voice frames of a quality line: the sum of its frame classes and fill.
 fn decoded_frames(value: &serde_json::Value) -> u64 {
     let count = |name: &str| {
         value[name]
@@ -789,7 +790,7 @@ fn cached_output_needs_quality_lines_and_gold_counts() {
     let quality = format!(
         "{plain}{{\"type\":\"channel_quality\",\"role\":\"voice\",\"frequency\":851.05,\
          \"impaired_pct\":0.0,\"phase_error_rms_deg\":4.0,\"snr_est_db\":30.0,\
-         \"clean\":1,\"corrected\":0,\"repeated\":0,\"muted\":0,\"silence\":0}}\n"
+         \"clean\":1,\"corrected\":0,\"repeated\":0,\"muted\":0,\"silence\":0,\"fill\":0}}\n"
     );
     let failure = std::panic::catch_unwind(|| check_cached_output(&quality));
     let message = failure.expect_err("one voice frame is not the gold count");
@@ -797,13 +798,14 @@ fn cached_output_needs_quality_lines_and_gold_counts() {
     assert!(message.contains("voice frames"), "{message}");
 }
 
-/// Decoded frames sum the five frame classes, not lost frames.
+/// Voice frames sum the five frame classes and the fill, not lost frames.
 #[test]
 fn decoded_frames_sum_the_classes() {
     let value = serde_json::json!({
-        "clean": 1, "corrected": 2, "repeated": 3, "muted": 4, "silence": 5, "lost": 100
+        "clean": 1, "corrected": 2, "repeated": 3, "muted": 4, "silence": 5, "fill": 6,
+        "lost": 100
     });
-    assert_eq!(decoded_frames(&value), 15);
+    assert_eq!(decoded_frames(&value), 21);
 }
 
 /// The sink flags a call ended twice, one never ended, and one whose

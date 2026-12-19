@@ -1363,6 +1363,9 @@ pub struct QualityFiguresJson {
     pub muted: u64,
     /// Silence frames sent by the encoder.
     pub silence: u64,
+    /// The transmitter's end-of-transmission fill (#221): decoded, but not
+    /// speech, so in no other count or figure.
+    pub fill: u64,
     /// Frames expected but never decoded.
     pub lost: u64,
     /// Clean frames, percent.
@@ -1378,7 +1381,7 @@ pub struct QualityFiguresJson {
     /// Repeated, muted and lost frames: what the listener hears as damage,
     /// percent.
     pub impaired_pct: Option<f64>,
-    /// FEC bit errors corrected per decoded frame.
+    /// FEC bit errors corrected per decoded frame, fill excluded.
     pub corrected_bits_mean: Option<f64>,
     /// Corrected bit errors per protected coded bit (137 per frame),
     /// percent. A lower bound on the channel bit error rate: the codes
@@ -1431,6 +1434,7 @@ impl QualityFiguresJson {
             repeated: quality.repeated,
             muted: quality.muted,
             silence: quality.silence,
+            fill: quality.fill,
             lost: quality.lost,
             clean_pct: pct(quality.clean),
             corrected_pct: pct(quality.corrected),
@@ -2524,7 +2528,8 @@ mod tests {
     // -- Voice quality (#135) --
 
     /// A call with 300 clean, 250 corrected (500 bits), 40 repeated
-    /// (480 bits) and 2 silence frames, 48 lost, and 1,000 symbols.
+    /// (480 bits) and 2 silence frames, 3 fill frames, 48 lost, and 1,000
+    /// symbols.
     fn sample_call_quality() -> CallQuality {
         let mut symbols = crate::dsp::quality::SymbolQuality::default();
         for _ in 0..1_000 {
@@ -2537,6 +2542,7 @@ mod tests {
             repeated: 40,
             muted: 0,
             silence: 2,
+            fill: 3,
             lost: 48,
             corrected_bits: 980,
             encrypted_frames: 0,
@@ -2564,7 +2570,7 @@ mod tests {
                 r#""source":1001,"encrypted":false,"#,
                 r#""grant_options":{"service_options":4,"emergency":false,"encrypted":false,"#,
                 r#""duplex":false,"packet":false,"priority":4},"frames_expected":640,"clean":300,"#,
-                r#""corrected":250,"repeated":40,"muted":0,"silence":2,"lost":48,"#,
+                r#""corrected":250,"repeated":40,"muted":0,"silence":2,"fill":3,"lost":48,"#,
                 r#""clean_pct":46.88,"corrected_pct":39.06,"repeated_pct":6.25,"muted_pct":0.0,"#,
                 r#""lost_pct":7.5,"impaired_pct":13.75,"corrected_bits_mean":1.66,"#,
                 r#""fec_ber_pct":1.21,"symbols":1000,"evm_pct":23.56,"evm_db":-12.6,"#,
