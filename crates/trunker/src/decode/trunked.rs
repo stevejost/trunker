@@ -1025,6 +1025,8 @@ fn report_stats(
         expired_timeout: channel_manager.expired_timeout(),
         expired_no_carrier: channel_manager.expired_no_carrier(),
         dropped_calls: channel_manager.dropped_calls(),
+        dropped_iq_batches: channel_manager.dropped_iq_batches(),
+        late_voice_events: channel_manager.late_voice_events(),
         sdr_stats: sdr_handles.map(|h| h.snapshot()),
         iq_power_db,
         quality,
@@ -1139,6 +1141,10 @@ struct TrunkStats {
     prev_expired_no_carrier: u64,
     /// Total calls dropped at the voice channel cap at last report.
     prev_dropped_calls: u64,
+    /// Total IQ blocks dropped for lagging voice threads at last report.
+    prev_dropped_iq_batches: u64,
+    /// Total voice events released too late to order at last report.
+    prev_late_voice_events: u64,
     /// Total SDR chunks at last report (for computing delta).
     prev_sdr_chunks: u64,
     /// Accumulated raw IQ power (|sample|^2) over interval.
@@ -1158,6 +1164,11 @@ struct StatsSnapshot {
     expired_no_carrier: u64,
     /// Calls dropped at the voice channel cap so far.
     dropped_calls: u64,
+    /// IQ blocks dropped for lagging voice threads so far (live only).
+    dropped_iq_batches: u64,
+    /// Voice events that arrived after their sample was released (live
+    /// only).
+    late_voice_events: u64,
     /// `(chunk_count, overflow_count)` from the SDR reader thread, if live.
     sdr_stats: Option<(u64, u64)>,
     /// Average raw IQ power (|sample|^2) over this interval.
@@ -1175,6 +1186,8 @@ impl TrunkStats {
             prev_expired_timeout: 0,
             prev_expired_no_carrier: 0,
             prev_dropped_calls: 0,
+            prev_dropped_iq_batches: 0,
+            prev_late_voice_events: 0,
             prev_sdr_chunks: 0,
             iq_power_sum: 0.0,
             iq_power_count: 0,
@@ -1216,7 +1229,14 @@ impl TrunkStats {
             self.prev_sdr_chunks = chunks;
         }
 
-        self.write_dropped_calls(snap.dropped_calls, out);
+        // Losses, each only once there are any, so a run without them
+        // prints the same line as before (#141).
+        let prev = &mut self.prev_dropped_calls;
+        write_count_once_any(out, "dropped_calls", snap.dropped_calls, prev);
+        let prev = &mut self.prev_dropped_iq_batches;
+        write_count_once_any(out, "dropped_iq_batches", snap.dropped_iq_batches, prev);
+        let prev = &mut self.prev_late_voice_events;
+        write_count_once_any(out, "late_voice_events", snap.late_voice_events, prev);
         let _ = writeln!(out, "{}", snap.quality.as_deref().unwrap_or_default());
 
         // Reset interval counters.
@@ -1226,16 +1246,15 @@ impl TrunkStats {
         self.prev_expired_timeout = snap.expired_timeout;
         self.prev_expired_no_carrier = snap.expired_no_carrier;
     }
+}
 
-    /// Append the calls dropped at the voice channel cap, only once there
-    /// are any, so a run without drops prints the same line as before.
-    fn write_dropped_calls(&mut self, dropped_calls: u64, out: &mut impl Write) {
-        if dropped_calls > 0 {
-            let delta = dropped_calls - self.prev_dropped_calls;
-            let _ = write!(out, " dropped_calls={dropped_calls} (+{delta})");
-        }
-        self.prev_dropped_calls = dropped_calls;
+/// Append ` name=total (+delta)` once `total` is above zero, the delta
+/// since `previous`, which becomes `total`.
+fn write_count_once_any(out: &mut impl Write, name: &str, total: u64, previous: &mut u64) {
+    if total > 0 {
+        let _ = write!(out, " {name}={total} (+{})", total - *previous);
     }
+    *previous = total;
 }
 
 #[cfg(test)]
@@ -2108,24 +2127,41 @@ mod tests {
         assert!(config.control_channels.is_empty());
     }
 
+    /// A stats snapshot with nothing to report.
+    fn quiet_snapshot() -> StatsSnapshot {
+        StatsSnapshot {
+            elapsed_seconds: 10,
+            tsbk_count: 0,
+            active_voices: 0,
+            cc_offset_hz: None,
+            expired_timeout: 0,
+            expired_no_carrier: 0,
+            dropped_calls: 0,
+            dropped_iq_batches: 0,
+            late_voice_events: 0,
+            sdr_stats: None,
+            iq_power_db: -30.0,
+            quality: None,
+        }
+    }
+
+    fn stats_line(stats: &mut TrunkStats, snap: &StatsSnapshot) -> String {
+        let mut buf = Vec::new();
+        stats.report(snap, &mut buf);
+        String::from_utf8(buf).unwrap()
+    }
+
     #[test]
     fn trunk_stats_report_writes_output() {
         let mut stats = TrunkStats::new();
         let snap = StatsSnapshot {
-            elapsed_seconds: 10,
             tsbk_count: 42,
             active_voices: 2,
             cc_offset_hz: Some(446.04),
             expired_timeout: 1,
-            expired_no_carrier: 0,
-            dropped_calls: 0,
-            sdr_stats: None,
-            iq_power_db: -30.0,
-            quality: None,
+            ..quiet_snapshot()
         };
-        let mut buf = Vec::new();
-        stats.report(&snap, &mut buf);
-        let line = String::from_utf8(buf).unwrap();
+        let line = stats_line(&mut stats, &snap);
         assert!(line.contains("tsbks=42"));
         assert!(line.contains("voices=2"));
         assert!(line.contains("cc_offset=446.0Hz"), "{line}");
@@ -2138,19 +2174,11 @@ mod tests {
         stats.cc_syncs = 5;
         stats.voice_frames = 10;
         let snap = StatsSnapshot {
-            elapsed_seconds: 10,
             tsbk_count: 42,
-            active_voices: 0,
-            cc_offset_hz: None,
-            expired_timeout: 0,
-            expired_no_carrier: 0,
-            dropped_calls: 0,
-            sdr_stats: None,
             iq_power_db: -100.0,
-            quality: None,
+            ..quiet_snapshot()
         };
-        let mut buf = Vec::new();
-        stats.report(&snap, &mut buf);
+        stats_line(&mut stats, &snap);
         assert_eq!(stats.cc_syncs, 0);
         assert_eq!(stats.voice_frames, 0);
         assert_eq!(stats.prev_tsbk_count, 42);
@@ -2160,60 +2188,31 @@ mod tests {
     fn trunk_stats_report_includes_sdr_stats() {
         let mut stats = TrunkStats::new();
         let snap = StatsSnapshot {
-            elapsed_seconds: 10,
-            tsbk_count: 0,
-            active_voices: 0,
-            cc_offset_hz: None,
-            expired_timeout: 0,
-            expired_no_carrier: 0,
-            dropped_calls: 0,
             sdr_stats: Some((100, 2)),
-            iq_power_db: -30.0,
-            quality: None,
+            ..quiet_snapshot()
         };
-        let mut buf = Vec::new();
-        stats.report(&snap, &mut buf);
-        let line = String::from_utf8(buf).unwrap();
+        let line = stats_line(&mut stats, &snap);
         assert!(line.contains("sdr_chunks=100"));
         assert!(line.contains("overflows=2"));
     }
 
     fn stats_line_with_dropped_calls(stats: &mut TrunkStats, dropped_calls: u64) -> String {
         let snap = StatsSnapshot {
-            elapsed_seconds: 10,
-            tsbk_count: 0,
-            active_voices: 0,
-            cc_offset_hz: None,
-            expired_timeout: 0,
-            expired_no_carrier: 0,
             dropped_calls,
-            sdr_stats: None,
-            iq_power_db: -30.0,
-            quality: None,
+            ..quiet_snapshot()
         };
-        let mut buf = Vec::new();
-        stats.report(&snap, &mut buf);
-        String::from_utf8(buf).unwrap()
+        stats_line(stats, &snap)
     }
 
     #[test]
     fn trunk_stats_report_appends_the_quality_suffix_last() {
         let mut stats = TrunkStats::new();
         let snap = StatsSnapshot {
-            elapsed_seconds: 10,
-            tsbk_count: 0,
-            active_voices: 0,
-            cc_offset_hz: None,
-            expired_timeout: 0,
-            expired_no_carrier: 0,
             dropped_calls: 2,
-            sdr_stats: None,
-            iq_power_db: -30.0,
             quality: Some(" quality: vf=0 impaired=- snr=- worst=-".to_string()),
+            ..quiet_snapshot()
         };
-        let mut buf = Vec::new();
-        stats.report(&snap, &mut buf);
-        let line = String::from_utf8(buf).unwrap();
+        let line = stats_line(&mut stats, &snap);
         assert!(
             line.ends_with(" dropped_calls=2 (+2) quality: vf=0 impaired=- snr=- worst=-\n"),
             "{line}"
@@ -2234,6 +2233,38 @@ mod tests {
         assert!(line.ends_with(" dropped_calls=5 (+2)\n"), "{line}");
         let line = stats_line_with_dropped_calls(&mut stats, 5);
         assert!(line.ends_with(" dropped_calls=5 (+0)\n"), "{line}");
+    }
+
+    /// Dropped IQ blocks and late voice events are live losses: the line
+    /// shows each, with its interval's delta, once there are any (#141).
+    #[test]
+    fn trunk_stats_report_shows_live_losses_once_there_are_any() {
+        let mut stats = TrunkStats::new();
+        let line = stats_line(&mut stats, &quiet_snapshot());
+        assert!(!line.contains("dropped_iq_batches"), "{line}");
+        assert!(!line.contains("late_voice_events"), "{line}");
+
+        let snap = StatsSnapshot {
+            dropped_iq_batches: 4,
+            ..quiet_snapshot()
+        };
+        let line = stats_line(&mut stats, &snap);
+        assert!(line.ends_with(" dropped_iq_batches=4 (+4)\n"), "{line}");
+        assert!(!line.contains("late_voice_events"), "{line}");
+
+        let snap = StatsSnapshot {
+            dropped_calls: 1,
+            dropped_iq_batches: 6,
+            late_voice_events: 1,
+            ..quiet_snapshot()
+        };
+        let line = stats_line(&mut stats, &snap);
+        assert!(
+            line.ends_with(
+                " dropped_calls=1 (+1) dropped_iq_batches=6 (+2) late_voice_events=1 (+1)\n"
+            ),
+            "{line}"
+        );
     }
 
     /// A JSON-mode decoder capped at one voice channel, which knows the
