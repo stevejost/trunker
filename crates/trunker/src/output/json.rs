@@ -1299,7 +1299,7 @@ pub enum VoiceEventFields {
 ///
 /// The 88 bits are packed MSB-first from the 8 chunks:
 /// u_0..u_3 (12 bits each), u_4..u_6 (11 bits each), u_7 (7 bits).
-fn imbe_to_hex(frame: &VoiceFrame) -> String {
+pub fn imbe_to_hex(frame: &VoiceFrame) -> String {
     let mut bits: u128 = 0;
     for i in 0..=3 {
         bits = (bits << 12) | u128::from(frame.chunks[i]);

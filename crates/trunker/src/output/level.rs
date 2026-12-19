@@ -130,6 +130,13 @@ impl Leveler {
         written
     }
 
+    /// The linear gain at the last sample of the block written last
+    /// (1.0 is unity; [`VOCODER_GAIN`] when the limiter is not acting);
+    /// `None` before a block is written.
+    pub fn end_gain(&self) -> Option<f32> {
+        self.end_gain
+    }
+
     /// Drop the held block unwritten, for a call cut off (for example once
     /// it is labelled encrypted). The leveler is then ready for a new call.
     pub fn discard(&mut self) {

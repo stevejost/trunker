@@ -91,8 +91,9 @@ impl WavWriter {
     }
 }
 
-/// Write the 44-byte WAV header with the given data size.
-fn write_header(w: &mut impl Write, data_bytes: u32) -> std::io::Result<()> {
+/// Write the 44-byte WAV header of an 8 kHz mono 16-bit file with the
+/// given data size in bytes.
+pub(crate) fn write_header(w: &mut impl Write, data_bytes: u32) -> std::io::Result<()> {
     let byte_rate = SAMPLE_RATE * u32::from(CHANNELS) * u32::from(BITS_PER_SAMPLE) / 8;
     let block_align = CHANNELS * BITS_PER_SAMPLE / 8;
 
