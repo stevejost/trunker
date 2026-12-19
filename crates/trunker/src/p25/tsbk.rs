@@ -185,7 +185,12 @@ pub const SERVICE_TYPE_EMERGENCY_ALARM: u8 = 0x27;
 /// Motorola (MFID $90) group regroup messages, the only vendor messages
 /// parsed into typed payloads.
 ///
-/// Layouts follow OP25 `tk_p25.py`, checked against SRRCS traffic.
+/// No public text defines them; the layouts rest on SRRCS traffic (#173,
+/// #174). Every MOT_GRG_ADD_CMD supergroup is the supergroup of later
+/// MOT_GRG_CN_GRANT and _UPDT grants, whose channels carry that
+/// supergroup's calls, and the ADD slots hold only its talkgroups,
+/// repeating an ID to fill unused slots. Other decoders were compared on
+/// behaviour only (CLAUDE.md clean room).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MotorolaGroupRegroupOpcode {
     /// Group regroup add command, MOT_GRG_ADD_CMD (0x00).
