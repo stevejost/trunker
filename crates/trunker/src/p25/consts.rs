@@ -79,10 +79,10 @@ pub const CRC_POLYNOMIAL: u16 = 0x1021;
 /// P25 CRC-16 final XOR mask.
 pub const CRC_FINAL_XOR: u16 = 0xFFFF;
 
-/// Outer C4FM deviation in Hz.
+/// Outer C4FM deviation in Hz, symbols ±3 (TIA-102.BAAA-B §8.2, Table 20).
 pub const DEVIATION_OUTER_HZ: f32 = 1800.0;
 
-/// Inner C4FM deviation in Hz.
+/// Inner C4FM deviation in Hz, symbols ±1 (TIA-102.BAAA-B §8.2, Table 20).
 pub const DEVIATION_INNER_HZ: f32 = 600.0;
 
 /// P25 channel bandwidth in Hz.

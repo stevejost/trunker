@@ -52,12 +52,15 @@ pub const CC_SYNC_TIMEOUT_SAMPLES: u32 = 24_000;
 /// sample can cost the entire call.
 pub const VOICE_SYNC_TIMEOUT_SAMPLES: u32 = 12_000;
 
-/// Reference filter parameters for first and final decimation stages.
+/// Reference filter parameters for first and final decimation stages: a
+/// stage gets [`PRIMARY_REF_TAPS`] taps at 2.4 MS/s, scaled with its input
+/// rate (see `compute_taps`), so its transition band is as wide at every
+/// rate.
 ///
-/// This reference produces moderate tap counts that preserve CQPSK phase
-/// fidelity. At the final stage's low sample rate, fewer taps prevent the
-/// normalized cutoff from becoming so narrow that passband distortion
-/// disrupts the Costas PLL lock.
+/// The stages are windowed-sinc FIRs with symmetric taps, so their phase
+/// is linear: they delay every frequency alike and do not distort the
+/// CQPSK phase. What the tap count sets is the transition band, and with
+/// it the passband droop and the rejection of adjacent channels.
 const PRIMARY_REF_RATE: f32 = 2_400_000.0;
 /// Taps of a first or final stage at [`PRIMARY_REF_RATE`].
 pub const PRIMARY_REF_TAPS: f32 = 201.0;
@@ -76,16 +79,19 @@ pub const MIN_STAGE_TAPS: usize = 51;
 
 /// Low-pass filter cutoff frequency for all decimation stages (hertz).
 ///
-/// Set to half the 12.5 kHz P25 channel bandwidth. The actual P25 signal
-/// occupies only ~5760 Hz (4800 baud × 1.2 raised-cosine rolloff), so
-/// 6250 Hz provides ample margin. Using the same cutoff for all stages
+/// Set to half the 12.5 kHz P25 channel bandwidth. The TIA-102.BAAA-B
+/// signal reaches ±2880 Hz (4800 baud × 1.2 raised-cosine rolloff / 2;
+/// SRRCS's measured pulse is somewhat wider, #164), so 6250 Hz leaves
+/// margin. Using the same cutoff for all stages
 /// is critical for CQPSK: wider intermediate cutoffs let adjacent-channel
 /// energy through that disrupts the Costas PLL phase tracking.
 pub const CHANNEL_CUTOFF_HZ: f32 = 6_250.0;
 
-/// Maximum decimation factor per stage. Kept at 10 to preserve CQPSK
-/// phase fidelity — stages larger than 10x create filters whose narrow
-/// normalized cutoff distorts phase, preventing the Costas loop from locking.
+/// Maximum decimation factor per stage: 10. A larger factor lowers a
+/// stage's output rate, and with it the margin between the stage's
+/// transition band and the frequencies that alias into the channel. (The
+/// stages are linear-phase FIRs, so phase distortion, which an older note
+/// here blamed, is not the reason.)
 pub const MAX_STAGE_FACTOR: usize = 10;
 
 /// Roll-off of the C4FM RRC receive filter.
@@ -93,10 +99,6 @@ pub const C4FM_RRC_ROLLOFF: f32 = 0.2;
 
 /// Span of the C4FM RRC receive filter on each side, in symbols.
 pub const C4FM_RRC_SPAN_SYMBOLS: usize = 5;
-
-/// Deviation of the outer C4FM symbols (±3) the slicer starts from, in
-/// hertz (TIA-102.BAAA-B: ±1800 Hz).
-pub const C4FM_OUTER_DEVIATION_HZ: f32 = 1_800.0;
 
 /// Error type for decimation configuration.
 #[derive(Debug, thiserror::Error)]
@@ -170,7 +172,8 @@ impl DecimationConfig {
     /// Compute the decimation stages required to reduce `sample_rate` to 24 kHz.
     ///
     /// Returns an error if the sample rate is not a multiple of 24000 or
-    /// cannot be factored into stages of 25x or less.
+    /// cannot be factored into stages of [`MAX_STAGE_FACTOR`] (10x) or
+    /// less.
     pub fn compute(sample_rate: u32) -> Result<Self, DecimationError> {
         Self::compute_to(sample_rate, CHANNEL_RATE)
     }
@@ -178,7 +181,8 @@ impl DecimationConfig {
     /// Compute decimation stages to reduce `sample_rate` to `target_rate`.
     ///
     /// Returns an error if `target_rate` does not evenly divide `sample_rate`
-    /// or the total decimation cannot be factored into stages of 25x or less.
+    /// or the total decimation cannot be factored into stages of
+    /// [`MAX_STAGE_FACTOR`] (10x) or less.
     ///
     /// When rates are equal (total decimation = 1), creates a single stage
     /// with decimation factor 1 that still applies the channel LPF. This
@@ -1077,6 +1081,7 @@ impl ChannelPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::p25::consts::DEVIATION_OUTER_HZ;
     use crate::p25::nid::NidWord;
 
     #[test]
@@ -1422,14 +1427,16 @@ mod tests {
         .expect("48 kHz is a valid rate")
     }
 
-    /// Deviation of the outer C4FM symbols (±3), in hertz.
-    const C4FM_OUTER_DEVIATION_HZ: f32 = 1_800.0;
-
     /// C4FM baseband (unit amplitude) of the synthetic frames: each dibit's
     /// level (01 → +3, 00 → +1, 10 → -1, 11 → -3) as an RRC-shaped
     /// frequency, with the outer levels near ±1800 Hz.
     fn synthetic_c4fm_frames() -> Vec<Complex<f32>> {
-        let mut shaping = FirFilter::rrc(4800.0, TEST_RATE as f32, 0.2, 5);
+        let mut shaping = FirFilter::rrc(
+            SYMBOL_RATE as f32,
+            TEST_RATE as f32,
+            C4FM_RRC_ROLLOFF,
+            C4FM_RRC_SPAN_SYMBOLS,
+        );
         let levels = synthetic_dibits(WARMUP_SYMBOLS)
             .into_iter()
             .flat_map(|dibit| {
@@ -1445,7 +1452,7 @@ mod tests {
         shaped
             .into_iter()
             .map(|value| {
-                phase += value / peak * C4FM_OUTER_DEVIATION_HZ * radians_per_hz;
+                phase += value / peak * DEVIATION_OUTER_HZ * radians_per_hz;
                 Complex::from_polar(1.0, phase)
             })
             .collect()

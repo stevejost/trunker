@@ -264,11 +264,13 @@ FM Discriminator ──► atan2(cross, dot) between successive samples
 DC Blocker ────────► Single-pole IIR high-pass (α = 0.999)
     │                 Removes DC offset from discriminator output
     ▼
-RRC Matched Filter ► Root raised cosine, α = 0.2, 5 symbol spans
-    │                 Matched to transmit pulse shape for optimal SNR
+RRC Filter ────────► Root raised cosine, α = 0.2, 5 symbols each side
+    │                 Not matched to the BAAA-B pulse (§8.6 specifies
+    │                 integrate-and-dump), so some ISI remains
     ▼
-Symbol Timing ─────► Mueller & Müller clock recovery
-    │                 Tracks symbol boundaries, outputs at symbol rate
+Symbol Timing ─────► Fixed sampling phase, no clock recovery loop:
+    │                 tries each of the 5 phases until a frame sync is
+    │                 found there, then keeps it
     ▼
 4-Level Slicer ────► Maps baseband level to dibit {0, 1, 2, 3}
     │                 Adaptive thresholds from sync pattern

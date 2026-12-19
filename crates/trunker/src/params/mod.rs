@@ -14,6 +14,7 @@ pub mod registry;
 
 use crate::dsp::cqpsk_rx_filter::{self, CqpskRxFilter};
 use crate::dsp::{afc, agc, costas, cqpsk_demod, dc_block, gardner, sync, timing};
+use crate::p25::consts;
 use crate::pipeline;
 
 /// Every tunable of the receive chain, one struct per stage.
@@ -308,7 +309,7 @@ impl Default for C4fmParams {
             dc_block_alpha: dc_block::DEFAULT_ALPHA,
             rrc_rolloff: pipeline::C4FM_RRC_ROLLOFF,
             rrc_span_symbols: pipeline::C4FM_RRC_SPAN_SYMBOLS,
-            initial_outer_deviation_hz: pipeline::C4FM_OUTER_DEVIATION_HZ,
+            initial_outer_deviation_hz: consts::DEVIATION_OUTER_HZ,
             search_window_symbols: timing::SEARCH_WINDOW_SYMBOLS,
         }
     }
