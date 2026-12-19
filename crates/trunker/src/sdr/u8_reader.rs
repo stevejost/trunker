@@ -4,11 +4,16 @@
 //! at 2 bytes per complex sample. Each byte is an unsigned value in
 //! [0, 255] representing one component of the IQ pair:
 //!
-//! - `0` maps to `-1.0`
-//! - `128` maps to approximately zero (true zero is not representable)
-//! - `255` maps to `+1.0`
+//! - `0` maps to `-127.5 / 128` (about `-0.996`)
+//! - `128` maps to `0.5 / 128` (true zero is not representable)
+//! - `255` maps to `+127.5 / 128` (about `+0.996`)
 //!
-//! Conversion formula: `(byte - 127.5) / 127.5`
+//! Conversion formula: `(byte - 127.5) / 128`: a step of 1/128, as
+//! SoapyRTLSDR converts, so a file and a live dongle read at one level.
+//! The midpoint is the byte range's. A dongle's own zero is not exactly
+//! there (about 127.4 on the project's captures) and moves with the
+//! dongle and its temperature; the channelizer's DC blocker removes
+//! whatever offset is left (#169), so no midpoint is tuned here.
 //!
 //! This is the native output format of RTL-SDR hardware and tools like
 //! `rtl_sdr` and `rx_sdr`. For comparison, CF32 format uses 8 bytes
@@ -28,18 +33,23 @@ const BUFFER_SAMPLES: usize = 8192;
 /// Number of bytes per complex sample (1 byte I + 1 byte Q).
 const BYTES_PER_SAMPLE: usize = 2;
 
-/// Convert an unsigned 8-bit sample to a float in the range [-1.0, +1.0].
-///
-/// Uses the standard RTL-SDR conversion: `(byte - 127.5) / 127.5`.
+/// The byte range's midpoint, which a U8 sample is centred on.
+const U8_MIDPOINT: f32 = 127.5;
+
+/// Full scale of a U8 sample: one step is 1/128, as in SoapyRTLSDR.
+const U8_FULL_SCALE: f32 = 128.0;
+
+/// Convert an unsigned 8-bit sample to a float in about [-1.0, +1.0]:
+/// `(byte - 127.5) / 128`.
 fn u8_to_f32(byte: u8) -> f32 {
-    (byte as f32 - 127.5) / 127.5
+    (f32::from(byte) - U8_MIDPOINT) / U8_FULL_SCALE
 }
 
 /// A buffered reader for unsigned 8-bit IQ sample files.
 ///
 /// Reads interleaved unsigned 8-bit I/Q pairs and yields `Complex<f32>`
 /// samples via the `Iterator` trait. Each byte is converted from the
-/// [0, 255] range to [-1.0, +1.0].
+/// [0, 255] range to about [-1.0, +1.0].
 #[derive(Debug)]
 pub struct U8Reader {
     reader: BufReader<File>,
@@ -146,30 +156,27 @@ mod tests {
 
     #[test]
     fn read_known_samples() {
-        // Boundary values: 0 -> -1.0, 128 -> 0.003937..., 255 -> +1.0
-        let file = write_test_u8(&[
-            [0, 0],     // I=-1.0, Q=-1.0
-            [128, 128], // I=0.003937, Q=0.003937
-            [255, 255], // I=+1.0, Q=+1.0
-        ]);
+        // Boundary values: 0 -> -127.5/128, 128 -> 0.5/128, 255 -> +127.5/128.
+        // Every value is exact in f32.
+        let file = write_test_u8(&[[0, 0], [128, 128], [255, 255]]);
 
         let reader = U8Reader::open(file.path(), 2_400_000).unwrap();
         let samples: Vec<_> = reader.collect();
 
         assert_eq!(samples.len(), 3);
+        assert_eq!(samples[0], Complex::new(-0.996_093_75, -0.996_093_75));
+        assert_eq!(samples[1], Complex::new(0.003_906_25, 0.003_906_25));
+        assert_eq!(samples[2], Complex::new(0.996_093_75, 0.996_093_75));
+    }
 
-        // 0 -> (0 - 127.5) / 127.5 = -1.0
-        assert_eq!(samples[0].re, -1.0);
-        assert_eq!(samples[0].im, -1.0);
-
-        // 128 -> (128 - 127.5) / 127.5 = 0.5 / 127.5 = 0.003921569...
-        let expected_128 = (128.0_f32 - 127.5) / 127.5;
-        assert_eq!(samples[1].re, expected_128);
-        assert_eq!(samples[1].im, expected_128);
-
-        // 255 -> (255 - 127.5) / 127.5 = 1.0
-        assert_eq!(samples[2].re, 1.0);
-        assert_eq!(samples[2].im, 1.0);
+    /// One step is 1/128, as SoapyRTLSDR converts, and the conversion is
+    /// symmetric about the byte midpoint.
+    #[test]
+    fn a_step_is_one_128th_and_the_midpoint_is_the_ranges() {
+        for byte in 0..u8::MAX {
+            assert_eq!(u8_to_f32(byte + 1) - u8_to_f32(byte), 1.0 / 128.0);
+            assert_eq!(u8_to_f32(byte), -u8_to_f32(u8::MAX - byte));
+        }
     }
 
     #[test]
@@ -216,8 +223,8 @@ mod tests {
     fn iq_interleaving_is_correct() {
         // First byte is I, second byte is Q.
         let file = write_test_u8(&[
-            [64, 192], // I = (64-127.5)/127.5, Q = (192-127.5)/127.5
-            [0, 255],  // I = -1.0, Q = +1.0
+            [64, 192], // I = (64-127.5)/128, Q = (192-127.5)/128
+            [0, 255],  // I = -127.5/128, Q = +127.5/128
         ]);
 
         let reader = U8Reader::open(file.path(), 48_000).unwrap();
@@ -227,7 +234,8 @@ mod tests {
 
         assert_eq!(samples[0].re, u8_to_f32(64));
         assert_eq!(samples[0].im, u8_to_f32(192));
-        assert_eq!(samples[1].re, -1.0);
-        assert_eq!(samples[1].im, 1.0);
+        assert_eq!(samples[1].re, u8_to_f32(0));
+        assert_eq!(samples[1].im, u8_to_f32(255));
+        assert!(samples[1].re < 0.0 && samples[1].im > 0.0);
     }
 }

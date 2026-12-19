@@ -9,6 +9,7 @@ pub mod costas;
 pub mod cqpsk_demod;
 pub mod cqpsk_mod;
 pub mod cqpsk_rx_filter;
+pub mod dc_block;
 pub mod diff_decoder;
 pub mod filter;
 pub mod fir_filter;
