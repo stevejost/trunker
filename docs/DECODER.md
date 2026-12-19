@@ -208,8 +208,9 @@ The per-channel DDC was kept behind a hidden option for A/B comparison
 until a live ABBA comparison on the RSPdx-R2 validated the channelizer
 (zero dropped samples, impaired 0.72 → 0.42%, CPU 29–43 s → 6–7 s per
 minute), then deleted (#194). The developer bench (`p25 debug probe`,
-clip cutting) uses the channelizer too, so its IF is production's, bit for
-bit.
+clip cutting) uses the channelizer too, so its IF is production's bit for
+bit at the channel's nominal offset (production voice taps, and the CC
+once the LO error is known, also carry the LO correction).
 
 #### The cascade (the channel filter's design)
 

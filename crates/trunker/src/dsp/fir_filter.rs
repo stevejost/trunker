@@ -4,8 +4,9 @@
 //! The C4FM path uses a root raised cosine ([`FirFilter::rrc`]) as its
 //! receive filter, after the FM discriminator. That is not the receiver
 //! TIA-102.BAAA-B §8.6 describes (an integrate-and-dump filter), and with
-//! the spec's raised-cosine transmit filter (§8.3) it is not a matched
-//! pair: it leaves some inter-symbol interference at the sampling
+//! the spec's C4FM transmit filter (the §8.3 raised cosine and the §8.4
+//! shaping filter, which the §8.6 integrate-and-dump undoes) it is not a
+//! matched pair: it leaves some inter-symbol interference at the sampling
 //! instants. The CQPSK demodulator's receive filter is designed in
 //! `cqpsk_rx_filter` (#155) and built with
 //! [`ComplexFirFilter::from_coefficients`].

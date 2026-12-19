@@ -219,6 +219,11 @@ pub fn open_debug_source(file: &FileInput) -> Result<DebugSource> {
 ///
 /// The sample rate must be a multiple of 24000 Hz (the pipeline's
 /// internal channel rate). Non-multiple rates will return an error.
+///
+/// The NCO and the pipeline's own decimation cascade are not the
+/// production channelizer, so the IF, and with it the output, can differ
+/// slightly from `p25 cc` and `p25 trunk`. `p25 debug probe` decodes
+/// exactly as production does.
 fn decode_cc(
     file: FileInput,
     offset: f64,
@@ -279,6 +284,10 @@ fn decode_cc(
 /// use `--offset` to shift the voice channel to baseband, or pre-filter
 /// with `p25 debug filter`. CQPSK demodulation requires clean narrowband
 /// input for the Costas loop to lock.
+///
+/// Like [`decode_cc`], it tunes with an NCO and the pipeline's own
+/// decimation cascade, not the production channelizer, so its output is
+/// not production-identical.
 fn decode_voice(
     file: FileInput,
     offset: f64,
