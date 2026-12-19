@@ -11,9 +11,14 @@ use super::bundle::{self, Manifest, RunSettings};
 use super::ring::FrameRecord;
 use super::*;
 use crate::call_stream::{CallEnd, CallStart, CallUpdate};
-use crate::call_tracker::{CallId, EndReason};
+use crate::call_tracker::EndReason;
+use crate::decode::quality::FrameQuality;
+use crate::dsp::cqpsk_rx_filter::CqpskRxFilter;
+use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::types::Nac;
 use crate::p25::voice::frame::VoiceFrame;
+use crate::pipeline::Modulation;
+use crate::vocoder::FrameClass;
 
 /// Wideband rate of the synthetic decoder.
 const RATE: u32 = 96_000;
@@ -36,13 +41,18 @@ fn settings() -> RunSettings {
     RunSettings {
         sample_rate: RATE,
         center_frequency_hz: 851_025_000,
-        modulation: "cqpsk".into(),
-        nid_integrity: "strict".into(),
+        modulation: Modulation::Cqpsk,
+        nid_integrity: NidIntegrityPolicy::Strict,
+        cqpsk_rx_filter: CqpskRxFilter::Spec,
         call_timeout_s: 3.0,
         window_s: WINDOW,
         binary_version: "test".into(),
         git_sha: None,
     }
+}
+
+fn id(value: u64) -> CallId {
+    CallId::new(value)
 }
 
 fn config(dir: &Path) -> InvestigateConfig {
@@ -60,7 +70,9 @@ fn if_block() -> Vec<Complex<f32>> {
         .collect()
 }
 
-fn frame(sample: u64) -> FrameRecord {
+/// A voice frame completed at `sample`; `encrypted` labels it as its
+/// voice thread's votes would.
+fn frame(sample: u64, encrypted: bool) -> FrameRecord {
     FrameRecord {
         sample,
         talkgroup: TalkgroupId::new(TALKGROUP),
@@ -69,18 +81,30 @@ fn frame(sample: u64) -> FrameRecord {
             chunks: [0x123, 0x456, 0x789, 0xABC, 0x1, 0x2, 0x3, 0x4],
             errors: [0, 1, 0, 0, 0, 0, 0],
         },
-        quality: None,
+        quality: encrypted.then_some(FrameQuality {
+            class: FrameClass::Clean,
+            corrected_bits: 1,
+            encrypted: true,
+        }),
     }
 }
 
 fn started(id: u64, talkgroup: u16, frequency: u64) -> CallEvent {
+    call_start(id, talkgroup, frequency, false)
+}
+
+fn started_encrypted(id: u64, talkgroup: u16, frequency: u64) -> CallEvent {
+    call_start(id, talkgroup, frequency, true)
+}
+
+fn call_start(id: u64, talkgroup: u16, frequency: u64, encrypted: bool) -> CallEvent {
     CallEvent::Started(CallStart {
         id: CallId::new(id),
         talkgroup: TalkgroupId::new(talkgroup),
         source: None,
         frequency: Frequency::from_hz(frequency),
         timestamp: SystemTime::UNIX_EPOCH,
-        encrypted: false,
+        encrypted,
         emergency: false,
         priority: None,
         patched_talkgroups: Vec::new(),
@@ -105,6 +129,8 @@ struct Radio {
     control: ChannelRecorder,
     voice: Vec<(u64, ChannelRecorder)>,
     now: u64,
+    /// Whether the voice threads' frames are labelled encrypted.
+    encrypted_frames: bool,
 }
 
 impl Radio {
@@ -118,6 +144,7 @@ impl Radio {
             control,
             voice: Vec::new(),
             now: 0,
+            encrypted_frames: false,
         }
     }
 
@@ -147,7 +174,7 @@ impl Radio {
             let index = self.now / BLOCK_SAMPLES;
             for (_, recorder) in &mut self.voice {
                 if index.is_multiple_of(5) {
-                    recorder.note_frame(frame(self.now));
+                    recorder.note_frame(frame(self.now, self.encrypted_frames));
                 }
                 recorder.record_block(first, &block);
             }
@@ -201,12 +228,12 @@ fn a_save_writes_the_conversation_and_the_control_channel() {
     radio.spawn(VOICE);
     radio.call(&started(1, TALKGROUP, VOICE));
     radio.run(1.0);
-    radio.handle.note_heard(1, &[7; 160]);
-    let accepted = radio.handle.request_save(1).unwrap();
+    radio.handle.note_heard(id(1), &[7; 160]);
+    let accepted = radio.handle.request_save(id(1)).unwrap();
     assert_eq!(accepted.talkgroup, TalkgroupId::new(TALKGROUP));
     // Save forward: the call goes on after the press.
     radio.run(1.0);
-    radio.handle.note_heard(1, &[8; 160]);
+    radio.handle.note_heard(id(1), &[8; 160]);
     radio.call(&ended(1));
     radio.stop(VOICE);
     radio.run(12.0);
@@ -268,7 +295,7 @@ fn a_conversation_is_gathered_across_channels_and_past_the_window() {
     radio.spawn(VOICE);
     radio.call(&started(1, TALKGROUP, VOICE));
     radio.run(1.0);
-    let accepted = radio.handle.request_save(1).unwrap();
+    let accepted = radio.handle.request_save(id(1)).unwrap();
     // The call runs past the window, then the talkgroup answers on
     // another channel; another talkgroup's call is not part of it.
     for _ in 0..(WINDOW / 2 + 1) {
@@ -329,7 +356,7 @@ fn a_channel_run_is_saved_whole_between_the_talkgroups_calls() {
     radio.call(&ended(2));
     radio.call(&started(3, TALKGROUP, VOICE));
     radio.run(0.5);
-    let accepted = radio.handle.request_save(3).unwrap();
+    let accepted = radio.handle.request_save(id(3)).unwrap();
     radio.run(0.5);
     radio.call(&ended(3));
     radio.stop(VOICE);
@@ -361,21 +388,27 @@ fn encrypted_unknown_and_old_calls_are_refused() {
     let mut update = CallUpdate::new(CallId::new(1));
     update.encrypted = Some(true);
     radio.call(&CallEvent::Updated(update));
-    assert_eq!(radio.handle.request_save(1), Err(SaveRefusal::Encrypted(1)));
     assert_eq!(
-        radio.handle.request_save(9),
-        Err(SaveRefusal::UnknownCall(9))
+        radio.handle.request_save(id(1)),
+        Err(SaveRefusal::Encrypted(id(1)))
+    );
+    assert_eq!(
+        radio.handle.request_save(id(9)),
+        Err(SaveRefusal::UnknownCall(id(9)))
     );
     radio.call(&started(2, 4102, VOICE));
     radio.run(0.5);
     radio.call(&ended(2));
     radio.run(f64::from(WINDOW) + 1.0);
     assert_eq!(
-        radio.handle.request_save(2),
-        Err(SaveRefusal::OutOfWindow(2, WINDOW))
+        radio.handle.request_save(id(2)),
+        Err(SaveRefusal::OutOfWindow(id(2), WINDOW))
     );
     radio.finish();
-    assert_eq!(radio.handle.request_save(2), Err(SaveRefusal::ShuttingDown));
+    assert_eq!(
+        radio.handle.request_save(id(2)),
+        Err(SaveRefusal::ShuttingDown)
+    );
 }
 
 /// Ask for a save of `call_id` until a save in progress ends and frees
@@ -383,7 +416,7 @@ fn encrypted_unknown_and_old_calls_are_refused() {
 fn request_when_free(radio: &Radio, call_id: u64) -> Result<SaveAccepted, SaveRefusal> {
     let started = Instant::now();
     loop {
-        match radio.handle.request_save(call_id) {
+        match radio.handle.request_save(id(call_id)) {
             Err(SaveRefusal::TooManySaves(_)) => {
                 assert!(started.elapsed() < WAIT, "no save ever ended");
                 std::thread::sleep(Duration::from_millis(20));
@@ -404,14 +437,14 @@ fn the_limits_refuse_further_saves() {
         radio.call(&started(id, 4100 + id as u16, VOICE));
     }
     radio.run(0.5);
-    assert!(radio.handle.request_save(1).is_ok());
+    assert!(radio.handle.request_save(id(1)).is_ok());
     assert_eq!(
-        radio.handle.request_save(1),
-        Err(SaveRefusal::AlreadySaving(4101))
+        radio.handle.request_save(id(1)),
+        Err(SaveRefusal::AlreadySaving(TalkgroupId::new(4101)))
     );
-    assert!(radio.handle.request_save(2).is_ok());
+    assert!(radio.handle.request_save(id(2)).is_ok());
     assert_eq!(
-        radio.handle.request_save(3),
+        radio.handle.request_save(id(3)),
         Err(SaveRefusal::TooManySaves(2))
     );
     radio.call(&ended(1));
@@ -438,7 +471,7 @@ fn a_full_save_folder_refuses_and_cuts_short() {
     let mut radio = Radio::new(config.clone());
     radio.call(&started(1, TALKGROUP, VOICE));
     assert_eq!(
-        radio.handle.request_save(1),
+        radio.handle.request_save(id(1)),
         Err(SaveRefusal::StorageFull {
             used: 1000,
             cap: 1000
@@ -454,7 +487,7 @@ fn a_full_save_folder_refuses_and_cuts_short() {
     radio.spawn(VOICE);
     radio.call(&started(1, TALKGROUP, VOICE));
     radio.run(1.0);
-    let accepted = radio.handle.request_save(1).unwrap();
+    let accepted = radio.handle.request_save(id(1)).unwrap();
     for _ in 0..5 {
         radio.run(1.0);
         std::thread::sleep(Duration::from_millis(300));
@@ -497,7 +530,7 @@ fn the_shutdown_finishes_a_save_in_progress() {
     radio.spawn(VOICE);
     radio.call(&started(1, TALKGROUP, VOICE));
     radio.run(1.0);
-    let accepted = radio.handle.request_save(1).unwrap();
+    let accepted = radio.handle.request_save(id(1)).unwrap();
     radio.run(1.0);
     let dir = radio.save_dir();
     radio.finish();
@@ -540,4 +573,161 @@ fn memory_stays_under_the_cap_with_quiet_channels_freed_first() {
         held(OTHER_VOICE)
     );
     radio.finish();
+}
+
+#[test]
+fn an_encrypted_call_in_the_run_is_cut_out() {
+    let root = tempfile::tempdir().unwrap();
+    let config = InvestigateConfig::new(30, root.path().join("investigations"), settings());
+    let mut radio = Radio::new(config);
+    radio.spawn(VOICE);
+    radio.call(&started(1, TALKGROUP, VOICE));
+    radio.run(2.0);
+    radio.call(&ended(1));
+    // Another talkgroup's encrypted call holds the channel in the same
+    // run, between the talkgroup's two calls.
+    radio.call(&started_encrypted(2, 4102, VOICE));
+    radio.run(12.0);
+    radio.call(&ended(2));
+    radio.call(&started(3, TALKGROUP, VOICE));
+    radio.run(0.5);
+    let accepted = radio.handle.request_save(id(3)).unwrap();
+    radio.run(0.5);
+    radio.call(&ended(3));
+    radio.stop(VOICE);
+    radio.run(12.0);
+    let dir = radio.save_dir();
+    let manifest = finished_manifest(&dir, &accepted.bundle);
+    radio.finish();
+
+    let ids: Vec<u64> = manifest.calls.iter().map(|call| call.call_id).collect();
+    assert_eq!(ids, [1, 3]);
+    // Nothing from a second before the encrypted call's start to its end.
+    let cut = at(1.0)..=at(14.0);
+    let bundle_dir = dir.join(&accepted.bundle);
+    let voice = &manifest.channels[0];
+    let sidecar = bundle::read_sidecar(&bundle_dir, &voice.sidecar).unwrap();
+    let starts: Vec<u64> = sidecar.blocks.iter().map(|block| block.0).collect();
+    assert!(
+        starts.iter().all(|start| !cut.contains(start)),
+        "{starts:?}"
+    );
+    assert!(starts.first().is_some_and(|&start| start < at(1.0)));
+    assert!(starts.last().is_some_and(|&start| start > at(14.0)));
+    let frames = bundle::read_frames(&bundle_dir).unwrap();
+    assert!(!frames.is_empty());
+    assert!(frames.iter().all(|frame| !cut.contains(&frame.sample)));
+}
+
+#[test]
+fn a_call_labelled_encrypted_after_it_was_saved_drops_the_save() {
+    let root = tempfile::tempdir().unwrap();
+    let mut radio = Radio::new(config(root.path()));
+    radio.spawn(VOICE);
+    radio.call(&started(1, TALKGROUP, VOICE));
+    radio.run(1.0);
+    let accepted = radio.handle.request_save(id(1)).unwrap();
+    let bundle_dir = radio.save_dir().join(&accepted.bundle);
+    for _ in 0..4 {
+        radio.run(1.0);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert!(bundle_dir.join(bundle::IF_DIR).exists());
+    let mut update = CallUpdate::new(CallId::new(1));
+    update.encrypted = Some(true);
+    radio.call(&CallEvent::Updated(update));
+    let waiting = Instant::now();
+    while bundle_dir.exists() {
+        assert!(waiting.elapsed() < WAIT, "the save was never dropped");
+        radio.run(0.1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The talkgroup is free again, for a clear call.
+    assert_eq!(
+        radio.handle.request_save(id(1)),
+        Err(SaveRefusal::Encrypted(id(1)))
+    );
+    radio.call(&started(5, TALKGROUP, OTHER_VOICE));
+    assert!(radio.handle.request_save(id(5)).is_ok());
+    radio.finish();
+}
+
+#[test]
+fn frames_labelled_encrypted_are_never_written() {
+    let root = tempfile::tempdir().unwrap();
+    let mut radio = Radio::new(config(root.path()));
+    radio.encrypted_frames = true;
+    radio.spawn(VOICE);
+    radio.call(&started(1, TALKGROUP, VOICE));
+    radio.run(1.0);
+    let accepted = radio.handle.request_save(id(1)).unwrap();
+    radio.run(1.0);
+    radio.call(&ended(1));
+    radio.stop(VOICE);
+    radio.run(12.0);
+    let dir = radio.save_dir();
+    let manifest = finished_manifest(&dir, &accepted.bundle);
+    radio.finish();
+    assert_eq!(manifest.frames, 0);
+    assert!(
+        bundle::read_frames(&dir.join(&accepted.bundle))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn saves_deleted_by_hand_free_room() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    let old = config.save_dir.join("investigation-old");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("data"), vec![0u8; 1000]).unwrap();
+    config.limits.storage_cap_bytes = worker::FINISH_RESERVE_BYTES + 500;
+    let mut radio = Radio::new(config);
+    radio.call(&started(1, TALKGROUP, VOICE));
+    assert_eq!(
+        radio.handle.request_save(id(1)),
+        Err(SaveRefusal::StorageFull {
+            used: 1000,
+            cap: worker::FINISH_RESERVE_BYTES + 500
+        })
+    );
+    std::fs::remove_dir_all(&old).unwrap();
+    assert!(radio.handle.request_save(id(1)).is_ok());
+    radio.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_turns_unwritable_loses_the_save_and_frees_the_talkgroup() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let mut radio = Radio::new(config(root.path()));
+    let dir = radio.save_dir();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::create_dir(dir.join("probe")).is_ok() {
+        // Running as root: permissions do not apply.
+        radio.finish();
+        return;
+    }
+    radio.call(&started(1, TALKGROUP, VOICE));
+    let accepted = radio.handle.request_save(id(1)).unwrap();
+    // The writer cannot create the bundle; it frees the talkgroup.
+    let waiting = Instant::now();
+    loop {
+        match radio.handle.request_save(id(1)) {
+            Err(SaveRefusal::AlreadySaving(_)) => {
+                assert!(waiting.elapsed() < WAIT, "the talkgroup was never freed");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            answer => {
+                assert!(answer.is_ok(), "{answer:?}");
+                break;
+            }
+        }
+    }
+    assert!(!dir.join(&accepted.bundle).exists());
+    radio.finish();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 }

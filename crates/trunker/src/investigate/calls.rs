@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::call_stream::CallEvent;
+use crate::call_tracker::CallId;
 use crate::p25::types::{Frequency, TalkgroupId};
 
 use super::{SaveLimits, SaveRefusal};
@@ -39,7 +40,7 @@ impl CallRecord {
 /// The calls of the window by engine call id.
 #[derive(Debug, Default)]
 pub struct CallDirectory {
-    calls: BTreeMap<u64, CallRecord>,
+    calls: BTreeMap<CallId, CallRecord>,
 }
 
 impl CallDirectory {
@@ -50,7 +51,7 @@ impl CallDirectory {
         match event {
             CallEvent::Started(start) => {
                 self.calls.insert(
-                    start.id.value(),
+                    start.id,
                     CallRecord {
                         talkgroup: start.talkgroup,
                         frequency: start.frequency,
@@ -62,7 +63,7 @@ impl CallDirectory {
                 );
             }
             CallEvent::Updated(update) => {
-                if let Some(call) = self.calls.get_mut(&update.id.value())
+                if let Some(call) = self.calls.get_mut(&update.id)
                     && update.encrypted == Some(true)
                 {
                     call.encrypted = true;
@@ -70,7 +71,7 @@ impl CallDirectory {
                 }
             }
             CallEvent::Ended(end) => {
-                if let Some(call) = self.calls.get_mut(&end.id.value()) {
+                if let Some(call) = self.calls.get_mut(&end.id) {
                     call.end_sample = Some(now);
                     call.encrypted |= end.encrypted;
                 }
@@ -81,7 +82,7 @@ impl CallDirectory {
 
     /// Append PCM the web page received for call `call_id`. Encrypted
     /// and unknown calls keep none.
-    pub fn note_heard(&mut self, call_id: u64, pcm: &[i16]) {
+    pub fn note_heard(&mut self, call_id: CallId, pcm: &[i16]) {
         if let Some(call) = self.calls.get_mut(&call_id)
             && !call.encrypted
         {
@@ -90,18 +91,31 @@ impl CallDirectory {
     }
 
     /// The call with id `call_id`.
-    pub fn get(&self, call_id: u64) -> Option<&CallRecord> {
+    pub fn get(&self, call_id: CallId) -> Option<&CallRecord> {
         self.calls.get(&call_id)
     }
 
     /// The calls of `talkgroup` that ran at or after wideband sample
     /// `since`, by id.
-    pub fn calls_of(&self, talkgroup: TalkgroupId, since: u64) -> Vec<(u64, &CallRecord)> {
+    pub fn calls_of(&self, talkgroup: TalkgroupId, since: u64) -> Vec<(CallId, &CallRecord)> {
         self.calls
             .iter()
             .filter(|(_, call)| call.talkgroup == talkgroup && call.reaches(since))
             .map(|(&id, call)| (id, call))
             .collect()
+    }
+
+    /// Every encrypted call of any talkgroup, by channel: its start and
+    /// end wideband samples, the end [`u64::MAX`] while it runs.
+    pub fn encrypted_spans(&self) -> BTreeMap<Frequency, Vec<(u64, u64)>> {
+        let mut spans: BTreeMap<Frequency, Vec<(u64, u64)>> = BTreeMap::new();
+        for call in self.calls.values().filter(|call| call.encrypted) {
+            spans
+                .entry(call.frequency)
+                .or_default()
+                .push((call.start_sample, call.end_sample.unwrap_or(u64::MAX)));
+        }
+        spans
     }
 
     /// Forget calls that ended before wideband sample `before`.
@@ -152,7 +166,7 @@ impl SaveBook {
             self.accepted.pop_front();
         }
         if self.in_progress.contains(&talkgroup) {
-            return Err(SaveRefusal::AlreadySaving(talkgroup.value()));
+            return Err(SaveRefusal::AlreadySaving(talkgroup));
         }
         if self.in_progress.len() >= self.limits.max_in_progress {
             return Err(SaveRefusal::TooManySaves(self.limits.max_in_progress));
@@ -168,6 +182,11 @@ impl SaveBook {
     /// Record that the save of `talkgroup` has finished.
     pub fn finish(&mut self, talkgroup: TalkgroupId) {
         self.in_progress.remove(&talkgroup);
+    }
+
+    /// Whether no save is in progress (or accepted and not yet started).
+    pub fn is_idle(&self) -> bool {
+        self.in_progress.is_empty()
     }
 }
 
@@ -207,27 +226,27 @@ mod tests {
     fn calls_are_tracked_from_start_to_end_and_pruned() {
         let mut directory = CallDirectory::default();
         directory.note_call(&start(1, 4101), 100);
-        directory.note_heard(1, &[1, 2, 3]);
+        directory.note_heard(CallId::new(1), &[1, 2, 3]);
         directory.note_call(&end(1), 500);
-        let call = directory.get(1).unwrap();
+        let call = directory.get(CallId::new(1)).unwrap();
         assert_eq!((call.start_sample, call.end_sample), (100, Some(500)));
         assert_eq!(call.heard, vec![1, 2, 3]);
         assert_eq!(directory.calls_of(TalkgroupId::new(4101), 400).len(), 1);
         assert!(directory.calls_of(TalkgroupId::new(4101), 501).is_empty());
         directory.prune(501);
-        assert!(directory.get(1).is_none());
+        assert!(directory.get(CallId::new(1)).is_none());
     }
 
     #[test]
     fn an_encrypted_call_keeps_no_audio() {
         let mut directory = CallDirectory::default();
         directory.note_call(&start(1, 4101), 100);
-        directory.note_heard(1, &[1, 2, 3]);
+        directory.note_heard(CallId::new(1), &[1, 2, 3]);
         let mut update = CallUpdate::new(CallId::new(1));
         update.encrypted = Some(true);
         directory.note_call(&CallEvent::Updated(update), 200);
-        directory.note_heard(1, &[4]);
-        let call = directory.get(1).unwrap();
+        directory.note_heard(CallId::new(1), &[4]);
+        let call = directory.get(CallId::new(1)).unwrap();
         assert!(call.encrypted);
         assert!(call.heard.is_empty());
     }
@@ -243,7 +262,10 @@ mod tests {
         let now = Instant::now();
         let tg = TalkgroupId::new;
         assert_eq!(book.admit(tg(1), now), Ok(()));
-        assert_eq!(book.admit(tg(1), now), Err(SaveRefusal::AlreadySaving(1)));
+        assert_eq!(
+            book.admit(tg(1), now),
+            Err(SaveRefusal::AlreadySaving(tg(1)))
+        );
         assert_eq!(book.admit(tg(2), now), Ok(()));
         assert_eq!(book.admit(tg(3), now), Err(SaveRefusal::TooManySaves(2)));
         book.finish(tg(1));

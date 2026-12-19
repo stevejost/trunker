@@ -183,19 +183,17 @@ fn serve(
     let accept_listener = listener
         .try_clone()
         .context("cannot share the web listener with its accept thread")?;
-    let accept_hub = Arc::clone(&hub);
+    let connection = Connection {
+        hub: Arc::clone(&hub),
+        greeting,
+        investigate: investigate.clone(),
+    };
     let pending = Arc::new(AtomicUsize::new(0));
-    let requests = investigate.clone();
     let accept = thread::Builder::new()
         .name("web-accept".into())
         .spawn(move || {
-            hub::accept_loop(accept_listener, &accept_hub, |stream| {
-                let peer = Peer {
-                    hub: &accept_hub,
-                    greeting: &greeting,
-                    investigate: requests.as_ref(),
-                };
-                spawn_connection(stream, &peer, &pending)
+            hub::accept_loop(accept_listener, &connection.hub, |stream| {
+                spawn_connection(stream, &connection, &pending)
             });
         })
         .context("cannot spawn the web accept thread")?;
@@ -291,7 +289,10 @@ impl WebSink {
 /// Keep a block the page receives in the investigate buffer, if on.
 fn note_heard(investigate: Option<&InvestigateHandle>, block: &AudioBlock) {
     if let Some(investigate) = investigate {
-        investigate.note_heard(block.call_id.0, block.pcm);
+        investigate.note_heard(
+            trunker::call_tracker::CallId::new(block.call_id.0),
+            block.pcm,
+        );
     }
 }
 
@@ -306,7 +307,7 @@ fn answer_request(text: &str, investigate: Option<&InvestigateHandle>) -> Option
         (_, None) => Err(SaveRefusal::Off.to_string()),
         (None, Some(_)) => Err("the request names no call_id".to_string()),
         (Some(call_id), Some(investigate)) => investigate
-            .request_save(call_id)
+            .request_save(trunker::call_tracker::CallId::new(call_id))
             .map_err(|refusal| refusal.to_string()),
     };
     let reply = match result {
@@ -404,18 +405,19 @@ impl Drop for PendingSlot {
 }
 
 /// What every connection shares: the hub, the greeting and the
-/// investigate buffer.
-struct Peer<'a> {
-    hub: &'a Arc<Mutex<Hub<Message>>>,
-    greeting: &'a Arc<[Message; 2]>,
-    investigate: Option<&'a InvestigateHandle>,
+/// investigate buffer. Cheap to clone.
+#[derive(Clone)]
+struct Connection {
+    hub: Arc<Mutex<Hub<Message>>>,
+    greeting: Arc<[Message; 2]>,
+    investigate: Option<InvestigateHandle>,
 }
 
 /// Hand a new connection to its own thread, so a slow peer never holds up
 /// the accept thread. Beyond [`MAX_PENDING_CONNECTIONS`] it is closed.
 fn spawn_connection(
     stream: TcpStream,
-    shared: &Peer<'_>,
+    connection: &Connection,
     pending: &Arc<AtomicUsize>,
 ) -> io::Result<()> {
     if pending.fetch_add(1, Ordering::Relaxed) >= MAX_PENDING_CONNECTIONS {
@@ -428,40 +430,24 @@ fn spawn_connection(
     }
     let slot = PendingSlot(Arc::clone(pending));
     let peer = stream.peer_addr()?;
-    let hub = Arc::clone(shared.hub);
-    let greeting = Arc::clone(shared.greeting);
-    let investigate = shared.investigate.cloned();
+    let connection = connection.clone();
     thread::Builder::new()
         .name(format!("web-conn-{peer}"))
         .spawn(move || {
-            let connection = Connection {
-                peer,
-                hub: &hub,
-                greeting: &greeting[..],
-                investigate,
-            };
-            if let Err(error) = handle_connection(stream, connection, slot) {
+            if let Err(error) = handle_connection(stream, peer, connection, slot) {
                 tracing::debug!(%peer, %error, "web connection failed");
             }
         })?;
     Ok(())
 }
 
-/// One connection's peer and what it shares with the others.
-struct Connection<'a> {
-    peer: SocketAddr,
-    hub: &'a Arc<Mutex<Hub<Message>>>,
-    greeting: &'a [Message],
-    investigate: Option<InvestigateHandle>,
-}
-
 /// Read one request and answer it; an upgrade becomes a feed client.
 fn handle_connection(
     mut stream: TcpStream,
-    connection: Connection<'_>,
+    peer: SocketAddr,
+    connection: Connection,
     slot: PendingSlot,
 ) -> io::Result<()> {
-    let peer = connection.peer;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
     stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
@@ -484,7 +470,7 @@ fn handle_connection(
         }
         http::Route::Upgrade(accept_key) => {
             http::write_upgrade(&mut stream, &accept_key)?;
-            start_client(stream, request.rest, connection)
+            start_client(stream, request.rest, peer, connection)
         }
     }
 }
@@ -496,10 +482,10 @@ fn handle_connection(
 fn start_client(
     stream: TcpStream,
     received: Vec<u8>,
-    connection: Connection<'_>,
+    peer: SocketAddr,
+    connection: Connection,
 ) -> io::Result<()> {
     let Connection {
-        peer,
         hub,
         greeting,
         investigate,
@@ -512,7 +498,7 @@ fn start_client(
         WebSocket::from_partially_read(stream.try_clone()?, received, Role::Server, Some(config));
     let (sender, queue) = bounded(CLIENT_QUEUE_FRAMES);
     let (id_sender, id_receiver) = bounded(1);
-    let thread_hub = Arc::clone(hub);
+    let thread_hub = Arc::clone(&hub);
     let peer_name = peer.to_string();
     let writer = thread::Builder::new()
         .name(format!("web-client-{peer}"))
@@ -530,7 +516,7 @@ fn start_client(
             }
         })?;
     let client = Client::new(peer.to_string(), sender, stream, writer);
-    if let Some(id) = lock(hub).add_client(client, greeting) {
+    if let Some(id) = lock(&hub).add_client(client, &greeting[..]) {
         // The thread may already have ended; then nobody needs the id.
         let _ = id_sender.send(id);
     }

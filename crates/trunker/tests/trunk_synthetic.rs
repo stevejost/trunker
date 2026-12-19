@@ -489,7 +489,7 @@ impl EventSink for Investigating {
         if let DecoderEvent::Call(CallEvent::Started(start)) = &event
             && self.answer.is_none()
         {
-            self.answer = Some(self.investigate.request_save(start.id.value()));
+            self.answer = Some(self.investigate.request_save(start.id));
         }
         self.decoded.handle(event)
     }
@@ -505,8 +505,9 @@ fn a_saved_call_replays_to_the_frames_the_decoder_decoded() {
     let settings = RunSettings {
         sample_rate: SAMPLE_RATE,
         center_frequency_hz: CENTER_HZ,
-        modulation: "cqpsk".into(),
-        nid_integrity: "strict".into(),
+        modulation: Modulation::Cqpsk,
+        nid_integrity: NidIntegrityPolicy::Strict,
+        cqpsk_rx_filter: trunker::dsp::cqpsk_rx_filter::CqpskRxFilter::Spec,
         call_timeout_s: 3.0,
         window_s: 120,
         binary_version: "test".into(),

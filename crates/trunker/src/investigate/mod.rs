@@ -62,6 +62,7 @@ use crossbeam_channel::Sender;
 use num_complex::Complex;
 
 use crate::call_stream::CallEvent;
+use crate::call_tracker::CallId;
 use crate::p25::types::{Frequency, TalkgroupId};
 
 use bundle::RunSettings;
@@ -169,25 +170,32 @@ pub enum SaveRefusal {
     #[error("the investigate buffer is off")]
     Off,
     /// No call with that id is in the window.
-    #[error("call {0} is not in the investigate buffer")]
-    UnknownCall(u64),
-    /// The call ended before the window.
-    #[error("call {0} ended more than {1} s ago, before the investigate window")]
-    OutOfWindow(u64, u32),
+    #[error("call {} is not in the investigate buffer", .0.value())]
+    UnknownCall(CallId),
+    /// The call ended before the window (seconds).
+    #[error(
+        "call {} ended more than {} s ago, before the investigate window",
+        .0.value(),
+        .1
+    )]
+    OutOfWindow(CallId, u32),
     /// The call is encrypted.
-    #[error("call {0} is encrypted; encrypted calls are never saved")]
-    Encrypted(u64),
+    #[error("call {} is encrypted; encrypted calls are never saved", .0.value())]
+    Encrypted(CallId),
     /// The talkgroup already has a save in progress.
     #[error("a save of talkgroup {0} is already in progress")]
-    AlreadySaving(u16),
+    AlreadySaving(TalkgroupId),
     /// Too many saves are in progress.
     #[error("{0} saves are already in progress; try again when one ends")]
     TooManySaves(usize),
     /// Too many saves were made in the last hour.
     #[error("{0} saves were made in the last hour; try again later")]
     HourlyLimit(usize),
-    /// The save folder is at its cap.
-    #[error("the investigation folder holds {used} bytes, at its {cap} byte cap; delete old saves")]
+    /// The save folder has no room for another save under its cap.
+    #[error(
+        "the investigation folder holds {used} bytes, too near its {cap} byte cap; \
+         delete old saves"
+    )]
     StorageFull {
         /// Bytes the folder holds.
         used: u64,
@@ -245,6 +253,44 @@ struct Shared {
     finished: AtomicBool,
 }
 
+impl Shared {
+    /// The shared state of a buffer run with `config`, its save folder
+    /// holding `stored` bytes.
+    fn new(config: InvestigateConfig, stored: u64) -> Self {
+        let sample_rate = config.settings.sample_rate;
+        Self {
+            window_seconds: config.window_seconds,
+            window_samples: u64::from(config.window_seconds) * u64::from(sample_rate),
+            sample_rate,
+            now: AtomicU64::new(0),
+            budget: Arc::new(MemoryBudget::new(config.memory_cap_bytes)),
+            logs: Mutex::new(BTreeMap::new()),
+            cc_lines: Mutex::new(VecDeque::new()),
+            calls: Mutex::new(CallDirectory::default()),
+            book: Mutex::new(SaveBook::new(config.limits)),
+            stored_bytes: AtomicU64::new(stored),
+            limits: config.limits,
+            save_dir: config.save_dir,
+            settings: config.settings,
+            finished: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Count the save folder again from disk when no save is in progress, so
+/// saves deleted by hand free room. With a save in progress the running
+/// count stands: its bundle is not all on disk yet.
+fn recount_if_idle(shared: &Shared) {
+    let book = lock(&shared.book);
+    if !book.is_idle() {
+        return;
+    }
+    match bundle::stored_bytes(&shared.save_dir) {
+        Ok(bytes) => shared.stored_bytes.store(bytes, Ordering::Relaxed),
+        Err(error) => tracing::warn!(%error, "cannot count the investigation folder"),
+    }
+}
+
 /// Lock a mutex, taking the data even if a thread panicked holding it:
 /// the buffer's state stays usable, and a panic elsewhere is reported by
 /// its own thread.
@@ -257,7 +303,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// the decoder stops.
 pub struct Investigation {
     handle: InvestigateHandle,
-    commands: Sender<Command>,
     /// The writer thread, until it is joined.
     worker: Option<JoinHandle<()>>,
 }
@@ -280,24 +325,8 @@ impl Investigation {
             tracing::warn!(%error, "cannot delete expired investigations");
         }
         let stored = bundle::stored_bytes(&config.save_dir).map_err(folder_error)?;
+        let shared = Arc::new(Shared::new(config, stored));
         let (commands, receiver) = crossbeam_channel::unbounded();
-        let shared = Arc::new(Shared {
-            window_seconds: config.window_seconds,
-            window_samples: u64::from(config.window_seconds)
-                * u64::from(config.settings.sample_rate),
-            sample_rate: config.settings.sample_rate,
-            now: AtomicU64::new(0),
-            budget: Arc::new(MemoryBudget::new(config.memory_cap_bytes)),
-            logs: Mutex::new(BTreeMap::new()),
-            cc_lines: Mutex::new(VecDeque::new()),
-            calls: Mutex::new(CallDirectory::default()),
-            book: Mutex::new(SaveBook::new(config.limits)),
-            stored_bytes: AtomicU64::new(stored),
-            limits: config.limits,
-            save_dir: config.save_dir,
-            settings: config.settings,
-            finished: AtomicBool::new(false),
-        });
         let worker_shared = Arc::clone(&shared);
         let worker = std::thread::Builder::new()
             .name("investigate".into())
@@ -310,11 +339,7 @@ impl Investigation {
             "investigate buffer on"
         );
         Ok(Self {
-            handle: InvestigateHandle {
-                shared,
-                commands: commands.clone(),
-            },
-            commands,
+            handle: InvestigateHandle { shared, commands },
             worker: Some(worker),
         })
     }
@@ -337,7 +362,7 @@ impl Drop for Investigation {
         self.handle.shared.finished.store(true, Ordering::Relaxed);
         // The worker may have exited after a panic; then there is nothing
         // to finish.
-        let _ = self.commands.send(Command::Finish);
+        let _ = self.handle.commands.send(Command::Finish);
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
@@ -421,7 +446,7 @@ impl InvestigateHandle {
     }
 
     /// Keep a block of the PCM the web page received for call `call_id`.
-    pub fn note_heard(&self, call_id: u64, pcm: &[i16]) {
+    pub fn note_heard(&self, call_id: CallId, pcm: &[i16]) {
         lock(&self.shared.calls).note_heard(call_id, pcm);
     }
 
@@ -432,24 +457,23 @@ impl InvestigateHandle {
     /// conversation ends. Refused for an unknown, encrypted or too old
     /// call, over a limit, with the save folder full, or once the decoder
     /// has stopped.
-    pub fn request_save(&self, call_id: u64) -> Result<SaveAccepted, SaveRefusal> {
+    pub fn request_save(&self, call_id: CallId) -> Result<SaveAccepted, SaveRefusal> {
         let shared = &self.shared;
         if shared.finished.load(Ordering::Relaxed) {
             return Err(SaveRefusal::ShuttingDown);
         }
         let now = shared.now.load(Ordering::Relaxed);
         let talkgroup = self.talkgroup_of(call_id, now)?;
-        let used = shared.stored_bytes.load(Ordering::Relaxed);
-        let cap = shared.limits.storage_cap_bytes;
-        if used >= cap {
-            return Err(SaveRefusal::StorageFull { used, cap });
-        }
+        self.check_storage()?;
         lock(&shared.book).admit(talkgroup, Instant::now())?;
         let press_time = SystemTime::now();
-        let name = bundle::bundle_name(press_time, talkgroup);
+        let name = bundle::unique_bundle_name(
+            &shared.save_dir,
+            &bundle::bundle_name(press_time, talkgroup),
+        );
         let mut progress = SaveProgress::new(name.clone(), talkgroup, call_id, now, press_time);
         progress.window_start = now.saturating_sub(shared.window_samples);
-        let chunk = worker::gather(shared, &mut progress, now);
+        let chunk = worker::gather(shared, &mut progress, worker::settled(shared, now));
         let start = Command::Start(Box::new((progress, chunk)));
         if self.commands.send(start).is_err() {
             lock(&shared.book).finish(talkgroup);
@@ -462,9 +486,28 @@ impl InvestigateHandle {
         })
     }
 
+    /// Refuse a save when the save folder has no room for one more
+    /// ([`worker::FINISH_RESERVE_BYTES`] at least). At the cap the folder
+    /// is counted again first, in case saves were deleted by hand.
+    fn check_storage(&self) -> Result<(), SaveRefusal> {
+        let shared = &self.shared;
+        let cap = shared.limits.storage_cap_bytes;
+        let full = || {
+            let used = shared.stored_bytes.load(Ordering::Relaxed);
+            (used.saturating_add(worker::FINISH_RESERVE_BYTES) > cap).then_some(used)
+        };
+        if full().is_some() {
+            recount_if_idle(shared);
+        }
+        match full() {
+            Some(used) => Err(SaveRefusal::StorageFull { used, cap }),
+            None => Ok(()),
+        }
+    }
+
     /// The talkgroup of call `call_id`, if a save of it may go ahead at
     /// wideband sample `now`.
-    fn talkgroup_of(&self, call_id: u64, now: u64) -> Result<TalkgroupId, SaveRefusal> {
+    fn talkgroup_of(&self, call_id: CallId, now: u64) -> Result<TalkgroupId, SaveRefusal> {
         let calls = lock(&self.shared.calls);
         let call = calls
             .get(call_id)

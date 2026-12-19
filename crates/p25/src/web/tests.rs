@@ -422,8 +422,9 @@ fn start_investigating_server(dir: &Path) -> (WebSink, SocketAddr, Investigation
     let settings = RunSettings {
         sample_rate: INVESTIGATE_RATE,
         center_frequency_hz: FREQUENCY_HZ,
-        modulation: "cqpsk".into(),
-        nid_integrity: "strict".into(),
+        modulation: trunker::pipeline::Modulation::Cqpsk,
+        nid_integrity: trunker::p25::nid::NidIntegrityPolicy::Strict,
+        cqpsk_rx_filter: trunker::dsp::cqpsk_rx_filter::CqpskRxFilter::Spec,
         call_timeout_s: 3.0,
         window_s: INVESTIGATE_WINDOW,
         binary_version: "test".into(),

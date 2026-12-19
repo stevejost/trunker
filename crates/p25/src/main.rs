@@ -745,20 +745,21 @@ fn run() -> Result<()> {
                 .map(|path| talkgroups::TalkgroupTable::load(Path::new(&path)))
                 .transpose()?
                 .unwrap_or_default();
-            let investigation = web.is_some().then(|| {
-                let settings = RunSettings {
+            let investigation = if web.is_some() {
+                start_investigation(RunSettings {
                     sample_rate,
                     center_frequency_hz: center_freq,
-                    modulation: format!("{modulation:?}").to_lowercase(),
-                    nid_integrity: format!("{nid_integrity:?}").to_lowercase(),
+                    modulation: modulation.into(),
+                    nid_integrity: nid_integrity.into(),
+                    cqpsk_rx_filter: cqpsk_rx_filter::process_rx_filter(),
                     call_timeout_s: call_timeout,
                     window_s: investigate_buffer,
                     binary_version: env!("CARGO_PKG_VERSION").into(),
                     git_sha: option_env!("TRUNKER_GIT_SHA").map(Into::into),
-                };
-                start_investigation(settings)
-            });
-            let investigation = investigation.flatten();
+                })
+            } else {
+                None
+            };
             let investigate = investigation.as_ref().map(Investigation::handle);
             let mut servers = feed::Servers {
                 wire: serve

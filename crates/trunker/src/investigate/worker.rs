@@ -6,6 +6,19 @@
 //! hold beyond what it has written (shared block pointers, taken under
 //! each log's lock for a moment) and appends it to its bundle, so a
 //! conversation longer than the window is saved whole.
+//!
+//! # Encrypted calls
+//!
+//! Encrypted calls are never saved, whichever talkgroup they belong to.
+//! A voice channel's saved range can reach past the conversation's own
+//! calls (the pre-roll, the receiver run's start, the gap between two
+//! calls of one run), and a voice thread carries every call granted to
+//! its channel. So every encrypted call on a channel, from
+//! [`ENCRYPTED_GUARD_SECONDS`] before its start to its end, is cut out of
+//! that channel's IF and frames. The writer stays [`SETTLE_SECONDS`] behind the decoder,
+//! so a call announced late is still cut out. A call labelled encrypted
+//! only after the save wrote part of it drops the whole save: its bundle
+//! is deleted.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -14,11 +27,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 
+use crate::call_tracker::CallId;
 use crate::p25::types::{Frequency, TalkgroupId};
 
 use super::block::IfBlock;
 use super::bundle::{self, BundleWriter, Manifest, ManifestCall, TimePoint};
-use super::ring::{ChannelRole, Epoch, FrameRecord};
+use super::ring::{ChannelLog, ChannelRole, Epoch, FrameRecord};
 use super::{Shared, lock};
 
 /// How often the writer gathers the saves in progress and tidies the
@@ -40,6 +54,25 @@ const POSTROLL_SECONDS: f64 = 1.0;
 /// starts its pipeline where the live one started.
 const EPOCH_LOOKBACK_SECONDS: f64 = 10.0;
 
+/// Signal cut out before an encrypted call's start, seconds. A call is
+/// announced at its first voice frame, after its header, and its events
+/// reach the call stream up to the voice threads' reorder window
+/// (about 0.2 s at 6 MS/s, 0.45 s at 2.4 MS/s) after its IF. Its end is
+/// noted after its last IF (a terminator, a timeout or the next grant),
+/// so no guard follows it.
+const ENCRYPTED_GUARD_SECONDS: f64 = 1.0;
+
+/// How far behind the decoder the writer takes voice and control
+/// channel data, seconds; longer than [`ENCRYPTED_GUARD_SECONDS`], so an
+/// encrypted call announced after a tick is still cut out of what that
+/// tick took. The decoder's shutdown takes everything.
+const SETTLE_SECONDS: f64 = 2.0;
+
+/// Bytes the save folder's count holds back for each save in progress,
+/// for what its end writes: the sidecars' headers and the final
+/// manifest.
+pub(super) const FINISH_RESERVE_BYTES: u64 = 64 * 1024;
+
 /// A log idle this long, seconds, belongs to a call that has ended; its
 /// blocks are freed first under memory pressure.
 const IDLE_LOG_SECONDS: f64 = 1.0;
@@ -49,6 +82,9 @@ const PRESSURE_START: f64 = 15.0 / 16.0;
 
 /// ...and the housekeeping frees idle logs down to this share.
 const PRESSURE_TARGET: f64 = 7.0 / 8.0;
+
+/// Inclusive ranges of wideband samples, sorted and disjoint.
+type Ranges = Vec<(u64, u64)>;
 
 /// A message to the writer thread.
 pub(super) enum Command {
@@ -99,7 +135,7 @@ pub(super) struct SaveProgress {
     pub name: String,
     pub talkgroup: TalkgroupId,
     /// The call the save was asked for.
-    pub call_id: u64,
+    pub call_id: CallId,
     /// Wideband sample index of the press.
     pub press_sample: u64,
     /// Wall clock time of the press.
@@ -109,13 +145,16 @@ pub(super) struct SaveProgress {
     /// Start of the conversation's span (its first call's start, less the
     /// pre-roll), once known.
     span_start: Option<u64>,
-    calls: BTreeMap<u64, CallProgress>,
+    calls: BTreeMap<CallId, CallProgress>,
     /// Calls left out for being encrypted.
-    excluded: BTreeSet<u64>,
+    excluded: BTreeSet<CallId>,
     /// Per log, the first sample of the last block gathered.
     if_through: BTreeMap<(ChannelRole, Frequency), u64>,
     /// Per voice channel, the sample of the last frame gathered.
     frames_through: BTreeMap<Frequency, u64>,
+    /// Per voice channel, every range the save has taken IF and frames
+    /// from.
+    covered: BTreeMap<Frequency, Ranges>,
     /// Sample of the last control channel line gathered.
     cc_through: Option<u64>,
 }
@@ -126,7 +165,7 @@ impl SaveProgress {
     pub fn new(
         name: String,
         talkgroup: TalkgroupId,
-        call_id: u64,
+        call_id: CallId,
         press_sample: u64,
         press_time: SystemTime,
     ) -> Self {
@@ -142,6 +181,7 @@ impl SaveProgress {
             excluded: BTreeSet::new(),
             if_through: BTreeMap::new(),
             frames_through: BTreeMap::new(),
+            covered: BTreeMap::new(),
             cc_through: None,
         }
     }
@@ -170,19 +210,25 @@ fn samples(shared: &Shared, seconds: f64) -> u64 {
     (seconds * f64::from(shared.sample_rate)) as u64
 }
 
+/// The newest wideband sample the writer takes at decoder sample `now`:
+/// [`SETTLE_SECONDS`] behind it.
+pub(super) fn settled(shared: &Shared, now: u64) -> u64 {
+    now.saturating_sub(samples(shared, SETTLE_SECONDS))
+}
+
 /// Take from the logs what `save` has not gathered yet, up to wideband
-/// sample `now`.
-pub(super) fn gather(shared: &Shared, save: &mut SaveProgress, now: u64) -> Chunk {
+/// sample `until`.
+pub(super) fn gather(shared: &Shared, save: &mut SaveProgress, until: u64) -> Chunk {
     let mut chunk = Chunk::default();
-    gather_calls(shared, save, &mut chunk);
-    let intervals = call_intervals(shared, save, now);
+    let encrypted = gather_calls(shared, save, &mut chunk);
+    let intervals = call_intervals(shared, save, until);
     let span_start = *save.span_start.get_or_insert_with(|| {
         intervals
             .values()
             .flatten()
             .map(|&(start, _)| start)
             .min()
-            .unwrap_or(now)
+            .unwrap_or(until)
     });
     let logs: Vec<_> = lock(&shared.logs)
         .iter()
@@ -194,46 +240,66 @@ pub(super) fn gather(shared: &Shared, save: &mut SaveProgress, now: u64) -> Chun
     for ((role, frequency), log) in logs {
         let log = lock(&log);
         let wanted = match role {
-            ChannelRole::Control => vec![(span_start, now)],
-            ChannelRole::Voice => intervals
-                .get(&frequency)
-                .map_or_else(Vec::new, |ranges| with_epoch_starts(shared, &log, ranges)),
-        };
-        let through = save.if_through.entry((role, frequency)).or_insert(0);
-        let blocks = take_ranges(
-            &wanted,
-            through,
-            |after, until| log.blocks_between(after, until),
-            |block| block.first_sample,
-        );
-        if !blocks.is_empty() {
-            chunk.channels.push(ChannelChunk {
-                role,
-                frequency,
-                blocks,
-                epochs: log.epochs(),
-            });
-        }
-        if role == ChannelRole::Voice {
-            let through = save.frames_through.entry(frequency).or_insert(0);
-            let frames = take_ranges(
-                &wanted,
-                through,
-                |after, until| log.frames_between(after, until),
-                |frame| frame.sample,
-            );
-            if !frames.is_empty() {
-                chunk.frames.push((frequency, frames));
+            ChannelRole::Control => vec![(span_start, until)],
+            ChannelRole::Voice => {
+                let ranges = intervals
+                    .get(&frequency)
+                    .map_or_else(Vec::new, |ranges| with_epoch_starts(shared, &log, ranges));
+                let zones = guarded(shared, encrypted.get(&frequency));
+                let wanted = without(&ranges, &zones);
+                cover(save.covered.entry(frequency).or_default(), &wanted);
+                wanted
             }
-        }
+        };
+        gather_log(save, &log, &wanted, &mut chunk);
     }
-    gather_cc_lines(shared, save, span_start, now, &mut chunk);
+    gather_cc_lines(shared, save, span_start, until, &mut chunk);
     chunk
 }
 
+/// Take a log's blocks, and a voice log's frames, in `wanted` that
+/// `save` has not gathered yet.
+fn gather_log(save: &mut SaveProgress, log: &ChannelLog, wanted: &[(u64, u64)], chunk: &mut Chunk) {
+    let (role, frequency) = (log.role(), log.frequency());
+    let through = save.if_through.entry((role, frequency)).or_insert(0);
+    let blocks = take_ranges(
+        wanted,
+        through,
+        |after, until| log.blocks_between(after, until),
+        |block| block.first_sample,
+    );
+    if !blocks.is_empty() {
+        chunk.channels.push(ChannelChunk {
+            role,
+            frequency,
+            blocks,
+            epochs: log.epochs(),
+        });
+    }
+    if role == ChannelRole::Voice {
+        let through = save.frames_through.entry(frequency).or_insert(0);
+        let frames = take_ranges(
+            wanted,
+            through,
+            |after, until| log.frames_between(after, until),
+            |frame| frame.sample,
+        );
+        if !frames.is_empty() {
+            chunk.frames.push((frequency, frames));
+        }
+    }
+}
+
 /// Update `save`'s calls from the directory and take their new heard
-/// audio. Encrypted calls are left out.
-fn gather_calls(shared: &Shared, save: &mut SaveProgress, chunk: &mut Chunk) {
+/// audio. Encrypted calls are left out. Returns every encrypted call's
+/// span by channel ([`CallDirectory::encrypted_spans`]).
+///
+/// [`CallDirectory::encrypted_spans`]: super::calls::CallDirectory::encrypted_spans
+fn gather_calls(
+    shared: &Shared,
+    save: &mut SaveProgress,
+    chunk: &mut Chunk,
+) -> BTreeMap<Frequency, Ranges> {
     let calls = lock(&shared.calls);
     for (id, call) in calls.calls_of(save.talkgroup, save.window_start) {
         if call.encrypted {
@@ -256,26 +322,28 @@ fn gather_calls(shared: &Shared, save: &mut SaveProgress, chunk: &mut Chunk) {
         }
         progress.heard_taken = call.heard.len();
     }
+    calls.encrypted_spans()
 }
 
 /// Each voice channel's call intervals in wideband samples: start less
-/// the pre-roll to end plus the post-roll (or `now` while the call
-/// runs), capped at `now`.
-fn call_intervals(
-    shared: &Shared,
-    save: &SaveProgress,
-    now: u64,
-) -> BTreeMap<Frequency, Vec<(u64, u64)>> {
+/// the pre-roll to end plus the post-roll (or `until` while the call
+/// runs), capped at `until`.
+fn call_intervals(shared: &Shared, save: &SaveProgress, until: u64) -> BTreeMap<Frequency, Ranges> {
     let preroll = samples(shared, PREROLL_SECONDS);
     let postroll = samples(shared, POSTROLL_SECONDS);
-    let mut intervals: BTreeMap<Frequency, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut intervals: BTreeMap<Frequency, Ranges> = BTreeMap::new();
     for call in save.calls.values() {
         let start = call.start_sample.saturating_sub(preroll);
-        let end = call.end_sample.map_or(now, |end| end + postroll).min(now);
-        intervals
-            .entry(call.frequency)
-            .or_default()
-            .push((start, end));
+        let end = call
+            .end_sample
+            .map_or(until, |end| end + postroll)
+            .min(until);
+        if start <= end {
+            intervals
+                .entry(call.frequency)
+                .or_default()
+                .push((start, end));
+        }
     }
     intervals
 }
@@ -284,15 +352,12 @@ fn call_intervals(
 /// run it falls in, if that run began at most
 /// [`EPOCH_LOOKBACK_SECONDS`] earlier; sorted and merged, and joined
 /// across the gap between two intervals of one run, so a replay feeds
-/// the run's pipeline the IF it had, without a splice.
-fn with_epoch_starts(
-    shared: &Shared,
-    log: &super::ring::ChannelLog,
-    intervals: &[(u64, u64)],
-) -> Vec<(u64, u64)> {
+/// the run's pipeline the IF it had, without a splice. Encrypted calls
+/// are cut out afterwards ([`without`]).
+fn with_epoch_starts(shared: &Shared, log: &ChannelLog, intervals: &[(u64, u64)]) -> Ranges {
     let lookback = samples(shared, EPOCH_LOOKBACK_SECONDS);
     let preroll = samples(shared, PREROLL_SECONDS);
-    let mut moved: Vec<(u64, u64)> = intervals
+    let mut moved: Ranges = intervals
         .iter()
         .map(|&(start, end)| {
             // The call itself starts a pre-roll after the interval.
@@ -306,7 +371,7 @@ fn with_epoch_starts(
         .collect();
     moved.sort_unstable();
     let run_of = |sample| log.epoch_at(sample).map(|epoch| epoch.id);
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(moved.len());
+    let mut merged: Ranges = Vec::with_capacity(moved.len());
     for (start, end) in moved {
         match merged.last_mut() {
             Some(last) if start <= last.1 || run_of(start) == run_of(last.1) => {
@@ -316,6 +381,66 @@ fn with_epoch_starts(
         }
     }
     merged
+}
+
+/// Encrypted call spans from [`ENCRYPTED_GUARD_SECONDS`] before their
+/// start: the samples no save may take.
+fn guarded(shared: &Shared, spans: Option<&Ranges>) -> Ranges {
+    let guard = samples(shared, ENCRYPTED_GUARD_SECONDS);
+    spans.map_or_else(Vec::new, |spans| {
+        spans
+            .iter()
+            .map(|&(start, end)| (start.saturating_sub(guard), end))
+            .collect()
+    })
+}
+
+/// `ranges` (sorted, disjoint, inclusive) less every range of `zones`
+/// (inclusive, any order).
+fn without(ranges: &[(u64, u64)], zones: &[(u64, u64)]) -> Ranges {
+    let mut kept = ranges.to_vec();
+    for &(zone_start, zone_end) in zones {
+        kept = kept
+            .into_iter()
+            .flat_map(|(start, end)| {
+                let before = (start < zone_start).then(|| (start, end.min(zone_start - 1)));
+                let after = (end > zone_end).then(|| (start.max(zone_end + 1), end));
+                before.into_iter().chain(after)
+            })
+            .collect();
+    }
+    kept
+}
+
+/// Add `ranges` to `covered`, keeping it sorted and merged.
+fn cover(covered: &mut Ranges, ranges: &[(u64, u64)]) {
+    covered.extend_from_slice(ranges);
+    covered.sort_unstable();
+    let mut merged: Ranges = Vec::with_capacity(covered.len());
+    for &(start, end) in covered.iter() {
+        match merged.last_mut() {
+            Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    *covered = merged;
+}
+
+/// Whether any encrypted call, guarded, overlaps what `save` has taken:
+/// a call labelled encrypted after the save took part of it.
+fn takes_encrypted(shared: &Shared, save: &SaveProgress) -> bool {
+    let spans = lock(&shared.calls).encrypted_spans();
+    spans.iter().any(|(frequency, spans)| {
+        save.covered.get(frequency).is_some_and(|covered| {
+            guarded(shared, Some(spans))
+                .iter()
+                .any(|&(zone_start, zone_end)| {
+                    covered
+                        .iter()
+                        .any(|&(start, end)| start <= zone_end && zone_start <= end)
+                })
+        })
+    })
 }
 
 /// The items of `ranges` (inclusive, sorted) after `through`, by
@@ -342,13 +467,13 @@ fn take_ranges<T>(
     taken
 }
 
-/// Take the control channel lines from `span_start` to `now` that `save`
-/// has not gathered yet.
+/// Take the control channel lines from `span_start` to `until` that
+/// `save` has not gathered yet.
 fn gather_cc_lines(
     shared: &Shared,
     save: &mut SaveProgress,
     span_start: u64,
-    now: u64,
+    until: u64,
     chunk: &mut Chunk,
 ) {
     let lines = lock(&shared.cc_lines);
@@ -357,7 +482,7 @@ fn gather_cc_lines(
         lines
             .iter()
             .filter(|(sample, _)| {
-                *sample >= span_start && *sample <= now && after.is_none_or(|a| *sample > a)
+                *sample >= span_start && *sample <= until && after.is_none_or(|a| *sample > a)
             })
             .cloned(),
     );
@@ -370,6 +495,9 @@ fn gather_cc_lines(
 struct ActiveSave {
     progress: SaveProgress,
     writer: BundleWriter,
+    /// Bytes of the bundle added to the save folder's count so far,
+    /// besides its [`FINISH_RESERVE_BYTES`].
+    counted: u64,
 }
 
 /// The writer thread: start saves as they are asked for, gather and
@@ -399,6 +527,8 @@ pub(super) fn run(shared: &Shared, commands: &Receiver<Command>) {
             remove_expired(shared);
         }
     }
+    // The decoder has stopped: every call it will announce is known, so
+    // the saves take everything.
     let now = shared.now.load(Ordering::Relaxed);
     for mut save in saves {
         let chunk = gather(shared, &mut save.progress, now);
@@ -406,18 +536,28 @@ pub(super) fn run(shared: &Shared, commands: &Receiver<Command>) {
             Ok(()) => EndReason::Shutdown,
             Err(_) => EndReason::Failed,
         };
-        end(shared, save, reason, None);
+        if takes_encrypted(shared, &save.progress) {
+            discard(shared, save);
+        } else {
+            end(shared, save, reason, None);
+        }
     }
 }
 
 /// Create a save's bundle and write what the press gathered. `None`,
 /// logged, if the bundle cannot be created.
 fn begin(shared: &Shared, progress: SaveProgress, chunk: &Chunk) -> Option<ActiveSave> {
-    let talkgroup = progress.talkgroup;
     let manifest = first_manifest(shared, &progress);
+    shared
+        .stored_bytes
+        .fetch_add(FINISH_RESERVE_BYTES, Ordering::Relaxed);
     match BundleWriter::create(&shared.save_dir, manifest) {
         Ok(writer) => {
-            let mut save = ActiveSave { progress, writer };
+            let mut save = ActiveSave {
+                progress,
+                writer,
+                counted: 0,
+            };
             if let Err(problem) = write_chunk(shared, &mut save, chunk) {
                 end(shared, save, EndReason::Failed, Some(problem));
                 return None;
@@ -427,22 +567,29 @@ fn begin(shared: &Shared, progress: SaveProgress, chunk: &Chunk) -> Option<Activ
         Err(error) => {
             tracing::warn!(
                 bundle = %progress.name,
+                call_id = progress.call_id.value(),
                 folder = %shared.save_dir.display(),
                 %error,
-                "cannot create the investigation"
+                "cannot create the investigation; the save the page was told of is lost"
             );
-            lock(&shared.book).finish(talkgroup);
+            uncount(shared, FINISH_RESERVE_BYTES);
+            lock(&shared.book).finish(progress.talkgroup);
             None
         }
     }
 }
 
-/// Gather and write one tick of a save; end it once its conversation has
-/// ended. Returns the save if it goes on.
+/// Gather and write one tick of a save; drop it if it took encrypted
+/// signal, and end it once its conversation has ended. Returns the save
+/// if it goes on.
 fn step(shared: &Shared, mut save: ActiveSave, now: u64) -> Option<ActiveSave> {
-    let chunk = gather(shared, &mut save.progress, now);
+    let chunk = gather(shared, &mut save.progress, settled(shared, now));
     if let Err(problem) = write_chunk(shared, &mut save, &chunk) {
         end(shared, save, EndReason::Failed, Some(problem));
+        return None;
+    }
+    if takes_encrypted(shared, &save.progress) {
+        discard(shared, save);
         return None;
     }
     match end_reason(shared, &save.progress, now) {
@@ -481,25 +628,42 @@ fn write_chunk(shared: &Shared, save: &mut ActiveSave, chunk: &Chunk) -> Result<
             "the investigation folder reached its {cap} byte cap"
         ));
     }
-    let before = save.writer.bytes();
     let result = write_chunk_files(shared, &mut save.writer, chunk);
-    let written = save.writer.bytes() - before;
-    shared.stored_bytes.fetch_add(written, Ordering::Relaxed);
+    count_written(shared, save);
     result.map_err(|error| {
         tracing::warn!(bundle = %save.writer.dir().display(), %error, "investigation write failed");
         format!("write failed: {error}")
     })
 }
 
-/// About how many bytes a chunk takes on disk.
+/// Add what a save's bundle has written since the last count to the save
+/// folder's count.
+fn count_written(shared: &Shared, save: &mut ActiveSave) {
+    let written = save.writer.bytes().saturating_sub(save.counted);
+    shared.stored_bytes.fetch_add(written, Ordering::Relaxed);
+    save.counted += written;
+}
+
+/// Take `bytes` off the save folder's count, never below zero.
+fn uncount(shared: &Shared, bytes: u64) {
+    let _ = shared
+        .stored_bytes
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            Some(used.saturating_sub(bytes))
+        });
+}
+
+/// The most bytes a chunk can take on disk: exact for IF and audio, an
+/// upper bound for the sidecar entries and the text lines.
 fn chunk_bytes(chunk: &Chunk) -> u64 {
-    /// A frame line's length, about.
-    const FRAME_LINE_BYTES: u64 = 220;
     let if_bytes: u64 = chunk
         .channels
         .iter()
         .flat_map(|channel| &channel.blocks)
-        .map(|block| (block.samples.len() * super::block::BYTES_PER_SAMPLE) as u64)
+        .map(|block| {
+            (block.samples.len() * super::block::BYTES_PER_SAMPLE) as u64
+                + bundle::SIDECAR_BLOCK_BYTES
+        })
         .sum();
     let frames: u64 = chunk
         .frames
@@ -509,9 +673,9 @@ fn chunk_bytes(chunk: &Chunk) -> u64 {
     let lines: u64 = chunk
         .cc_lines
         .iter()
-        .map(|(_, line)| line.len() as u64 + 20)
+        .map(|(_, line)| line.len() as u64 + bundle::CC_LINE_EXTRA_BYTES)
         .sum();
-    if_bytes + frames * FRAME_LINE_BYTES + lines + chunk.heard.len() as u64 * 2
+    if_bytes + frames * bundle::FRAME_LINE_BYTES + lines + chunk.heard.len() as u64 * 2
 }
 
 /// Append every part of a chunk to the bundle.
@@ -539,17 +703,22 @@ fn write_chunk_files(
 
 /// Finish a save's bundle and release its talkgroup.
 fn end(shared: &Shared, save: ActiveSave, reason: EndReason, problem: Option<String>) {
-    let ActiveSave { progress, writer } = save;
+    let ActiveSave {
+        progress,
+        writer,
+        counted,
+    } = save;
     lock(&shared.book).finish(progress.talkgroup);
     let calls = manifest_calls(&progress);
     let dir = writer.dir().to_path_buf();
     let time_of = |sample| time_of(shared, &progress, sample);
-    let before = writer.bytes();
-    match writer.finish(calls, reason.name(), problem.clone(), time_of) {
+    let result = writer.finish(calls, reason.name(), problem.clone(), time_of);
+    uncount(shared, FINISH_RESERVE_BYTES);
+    match result {
         Ok(total) => {
             shared
                 .stored_bytes
-                .fetch_add(total.saturating_sub(before), Ordering::Relaxed);
+                .fetch_add(total.saturating_sub(counted), Ordering::Relaxed);
             tracing::info!(
                 bundle = %dir.display(),
                 bytes = total,
@@ -561,6 +730,35 @@ fn end(shared: &Shared, save: ActiveSave, reason: EndReason, problem: Option<Str
         Err(error) => {
             tracing::warn!(bundle = %dir.display(), %error, "cannot finish the investigation");
         }
+    }
+}
+
+/// Drop a save that took signal of a call later labelled encrypted:
+/// delete its bundle and release its talkgroup.
+fn discard(shared: &Shared, save: ActiveSave) {
+    let ActiveSave {
+        progress,
+        writer,
+        counted,
+    } = save;
+    lock(&shared.book).finish(progress.talkgroup);
+    let dir = writer.dir().to_path_buf();
+    uncount(shared, FINISH_RESERVE_BYTES);
+    match writer.discard() {
+        Ok(_) => {
+            uncount(shared, counted);
+            tracing::warn!(
+                bundle = %dir.display(),
+                call_id = progress.call_id.value(),
+                "investigation dropped: a call on its channels was labelled encrypted after it was \
+                 saved, and encrypted calls are never saved"
+            );
+        }
+        Err(error) => tracing::error!(
+            bundle = %dir.display(),
+            %error,
+            "cannot delete an investigation that holds an encrypted call; delete it by hand"
+        ),
     }
 }
 
@@ -582,7 +780,7 @@ fn first_manifest(shared: &Shared, save: &SaveProgress) -> Manifest {
         name: save.name.clone(),
         status: "recording".into(),
         talkgroup: save.talkgroup.value(),
-        requested_call_id: save.call_id,
+        requested_call_id: save.call_id.value(),
         pressed: time_of(shared, save, save.press_sample),
         start: None,
         end: None,
@@ -601,8 +799,8 @@ fn first_manifest(shared: &Shared, save: &SaveProgress) -> Manifest {
 fn manifest_calls(save: &SaveProgress) -> Vec<ManifestCall> {
     save.calls
         .iter()
-        .map(|(&call_id, call)| ManifestCall {
-            call_id,
+        .map(|(call_id, call)| ManifestCall {
+            call_id: call_id.value(),
             frequency_hz: call.frequency.hz(),
             start_sample: call.start_sample,
             end_sample: call.end_sample,
@@ -625,11 +823,7 @@ fn tidy(shared: &Shared, now: u64) {
 /// Over [`PRESSURE_START`] of the cap (blocks plus heard audio), free the
 /// blocks of idle logs, least recently written first, down to
 /// [`PRESSURE_TARGET`].
-fn relieve_memory_pressure(
-    shared: &Shared,
-    logs: &[Arc<std::sync::Mutex<super::ring::ChannelLog>>],
-    now: u64,
-) {
+fn relieve_memory_pressure(shared: &Shared, logs: &[Arc<std::sync::Mutex<ChannelLog>>], now: u64) {
     let cap = shared.budget.cap() as f64;
     let used = || (shared.budget.used() + lock(&shared.calls).heard_bytes()) as f64;
     if used() < cap * PRESSURE_START {
@@ -651,17 +845,37 @@ fn relieve_memory_pressure(
     }
 }
 
-/// Delete expired saves and count the bytes freed.
+/// Delete expired saves and bring the save folder's count up to date.
 fn remove_expired(shared: &Shared) {
     match bundle::remove_expired(&shared.save_dir, shared.limits.retention, SystemTime::now()) {
-        Ok(freed) => {
-            let _ =
-                shared
-                    .stored_bytes
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                        Some(used.saturating_sub(freed))
-                    });
-        }
+        Ok(freed) => uncount(shared, freed),
         Err(error) => tracing::warn!(%error, "cannot delete expired investigations"),
+    }
+    super::recount_if_idle(shared);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zones_are_cut_out_of_ranges() {
+        let ranges = [(0, 100), (200, 300)];
+        assert_eq!(without(&ranges, &[]), ranges);
+        assert_eq!(without(&ranges, &[(50, 250)]), [(0, 49), (251, 300)]);
+        assert_eq!(
+            without(&ranges, &[(0, 10), (290, u64::MAX)]),
+            [(11, 100), (200, 289)]
+        );
+        assert_eq!(without(&ranges, &[(120, 150)]), ranges);
+        assert!(without(&ranges, &[(0, 400)]).is_empty());
+        assert_eq!(without(&[(5, 5)], &[(1, 4)]), [(5, 5)]);
+    }
+
+    #[test]
+    fn covered_ranges_merge() {
+        let mut covered = vec![(10, 20)];
+        cover(&mut covered, &[(30, 40), (15, 25), (26, 28)]);
+        assert_eq!(covered, [(10, 28), (30, 40)]);
     }
 }

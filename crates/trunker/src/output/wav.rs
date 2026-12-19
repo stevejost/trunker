@@ -30,7 +30,7 @@ const CHANNELS: u16 = 1;
 /// Bits per sample (16-bit signed PCM).
 const BITS_PER_SAMPLE: u16 = 16;
 /// Size of the WAV header in bytes.
-const HEADER_SIZE: u32 = 44;
+pub const HEADER_SIZE: u32 = 44;
 
 impl WavWriter {
     /// Create a new WAV file at the given path.

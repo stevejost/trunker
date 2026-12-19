@@ -30,10 +30,14 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::dsp::cqpsk_rx_filter::CqpskRxFilter;
 use crate::output::json::imbe_to_hex;
 use crate::output::time::{decompose_system_time, format_utc_timestamp};
 use crate::output::wav;
+use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::types::{Frequency, TalkgroupId};
+use crate::pipeline::Modulation;
+use crate::vocoder::FrameClass;
 
 use super::block::{BYTES_PER_SAMPLE, IfBlock};
 use super::ring::{ChannelRole, Epoch, FrameRecord};
@@ -72,6 +76,20 @@ pub const IF_SAMPLE_RATE_HZ: u32 = 24_000;
 /// Bytes of one heard audio sample.
 const HEARD_SAMPLE_BYTES: u64 = 2;
 
+/// Most bytes one block's entry takes in a compact sidecar:
+/// `[first_sample,samples,exponent,epoch],` with a 20-digit u64, two
+/// 10-digit u32s and a 4-character i8.
+pub const SIDECAR_BLOCK_BYTES: u64 = 50;
+
+/// Most bytes one line of `frames.jsonl` takes, newline included: the
+/// field names, a 20-digit sample, a 22-digit IMBE hex and seven
+/// error counts.
+pub const FRAME_LINE_BYTES: u64 = 256;
+
+/// Most bytes `cc.jsonl` adds to a control channel line: `"sample":`,
+/// a 20-digit index, a comma and the newline.
+pub const CC_LINE_EXTRA_BYTES: u64 = 31;
+
 /// The decoder's settings, as a save records them and a replay uses
 /// them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,10 +98,13 @@ pub struct RunSettings {
     pub sample_rate: u32,
     /// Capture centre frequency, hertz.
     pub center_frequency_hz: u64,
-    /// Modulation name: `c4fm` or `cqpsk`.
-    pub modulation: String,
-    /// NID integrity policy name: `strict` or `permissive`.
-    pub nid_integrity: String,
+    /// The modulation.
+    pub modulation: Modulation,
+    /// The NID integrity policy.
+    pub nid_integrity: NidIntegrityPolicy,
+    /// The CQPSK receive filter (an A/B switch for testing only).
+    #[serde(default)]
+    pub cqpsk_rx_filter: CqpskRxFilter,
     /// The call timeout, seconds.
     pub call_timeout_s: f64,
     /// The investigate window, seconds.
@@ -239,7 +260,7 @@ pub struct FrameLine {
     pub errors: [usize; 7],
     /// What the vocoder does with the frame: `clean`, `corrected`,
     /// `repeated`, `muted` or `silence`.
-    pub class: Option<String>,
+    pub class: Option<FrameClass>,
     /// FEC bit errors corrected, capped at 255.
     pub corrected_bits: Option<u8>,
     /// Whether the transmission counted as encrypted.
@@ -249,9 +270,7 @@ pub struct FrameLine {
 impl FrameLine {
     /// The line for `record`, decoded on the channel at `frequency`.
     pub fn new(frequency: Frequency, record: &FrameRecord) -> Self {
-        let class = record
-            .quality
-            .map(|quality| format!("{:?}", quality.class).to_lowercase());
+        let class = record.quality.map(|quality| quality.class);
         Self {
             sample: record.sample,
             frequency_hz: frequency.hz(),
@@ -275,6 +294,26 @@ pub fn bundle_name(time: SystemTime, talkgroup: TalkgroupId) -> String {
         "{BUNDLE_PREFIX}{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z-tg{}",
         talkgroup.value()
     )
+}
+
+/// Most suffixes [`unique_bundle_name`] tries before giving up.
+const MAX_NAME_SUFFIX: u32 = 100;
+
+/// `name`, or `name-2`, `name-3`, ... if a bundle of that name is in
+/// `root` already (a save of the same talkgroup in the same second, as a
+/// file decode can make). A save of the talkgroup still in progress is
+/// refused before a name is chosen, so only finished bundles collide.
+/// After [`MAX_NAME_SUFFIX`] tries the last name is returned, and
+/// creating it fails.
+pub fn unique_bundle_name(root: &Path, name: &str) -> String {
+    let mut candidate = name.to_string();
+    for suffix in 2..=MAX_NAME_SUFFIX {
+        if !root.join(&candidate).exists() {
+            break;
+        }
+        candidate = format!("{name}-{suffix}");
+    }
+    candidate
 }
 
 /// The UTC time of wideband sample `sample`, given that sample `anchor`
@@ -316,6 +355,60 @@ struct ChannelFile {
     samples: u64,
 }
 
+impl ChannelFile {
+    /// Create the IF file of the channel at `frequency` in `dir`.
+    fn create(
+        dir: &Path,
+        role: ChannelRole,
+        frequency: Frequency,
+        stride: u64,
+    ) -> io::Result<Self> {
+        let file = File::create(dir.join(if_file_name(frequency)))?;
+        Ok(Self {
+            data: BufWriter::new(file),
+            sidecar: Sidecar {
+                frequency_hz: frequency.hz(),
+                role: role.name().into(),
+                format: IF_FORMAT.into(),
+                sample_rate: IF_SAMPLE_RATE_HZ,
+                stride,
+                start_sample: None,
+                epochs: Vec::new(),
+                blocks: Vec::new(),
+            },
+            samples: 0,
+        })
+    }
+
+    /// Append one block to the file and the sidecar. Returns the bytes
+    /// counted for it: its samples and [`SIDECAR_BLOCK_BYTES`].
+    fn append(&mut self, block: &IfBlock) -> io::Result<u64> {
+        for [i, q] in &block.samples {
+            self.data.write_all(&i.to_le_bytes())?;
+            self.data.write_all(&q.to_le_bytes())?;
+        }
+        let samples = block.samples.len() as u64;
+        self.sidecar.start_sample.get_or_insert(block.first_sample);
+        self.sidecar.blocks.push((
+            block.first_sample,
+            samples as u32,
+            block.exponent,
+            block.epoch,
+        ));
+        self.samples += samples;
+        Ok(samples * BYTES_PER_SAMPLE as u64 + SIDECAR_BLOCK_BYTES)
+    }
+
+    /// Flush the IF file and write the sidecar, compact, to `dir`.
+    /// Returns the sidecar's size in bytes.
+    fn finish(mut self, dir: &Path, frequency: Frequency) -> io::Result<u64> {
+        self.data.flush()?;
+        let sidecar = serde_json::to_vec(&self.sidecar).map_err(io::Error::other)?;
+        fs::write(dir.join(sidecar_file_name(frequency)), &sidecar)?;
+        Ok(sidecar.len() as u64)
+    }
+}
+
 /// Writes a bundle as a save gathers it.
 pub struct BundleWriter {
     dir: PathBuf,
@@ -324,8 +417,12 @@ pub struct BundleWriter {
     frames: BufWriter<File>,
     cc: BufWriter<File>,
     heard: BufWriter<File>,
-    /// Bytes written so far, for the save folder's cap.
+    /// Bytes written so far, for the save folder's cap: the data, the
+    /// manifest as it stands, and [`SIDECAR_BLOCK_BYTES`] per IF block
+    /// until the sidecars are written.
     bytes: u64,
+    /// Size of the manifest last written.
+    manifest_bytes: u64,
     /// The earliest and latest wideband samples written.
     span: Option<(u64, u64)>,
 }
@@ -346,7 +443,8 @@ impl BundleWriter {
             dir,
             manifest,
             channels: BTreeMap::new(),
-            bytes: 0,
+            bytes: u64::from(wav::HEADER_SIZE),
+            manifest_bytes: 0,
             span: None,
         };
         writer.write_manifest()?;
@@ -379,21 +477,7 @@ impl BundleWriter {
         let channel = match self.channels.entry((role, frequency)) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let file = File::create(self.dir.join(if_file_name(frequency)))?;
-                entry.insert(ChannelFile {
-                    data: BufWriter::new(file),
-                    sidecar: Sidecar {
-                        frequency_hz: frequency.hz(),
-                        role: role.name().into(),
-                        format: IF_FORMAT.into(),
-                        sample_rate: IF_SAMPLE_RATE_HZ,
-                        stride,
-                        start_sample: None,
-                        epochs: Vec::new(),
-                        blocks: Vec::new(),
-                    },
-                    samples: 0,
-                })
+                entry.insert(ChannelFile::create(&self.dir, role, frequency, stride)?)
             }
         };
         for epoch in epochs {
@@ -401,35 +485,22 @@ impl BundleWriter {
                 channel.sidecar.epochs.push((*epoch).into());
             }
         }
-        let mut bytes = 0;
         for block in blocks {
-            for [i, q] in &block.samples {
-                channel.data.write_all(&i.to_le_bytes())?;
-                channel.data.write_all(&q.to_le_bytes())?;
-            }
+            self.bytes += channel.append(block)?;
             let samples = block.samples.len() as u64;
-            channel
-                .sidecar
-                .start_sample
-                .get_or_insert(block.first_sample);
-            channel.sidecar.blocks.push((
-                block.first_sample,
-                samples as u32,
-                block.exponent,
-                block.epoch,
-            ));
-            channel.samples += samples;
-            bytes += samples * BYTES_PER_SAMPLE as u64;
             let last = block.first_sample + samples.saturating_sub(1) * stride;
             self.span = Some(widen(self.span, block.first_sample, last));
         }
-        self.bytes += bytes;
         Ok(())
     }
 
-    /// Append voice frames decoded on the channel at `frequency`.
+    /// Append voice frames decoded on the channel at `frequency`. A frame
+    /// of an encrypted transmission is never written.
     pub fn write_frames(&mut self, frequency: Frequency, frames: &[FrameRecord]) -> io::Result<()> {
-        for record in frames {
+        let clear = frames
+            .iter()
+            .filter(|record| !record.quality.is_some_and(|quality| quality.encrypted));
+        for record in clear {
             let line = serde_json::to_string(&FrameLine::new(frequency, record))
                 .map_err(io::Error::other)?;
             writeln!(self.frames, "{line}")?;
@@ -466,7 +537,7 @@ impl BundleWriter {
     /// Finish the bundle: flush every file, write the sidecars, patch the
     /// WAV header and write the final manifest with `calls`, the reason
     /// the save ended and any `problem`. `time_of` gives the UTC time of
-    /// a wideband sample.
+    /// a wideband sample. Returns the bundle's size in bytes.
     pub fn finish(
         mut self,
         calls: Vec<ManifestCall>,
@@ -477,22 +548,7 @@ impl BundleWriter {
         self.frames.flush()?;
         self.cc.flush()?;
         self.finish_heard()?;
-        let mut channels = Vec::new();
-        for ((role, frequency), mut channel) in std::mem::take(&mut self.channels) {
-            channel.data.flush()?;
-            let sidecar = serde_json::to_vec_pretty(&channel.sidecar).map_err(io::Error::other)?;
-            fs::write(self.dir.join(sidecar_file_name(frequency)), &sidecar)?;
-            self.bytes += sidecar.len() as u64;
-            channels.push(ManifestChannel {
-                frequency_hz: frequency.hz(),
-                role: role.name().into(),
-                file: if_file_name(frequency),
-                sidecar: sidecar_file_name(frequency),
-                blocks: channel.sidecar.blocks.len() as u64,
-                samples: channel.samples,
-            });
-        }
-        self.manifest.channels = channels;
+        self.manifest.channels = self.finish_channels()?;
         self.manifest.calls = calls;
         self.manifest.status = if problem.is_some() {
             "incomplete"
@@ -510,6 +566,35 @@ impl BundleWriter {
         Ok(self.bytes)
     }
 
+    /// Delete the bundle unfinished. Returns the bytes it had written.
+    pub fn discard(self) -> io::Result<u64> {
+        let Self { dir, bytes, .. } = self;
+        fs::remove_dir_all(&dir)?;
+        Ok(bytes)
+    }
+
+    /// Write every channel's sidecar, replacing the per-block estimate in
+    /// the byte count with the sidecar's size, and list the channels for
+    /// the manifest.
+    fn finish_channels(&mut self) -> io::Result<Vec<ManifestChannel>> {
+        let mut channels = Vec::new();
+        for ((role, frequency), channel) in std::mem::take(&mut self.channels) {
+            let blocks = channel.sidecar.blocks.len() as u64;
+            let samples = channel.samples;
+            let sidecar_bytes = channel.finish(&self.dir, frequency)?;
+            self.bytes = self.bytes - blocks * SIDECAR_BLOCK_BYTES + sidecar_bytes;
+            channels.push(ManifestChannel {
+                frequency_hz: frequency.hz(),
+                role: role.name().into(),
+                file: if_file_name(frequency),
+                sidecar: sidecar_file_name(frequency),
+                blocks,
+                samples,
+            });
+        }
+        Ok(channels)
+    }
+
     /// Patch the heard audio's WAV header with its final size.
     fn finish_heard(&mut self) -> io::Result<()> {
         self.heard.flush()?;
@@ -521,10 +606,14 @@ impl BundleWriter {
         file.flush()
     }
 
-    /// Write the manifest as it stands.
+    /// Write the manifest as it stands, counting its size in place of the
+    /// last one's.
     fn write_manifest(&mut self) -> io::Result<()> {
         let json = serde_json::to_vec_pretty(&self.manifest).map_err(io::Error::other)?;
-        fs::write(self.dir.join(MANIFEST_FILE), json)
+        fs::write(self.dir.join(MANIFEST_FILE), &json)?;
+        self.bytes = self.bytes - self.manifest_bytes + json.len() as u64;
+        self.manifest_bytes = json.len() as u64;
+        Ok(())
     }
 }
 
@@ -617,8 +706,18 @@ fn tree_bytes(dir: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
-/// Delete the bundles in the save folder last modified more than
-/// `max_age` before `now`. Returns the bytes freed.
+/// When a bundle was last written: its manifest's modification time
+/// (rewritten when the save ends, and untouched by `p25 debug replay`),
+/// else the directory's.
+fn bundle_written(bundle: &Path) -> io::Result<SystemTime> {
+    match fs::metadata(bundle.join(MANIFEST_FILE)) {
+        Ok(manifest) => manifest.modified(),
+        Err(_) => fs::metadata(bundle)?.modified(),
+    }
+}
+
+/// Delete the bundles in the save folder written more than `max_age`
+/// before `now` ([`bundle_written`]). Returns the bytes freed.
 pub fn remove_expired(dir: &Path, max_age: Duration, now: SystemTime) -> io::Result<u64> {
     let mut freed = 0;
     for entry in fs::read_dir(dir)? {
@@ -626,7 +725,7 @@ pub fn remove_expired(dir: &Path, max_age: Duration, now: SystemTime) -> io::Res
         if !entry.file_type()?.is_dir() || !is_bundle_name(&entry.file_name()) {
             continue;
         }
-        let modified = entry.metadata()?.modified()?;
+        let modified = bundle_written(&entry.path())?;
         let expired = now.duration_since(modified).is_ok_and(|age| age > max_age);
         if expired {
             let path = entry.path();
@@ -741,6 +840,43 @@ mod tests {
         assert!(other.exists());
         let none = remove_expired(root.path(), Duration::from_secs(10), later).unwrap();
         assert_eq!(none, 0);
+    }
+
+    #[test]
+    fn a_taken_name_gets_a_suffix() {
+        let root = tempfile::tempdir().unwrap();
+        let name = "investigation-20251219T110000Z-tg4101";
+        assert_eq!(unique_bundle_name(root.path(), name), name);
+        fs::create_dir(root.path().join(name)).unwrap();
+        assert_eq!(unique_bundle_name(root.path(), name), format!("{name}-2"));
+        fs::create_dir(root.path().join(format!("{name}-2"))).unwrap();
+        assert_eq!(unique_bundle_name(root.path(), name), format!("{name}-3"));
+    }
+
+    #[test]
+    fn a_bundle_ages_from_its_manifest_not_its_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let make = |name: &str, manifest_age: Duration| {
+            let bundle = root.path().join(name);
+            fs::create_dir(&bundle).unwrap();
+            let manifest = bundle.join(MANIFEST_FILE);
+            fs::write(&manifest, b"{}").unwrap();
+            File::options()
+                .write(true)
+                .open(&manifest)
+                .unwrap()
+                .set_modified(now - manifest_age)
+                .unwrap();
+            // A replay written into it now leaves the manifest alone.
+            fs::create_dir(bundle.join("replay")).unwrap();
+            bundle
+        };
+        let old = make("investigation-old", Duration::from_secs(1000));
+        let new = make("investigation-new", Duration::from_secs(1));
+        remove_expired(root.path(), Duration::from_secs(100), now).unwrap();
+        assert!(!old.exists());
+        assert!(new.exists());
     }
 
     #[test]

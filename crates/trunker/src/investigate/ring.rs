@@ -218,15 +218,10 @@ impl ChannelLog {
         self.newest_sample = self.newest_sample.max(first_sample);
         self.age_out(first_sample);
         let mut block = self.take_block(samples.len());
-        match Arc::get_mut(&mut block) {
-            Some(storage) => storage.fill(first_sample, epoch, samples),
-            // take_block returns only unshared blocks; a fresh one if not.
-            None => {
-                let mut fresh = IfBlock::with_capacity(samples.len());
-                fresh.fill(first_sample, epoch, samples);
-                block = Arc::new(fresh);
-            }
-        }
+        // take_block returns an unshared block, so this fills it in place
+        // and never clones. (Unwrapping it and wrapping it in a new Arc
+        // would allocate a pointer per block.)
+        Arc::make_mut(&mut block).fill(first_sample, epoch, samples);
         self.blocks.push_back(block);
         self.prune_epochs();
     }
