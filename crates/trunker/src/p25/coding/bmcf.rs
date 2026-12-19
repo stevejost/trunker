@@ -1,399 +1,229 @@
-//! Berlekamp-Massey, Chien Search, and Forney algorithms for Reed-Solomon
-//! error correction.
+//! Errors-and-erasures decoding of the P25 Reed-Solomon codes over GF(2^6)
+//! (#170): Berlekamp-Massey, Chien search and Forney.
 //!
-//! This module implements the standard decoding pipeline for Reed-Solomon
-//! codes over GF(2^6):
+//! A received word r(x) = Σ r_i x^i of a code with 2t = n − k parity
+//! symbols is a codeword when its syndromes S_j = r(α^j), j = 1..2t, are
+//! all zero (the generator's roots are α^1..α^2t, TIA-102.BAAA-B §4.9;
+//! each code is shortened from length 63, so positions n..62 are unused).
+//! An *erasure* is a symbol whose position is known to be unreliable (its
+//! inner Hamming or Golay word failed to decode); an *error* is a wrong
+//! symbol at an unknown position. A word with e errors and f erasures is
+//! corrected whenever 2e + f ≤ 2t:
 //!
-//! 1. **Berlekamp-Massey** (`ErrorLocator`): builds the error locator
-//!    polynomial from the syndrome polynomial.
-//! 2. **Chien Search** (`PolynomialRoots`): finds roots of the error locator
-//!    by brute-force evaluation over the field.
-//! 3. **Forney** (`ErrorDescriptions`): computes error patterns from roots.
-//! 4. **Errors**: top-level decoder tying the three together.
+//! 1. The erasure locator Γ(x) = Π (1 + X_i x), X_i = α^i for each erased
+//!    position i, seeds Berlekamp-Massey, which extends it with the error
+//!    locations into the errata locator Λ(x) of degree e + f.
+//! 2. A Chien search finds Λ's roots X^{-1} among the word's n positions;
+//!    the word fails unless all e + f roots lie there.
+//! 3. Forney's formula gives each errata value, Ω(X^{-1}) / Λ'(X^{-1}),
+//!    with the evaluator Ω(x) = S(x) Λ(x) mod x^{2t}.
+//! 4. The corrected word must have zero syndromes, or the word fails.
 
 use super::galois::{Codeword, Polynomial, PolynomialCoefs};
 
-/// Number of non-zero elements in GF(2^6).
-const FIELD_SIZE: usize = 63;
-
-// ---------------------------------------------------------------------------
-// Berlekamp-Massey: syndrome polynomial -> error locator polynomial
-// ---------------------------------------------------------------------------
-
-/// Builds the error locator polynomial from a syndrome polynomial using the
-/// Berlekamp-Massey algorithm.
+/// Correct the errata of `word`, a received word of `length` symbols
+/// (coefficients 0..length), in place.
 ///
-/// Uses the Hankerson et al. variant: the result is the connection polynomial
-/// of the shortest LFSR that generates the syndrome sequence.
-struct ErrorLocator<P: PolynomialCoefs> {
-    /// Saved p polynomial from the last update step.
-    p_saved: Polynomial<P>,
-    /// Current p polynomial.
-    p_cur: Polynomial<P>,
-    /// Saved q polynomial from the last update step.
-    q_saved: Polynomial<P>,
-    /// Current q polynomial.
-    q_cur: Polynomial<P>,
-    /// Degree-related term of the saved polynomial.
-    deg_saved: usize,
-    /// Degree-related term of the current polynomial.
-    deg_cur: usize,
-}
+/// `erasures` are the degrees of the erased symbols: distinct, each below
+/// `length`. Returns the number of errors corrected outside the erasures,
+/// or `None`, with `word` unchanged, if the word is not within 2e + f ≤ 2t
+/// of a codeword: Berlekamp-Massey found more errors than the parity
+/// left after the erasures can locate, a locator root lies outside the
+/// word (a shortened code's unused positions), or the corrected word is
+/// not a codeword.
+pub fn correct<P: PolynomialCoefs>(
+    word: &mut Polynomial<P>,
+    length: usize,
+    erasures: &[usize],
+) -> Option<usize> {
+    if erasures.len() > P::syndromes() {
+        return None;
+    }
+    let syndromes = syndrome_polynomial(word);
+    if is_zero(&syndromes) {
+        return Some(0);
+    }
+    let locator = errata_locator(&syndromes, erasures)?;
+    let degree = locator.degree()?;
+    let evaluator = (syndromes * locator).truncate(P::syndromes() - 1);
+    let derivative = locator.deriv();
 
-impl<P: PolynomialCoefs> ErrorLocator<P> {
-    /// Create a new error locator from the syndrome polynomial s(x).
-    fn new(syn: Polynomial<P>) -> Self {
-        // q_saved = 1 + s(x)
-        let q_saved = Polynomial::new(
-            std::iter::once(Codeword::for_power(0)).chain(syn.iter().take(P::syndromes()).copied()),
-        );
-
-        Self {
-            q_saved,
-            q_cur: syn,
-            // p_saved = x^{2t+1}
-            p_saved: Polynomial::unit_power(P::syndromes() + 1),
-            // p_cur = x^{2t}
-            p_cur: Polynomial::unit_power(P::syndromes()),
-            deg_saved: 0,
-            deg_cur: 1,
+    let mut corrected = *word;
+    let mut roots = 0;
+    for position in 0..length {
+        let root = Codeword::for_power(position).invert();
+        if !locator.eval(root).zero() {
+            continue;
         }
-    }
-
-    /// Run the algorithm for 2t iterations and return the error locator.
-    fn build(mut self) -> Polynomial<P> {
-        for _ in 0..P::syndromes() {
-            self.step();
-        }
-        self.p_cur
-    }
-
-    /// One iteration of the algorithm.
-    fn step(&mut self) {
-        let (save, q, p, d) = if self.q_cur.constant().zero() {
-            self.reduce()
-        } else {
-            self.transform()
-        };
-
-        if save {
-            self.q_saved = self.q_cur;
-            self.p_saved = self.p_cur;
-            self.deg_saved = self.deg_cur;
-        }
-
-        self.q_cur = q;
-        self.p_cur = p;
-        self.deg_cur = d;
-    }
-
-    /// Shift step when the constant term is zero.
-    fn reduce(&mut self) -> (bool, Polynomial<P>, Polynomial<P>, usize) {
-        (
-            false,
-            self.q_cur.shift(),
-            self.p_cur.shift(),
-            2 + self.deg_cur,
-        )
-    }
-
-    /// Normalize and shift step when the constant term is non-zero.
-    fn transform(&mut self) -> (bool, Polynomial<P>, Polynomial<P>, usize) {
-        let mult = self.q_cur.constant() / self.q_saved.constant();
-        (
-            self.deg_cur >= self.deg_saved,
-            (self.q_cur + self.q_saved * mult).shift(),
-            (self.p_cur + self.p_saved * mult).shift(),
-            2 + std::cmp::min(self.deg_cur, self.deg_saved),
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Chien Search: find roots of the error locator polynomial
-// ---------------------------------------------------------------------------
-
-/// Finds roots of a polynomial over GF(2^6) by evaluating at each field
-/// element using the Chien Search optimization.
-///
-/// Rather than re-evaluating the full polynomial each time, each coefficient
-/// is multiplied by its corresponding power of alpha to advance to the next
-/// evaluation point.
-struct PolynomialRoots<P: PolynomialCoefs> {
-    /// Working copy of the locator coefficients, updated each step.
-    loc: Polynomial<P>,
-    /// Range of powers still to evaluate.
-    pow: std::ops::Range<usize>,
-}
-
-impl<P: PolynomialCoefs> PolynomialRoots<P> {
-    /// Create a new root finder for the given polynomial.
-    fn new(loc: Polynomial<P>) -> Self {
-        Self {
-            loc,
-            pow: 0..FIELD_SIZE,
-        }
-    }
-
-    /// Advance each term's coefficient to the next evaluation point.
-    fn update_terms(&mut self) {
-        for (pow, term) in self.loc.iter_mut().enumerate() {
-            *term = *term * Codeword::for_power(pow);
-        }
-    }
-
-    /// Sum all current coefficients to evaluate the polynomial.
-    fn eval(&self) -> Codeword {
-        self.loc.iter().fold(Codeword::default(), |sum, &x| sum + x)
-    }
-}
-
-impl<P: PolynomialCoefs> Iterator for PolynomialRoots<P> {
-    type Item = Codeword;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let pow = self.pow.next()?;
-            let eval = self.eval();
-            self.update_terms();
-
-            if eval.zero() {
-                return Some(Codeword::for_power(pow));
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Forney algorithm: roots -> error locations and patterns
-// ---------------------------------------------------------------------------
-
-/// Computes error locations and patterns from the roots of the error locator
-/// polynomial using the Forney algorithm.
-///
-/// For each root alpha^(-k) of the locator, the error location is k and the
-/// error pattern is Omega(root) / Lambda'(root).
-struct ErrorDescriptions<P: PolynomialCoefs> {
-    /// Derivative of error locator polynomial.
-    deriv: Polynomial<P>,
-    /// Error evaluator polynomial: Lambda(x) * s(x) mod x^{2t}.
-    vals: Polynomial<P>,
-}
-
-impl<P: PolynomialCoefs> ErrorDescriptions<P> {
-    /// Create from the syndrome polynomial and error locator polynomial.
-    fn new(syn: Polynomial<P>, loc: Polynomial<P>) -> Self {
-        Self {
-            deriv: loc.deriv(),
-            vals: (loc * syn).truncate(P::syndromes() - 1),
-        }
-    }
-
-    /// Compute the error location and pattern for a root of the locator.
-    fn for_root(&self, root: Codeword) -> (usize, Codeword) {
-        (
-            root.invert().power().unwrap(),
-            self.vals.eval(root) / self.deriv.eval(root),
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Top-level decoder
-// ---------------------------------------------------------------------------
-
-/// Decodes Reed-Solomon errors from a syndrome polynomial.
-///
-/// Returns the number of errors and an iterator over (location, pattern) pairs.
-/// Returns `None` if the codeword is unrecoverable (root count mismatch).
-pub struct Errors<P: PolynomialCoefs> {
-    /// Buffered roots of the error locator polynomial.
-    roots: Polynomial<P>,
-    /// Forney evaluator for computing locations and patterns.
-    descs: ErrorDescriptions<P>,
-    /// Current position in the root buffer.
-    pos: std::ops::Range<usize>,
-}
-
-impl<P: PolynomialCoefs> Errors<P> {
-    /// Decode errors from the syndrome polynomial s(x).
-    ///
-    /// Returns `Some((error_count, error_iterator))` on success, or `None` if
-    /// the number of roots does not match the degree of the error locator
-    /// (unrecoverable error).
-    pub fn new(syn: Polynomial<P>) -> Option<(usize, Self)> {
-        let loc = ErrorLocator::new(syn).build();
-
-        let errors = match loc.degree() {
-            Some(e) => e,
-            None => return Some((0, Self::empty(syn, loc))),
-        };
-
-        // Buffer roots: collect into polynomial-sized storage.
-        let mut roots = Polynomial::<P>::default();
-        let mut nroots = 0;
-        for root in PolynomialRoots::new(loc) {
-            if nroots < roots.len() {
-                roots[nroots] = root;
-            }
-            nroots += 1;
-        }
-
-        // Root count must match deg(Lambda) for valid decoding.
-        if nroots != errors {
+        let slope = derivative.eval(root);
+        if slope.zero() {
+            // A repeated root: no valid errata locator has one.
             return None;
         }
-
-        Some((
-            errors,
-            Self {
-                roots,
-                descs: ErrorDescriptions::new(syn, loc),
-                pos: 0..errors,
-            },
-        ))
+        corrected[position] = corrected[position] + evaluator.eval(root) / slope;
+        roots += 1;
     }
+    if roots != degree || !is_zero(&syndrome_polynomial(&corrected)) {
+        return None;
+    }
+    *word = corrected;
+    Some(degree - erasures.len())
+}
 
-    /// Create an empty error iterator (no errors detected).
-    fn empty(syn: Polynomial<P>, loc: Polynomial<P>) -> Self {
-        Self {
-            roots: Polynomial::default(),
-            descs: ErrorDescriptions::new(syn, loc),
-            pos: 0..0,
+/// The syndrome polynomial s(x) = S_1 + S_2 x + ... + S_2t x^{2t−1}.
+fn syndrome_polynomial<P: PolynomialCoefs>(word: &Polynomial<P>) -> Polynomial<P> {
+    Polynomial::new((1..=P::syndromes()).map(|power| word.eval(Codeword::for_power(power))))
+}
+
+/// Whether every coefficient of `polynomial` is zero.
+fn is_zero<P: PolynomialCoefs>(polynomial: &Polynomial<P>) -> bool {
+    polynomial.degree().is_none()
+}
+
+/// The errata locator Λ(x): Berlekamp-Massey over the syndromes, seeded
+/// with the erasure locator Γ(x).
+///
+/// With f erasures the algorithm starts at step f + 1 with Λ = B = Γ and
+/// register length L = f, and lengthens the register when 2L ≤ step + f − 1
+/// (Blahut's errors-and-erasures form). Returns `None` unless Λ's degree is
+/// its register length L and the e = L − f errors it locates fit the
+/// parity the erasures leave (2e + f ≤ 2t).
+fn errata_locator<P: PolynomialCoefs>(
+    syndromes: &Polynomial<P>,
+    erasures: &[usize],
+) -> Option<Polynomial<P>> {
+    let parity = P::syndromes();
+    let erased = erasures.len();
+    let one = Codeword::for_power(0);
+    let x = Polynomial::<P>::unit_power(1);
+    let gamma = erasures
+        .iter()
+        .fold(Polynomial::unit_power(0), |product, &position| {
+            product * Polynomial::new([one, Codeword::for_power(position)].into_iter())
+        });
+
+    let mut locator = gamma;
+    let mut previous = gamma;
+    let mut length = erased;
+    for step in erased + 1..=parity {
+        // Δ = Σ Λ_i S_{step − i}, with S_j the coefficient of x^{j−1}.
+        let discrepancy = (0..step).fold(Codeword::default(), |sum, i| {
+            sum + locator.coef(i) * syndromes.coef(step - 1 - i)
+        });
+        previous = previous * x;
+        if discrepancy.zero() {
+            continue;
         }
+        let next = locator + previous * discrepancy;
+        if 2 * length < step + erased {
+            previous = locator * discrepancy.invert();
+            length = step + erased - length;
+        }
+        locator = next;
     }
+
+    let errors = length.checked_sub(erased)?;
+    let fits = 2 * errors + erased <= parity;
+    (fits && locator.degree() == Some(length)).then_some(locator)
 }
-
-impl<P: PolynomialCoefs> Iterator for Errors<P> {
-    type Item = (usize, Codeword);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.pos.next().map(|i| self.descs.for_root(self.roots[i]))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::p25::coding::galois::impl_polynomial_coefs;
 
-    impl_polynomial_coefs!(TestCoefs, 9);
+    // A (24, 16, 9) code's storage: 2t = 8 syndromes, 24 symbols.
+    impl_polynomial_coefs!(TestCoefs, 9, 24);
     type TestPoly = Polynomial<TestCoefs>;
 
-    #[test]
-    fn chien_search_finds_known_roots() {
-        // p(x) = (1 + alpha^42 * x)(1 + alpha^13 * x)(1 + alpha^57 * x)
-        let p = TestPoly::new([Codeword::for_power(0), Codeword::for_power(42)].into_iter())
-            * TestPoly::new([Codeword::for_power(0), Codeword::for_power(13)].into_iter())
-            * TestPoly::new([Codeword::for_power(0), Codeword::for_power(57)].into_iter());
+    /// Word length of the test code.
+    const LENGTH: usize = 24;
 
-        let roots: Vec<Codeword> = PolynomialRoots::new(p).collect();
-        assert_eq!(roots.len(), 3);
-
-        let inv42 = Codeword::for_power(42).invert();
-        let inv13 = Codeword::for_power(13).invert();
-        let inv57 = Codeword::for_power(57).invert();
-
-        assert!(roots.iter().any(|r| r.bits() == inv42.bits()));
-        assert!(roots.iter().any(|r| r.bits() == inv13.bits()));
-        assert!(roots.iter().any(|r| r.bits() == inv57.bits()));
-    }
-
-    #[test]
-    fn chien_search_constant_polynomial_has_no_roots() {
-        let p = TestPoly::unit_power(0);
-        let roots: Vec<Codeword> = PolynomialRoots::new(p).collect();
-        assert!(roots.is_empty());
-    }
-
-    #[test]
-    fn errors_zero_syndrome_returns_zero_errors() {
-        let syn = TestPoly::default();
-        let (nerr, errs) = Errors::new(syn).unwrap();
-        assert_eq!(nerr, 0);
-        assert_eq!(errs.count(), 0);
-    }
-
-    #[test]
-    fn berlekamp_massey_single_error() {
-        // Syndrome for a single error at position p with pattern e:
-        // s_i = e * alpha^(p*i) for i = 1..2t
-        let error_pos: usize = 5;
-        let error_val = Codeword::for_power(10);
-
-        let syn = TestPoly::new(
-            (1..=TestCoefs::syndromes()).map(|i| error_val * Codeword::for_power(error_pos * i)),
-        );
-
-        let (nerr, mut errs) = Errors::new(syn).unwrap();
-        assert_eq!(nerr, 1);
-
-        let (loc, pat) = errs.next().unwrap();
-        assert_eq!(loc, error_pos);
-        assert_eq!(pat.bits(), error_val.bits());
-        assert!(errs.next().is_none());
-    }
-
-    #[test]
-    fn berlekamp_massey_two_errors() {
-        // Two errors at positions p1, p2 with patterns e1, e2:
-        // s_i = e1 * alpha^(p1*i) + e2 * alpha^(p2*i)
-        let p1: usize = 3;
-        let p2: usize = 10;
-        let e1 = Codeword::for_power(7);
-        let e2 = Codeword::for_power(20);
-
-        let syn = TestPoly::new(
-            (1..=TestCoefs::syndromes())
-                .map(|i| e1 * Codeword::for_power(p1 * i) + e2 * Codeword::for_power(p2 * i)),
-        );
-
-        let (nerr, errs) = Errors::new(syn).unwrap();
-        assert_eq!(nerr, 2);
-
-        let corrections: Vec<(usize, Codeword)> = errs.collect();
-        assert_eq!(corrections.len(), 2);
-
-        // Find each error by location.
-        let c1 = corrections.iter().find(|(l, _)| *l == p1).unwrap();
-        let c2 = corrections.iter().find(|(l, _)| *l == p2).unwrap();
-        assert_eq!(c1.1.bits(), e1.bits());
-        assert_eq!(c2.1.bits(), e2.bits());
-    }
-
-    #[test]
-    fn berlekamp_massey_four_errors() {
-        // Four errors (max for distance 9, t=4)
-        let positions: [usize; 4] = [1, 15, 30, 50];
-        let patterns: [Codeword; 4] = [
-            Codeword::for_power(0),
-            Codeword::for_power(11),
-            Codeword::for_power(33),
-            Codeword::for_power(55),
-        ];
-
-        let syn = TestPoly::new((1..=TestCoefs::syndromes()).map(|i| {
-            positions
-                .iter()
-                .zip(patterns.iter())
-                .fold(Codeword::default(), |acc, (&pos, &pat)| {
-                    acc + pat * Codeword::for_power(pos * i)
-                })
-        }));
-
-        let (nerr, errs) = Errors::new(syn).unwrap();
-        assert_eq!(nerr, 4);
-
-        let corrections: Vec<(usize, Codeword)> = errs.collect();
-        assert_eq!(corrections.len(), 4);
-
-        for (&pos, &pat) in positions.iter().zip(patterns.iter()) {
-            let c = corrections.iter().find(|(l, _)| *l == pos).unwrap();
-            assert_eq!(c.1.bits(), pat.bits(), "wrong pattern at position {pos}");
+    /// The zero codeword with `value` added at each `(position, value)`.
+    fn received(errata: &[(usize, Codeword)]) -> TestPoly {
+        let mut word = TestPoly::default();
+        for &(position, value) in errata {
+            word[position] = word[position] + value;
         }
+        word
+    }
+
+    #[test]
+    fn zero_syndromes_mean_no_errors() {
+        let mut word = TestPoly::default();
+        assert_eq!(correct(&mut word, LENGTH, &[]), Some(0));
+        assert_eq!(correct(&mut word, LENGTH, &[3, 7]), Some(0));
+    }
+
+    #[test]
+    fn locates_and_corrects_four_errors() {
+        let errata = [
+            (1, Codeword::for_power(0)),
+            (9, Codeword::for_power(11)),
+            (15, Codeword::for_power(33)),
+            (23, Codeword::for_power(55)),
+        ];
+        let mut word = received(&errata);
+        assert_eq!(correct(&mut word, LENGTH, &[]), Some(4));
+        assert!(is_zero(&word));
+    }
+
+    #[test]
+    fn corrects_eight_erasures() {
+        let positions = [0, 2, 5, 8, 13, 17, 20, 23];
+        let errata = positions.map(|position| (position, Codeword::for_power(position + 7)));
+        let mut word = received(&errata);
+        assert_eq!(correct(&mut word, LENGTH, &positions), Some(0));
+        assert!(is_zero(&word));
+    }
+
+    #[test]
+    fn an_erasure_may_hold_the_right_symbol() {
+        let mut word = received(&[(4, Codeword::for_power(1))]);
+        assert_eq!(correct(&mut word, LENGTH, &[4, 10, 11]), Some(0));
+        assert!(is_zero(&word));
+    }
+
+    #[test]
+    fn corrects_two_errors_with_four_erasures() {
+        let errata = [
+            (3, Codeword::for_power(5)),
+            (6, Codeword::for_power(50)),
+            (12, Codeword::for_power(17)),
+            (19, Codeword::for_power(2)),
+            (21, Codeword::for_power(40)),
+            (22, Codeword::for_power(9)),
+        ];
+        let mut word = received(&errata);
+        assert_eq!(correct(&mut word, LENGTH, &[3, 12, 19, 22]), Some(2));
+        assert!(is_zero(&word));
+    }
+
+    #[test]
+    fn beyond_the_radius_leaves_the_word_unchanged() {
+        // Three errors and three erasures: 2e + f = 9 > 8. Nearest is
+        // another codeword or none; either way this one is not found.
+        let errata = [
+            (0, Codeword::for_power(1)),
+            (4, Codeword::for_power(2)),
+            (8, Codeword::for_power(3)),
+            (12, Codeword::for_power(4)),
+            (16, Codeword::for_power(5)),
+            (20, Codeword::for_power(6)),
+        ];
+        let original = received(&errata);
+        let mut word = original;
+        if correct(&mut word, LENGTH, &[0, 4, 8]).is_none() {
+            assert_eq!(word[..], original[..]);
+        } else {
+            assert!(!is_zero(&word), "decoded to the sent codeword");
+        }
+    }
+
+    #[test]
+    fn more_erasures_than_parity_fail() {
+        let mut word = received(&[(0, Codeword::for_power(1))]);
+        let erasures: Vec<usize> = (0..9).collect();
+        assert_eq!(correct(&mut word, LENGTH, &erasures), None);
     }
 }
