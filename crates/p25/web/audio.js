@@ -10,13 +10,17 @@
 
 import { SAMPLE_RATE } from './scanner.js';
 
-/** Samples queued before a call starts playing (120 ms). */
+/** Samples kept queued as a jitter buffer before a call starts playing (120 ms). */
 export const PREBUFFER_SAMPLES = (SAMPLE_RATE * 120) / 1000;
+/** Most a live stream may queue (prebuffer + 500 ms); beyond it the oldest audio is dropped. */
+export const MAX_QUEUED_SAMPLES = PREBUFFER_SAMPLES + SAMPLE_RATE / 2;
 /** Fade length at every start, stop and underrun (2 ms), so nothing clicks. */
 export const FADE_SAMPLES = (SAMPLE_RATE * 2) / 1000;
 /** ScriptProcessor block at 8 kHz (64 ms) and at a device rate (~43-46 ms). */
 const PROCESSOR_SAMPLES_8K = 512;
 const PROCESSOR_SAMPLES_DEVICE = 2048;
+/** Lowpass corner after the fallback resampler: P25 voice stops below 4 kHz. */
+const ANTI_IMAGE_HZ = 3600;
 /** Volume ramp time constant, in seconds. */
 const GAIN_RAMP_S = 0.02;
 
@@ -47,6 +51,13 @@ export class Stream {
     if (this.finished || samples.length === 0) return;
     this.chunks.push(samples);
     this.queued += samples.length;
+    // Input faster than real time (a burst, unpaced file input) must not
+    // grow the latency without bound: drop the oldest whole chunks.
+    while (this.queued > MAX_QUEUED_SAMPLES && this.chunks.length > 1) {
+      this.queued -= this.chunks[0].length - this.offset;
+      this.chunks.shift();
+      this.offset = 0;
+    }
   }
 
   /** No more samples will come: play out what is queued without waiting. */
@@ -65,7 +76,9 @@ export class Stream {
    */
   read(out, at) {
     if (!this.playing) {
-      if (this.queued < this.prebuffer && !this.finished) return 0;
+      // Start only when the jitter buffer is still full after this render
+      // takes its share, so the full prebuffer covers network delay.
+      if (this.queued < this.prebuffer + (out.length - at) && !this.finished) return 0;
       this.playing = this.queued > 0;
       this.fadeIn = FADE_SAMPLES;
     }
@@ -125,6 +138,8 @@ export class Mixer8k {
   }
 
   startFadeOut() {
+    // A fade already under way continues from where it has got to.
+    if (this.fadeOut > 0) this.last *= this.fadeOut / FADE_SAMPLES;
     this.fadeOut = this.last === 0 ? 0 : FADE_SAMPLES;
   }
 
@@ -143,6 +158,11 @@ export class Mixer8k {
       }
       if (head.done) {
         this.streams.shift();
+        // Fade the ended call out before the next one fades in.
+        if (n > 0) {
+          this.startFadeOut();
+          at = this.fade(out, at);
+        }
         continue;
       }
       if (n === 0 || !head.playing) break;
@@ -248,6 +268,20 @@ export class AudioPlayer {
     } catch {
       ctx = new Context(); // this browser refuses 8 kHz: resample here
     }
+    try {
+      this.connectGraph(ctx);
+    } catch (error) {
+      ctx.close();
+      throw error;
+    }
+    ctx.addEventListener('statechange', () => this.onStateChange?.());
+    this.ctx = ctx;
+    this.applyGain();
+    return ctx;
+  }
+
+  /** processor -> [anti-image lowpass, when resampling] -> master gain -> speakers. */
+  connectGraph(ctx) {
     const native = ctx.sampleRate === SAMPLE_RATE;
     const size = native ? PROCESSOR_SAMPLES_8K : PROCESSOR_SAMPLES_DEVICE;
     const source = native ? this.mixer : new Resampler(this.mixer, ctx.sampleRate);
@@ -255,15 +289,25 @@ export class AudioPlayer {
     this.node = ctx.createScriptProcessor(size, 1, 1);
     this.node.onaudioprocess = (event) => {
       source.render(event.outputBuffer.getChannelData(0));
-      if (this.clip?.done) this.clipEnded();
+      if (this.clip?.done && !this.clip.ending) {
+        this.clip.ending = true;
+        setTimeout(() => this.clipEnded(), 0); // page work stays out of the audio callback
+      }
     };
     this.master = ctx.createGain();
-    this.node.connect(this.master);
+    let tail = this.node;
+    if (!native) {
+      // Linear interpolation leaves images above 4 kHz; two lowpasses remove them.
+      for (let i = 0; i < 2; i += 1) {
+        const lowpass = ctx.createBiquadFilter();
+        lowpass.type = 'lowpass';
+        lowpass.frequency.value = ANTI_IMAGE_HZ;
+        tail.connect(lowpass);
+        tail = lowpass;
+      }
+    }
+    tail.connect(this.master);
     this.master.connect(ctx.destination);
-    ctx.addEventListener('statechange', () => this.onStateChange?.());
-    this.ctx = ctx;
-    this.applyGain();
-    return ctx;
   }
 
   setVolume(volume) {
@@ -284,6 +328,7 @@ export class AudioPlayer {
 
   /** Begin a live call; it plays after any call that is still playing out. */
   startLive(callId) {
+    if (!this.ctx) return; // nothing plays before Start audio; the page re-syncs then
     if (this.live) this.mixer.remove(this.live.id);
     this.live = new Stream(callId);
     this.mixer.add(this.live);
@@ -330,6 +375,7 @@ export class AudioPlayer {
   }
 
   clipEnded() {
+    if (!this.clip) return;
     this.clip = null;
     this.onClipEnd?.();
   }

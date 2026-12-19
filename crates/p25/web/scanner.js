@@ -233,9 +233,11 @@ export class Scanner {
     return (this.skips.get(talkgroup) ?? 0) > now;
   }
 
-  /** The delay being waited out while nothing plays, or null. */
+  /** The delay being waited out while nothing plays, or null. No side effects. */
   waiting(now) {
-    return this.current() ? null : this.activeWait(now);
+    const wait = this.wait;
+    if (this.current() || !wait || wait.until <= now || !this.isScannable(wait.talkgroup, now)) return null;
+    return wait;
   }
 
   /** The playing call, or null. */
@@ -390,7 +392,7 @@ export class Scanner {
       // During the delay a reply on the same talkgroup plays; otherwise only a
       // call that would preempt that talkgroup's call (emergency, P1) cuts in.
       const reply = playable.find((call) => call.talkgroup === wait.talkgroup);
-      const urgent = playable.find((call) => this.preempts(call, { id: null, ...wait }));
+      const urgent = playable.find((call) => call.emergency || this.preempts(call, { id: null, ...wait }));
       if (reply || urgent) this.play(reply ?? urgent, false);
       return;
     }
@@ -501,6 +503,7 @@ export class Scanner {
   }
 
   setDelaySeconds(seconds, now) {
+    if (String(seconds).trim() === '') return; // an emptied field is not 0
     this.settings.delaySeconds = clampDelay(seconds);
     if (this.settings.delaySeconds === 0) this.wait = null;
     this.reselect(now);

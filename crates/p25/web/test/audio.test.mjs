@@ -3,7 +3,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FADE_SAMPLES, Mixer8k, PREBUFFER_SAMPLES, Resampler, Stream } from '../audio.js';
+import { FADE_SAMPLES, MAX_QUEUED_SAMPLES, Mixer8k, PREBUFFER_SAMPLES, Resampler, Stream } from '../audio.js';
 
 const BLOCK = 160;
 
@@ -24,22 +24,23 @@ function renderAll(mixer, total, size) {
   return out;
 }
 
-test('nothing plays until the jitter buffer holds 120 ms', () => {
+test('a call starts only when 120 ms stays queued after the render takes its share', () => {
   const stream = new Stream(1);
   const mixer = new Mixer8k();
   mixer.add(stream);
-  for (let n = 0; n < 5; n += 1) stream.push(sineBlock(n));
   assert.equal(PREBUFFER_SAMPLES, 960);
+  for (let n = 0; n < 9; n += 1) stream.push(sineBlock(n)); // 1440 < 960 + 512
   assert.ok(renderAll(mixer, 512, 512).every((v) => v === 0));
-  stream.push(sineBlock(5));
+  stream.push(sineBlock(9)); // 1600 >= 1472
   assert.ok(renderAll(mixer, 512, 512).some((v) => v !== 0));
+  assert.ok(stream.queued >= PREBUFFER_SAMPLES, 'the jitter buffer is still full');
 });
 
 test('blocks come out as one continuous waveform across render boundaries', () => {
   const stream = new Stream(1);
   const mixer = new Mixer8k();
   mixer.add(stream);
-  const blocks = 40;
+  const blocks = 30; // 600 ms: within the latency cap, so nothing is dropped
   for (let n = 0; n < blocks; n += 1) stream.push(sineBlock(n));
   stream.finish();
   const out = renderAll(mixer, blocks * BLOCK + 1024, 512);
@@ -57,12 +58,13 @@ test('an underrun fades to zero instead of jumping, then buffers again', () => {
   const mixer = new Mixer8k();
   mixer.add(stream);
   const constant = () => new Float32Array(BLOCK).fill(0.5);
-  for (let n = 0; n < 6; n += 1) stream.push(constant());
-  const out = renderAll(mixer, 1024, 1024);
-  const tail = out.slice(960, 960 + FADE_SAMPLES + 1);
+  for (let n = 0; n < 13; n += 1) stream.push(constant()); // 2080 samples, then nothing
+  const out = renderAll(mixer, 3072, 1024);
+  const end = 2080;
+  assert.ok(Math.abs(out[end - 1] - 0.5) < 1e-6);
+  const tail = out.slice(end - 1, end + FADE_SAMPLES);
   for (let i = 1; i < tail.length; i += 1) assert.ok(tail[i] <= tail[i - 1] + 1e-9, 'monotone fade');
-  assert.ok(Math.abs(out[960 + FADE_SAMPLES]) < 1e-6, 'reaches zero');
-  assert.ok(Math.abs(out[959] - 0.5) < 1e-6);
+  assert.ok(Math.abs(out[end + FADE_SAMPLES - 1]) < 1e-6, 'reaches zero');
   assert.equal(stream.playing, false);
 });
 
@@ -91,11 +93,11 @@ test('a finished call plays out, then the next call follows it', () => {
   first.finish(); // shorter than the prebuffer: plays anyway because it ended
   mixer.add(first);
   const second = new Stream(2);
-  for (let n = 0; n < 6; n += 1) second.push(new Float32Array(BLOCK).fill(0.25));
+  for (let n = 0; n < 20; n += 1) second.push(new Float32Array(BLOCK).fill(0.25));
   mixer.add(second);
   const out = renderAll(mixer, 2048, 2048);
   const nonzero = out.filter((v) => v !== 0).length;
-  assert.ok(nonzero >= 9 * BLOCK - 2 * FADE_SAMPLES, `both calls played (${nonzero})`);
+  assert.ok(nonzero >= 3 * BLOCK + 1000, `both calls played (${nonzero})`);
   assert.deepEqual(mixer.streams.map((x) => x.id), [2], 'the ended call is gone; the live one waits for more');
 });
 
@@ -129,4 +131,41 @@ test('the fallback resampler keeps its phase across render calls', () => {
   for (let i = 200; i < out.length; i += 1) {
     assert.ok(Math.abs(out[i] - out[i - 1]) <= maxStep, `step at ${i}`);
   }
+});
+
+test('handing over from an ended call to a buffered one fades out first', () => {
+  const mixer = new Mixer8k();
+  const first = new Stream(1, 0);
+  first.push(new Float32Array(300).fill(0.5));
+  first.finish();
+  mixer.add(first);
+  const second = new Stream(2, 0);
+  second.push(new Float32Array(2000).fill(0.5));
+  mixer.add(second);
+  const out = renderAll(mixer, 1024, 512);
+  for (let i = 1; i < out.length; i += 1) {
+    assert.ok(Math.abs(out[i] - out[i - 1]) <= 0.5 / FADE_SAMPLES + 1e-6, `no step at ${i}`);
+  }
+});
+
+test('a cut during a fade continues the fade instead of jumping back up', () => {
+  const mixer = new Mixer8k();
+  const stream = new Stream(1, 0);
+  stream.push(new Float32Array(100).fill(0.8));
+  mixer.add(stream);
+  const a = new Float32Array(100 + FADE_SAMPLES / 2); // the fade spans the render edge
+  mixer.render(a);
+  const before = a[a.length - 1];
+  mixer.cut();
+  const b = new Float32Array(FADE_SAMPLES * 2);
+  mixer.render(b);
+  assert.ok(b[0] <= before + 1e-6, `fade went up: ${before} -> ${b[0]}`);
+  assert.ok(Math.abs(b[b.length - 1]) < 1e-6);
+});
+
+test('a burst faster than real time does not grow latency without bound', () => {
+  const stream = new Stream(1);
+  for (let n = 0; n < 500; n += 1) stream.push(sineBlock(n)); // 10 s arriving at once
+  assert.ok(stream.queued <= MAX_QUEUED_SAMPLES, `queued ${stream.queued}`);
+  assert.ok(stream.queued > MAX_QUEUED_SAMPLES - BLOCK);
 });

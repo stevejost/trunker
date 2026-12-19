@@ -589,3 +589,35 @@ test('a reconnect clears the delay; a call that never played starts none', () =>
   end(n, 2, T0 + 500);
   assert.equal(n.currentId, 1, 'only the playing call starts a delay');
 });
+
+test('during the delay after an emergency, a new emergency still cuts in', () => {
+  const s = delayed();
+  start(s, 1, 5201, T0, { emergency: true });
+  end(s, 1, T0 + 1000);
+  start(s, 2, 4101, T0 + 1100, { emergency: true });
+  assert.equal(s.currentId, 2);
+});
+
+test('waiting() has no side effects; reselect ends the delay', () => {
+  const s = delayed();
+  start(s, 1, 5201, T0);
+  start(s, 2, 4101, T0 + 100);
+  end(s, 1, T0 + 1000);
+  assert.equal(s.waiting(T0 + 5000), null, 'expired');
+  assert.notEqual(s.wait, null, 'but not cleared by asking');
+  s.tick(T0 + 5000);
+  assert.equal(s.wait, null);
+  assert.equal(s.currentId, 2);
+});
+
+test('an emptied delay field keeps the setting; Listen during a delay plays at once', () => {
+  const s = delayed();
+  s.setDelaySeconds('', T0);
+  assert.equal(s.settings.delaySeconds, 2);
+  start(s, 1, 5201, T0);
+  start(s, 2, 4101, T0 + 100);
+  end(s, 1, T0 + 1000);
+  s.listen(2, T0 + 1100);
+  assert.equal(s.currentId, 2);
+  assert.equal(s.waiting(T0 + 1100), null);
+});

@@ -394,8 +394,10 @@ let waitTimer = null;
 /** Re-select the moment a delay runs out, rather than on the next 1 s tick. */
 function scheduleWaitEnd(t) {
   clearTimeout(waitTimer);
-  const wait = scanner.waiting(t);
-  if (wait) waitTimer = setTimeout(() => act((x) => scanner.tick(x)), wait.until - t);
+  const wait = scanner.wait;
+  if (wait && !scanner.current()) {
+    waitTimer = setTimeout(() => act((x) => scanner.tick(x)), Math.max(0, wait.until - t));
+  }
 }
 
 // ---------- avoid menu ----------
