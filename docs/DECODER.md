@@ -782,29 +782,99 @@ LDU1 and LDU2 each contain 9 IMBE voice frames (88 bits each) plus interleaved l
 ```
 LDU1 (DUID 0x5):
     9 × IMBE frames (each 88 bits = 7 chunks + error bits)
-    + Link Control word (72 bits, Golay + Hamming coded)
+    + Link Control word (72 bits, RS + Hamming coded, 6 extra pieces)
     + Low-speed data (16 bits, cyclic coded)
 
 LDU2 (DUID 0xA):
     9 × IMBE frames (same structure)
-    + Crypto Control word (96 bits, Reed-Solomon coded)
+    + Crypto Control word (96 bits, RS + Hamming coded, 6 extra pieces)
     + Low-speed data (16 bits)
 ```
 
-**Error correction per voice frame:**
+**Error correction:**
 
 | FEC Code | Application |
 |---|---|
-| Golay(24,12) | Link Control bits (LDU1) |
-| Hamming(15,11) | Link Control bits (LDU1) |
-| Reed-Solomon(24,12,13) | Crypto Control (LDU2) |
-| Reed-Solomon(24,16,9) | Voice header (HDU) |
+| Golay(23,12) | IMBE chunks u_0 to u_3 |
+| Hamming(15,11) | IMBE chunks u_4 to u_6 |
+| Hamming(10,6,3) | Each hexbit of the extra pieces (LDU1 and LDU2) |
+| Golay(18,6,8) | Each hexbit of the voice header (HDU) |
+| Reed-Solomon(24,12,13) | Link Control (LDU1) |
+| Reed-Solomon(24,16,9) | Crypto Control (LDU2) |
+| Reed-Solomon(36,20,17) | Voice header (HDU) |
 | Cyclic(16,8,5) | Low-speed data |
 
 The low-speed data between voice frames 8 and 9 is two cyclic code words
 (16 dibits). Both are always read before either is decoded, so a failed
 word cannot leave voice frame 9 eight dibits early (it then decoded, as
 Golay and Hamming are perfect codes, into a frame with 14 or 15 errors).
+
+**The end-of-transmission fill reaches the extra pieces (#227).**
+SRRCS sends the 10-bit word `0x026` in place of a hexbit it marks as
+erased. That word is within one bit of no Hamming (10,6,3) codeword, so
+the decoder erases it too. Most of these words come in an erased tail:
+whole extra pieces of `0x026` from some piece to the end of the LDU.
+Every erased tail was in the last LDU before a terminator, and came with
+the `FC0` fill (#221,
+[QUALITY.md](QUALITY.md#the-end-of-transmission-fill-221)) from the
+voice frame just after the first filled piece. The fill starts at voice
+frame 4 or 7, so the tail is pieces 2 to 6 (20 erasures) or pieces 5
+and 6 (8 erasures, the last 8 parity hexbits). The low-speed data of
+such an LDU fails too. The converse does not hold: `FC0` voice in a
+final LDU does not by itself mean filled pieces. RUSH has two final
+LDUs, both before a TDU, with `FC0` frames and no erased tail.
+
+In LDU1, 8 erasures are the whole RS (24,12,13) erasure budget, so the
+link control decodes only if the other 16 hexbits are error-free; 20
+never decode. In LDU2 the 8 erasures are all of RS (24,16,9)'s parity,
+so the encryption sync is refused: nothing would be left to check it.
+
+The pattern is consistent with how the fixed station interface carries
+these fields (TIA-102.BAHA §8.4.2.1.2 to §8.4.2.1.3). The four hexbits
+of extra piece k − 2 travel with CAI voice frame k (3 to 8), each with
+an error status in which 2 means erasure. The low-speed data travels
+with frame 9, also with an erasure status. A transmitter that fills
+the records from frame k on would send `FC0` voice from frame k, erased
+hexbits in pieces k − 2 to 6, and an erased low-speed data word, which
+is what we see. The same reading explains the single `0x026` words in
+the middle of transmissions (below). That fits the evidence; it is not
+a known fact about SRRCS's equipment.
+
+The erased tails are the transmitter, not a framing or deinterleaving
+loss. Measured with a debug-only trace of every LDU (aggregate counts,
+main d981dc2):
+
+| Recording | LDUs | Erased tail: pieces 5-6 / 2-6 / other | Next unit a terminator | Raw word `0x026` |
+|---|---|---|---|---|
+| RUSH | 6,588 | 28 / 25 / 3 | 56 of 56 (55 TDULC) | 187 of 187 pieces |
+| RUSH1M | 1,777 | 4 / 3 / 0 | 7 of 7 | 23 of 23 |
+| OLD | 1,292 | 9 / 8 / 0 | 17 of 17 | 58 of 58 |
+
+- Every such LDU is complete: its 864 symbols were received and the
+  terminator's frame sync came exactly 864 symbols after its own.
+- Its status symbols are all valid outbound values (1,288 of 1,288 on
+  RUSH).
+- The filled pieces' symbols are as clean as the rest of the LDU (mean
+  squared level error 0.008 on RUSH, against 0.015 on its other pieces).
+  On RUSH and OLD the pieces before a tail from piece 2 or 5 decode with
+  no errors. One RUSH1M LDU1 filled from piece 5 also has an RF erasure
+  in piece 3, so its link control is rightly lost (9 erasures).
+- The three "other" tails on RUSH start at piece 3 or 6: a noise-damaged
+  fill frame or `0x026` word (#225) moved the edge the trace sees.
+- Outside the tails, `0x026` also appears on single hexbits. On RUSH,
+  15 of the 271 scattered erased words are `0x026`, in 8 LDUs, 7 of them
+  in the middle of a transmission and 4 with no fill frame at all. Their
+  pieces' mean squared level error is 0.05: these too are the
+  transmitter's erasures, not RF loss. RUSH1M has one more (level error
+  0.00), OLD none. The other 256 scattered erased words on RUSH are RF
+  errors, in pieces with a mean squared level error of about 0.3.
+- Fill in the middle of a transmission (#224) has no erased tail: of
+  the 10 such LDUs on RUSH, 7 carry no `0x026` word and 3 a few,
+  scattered.
+
+So the decoder is right to erase these words. The 16 link control lines
+that RS erasure decoding (#170) recovered on RUSH are the LDU1s filled
+from piece 5.
 
 ### 8. IMBE Vocoder
 

@@ -15,6 +15,13 @@
 //! Extra pieces are Hamming(10,6,3)-decoded into hexbits, then the 24
 //! hexbits are Reed-Solomon decoded into either Link Control (9 bytes,
 //! RS short) or Crypto Control (12 bytes, RS medium).
+//!
+//! SRRCS sends a word that is no codeword (0x026) for a hexbit it marks
+//! as erased (#227). It fills every extra piece from piece 2 or 5 on with
+//! it in the last LDU of a transmission that ends in the voice fill, and
+//! sends it on single hexbits in the middle of transmissions. Those words
+//! are erasures, the transmitter's and not a receive loss. See
+//! docs/DECODER.md §7.
 
 use crate::p25::coding::reed_solomon::Erasures;
 use crate::p25::coding::{cyclic, hamming, reed_solomon};
@@ -465,7 +472,7 @@ mod tests {
         for &hb in hexbits {
             let coded = hamming_code::shortened::encode(hb & 0x3F);
             // 10 bits -> 5 dibits
-            for i in (0..5).rev() {
+            for i in (0..EXTRA_WORD_DIBITS).rev() {
                 dibits.push(Dibit::new(((coded >> (i * 2)) & 0x03) as u8));
             }
         }
@@ -609,25 +616,127 @@ mod tests {
             .expect("the shortened code has unused syndromes")
     }
 
+    /// A fresh extra receiver fed the 10-bit word `word(index, hexbit)` for
+    /// each of the 24 hexbits.
+    fn extra_from_words(
+        hexbits: &[Hexbit; 24],
+        word: impl Fn(usize, Hexbit) -> u16,
+    ) -> ExtraReceiver {
+        let mut extra = ExtraReceiver::new();
+        for (index, hexbit) in hexbits.iter().enumerate() {
+            let word = word(index, *hexbit);
+            for i in (0..EXTRA_WORD_DIBITS).rev() {
+                extra.feed(Dibit::new(((word >> (i * 2)) & 0x03) as u8));
+            }
+        }
+        assert!(extra.complete());
+        extra
+    }
+
     /// Feed an LC's 24 hexbits to a fresh extra receiver, with the words
     /// at `erased` replaced by uncorrectable ones, and decode it.
     fn decode_with_erased_words(
         hexbits: &[Hexbit; 24],
         erased: &[usize],
     ) -> Result<LinkControlFields, P25Error> {
-        let mut extra = ExtraReceiver::new();
-        for (index, hexbit) in hexbits.iter().enumerate() {
-            let word = if erased.contains(&index) {
+        extra_from_words(hexbits, |index, hexbit| {
+            if erased.contains(&index) {
                 uncorrectable_hamming(hexbit.bits())
             } else {
                 hamming_code::shortened::encode(hexbit.bits())
-            };
-            for i in (0..5).rev() {
-                extra.feed(Dibit::new(((word >> (i * 2)) & 0x03) as u8));
             }
+        })
+        .decode_link_control()
+    }
+
+    /// The 10-bit word SRRCS sends in every Hamming word of the extra
+    /// pieces it fills at the end of a transmission (#227): the same on
+    /// every recording, and no codeword is within one bit of it.
+    const SRRCS_FILL_WORD: u16 = 0x026;
+
+    /// Hamming words (hexbits) per extra piece.
+    const WORDS_PER_PIECE: usize = EXTRA_PIECE_DIBITS / EXTRA_WORD_DIBITS;
+
+    /// A fresh extra receiver fed `hexbits`' codewords, with every word
+    /// from extra piece `first_fill_piece` (1 to 6) on replaced by
+    /// [`SRRCS_FILL_WORD`], as SRRCS fills the last LDU of a transmission.
+    fn extra_with_fill(hexbits: &[Hexbit; 24], first_fill_piece: usize) -> ExtraReceiver {
+        extra_with_fill_and_fault(hexbits, first_fill_piece, None)
+    }
+
+    /// As [`extra_with_fill`], with the word at `fault.0` (before the
+    /// fill) replaced by `fault.1`.
+    fn extra_with_fill_and_fault(
+        hexbits: &[Hexbit; 24],
+        first_fill_piece: usize,
+        fault: Option<(usize, u16)>,
+    ) -> ExtraReceiver {
+        let first_fill_word = (first_fill_piece - 1) * WORDS_PER_PIECE;
+        extra_from_words(hexbits, |index, hexbit| match fault {
+            _ if index >= first_fill_word => SRRCS_FILL_WORD,
+            Some((position, word)) if position == index => word,
+            _ => hamming_code::shortened::encode(hexbit.bits()),
+        })
+    }
+
+    #[test]
+    fn the_transmitter_fill_word_is_an_erasure() {
+        assert_eq!(hamming_code::shortened::decode(SRRCS_FILL_WORD), None);
+    }
+
+    #[test]
+    fn link_control_decodes_from_a_final_ldu1_filled_from_piece_5() {
+        let lc_bytes = [0x00u8, 0x00, 0xB5, 0x00, 0x00, 0x01, 0xDE, 0xAD, 0xBE];
+        let mut hexbits = [Hexbit::default(); 24];
+        bytes_to_hexbits(&lc_bytes, &mut hexbits[..12]);
+        reed_solomon::short::encode(&mut hexbits);
+
+        // Pieces 5 and 6 (fill from voice frame 7): 8 parity erasures, the
+        // whole RS (24,12,13) budget, so the rest must be error-free.
+        let lc = extra_with_fill(&hexbits, 5)
+            .decode_link_control()
+            .expect("decodes");
+        assert_eq!(lc.raw(), &lc_bytes);
+
+        // The fill leaves no budget (#170): one more fault in pieces 1 to
+        // 4 is refused. A wrong hexbit costs 2 · 1 + ⌈3 · 8 / 2⌉ = 14 > 12;
+        // an erased word (as on RUSH1M) makes 9 erasures, 14 > 12 again.
+        let wrong_hexbit = hamming_code::shortened::encode(hexbits[3].bits() ^ 1);
+        let erased_word = uncorrectable_hamming(hexbits[3].bits());
+        for faulty_word in [wrong_hexbit, erased_word] {
+            assert!(matches!(
+                extra_with_fill_and_fault(&hexbits, 5, Some((3, faulty_word)))
+                    .decode_link_control(),
+                Err(P25Error::RsShortUnrecoverable)
+            ));
         }
-        assert!(extra.complete());
-        extra.decode_link_control()
+
+        // Pieces 2 to 6 (fill from voice frame 4): 20 erasures.
+        assert!(matches!(
+            extra_with_fill(&hexbits, 2).decode_link_control(),
+            Err(P25Error::RsShortUnrecoverable)
+        ));
+    }
+
+    #[test]
+    fn encryption_sync_from_a_final_ldu2_filled_from_piece_5_is_refused() {
+        let mut hexbits = [Hexbit::default(); 24];
+        for (index, hexbit) in hexbits[..16].iter_mut().enumerate() {
+            *hexbit = Hexbit::new(index as u8);
+        }
+        reed_solomon::medium::encode(&mut hexbits);
+
+        // Pieces 5 and 6 are the 8 parity hexbits of RS (24,16,9): with
+        // all of them erased nothing is left to check the data.
+        assert!(matches!(
+            extra_with_fill(&hexbits, 5).decode_crypto_control(),
+            Err(P25Error::RsMediumUnrecoverable)
+        ));
+        // Without the fill the same word decodes.
+        let mut clean = extra_from_words(&hexbits, |_, hexbit| {
+            hamming_code::shortened::encode(hexbit.bits())
+        });
+        assert!(clean.decode_crypto_control().is_ok());
     }
 
     #[test]
