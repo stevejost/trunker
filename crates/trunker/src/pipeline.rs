@@ -54,7 +54,9 @@ pub const VOICE_SYNC_TIMEOUT_SAMPLES: u32 = 12_000;
 /// Reference filter parameters for first and final decimation stages: a
 /// stage gets [`PRIMARY_REF_TAPS`] taps at 2.4 MS/s, scaled with its input
 /// rate (see `compute_taps`), so its transition band is as wide at every
-/// rate.
+/// rate, unless [`MIN_STAGE_TAPS`] raises the count. It does for the final
+/// stage at 240 kHz (51 taps, not 20), whose transition band is then
+/// narrower than the first stage's.
 ///
 /// The stages are windowed-sinc FIRs with symmetric taps, so their phase
 /// is linear: they delay every frequency alike and do not distort the
@@ -79,18 +81,18 @@ pub const MIN_STAGE_TAPS: usize = 51;
 /// Low-pass filter cutoff frequency for all decimation stages (hertz).
 ///
 /// Set to half the 12.5 kHz P25 channel bandwidth. The TIA-102.BAAA-B
-/// signal reaches ±2880 Hz (4800 baud × 1.2 raised-cosine rolloff / 2;
-/// SRRCS's measured pulse is somewhat wider, #164), so 6250 Hz leaves
-/// margin. Using the same cutoff for all stages
+/// CQPSK signal reaches ±2880 Hz (4800 baud × 1.2 raised-cosine rolloff /
+/// 2; SRRCS's measured pulse is somewhat wider, #164), so 6250 Hz leaves
+/// margin. C4FM's FM spectrum is wider (Carson about ±5.7 kHz), so its
+/// margin is small. Using the same cutoff for all stages
 /// is critical for CQPSK: wider intermediate cutoffs let adjacent-channel
 /// energy through that disrupts the Costas PLL phase tracking.
 pub const CHANNEL_CUTOFF_HZ: f32 = 6_250.0;
 
-/// Maximum decimation factor per stage: 10. A larger factor lowers a
-/// stage's output rate, and with it the margin between the stage's
-/// transition band and the frequencies that alias into the channel. (The
-/// stages are linear-phase FIRs, so phase distortion, which an older note
-/// here blamed, is not the reason.)
+/// Maximum decimation factor per stage: 10, a historical limit kept
+/// because it works; no measurement has shown a larger factor to be
+/// better or worse. The stages are linear-phase FIRs, so phase distortion
+/// is not a reason for it.
 pub const MAX_STAGE_FACTOR: usize = 10;
 
 /// Roll-off of the C4FM RRC receive filter.
@@ -480,9 +482,10 @@ impl ChannelPipeline {
         ))
     }
 
-    /// Build a pipeline with the production parameters for a channel of
-    /// wideband input at `config.sample_rate` that the channelizer (#145)
-    /// feeds its 24 kHz IF, so with no decimation filter.
+    /// Build a pipeline with the production parameters for a channel that
+    /// the channelizer (#145) feeds at the 24 kHz IF, so with no decimation
+    /// filter. `config.sample_rate` is ignored: the pipeline always runs at
+    /// the IF.
     pub fn for_channelizer(config: PipelineConfig) -> Result<Self, DecimationError> {
         Self::with_params_at_if(
             PipelineConfig {
@@ -494,7 +497,7 @@ impl ChannelPipeline {
     }
 
     /// Build a pipeline for samples already at the 24 kHz IF (an IF clip
-    /// cut by the decimator): no decimation filter at all, so a clip
+    /// cut by the channelizer): no decimation filter at all, so a clip
     /// decodes exactly as the channel did inside the wideband decode.
     pub fn with_params_at_if(
         config: PipelineConfig,
@@ -837,17 +840,6 @@ impl ChannelPipeline {
         match &self.demod_path {
             DemodPath::Cqpsk { demod } => demod.clock_error_ppm(),
             DemodPath::C4fm { .. } => None,
-        }
-    }
-
-    /// Reset FIR delay lines after a gap in IQ samples.
-    ///
-    /// Called by voice threads when dropped batches are detected. Clears
-    /// stale samples from filter delay lines so they don't convolve with
-    /// post-gap samples and produce corrupted output.
-    pub fn reset_filters(&mut self) {
-        for filter in &mut self.filters {
-            filter.reset();
         }
     }
 
@@ -1745,7 +1737,7 @@ mod tests {
     /// The carrier acquisition tests above, behind the channelizer (#145):
     /// within the Costas loop's reach, beyond a quadrant, and across the
     /// 4800 Hz symbol-rate alias, a cold pipeline finds the carrier and
-    /// decodes the frames as it does behind the DDC.
+    /// decodes the frames.
     #[test]
     fn behind_the_channelizer_a_cold_pipeline_acquires_across_the_alias_range() {
         for offset_hz in [-1_150.0, LO_OFFSET_HZ, 2_600.0, 3_000.0, 4_000.0, -3_000.0] {
