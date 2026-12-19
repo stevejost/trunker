@@ -12,12 +12,12 @@
 //! It is written to a CF32 file and decoded by the trunked decoder, so the
 //! whole path runs: file reader, channelizer, control channel following,
 //! grants, channel manager, voice threads, call stream and vocoder. The
-//! test checks the call events, the IMBE frames decoded and a digest of
-//! the call's PCM. All IDs are synthetic.
+//! test checks the call events, the IMBE frames decoded and the call's
+//! PCM, against the vocoder run here on the frames sent. All IDs are
+//! synthetic.
 
 mod synthetic;
 
-use std::f64::consts::TAU;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -34,6 +34,7 @@ use trunker::p25::types::Dibit;
 use trunker::pipeline::Modulation;
 use trunker::sdr::cf32_reader::Cf32Reader;
 use trunker::sdr::sample_source::SampleSource;
+use trunker::vocoder::{AudioBuffer, ImbeDecoder, ReceivedFrame, SAMPLES_PER_FRAME};
 
 use synthetic::{
     ALGORITHM_CLEAR, DUID_LDU1, DUID_LDU2, FRAMES_PER_LDU, ImbeChunks, TSBK_DATA_BYTES,
@@ -109,18 +110,6 @@ const LDUS: usize = 4;
 
 /// Voice frames in the call.
 const FRAMES: usize = LDUS * FRAMES_PER_LDU;
-
-/// FNV-1a digest of the call's PCM sample bits, on x86_64 Linux. The
-/// vocoder's noise comes from a seeded generator, so the PCM is fixed by
-/// the IMBE frames, up to the platform's floating-point library.
-const EXPECTED_PCM_DIGEST: u64 = 0x6e05_fc1c_4518_1cc6;
-
-/// PCM samples per voice frame (20 ms at 8 kHz).
-const SAMPLES_PER_FRAME: usize = 160;
-
-/// 64-bit FNV-1a parameters.
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 // ---------------------------------------------------------------------------
 // Messages
@@ -266,15 +255,19 @@ fn wideband_signal(frames: &[ImbeChunks]) -> Vec<Complex<f32>> {
             offset,
         )
     });
-    let length = channels[0].0.len();
-    (0..length)
-        .map(|n| {
-            let mut sum = Complex::new(0.0, 0.0);
-            for (baseband, offset) in &channels {
-                let phase = TAU * offset * n as f64 / f64::from(SAMPLE_RATE);
-                sum += baseband[n] * Complex::new(phase.cos() as f32, phase.sin() as f32);
-            }
-            sum * 0.5
+    synthetic::mix(&channels, SAMPLE_RATE)
+}
+
+/// The vocoder's PCM for `frames` received without errors, as one call's
+/// voice thread decodes it.
+fn expected_pcm(frames: &[ImbeChunks]) -> Vec<f32> {
+    let mut decoder = ImbeDecoder::new();
+    let mut buffer: AudioBuffer = [0.0; SAMPLES_PER_FRAME];
+    frames
+        .iter()
+        .flat_map(|&chunks| {
+            decoder.decode(ReceivedFrame::new(chunks, [0; 7]), &mut buffer);
+            buffer
         })
         .collect()
 }
@@ -304,12 +297,8 @@ struct Decoded {
     voice_frames: Vec<ImbeChunks>,
     /// One line per call event, without timestamps or PCM.
     calls: Vec<String>,
-    /// FNV-1a digest of the bits of every call PCM sample.
-    pcm_digest: u64,
-    /// Call PCM samples.
-    pcm_samples: usize,
-    /// Call PCM samples that are not zero.
-    pcm_nonzero: usize,
+    /// Every call PCM sample, in order.
+    pcm: Vec<f32>,
 }
 
 impl Decoded {
@@ -324,18 +313,7 @@ impl Decoded {
                 start.emergency,
             ),
             CallEvent::Audio(audio) => {
-                for sample in &audio.samples {
-                    for byte in sample.to_bits().to_le_bytes() {
-                        self.pcm_digest =
-                            (self.pcm_digest ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
-                    }
-                }
-                self.pcm_samples += audio.samples.len();
-                self.pcm_nonzero += audio
-                    .samples
-                    .iter()
-                    .filter(|&&sample| sample != 0.0)
-                    .count();
+                self.pcm.extend(&audio.samples);
                 format!("audio #{}", audio.sequence)
             }
             CallEvent::Updated(update) => format!("update {update:?}"),
@@ -403,10 +381,7 @@ fn decode(signal: &[Complex<f32>]) -> (Decoded, String) {
     let reader = Cf32Reader::open(file.path(), SAMPLE_RATE).expect("open the capture");
     let mut source = SampleSource::Cf32(reader);
     let running = Arc::new(AtomicBool::new(true));
-    let mut decoded = Decoded {
-        pcm_digest: FNV_OFFSET_BASIS,
-        ..Decoded::default()
-    };
+    let mut decoded = Decoded::default();
     let mut json = Vec::new();
     trunked::decode_trunked_to(
         &mut source,
@@ -464,20 +439,27 @@ fn synthetic_call_is_decoded_end_to_end() {
             .position(|(got, sent)| got != sent)
     );
 
-    assert_eq!(
-        decoded.pcm_samples,
-        FRAMES * SAMPLES_PER_FRAME,
-        "PCM samples"
+    // Raw vocoder output, so equal to the bit: the same frames through the
+    // same vocoder on the same platform.
+    let expected = expected_pcm(&frames);
+    assert_eq!(decoded.pcm.len(), FRAMES * SAMPLES_PER_FRAME, "PCM samples");
+    let nonzero = expected.iter().filter(|&&sample| sample != 0.0).count();
+    assert!(
+        nonzero > expected.len() / 2,
+        "the call is mostly silent: {nonzero} of {} samples non-zero",
+        expected.len()
     );
     assert!(
-        decoded.pcm_nonzero > decoded.pcm_samples / 2,
-        "the call is mostly silent: {} of {} samples non-zero",
-        decoded.pcm_nonzero,
-        decoded.pcm_samples
-    );
-    assert_eq!(
-        decoded.pcm_digest, EXPECTED_PCM_DIGEST,
-        "PCM digest {:#018x}",
-        decoded.pcm_digest
+        decoded
+            .pcm
+            .iter()
+            .map(|s| s.to_bits())
+            .eq(expected.iter().map(|s| s.to_bits())),
+        "PCM differs from the vocoder's at sample {:?}",
+        decoded
+            .pcm
+            .iter()
+            .zip(&expected)
+            .position(|(got, want)| got.to_bits() != want.to_bits())
     );
 }
