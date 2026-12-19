@@ -248,9 +248,10 @@ supergroup first: "Sheriff Tac 2 + Fire Tac 5". The page treats it as a call
 on each of them. Hold on Fire Tac 5, or Hold dept. on Fire, plays it; a
 priority on any of them counts, the best one winning; it is passed over
 when every one of its talkgroups is skipped or in an unticked scan list.
-Continue on such a call skips all of its talkgroups. Avoid works on the
-supergroup only: avoiding it passes the patched call over, and Avoid on the
-call avoids the supergroup, not the members' own calls.
+Continue on such a call skips all of its talkgroups. Avoid is a hard no:
+if any of its talkgroups is avoided, the patched call is not played and
+raises no emergency alert. Avoid on a patched call avoids the supergroup
+only, so the other members' own calls still play.
 
 With `--web` or `--serve`, `p25 trunk` always logs to stderr (its
 listening address, warnings and errors), so run it under systemd or with

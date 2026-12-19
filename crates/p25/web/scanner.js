@@ -256,6 +256,11 @@ export class Scanner {
     return levels.length > 0 ? Math.min(...levels) : 0;
   }
 
+  /** Whether any of a call's talkgroups (see callTalkgroups) is avoided. */
+  isAnyAvoided(talkgroups, now) {
+    return talkgroups.some((talkgroup) => this.isAvoided(talkgroup, now));
+  }
+
   isAvoided(talkgroup, now) {
     if (!(talkgroup in this.settings.avoids)) return false;
     const expiry = this.settings.avoids[talkgroup];
@@ -350,7 +355,7 @@ export class Scanner {
   }
 
   raiseAlert(call, now) {
-    if (this.isAvoided(call.talkgroup, now) || this.acknowledged.has(call.key)) return;
+    if (this.isAnyAvoided(call.talkgroups, now) || this.acknowledged.has(call.key)) return;
     this.alerts.set(call.key, { callId: call.id, talkgroups: call.talkgroups, source: call.source });
   }
 
@@ -378,13 +383,13 @@ export class Scanner {
 
   /**
    * Whether the user's choices let the scanner stop on a call with these
-   * talkgroups (see callTalkgroups). Avoid applies to the granted
-   * talkgroup, the first, only; a patched call is passed over by Continue
-   * or the lists only when every one of its talkgroups is skipped or in
-   * an unticked list.
+   * talkgroups (see callTalkgroups). Avoid is a hard no: a patched call
+   * is never played when any of its talkgroups is avoided. Continue and
+   * the lists are the other way round: a patched call is passed over only
+   * when every one of its talkgroups is skipped or in an unticked list.
    */
   isCallScannable(talkgroups, now) {
-    if (this.isAvoided(talkgroups[0], now)) return false;
+    if (this.isAnyAvoided(talkgroups, now)) return false;
     return talkgroups.some((talkgroup) => !this.isSkipped(talkgroup, now) && this.listEnabled(this.listOf(talkgroup)));
   }
 
