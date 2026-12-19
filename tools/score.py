@@ -89,7 +89,7 @@ SHOWN_KEYS = frozenset((
     "service_options", "grant_options", "emergency", "emergency_alarm", "encrypted",
     "priority", "algorithm", "service_type", "reason", "response", "lc_opcode",
     "frames_expected", "lost", "repeated", "muted", "ldus_missed", "symbols", "errors",
-    "corrected", "clean", "silence", "fill", "sync_losses", "calls",
+    "corrected", "clean", "silence", "fill", "source_erasure", "sync_losses", "calls",
 ))
 # Suffixes of quality and time figures, whose values may be kept too.
 SHOWN_SUFFIXES = ("_pct", "_db", "_dbfs", "_deg", "_hz", "_ppm", "_us", "_minutes")

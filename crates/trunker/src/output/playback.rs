@@ -30,11 +30,14 @@
 //! which the vocoder never decodes, also move only the classifier's εR.
 //!
 //! Playback cannot look ahead, so it does this wherever a fill vector
-//! arrives. A run in mid-transmission (on SRRCS rare, about 50 frames in
-//! the 5-minute rush-hour capture) is the source sending no voice; it
-//! plays as silence too, where BABA-A §7.7 would repeat the last frame.
-//! The quality figures count such a run as repeated, as the BABA-A
-//! vocoder would play it, not as trunker plays it (`decode/quality.rs`).
+//! arrives. A run in mid-transmission (on SRRCS rare, 50 frames in the
+//! 5-minute rush-hour capture) is the transmitter sending no voice in
+//! place of speech; it plays as silence too, where BABA-A §7.7 would
+//! repeat the last frame. The quality figures count an `FC0` run that a
+//! clean voice frame follows as a source erasure, loss for the listener
+//! but not for the receiver (#224); a run the rule does not reach stays
+//! counted as repeated, as the BABA-A vocoder would play it
+//! (`decode/quality.rs`).
 
 use crate::p25::voice::frame::VoiceFrame;
 use crate::vocoder::{AudioBuffer, FrameClass, ImbeDecoder, ReceivedFrame};
