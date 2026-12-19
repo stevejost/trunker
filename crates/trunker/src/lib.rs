@@ -13,6 +13,7 @@ pub mod monitor;
 pub mod output;
 pub mod p25;
 pub mod params;
+pub mod patch;
 pub mod pipeline;
 pub mod sdr;
 pub mod vocoder;
