@@ -1,19 +1,24 @@
 //! Minimal WAV file writer for 8 kHz, 16-bit signed PCM, mono audio.
 //!
 //! Writes a placeholder header on creation, appends samples incrementally,
-//! and patches the RIFF/data chunk sizes on [`WavWriter::finalize`].
+//! and patches the RIFF/data chunk sizes on [`WavWriter::finalize`]. The
+//! file is one call (or one `p25 cc` run): its audio is leveled by one
+//! [`Leveler`], one block behind, and the last block is written on
+//! finalize.
 
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use super::level::level_vocoder_block;
+use super::level::Leveler;
 
 /// WAV file writer that streams 16-bit PCM samples incrementally.
 pub struct WavWriter {
     writer: BufWriter<File>,
     /// Number of audio data bytes written (excluding header).
     data_bytes: u32,
+    /// Levels the file's audio, holding one block back.
+    leveler: Leveler,
     /// Reused buffer for one leveled block of samples.
     pcm: Vec<i16>,
 }
@@ -39,30 +44,49 @@ impl WavWriter {
         Ok(Self {
             writer,
             data_bytes: 0,
+            leveler: Leveler::new(),
             pcm: Vec::new(),
         })
     }
 
     /// Write one block of raw vocoder output as 16-bit signed PCM.
     ///
-    /// The block is leveled with [`level_vocoder_block`] (fixed gain and a
-    /// per-block peak limiter), the same level `p25 trunk --serve` streams.
-    /// Pass one vocoder frame (160 samples, 20 ms) per call.
+    /// The block is leveled by the file's [`Leveler`] (fixed gain and a
+    /// smooth look-ahead limiter), the same level `p25 trunk --serve`
+    /// streams. It is written once the next block arrives, or on
+    /// [`finalize`](WavWriter::finalize). Pass one vocoder frame (160
+    /// samples, 20 ms) per call.
     pub fn write_samples(&mut self, samples: &[f32]) -> std::io::Result<()> {
-        level_vocoder_block(samples, &mut self.pcm);
-        for sample in &self.pcm {
-            self.writer.write_all(&sample.to_le_bytes())?;
+        if self.leveler.push(samples, &mut self.pcm) {
+            self.write_pcm()?;
         }
-        self.data_bytes += (samples.len() as u32) * 2;
         Ok(())
     }
 
-    /// Finalize the WAV file by patching the header with correct sizes.
+    /// Drop the block held for leveling, unwritten: for a call cut off
+    /// when it is labelled encrypted.
+    pub fn discard_held(&mut self) {
+        self.leveler.discard();
+    }
+
+    /// Write the held block, then patch the header with the final sizes.
     pub fn finalize(mut self) -> std::io::Result<()> {
+        if self.leveler.flush(&mut self.pcm) {
+            self.write_pcm()?;
+        }
         self.writer.flush()?;
         self.writer.seek(SeekFrom::Start(0))?;
         write_header(&mut self.writer, self.data_bytes)?;
         self.writer.flush()?;
+        Ok(())
+    }
+
+    /// Append the leveled block in `pcm`.
+    fn write_pcm(&mut self) -> std::io::Result<()> {
+        for sample in &self.pcm {
+            self.writer.write_all(&sample.to_le_bytes())?;
+        }
+        self.data_bytes += (self.pcm.len() as u32) * 2;
         Ok(())
     }
 }
@@ -191,5 +215,19 @@ mod tests {
         let samples = round_trip(&[50000.0, -50000.0, 25000.0]);
         let limit = crate::output::level::LIMIT_PEAK as i16;
         assert_eq!(samples, [limit, -limit, limit / 2]);
+    }
+
+    #[test]
+    fn finalize_writes_the_held_block_and_discard_drops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.wav");
+        let mut writer = WavWriter::create(&path).unwrap();
+        writer.write_samples(&[100.0; 160]).unwrap();
+        writer.write_samples(&[100.0; 160]).unwrap();
+        writer.discard_held();
+        writer.finalize().unwrap();
+
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(size, u64::from(HEADER_SIZE) + 160 * 2, "first block only");
     }
 }

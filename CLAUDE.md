@@ -58,9 +58,10 @@ cargo clippy --all-targets -- -D warnings
 cargo clippy -p trunker -p p25 --no-default-features --all-targets -- -D warnings
 cargo clippy -p trunker -p p25 --features sdrplay --all-targets -- -D warnings
 cargo test
+node --test crates/p25/web/test/
 ```
 
-All five must be clean before a change is done.
+All six must be clean before a change is done. The last runs the scanner page's tests (Node 18+); `tools/web_mock.mjs` serves the page with synthetic calls, no radio needed.
 
 - Features: `soapy` (default) and `sdrplay` (native SDRplay API 3.15).
 - The Windows build is file and SDRplay only: `cargo build --release -p p25 --no-default-features --features sdrplay`.

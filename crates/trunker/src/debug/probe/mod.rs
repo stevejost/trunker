@@ -26,7 +26,7 @@ use super::clip_set::ClipRole;
 use super::{DebugModulation, IqFormat};
 use crate::decode::quality::{CallQuality, ChannelQuality, ChannelRole, VoiceQualityTap};
 use crate::dsp::nco::Nco;
-use crate::output::event_handler;
+use crate::output::event_handler::{self, GatedVocoder};
 use crate::output::json::channel_quality_line;
 use crate::p25::ident::IdentTable;
 use crate::p25::nid::{DataUnit, NidIntegrityPolicy};
@@ -38,7 +38,6 @@ use crate::pipeline::{CHANNEL_RATE, ChannelPipeline, DecimationError, Modulation
 use crate::sdr::cf32_reader::Cf32Reader;
 use crate::sdr::u8_reader::U8Reader;
 use crate::sdr::wav_reader::{self, WavIqReader};
-use crate::vocoder::ImbeDecoder;
 
 /// Arguments of `p25 debug probe`.
 #[derive(Debug, Args)]
@@ -456,7 +455,7 @@ fn decode(
     let mut tally = ChannelTally::new(input.sample_rate);
     let mut ident_table = IdentTable::new();
     let mut tsbk_count = 0;
-    let mut decoder: Option<ImbeDecoder> = None;
+    let mut decoder: Option<GatedVocoder> = None;
     let mut counters = Counters::default();
     let skip = usize::try_from(skip).unwrap_or(usize::MAX);
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);

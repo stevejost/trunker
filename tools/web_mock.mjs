@@ -1,0 +1,153 @@
+#!/usr/bin/env node
+// Mock of `p25 trunk --web` (web protocol v1) for exercising the scanner page
+// without a radio. Serves crates/p25/web/ and plays a scripted loop of
+// synthetic calls with tone audio. Node stdlib only; synthetic IDs only.
+//
+//   node tools/web_mock.mjs [--host 127.0.0.1] [--port 8089]
+//
+// Mark "Sheriff Dispatch" P1 in the page to see it preempt Fire Dispatch.
+
+import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+
+const { values: args } = parseArgs({ options: { host: { type: 'string', default: '127.0.0.1' }, port: { type: 'string', default: '8089' } } });
+const HOST = args.host;
+const PORT = Number(args.port);
+const WEB = fileURLToPath(new URL('../crates/p25/web/', import.meta.url));
+const FILES = { '/': 'index.html', '/app.js': 'app.js', '/scanner.js': 'scanner.js', '/audio.js': 'audio.js', '/style.css': 'style.css' };
+const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8' };
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const MAX_QUEUE_BYTES = 1 << 20;
+const SYSTEM = 'Synthetic County';
+const LOOP_MS = 40_000;
+
+const TALKGROUPS = [
+  [4101, 'Sheriff Dispatch', 'Law Dispatch', 'Sheriff'], [4102, 'Sheriff Tac 2', 'Law Tac', 'Sheriff'],
+  [4103, 'Sheriff Tac 3', 'Law Tac', 'Sheriff'], [5201, 'Fire Dispatch', 'Fire Dispatch', 'Fire'],
+  [5205, 'Fire Tac 5', 'Fire-Tac', 'Fire'], [6301, 'Public Works 1', 'Public Works', 'County Services'],
+].map(([talkgroup, alpha_tag, tag, category]) => ({ talkgroup, alpha_tag, description: `${alpha_tag} (synthetic)`, tag, category, mode: 'D' }));
+
+// [start ms, duration ms, talkgroup, source, flags]; 7001 is not in the table ("Other").
+const SCRIPT = [
+  [0, 9000, 5201, 1201, {}], [1000, 6000, 4103, 1302, { encrypted: true }],
+  [3000, 8000, 4101, null, { update: 1105 }], [13000, 10000, 5205, 1207, {}],
+  [15000, 6000, 4102, 1110, { emergency: true }], [24000, 5000, 7001, 1999, {}],
+  [30000, 6000, 4101, 1104, {}], [31000, 5000, 6301, 1401, {}],
+];
+
+const clients = new Set();
+const active = new Map();
+let nextCallId = 1;
+
+function frame(opcode, payload) {
+  const n = payload.length;
+  const head = Buffer.alloc(n < 126 ? 2 : n < 65536 ? 4 : 10);
+  head[0] = 0x80 | opcode;
+  if (n < 126) head[1] = n;
+  else if (n < 65536) { head[1] = 126; head.writeUInt16BE(n, 2); } else { head[1] = 127; head.writeBigUInt64BE(BigInt(n), 2); }
+  return Buffer.concat([head, payload]);
+}
+
+function send(socket, opcode, payload) {
+  if (socket.writableLength > MAX_QUEUE_BYTES) { socket.destroy(); clients.delete(socket); return; }
+  socket.write(frame(opcode, payload));
+}
+const sendJson = (socket, value) => send(socket, 1, Buffer.from(JSON.stringify(value)));
+const broadcast = (value) => { for (const s of clients) sendJson(s, value); };
+
+// Minimal client frame parser: answers ping and close, ignores everything else.
+function onClientData(socket, chunk) {
+  socket.buf = Buffer.concat([socket.buf, chunk]);
+  for (;;) {
+    const b = socket.buf;
+    if (b.length < 2) return;
+    let len = b[1] & 0x7f; let at = 2;
+    if (len === 126) { if (b.length < 4) return; len = b.readUInt16BE(2); at = 4; }
+    else if (len === 127) { if (b.length < 10) return; len = Number(b.readBigUInt64BE(2)); at = 10; }
+    const masked = (b[1] & 0x80) !== 0;
+    if (b.length < at + (masked ? 4 : 0) + len) return;
+    const mask = masked ? b.subarray(at, at + 4) : null;
+    const start = at + (masked ? 4 : 0);
+    const payload = Buffer.from(b.subarray(start, start + len));
+    if (mask) for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i & 3];
+    socket.buf = b.subarray(start + len);
+    const opcode = b[0] & 0x0f;
+    if (opcode === 8) { send(socket, 8, payload.subarray(0, 2)); socket.end(); clients.delete(socket); return; }
+    if (opcode === 9) send(socket, 10, payload);
+  }
+}
+
+const server = createServer((req, res) => {
+  const file = req.method === 'GET' ? FILES[req.url.split('?')[0]] : undefined;
+  if (!file) { res.writeHead(404, { 'content-type': 'text/plain' }).end('not found\n'); return; }
+  res.writeHead(200, { 'content-type': TYPES[file.split('.').pop()], 'cache-control': 'no-store' });
+  res.end(readFileSync(WEB + file));
+});
+
+server.on('upgrade', (req, socket) => {
+  const key = req.headers['sec-websocket-key'];
+  if (req.url !== '/ws' || !key || (req.headers.upgrade ?? '').toLowerCase() !== 'websocket') { socket.destroy(); return; }
+  const accept = createHash('sha1').update(key + WS_GUID).digest('base64');
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  socket.setNoDelay(true);
+  socket.buf = Buffer.alloc(0);
+  socket.on('data', (chunk) => onClientData(socket, chunk));
+  socket.on('close', () => clients.delete(socket));
+  socket.on('error', () => clients.delete(socket));
+  sendJson(socket, { type: 'hello', protocol: 'trunker-web', version: 1, system: SYSTEM,
+    audio: { codec: 'pcm_s16le', sample_rate: 8000, channels: 1, frame_ms: 20 } });
+  sendJson(socket, { type: 'talkgroups', talkgroups: TALKGROUPS });
+  for (const call of active.values()) sendJson(socket, call.start);
+  clients.add(socket);
+});
+
+function audioBlock(call) {
+  const out = Buffer.alloc(12 + 320);
+  out.writeBigUInt64LE(BigInt(call.start.call_id), 0);
+  out.writeUInt32LE(call.seq, 8);
+  const hz = 300 + (call.start.talkgroup % 7) * 90;
+  for (let i = 0; i < 160; i += 1) {
+    const n = call.seq * 160 + i;
+    const envelope = Math.floor(n / 2000) % 2 === 0 ? 1 : 0.35; // 250 ms pulses
+    out.writeInt16LE(Math.round(6000 * envelope * Math.sin((2 * Math.PI * hz * n) / 8000)), 12 + 2 * i);
+  }
+  call.seq += 1;
+  return out;
+}
+
+const steps = SCRIPT.flatMap(([at, duration, talkgroup, source, flags], index) => {
+  const list = [{ at, run: () => {
+    const start = { type: 'call_start', call_id: nextCallId++, system: SYSTEM, talkgroup, source, frequency_hz: 851_012_500 + 25_000 * index,
+      slot: null, timestamp_ms: Date.now(), emergency: !!flags.emergency, encrypted: !!flags.encrypted, priority: null };
+    active.set(index, { start, seq: 0, frames: 0 });
+    broadcast(start);
+  } }, { at: at + duration, run: () => {
+    const call = active.get(index);
+    active.delete(index);
+    broadcast({ type: 'call_end', call_id: call.start.call_id, reason: 'timeout', frame_count: Math.round(duration / 180), timestamp_ms: Date.now() });
+  } }];
+  if (flags.update) list.push({ at: at + 500, run: () => broadcast({ type: 'call_update', call_id: active.get(index).start.call_id, source: flags.update }) });
+  return list;
+}).sort((a, b) => a.at - b.at);
+
+let loopStart = Date.now();
+let nextStep = 0;
+let nextBlockAt = Date.now();
+setInterval(() => {
+  const now = Date.now();
+  while (nextStep < steps.length && steps[nextStep].at <= now - loopStart) steps[nextStep++].run();
+  if (now - loopStart >= LOOP_MS) { loopStart += LOOP_MS; nextStep = 0; }
+  for (; nextBlockAt <= now; nextBlockAt += 20) {
+    for (const call of active.values()) {
+      if (call.start.encrypted) continue; // never any audio for an encrypted call
+      const block = audioBlock(call);
+      for (const s of clients) send(s, 2, block);
+    }
+  }
+}, 5);
+setInterval(() => { for (const s of clients) send(s, 9, Buffer.alloc(0)); }, 10_000);
+
+server.listen(PORT, HOST, () => console.log(`web mock: http://${HOST}:${PORT}/ (${SYSTEM}, ${LOOP_MS / 1000} s loop)`));

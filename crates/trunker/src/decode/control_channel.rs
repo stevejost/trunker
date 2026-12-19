@@ -18,7 +18,7 @@ use crate::dsp::afc::LoError;
 use crate::dsp::channelizer::{FrontEnd, SingleChannel};
 use crate::dsp::nco::Nco;
 use crate::dsp::quality::PowerMeter;
-use crate::output::event_handler;
+use crate::output::event_handler::{self, GatedVocoder};
 use crate::output::json;
 use crate::output::time::format_utc_timestamp;
 use crate::output::wav::WavWriter;
@@ -29,7 +29,6 @@ use crate::p25::types::Frequency;
 use crate::params::ReceiverParams;
 use crate::pipeline::{self, ChannelPipeline, PipelineConfig};
 use crate::sdr::sample_source::SampleSource;
-use crate::vocoder::ImbeDecoder;
 
 /// Configuration for the control channel decoder.
 pub struct ControlChannelConfig {
@@ -129,7 +128,7 @@ impl Tuner {
 struct Output {
     ident_table: IdentTable,
     tsbk_count: u64,
-    decoder: Option<ImbeDecoder>,
+    decoder: Option<GatedVocoder>,
     wav_writer: Option<WavWriter>,
     heartbeat: HeartbeatState,
 }
@@ -150,7 +149,7 @@ impl Output {
         Ok(Self {
             ident_table: IdentTable::new(),
             tsbk_count: 0,
-            decoder: config.decode_audio.then(ImbeDecoder::new),
+            decoder: config.decode_audio.then(GatedVocoder::new),
             wav_writer,
             heartbeat: HeartbeatState::new(),
         })

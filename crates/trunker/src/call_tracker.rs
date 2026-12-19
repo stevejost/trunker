@@ -72,6 +72,13 @@ pub struct Call {
     /// Service options from the latest grant for this call that carried
     /// them (TIA-102.AABC-E §2.3.24); `None` when no grant did.
     pub service_options: Option<ServiceOptions>,
+    /// Service options from the latest group voice link control on the
+    /// call's channel (TIA-102.AABF-D §7.3.1); `None` until one arrives.
+    pub link_control_options: Option<ServiceOptions>,
+    /// Whether the call is labelled encrypted, as last announced (#161).
+    pub encrypted: bool,
+    /// Whether the call is labelled an emergency, as last announced.
+    pub emergency: bool,
     /// Number of decoded voice frames in this call.
     pub frame_count: u32,
     /// Number of voice frames that carried decoded audio.
@@ -119,6 +126,9 @@ impl CallTracker {
             source_confirmed: false,
             granted_source: None,
             service_options: None,
+            link_control_options: None,
+            encrypted: false,
+            emergency: false,
             frame_count: 0,
             audio_frame_count: 0,
             state: CallState::Pending,

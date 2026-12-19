@@ -387,13 +387,33 @@ fn handle_event(
     match serde_json::from_value::<Event>(value) {
         Ok(Event::CallStart {
             call_id,
+            talkgroup,
+            encrypted: true,
+            ..
+        }) => {
+            tracing::info!(?call_id, talkgroup, "encrypted call: no audio");
+        }
+        Ok(Event::CallStart {
+            call_id,
             system,
             talkgroup,
             ..
         }) => start_call(mixer, config, call_id, &system, talkgroup),
         // Every end reason, known or not, ends the call.
         Ok(Event::CallEnd { call_id, .. }) => lock(mixer).end_call(call_id),
-        // Logged above; the mixer does not need the talker.
+        // The server sends no more audio for a call once it is encrypted.
+        // The label is sticky here: a later `encrypted: false` does not
+        // bring the call back (an update carries no talkgroup to pan it
+        // by), so `listen` stays silent where the page may resume.
+        Ok(Event::CallUpdate {
+            call_id,
+            encrypted: Some(true),
+            ..
+        }) => {
+            tracing::info!(?call_id, "call became encrypted: no more audio");
+            lock(mixer).end_call(call_id);
+        }
+        // Logged above; the mixer does not need the talker or labels.
         Ok(Event::CallUpdate { .. } | Event::Unknown) => {}
         Err(error) => tracing::warn!(%error, "ignoring malformed event"),
     }
@@ -608,13 +628,54 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_call_is_logged_as_encrypted_and_never_played() {
+        let config = config(&[]);
+        let mixer = Mutex::new(CallMixer::new(2));
+        let mut events = Vec::new();
+        let mut start = call_start(5, 1);
+        if let Event::CallStart { encrypted, .. } = &mut start {
+            *encrypted = true;
+        }
+        let payload = serde_json::to_vec(&start).unwrap();
+        handle_event(&payload, &mixer, &config, &mut events).unwrap();
+
+        let logged: serde_json::Value = serde_json::from_slice(&events).unwrap();
+        assert_eq!(logged["encrypted"], true);
+        assert_eq!(lock(&mixer).call_count(), 0, "not registered for audio");
+    }
+
+    #[test]
+    fn call_that_becomes_encrypted_is_logged_and_handled() {
+        let config = config(&[]);
+        let mixer = Mutex::new(CallMixer::new(2));
+        let mut events = Vec::new();
+        let update = Event::CallUpdate {
+            call_id: CallId(5),
+            source: None,
+            emergency: None,
+            encrypted: Some(true),
+        };
+        for event in [call_start(5, 1), update] {
+            let payload = serde_json::to_vec(&event).unwrap();
+            handle_event(&payload, &mixer, &config, &mut events).unwrap();
+        }
+        let text = String::from_utf8(events).unwrap();
+        assert!(text.lines().nth(1).unwrap().contains("\"encrypted\":true"));
+        // An ended call with nothing queued is removed on the next tick.
+        lock(&mixer).next_frame();
+        assert_eq!(lock(&mixer).call_count(), 0, "the mixer ended the call");
+    }
+
+    #[test]
     fn call_update_is_logged_and_keeps_call() {
         let config = config(&[]);
         let mixer = Mutex::new(CallMixer::new(2));
         let mut events = Vec::new();
         let update = Event::CallUpdate {
             call_id: CallId(5),
-            source: 42,
+            source: Some(42),
+            emergency: None,
+            encrypted: None,
         };
         for event in [call_start(5, 1), update] {
             let payload = serde_json::to_vec(&event).unwrap();
@@ -809,6 +870,9 @@ mod tests {
             frequency_hz: 851_000_000,
             slot: None,
             timestamp_ms: 0,
+            encrypted: false,
+            emergency: false,
+            priority: None,
         }
     }
 

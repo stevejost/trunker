@@ -18,14 +18,13 @@ use clap::{Args, Subcommand, ValueEnum};
 use num_complex::Complex;
 
 use crate::dsp::nco::Nco;
-use crate::output::event_handler;
+use crate::output::event_handler::{self, GatedVocoder};
 use crate::output::wav::WavWriter;
 use crate::p25::ident::IdentTable;
 use crate::p25::nid::NidIntegrityPolicy;
 use crate::pipeline::{ChannelPipeline, Modulation, PipelineConfig};
 use crate::sdr::cf32_reader::Cf32Reader;
 use crate::sdr::u8_reader::U8Reader;
-use crate::vocoder::ImbeDecoder;
 
 /// Debug actions available under `p25 debug`.
 #[derive(Subcommand)]
@@ -303,7 +302,7 @@ fn decode_voice(
 
     let should_decode_audio = decode_audio || audio_file.is_some();
     let mut decoder = if should_decode_audio {
-        Some(ImbeDecoder::new())
+        Some(GatedVocoder::new())
     } else {
         None
     };

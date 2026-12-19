@@ -32,7 +32,9 @@ impl AudioFormat {
 /// Unified audio writer that dispatches to WAV or Opus encoders.
 ///
 /// Wraps either a [`WavWriter`] or an [`OpusWriter`] and delegates
-/// `write_samples` and `finalize` calls to the underlying encoder.
+/// `write_samples`, `discard_held` and `finalize` calls to the underlying
+/// encoder. Both level their audio one block behind, so the last block is
+/// written by `finalize`.
 pub enum AudioWriter {
     /// WAV format writer.
     Wav(WavWriter),
@@ -60,7 +62,17 @@ impl AudioWriter {
         }
     }
 
-    /// Finalize the file (patch headers, flush buffers, close).
+    /// Drop the block held for leveling, unwritten: for a call cut off
+    /// when it is labelled encrypted.
+    pub fn discard_held(&mut self) {
+        match self {
+            AudioWriter::Wav(w) => w.discard_held(),
+            AudioWriter::Opus(w) => w.discard_held(),
+        }
+    }
+
+    /// Write the held block and finalize the file (patch headers, flush
+    /// buffers, close).
     ///
     /// Consumes the writer.
     pub fn finalize(self) -> std::io::Result<()> {

@@ -1,0 +1,346 @@
+//! End-to-end tests of the web server over loopback, with a tungstenite
+//! client playing the page.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::{Value, json};
+use trunker::call_stream::{CallAudio, CallEnd, CallStart, CallUpdate};
+use trunker::call_tracker::{CallId as EngineCallId, EndReason};
+use trunker::p25::types::{Frequency, SourceId, TalkgroupId};
+use tungstenite::Message;
+
+use super::*;
+
+const SYSTEM: &str = "srrcs";
+const FREQUENCY_HZ: u64 = 851_062_500;
+const STARTED_MS: u64 = 1_700_000_000_000;
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A synthetic RadioReference export.
+const TALKGROUPS_CSV: &str = "\
+Decimal,Hex,Alpha Tag,Mode,Description,Tag,Category
+4101,1005,Sheriff Dispatch,D,Sheriff Dispatch North,Law Dispatch,Sheriff
+";
+
+type Client = tungstenite::WebSocket<TcpStream>;
+
+fn start_server() -> (WebSink, SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let table = TalkgroupTable::parse(TALKGROUPS_CSV, Path::new("test.csv")).unwrap();
+    (serve(listener, SYSTEM.into(), &table).unwrap(), address)
+}
+
+/// Open the feed as a client that sends no `Origin`.
+fn connect(address: SocketAddr) -> Client {
+    let stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    let (socket, _) = tungstenite::client(format!("ws://{address}/ws"), stream).unwrap();
+    socket
+}
+
+/// The next data message, skipping the server's pings.
+fn next_message(client: &mut Client) -> Message {
+    loop {
+        match client.read().unwrap() {
+            Message::Ping(_) | Message::Pong(_) => {}
+            message => return message,
+        }
+    }
+}
+
+/// The next message, which must be JSON text.
+fn next_json(client: &mut Client) -> Value {
+    match next_message(client) {
+        Message::Text(text) => serde_json::from_str(&text).unwrap(),
+        other => panic!("expected a text message, got {other:?}"),
+    }
+}
+
+/// The next message, which must be audio: (call id, sequence, samples).
+fn next_audio(client: &mut Client) -> (u64, u32, Vec<i16>) {
+    let Message::Binary(bytes) = next_message(client) else {
+        panic!("expected an audio message");
+    };
+    assert_eq!(bytes.len(), AUDIO_MESSAGE_BYTES);
+    let call_id = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let sequence = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let samples = bytes[12..]
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    (call_id, sequence, samples)
+}
+
+/// Read the hello and talkgroup table every connection starts with.
+fn expect_greeting(client: &mut Client) {
+    assert_eq!(
+        next_json(client),
+        json!({
+            "type": "hello", "protocol": "trunker-web", "version": 1, "system": SYSTEM,
+            "audio": {"codec": "pcm_s16le", "sample_rate": 8000, "channels": 1, "frame_ms": 20}
+        })
+    );
+    assert_eq!(
+        next_json(client),
+        json!({"type": "talkgroups", "talkgroups": [{
+            "talkgroup": 4101, "alpha_tag": "Sheriff Dispatch",
+            "description": "Sheriff Dispatch North", "tag": "Law Dispatch",
+            "category": "Sheriff", "mode": "D"
+        }]})
+    );
+}
+
+fn start(id: u64, encrypted: bool) -> CallEvent {
+    CallEvent::Started(CallStart {
+        id: EngineCallId::new(id),
+        talkgroup: TalkgroupId::new(4101),
+        source: Some(SourceId::new(1001)),
+        frequency: Frequency::from_hz(FREQUENCY_HZ),
+        timestamp: SystemTime::UNIX_EPOCH + Duration::from_millis(STARTED_MS),
+        encrypted,
+        emergency: false,
+        priority: Some(4),
+    })
+}
+
+/// A 20 ms block whose sample `i` is `i` (raw vocoder scale).
+fn audio(id: u64, sequence: u32) -> CallEvent {
+    CallEvent::Audio(CallAudio {
+        id: EngineCallId::new(id),
+        sequence,
+        samples: (0..AUDIO_FRAME_SAMPLES).map(|i| i as f32).collect(),
+    })
+}
+
+fn end(id: u64) -> CallEvent {
+    CallEvent::Ended(CallEnd {
+        id: EngineCallId::new(id),
+        reason: EndReason::LcTerminator,
+        frame_count: 2,
+        timestamp: SystemTime::UNIX_EPOCH + Duration::from_millis(STARTED_MS + 1000),
+        encrypted: false,
+    })
+}
+
+/// Wait until the hub has `expected` clients registered.
+fn wait_for_clients(sink: &WebSink, expected: usize) {
+    let deadline = Instant::now() + READ_TIMEOUT;
+    while lock(&sink.hub).client_count() != expected {
+        assert!(
+            Instant::now() < deadline,
+            "client count never reached {expected}"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Send a raw HTTP request and return the whole response.
+fn http_get(address: SocketAddr, head: &str) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+#[test]
+fn feed_sends_hello_talkgroups_snapshot_then_live_events_and_audio() {
+    let (mut sink, address) = start_server();
+    sink.handle_call(&start(1, false));
+    sink.handle_call(&CallEvent::Updated(CallUpdate {
+        emergency: Some(true),
+        ..CallUpdate::new(EngineCallId::new(1))
+    }));
+
+    let mut client = connect(address);
+    expect_greeting(&mut client);
+    assert_eq!(
+        next_json(&mut client),
+        json!({
+            "type": "call_start", "call_id": 1, "system": SYSTEM, "talkgroup": 4101,
+            "source": 1001, "frequency_hz": FREQUENCY_HZ, "slot": null,
+            "timestamp_ms": STARTED_MS, "encrypted": false, "emergency": true, "priority": 4
+        }),
+        "the snapshot carries the update"
+    );
+    wait_for_clients(&sink, 1);
+
+    sink.handle_call(&audio(1, 0));
+    sink.handle_call(&CallEvent::Updated(CallUpdate {
+        source: Some(SourceId::new(1002)),
+        ..CallUpdate::new(EngineCallId::new(1))
+    }));
+    sink.handle_call(&audio(1, 1));
+    sink.handle_call(&end(1));
+
+    // Audio is levelled one block behind: block 0 is sent when block 1
+    // arrives, after the update, and block 1 just before the call's end.
+    assert_eq!(
+        next_json(&mut client),
+        json!({"type": "call_update", "call_id": 1, "source": 1002})
+    );
+    let (call_id, sequence, samples) = next_audio(&mut client);
+    assert_eq!((call_id, sequence), (1, 0));
+    let levelled: Vec<i16> = (0..160).map(|i| i * 16).collect();
+    assert_eq!(samples, levelled, "the fixed vocoder gain, as on the wire");
+    assert_eq!(next_audio(&mut client).1, 1);
+    assert_eq!(
+        next_json(&mut client),
+        json!({"type": "call_end", "call_id": 1, "reason": "terminator",
+               "frame_count": 2, "timestamp_ms": STARTED_MS + 1000})
+    );
+    sink.shutdown();
+}
+
+#[test]
+fn encrypted_calls_carry_no_audio() {
+    let (mut sink, address) = start_server();
+    let mut client = connect(address);
+    expect_greeting(&mut client);
+    wait_for_clients(&sink, 1);
+
+    sink.handle_call(&start(1, true));
+    sink.handle_call(&audio(1, 0));
+    sink.handle_call(&start(2, false));
+    sink.handle_call(&audio(2, 0));
+    sink.handle_call(&audio(2, 1));
+    sink.handle_call(&CallEvent::Updated(CallUpdate {
+        encrypted: Some(true),
+        ..CallUpdate::new(EngineCallId::new(2))
+    }));
+    sink.handle_call(&audio(2, 2));
+    sink.handle_call(&end(1));
+    sink.handle_call(&end(2));
+
+    let first = next_json(&mut client);
+    assert_eq!(
+        (&first["call_id"], &first["encrypted"]),
+        (&json!(1), &json!(true))
+    );
+    assert_eq!(next_json(&mut client)["call_id"], 2);
+    let (call_id, sequence, _) = next_audio(&mut client);
+    assert_eq!((call_id, sequence), (2, 0), "clear until labelled");
+    assert_eq!(
+        next_json(&mut client),
+        json!({"type": "call_update", "call_id": 2, "encrypted": true})
+    );
+    assert_eq!(next_json(&mut client)["type"], "call_end");
+    assert_eq!(
+        next_json(&mut client)["type"],
+        "call_end",
+        "no audio between: block 1, held when the label came, is dropped"
+    );
+    sink.shutdown();
+}
+
+#[test]
+fn page_files_are_served_and_anything_else_is_not_found() {
+    let (sink, address) = start_server();
+    let page = http_get(address, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
+    assert!(page.contains("Content-Type: text/html; charset=utf-8\r\n"));
+    assert!(page.contains("Cache-Control: no-cache\r\n"));
+    let index = std::str::from_utf8(http::STATIC_FILES[0].body).unwrap();
+    assert!(page.ends_with(index), "{page}");
+
+    let script = http_get(address, "GET /audio.js HTTP/1.1\r\n\r\n");
+    assert!(script.contains("Content-Type: text/javascript; charset=utf-8\r\n"));
+
+    let missing = http_get(address, "GET /nope HTTP/1.1\r\n\r\n");
+    assert!(
+        missing.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "{missing}"
+    );
+    sink.shutdown();
+}
+
+#[test]
+fn cross_site_upgrade_is_refused() {
+    let (sink, address) = start_server();
+    let head = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\n\
+                Upgrade: websocket\r\nConnection: Upgrade\r\n\
+                Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    let response = http_get(address, head);
+    assert!(
+        response.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "{response}"
+    );
+    assert_eq!(lock(&sink.hub).client_count(), 0);
+    sink.shutdown();
+}
+
+#[test]
+fn a_client_that_never_reads_is_dropped_without_blocking_the_decoder() {
+    /// Far more audio than the queue and the loopback socket buffers hold.
+    const MAX_BLOCKS: u32 = 500_000;
+    /// The longest one event may take to hand over; a blocked decoder
+    /// would wait for the socket write timeout (seconds).
+    const MAX_HANDLE: Duration = Duration::from_millis(500);
+    let (mut sink, address) = start_server();
+    let stalled = connect(address);
+    wait_for_clients(&sink, 1);
+    sink.handle_call(&start(1, false));
+
+    let mut slowest = Duration::ZERO;
+    let mut sequence = 0;
+    while sequence < MAX_BLOCKS && lock(&sink.hub).client_count() == 1 {
+        let started = Instant::now();
+        sink.handle_call(&audio(1, sequence));
+        slowest = slowest.max(started.elapsed());
+        sequence += 1;
+    }
+    assert!(
+        sequence < MAX_BLOCKS,
+        "the stalled client was never dropped"
+    );
+    assert!(
+        slowest < MAX_HANDLE,
+        "an event took {slowest:?} to hand over"
+    );
+
+    // The server still serves a new client, with the call in progress.
+    let mut fresh = connect(address);
+    expect_greeting(&mut fresh);
+    assert_eq!(next_json(&mut fresh)["type"], "call_start");
+    drop(stalled);
+    sink.shutdown();
+}
+
+#[test]
+fn shutdown_flushes_then_closes_clients() {
+    let (mut sink, address) = start_server();
+    let mut client = connect(address);
+    expect_greeting(&mut client);
+    wait_for_clients(&sink, 1);
+    sink.handle_call(&start(1, false));
+    sink.shutdown();
+
+    assert_eq!(next_json(&mut client)["type"], "call_start");
+    assert!(matches!(next_message(&mut client), Message::Close(_)));
+}
+
+#[test]
+fn bind_failure_is_actionable() {
+    let error = super::start("not-an-address", SYSTEM.into(), &TalkgroupTable::default())
+        .err()
+        .unwrap();
+    assert!(format!("{error}").contains("HOST:PORT"), "{error}");
+}
+
+#[test]
+fn audio_message_layout_is_little_endian() {
+    let Message::Binary(bytes) =
+        audio_message(CallId(0x0102_0304_0506_0708), 0x0A0B_0C0D, &[-2; 160])
+    else {
+        unreachable!()
+    };
+    assert_eq!(&bytes[..8], &[8, 7, 6, 5, 4, 3, 2, 1]);
+    assert_eq!(&bytes[8..12], &[0x0D, 0x0C, 0x0B, 0x0A]);
+    assert_eq!(&bytes[12..14], &(-2_i16).to_le_bytes());
+    assert_eq!(bytes.len(), 12 + 320);
+}

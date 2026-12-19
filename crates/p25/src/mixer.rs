@@ -10,11 +10,15 @@
 //!
 //! Headroom: the server already levels each call so its peaks stay at or
 //! below [`LIMIT_PEAK`](trunker::output::level::LIMIT_PEAK). Overlapping
-//! calls can sum past full scale, so each mixed frame goes through the
-//! same look-ahead limiter: if the frame's peak would exceed that limit,
-//! the whole frame (both channels) is scaled down so the peak lands there.
+//! calls can sum past full scale, so each mixed frame goes through a
+//! per-frame limiter: if the frame's peak would exceed that limit, the
+//! whole frame (both channels) is scaled down so the peak lands there.
 //! A single call plays unchanged, overlaps that would not clip are
-//! untouched, and the stereo balance of a limited frame is kept.
+//! untouched, and the stereo balance of a limited frame is kept. Unlike
+//! the server's per-call [`Leveler`](trunker::output::level::Leveler),
+//! this gain can step at a frame edge; it engages only when overlapping
+//! calls on the same side are loud enough to clip, and smoothing it would
+//! need a frame of look-ahead in the playout path.
 
 use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::FRAC_PI_4;

@@ -1,9 +1,15 @@
-//! Client registry for `p25 trunk --serve`.
+//! Client registry shared by `p25 trunk --serve` and `--web`.
 //!
 //! The [`Hub`] owns every connected client's outgoing queue and the set of
 //! calls in progress. The decode thread pushes pre-encoded frames into it;
 //! per-client writer threads drain the queues onto the sockets. Nothing in
 //! here blocks the decode thread: a client whose queue is full is dropped.
+//!
+//! The hub is generic over the frame type `F`: complete wire frames
+//! ([`SharedFrame`]) for `--serve`, WebSocket messages for `--web`. Either
+//! is cheap to clone, so one encoding is shared by every client. The wire
+//! protocol's client threads ([`connect_client`] and its loops) live here
+//! too; the web server has its own.
 //!
 //! Resource limits: at most [`MAX_CLIENTS`] clients are registered; a
 //! client is removed as soon as its reader thread sees the connection end,
@@ -107,11 +113,11 @@ impl From<Command> for AudioFilter {
 }
 
 /// One connected client as seen by the hub.
-pub struct Client {
+pub struct Client<F> {
     /// Peer address, for logging.
     peer: String,
     /// Outgoing frame queue, drained by the writer thread.
-    sender: Sender<SharedFrame>,
+    sender: Sender<F>,
     /// Audio subscription, updated by the reader thread.
     filter: Arc<Mutex<AudioFilter>>,
     /// Socket, shut down when the client is dropped for misbehaving.
@@ -120,9 +126,21 @@ pub struct Client {
     writer: JoinHandle<()>,
 }
 
-impl Client {
+impl<F> Client<F> {
+    /// A client that receives every call's audio, whose writer thread
+    /// drains `sender`'s queue onto `socket`.
+    pub fn new(peer: String, sender: Sender<F>, socket: TcpStream, writer: JoinHandle<()>) -> Self {
+        Self {
+            peer,
+            sender,
+            filter: Arc::new(Mutex::new(AudioFilter::All)),
+            socket,
+            writer,
+        }
+    }
+
     /// Tear the client down after a failed send.
-    fn disconnect(&self, error: &TrySendError<SharedFrame>) {
+    fn disconnect(&self, error: &TrySendError<F>) {
         match error {
             TrySendError::Full(_) => tracing::warn!(
                 peer = %self.peer,
@@ -166,19 +184,31 @@ fn shut_down(socket: &TcpStream) {
 }
 
 /// Connected clients and the calls currently in progress.
-#[derive(Default)]
-pub struct Hub {
-    clients: BTreeMap<ClientId, Client>,
+pub struct Hub<F = SharedFrame> {
+    clients: BTreeMap<ClientId, Client<F>>,
     /// Identifier for the next registered client.
     next_client_id: u64,
     /// Call id to its encoded `call_start` frame, replayed to late joiners.
-    open_calls: BTreeMap<CallId, SharedFrame>,
+    open_calls: BTreeMap<CallId, F>,
     /// Set by [`Hub::close`]; a closed hub registers no new clients.
     closed: bool,
 }
 
-impl Hub {
-    /// Register a client: queue the hello and in-progress calls, then add it.
+impl<F> Default for Hub<F> {
+    fn default() -> Self {
+        Self {
+            clients: BTreeMap::new(),
+            next_client_id: 0,
+            open_calls: BTreeMap::new(),
+            closed: false,
+        }
+    }
+}
+
+impl<F: Clone> Hub<F> {
+    /// Register a client: queue the greeting (the hello and anything else
+    /// every connection starts with) and the in-progress calls, then add
+    /// it.
     ///
     /// Runs under the hub lock, so the client sees every later event exactly
     /// once and never an event for a call before that call's start.
@@ -186,7 +216,7 @@ impl Hub {
     /// After [`Hub::close`], or with [`MAX_CLIENTS`] already registered,
     /// the client is refused: its socket is shut down and nothing is
     /// queued. Returns the new client's id, or `None` if it was refused.
-    pub fn add_client(&mut self, client: Client, hello: &SharedFrame) -> Option<ClientId> {
+    pub fn add_client(&mut self, client: Client<F>, greeting: &[F]) -> Option<ClientId> {
         if self.closed {
             tracing::info!(peer = %client.peer, "server shutting down; refusing client");
             shut_down(&client.socket);
@@ -201,9 +231,8 @@ impl Hub {
             shut_down(&client.socket);
             return None;
         }
-        let greeting = std::iter::once(hello).chain(self.open_calls.values());
-        for frame in greeting {
-            if let Err(error) = client.sender.try_send(Arc::clone(frame)) {
+        for frame in greeting.iter().chain(self.open_calls.values()) {
+            if let Err(error) = client.sender.try_send(frame.clone()) {
                 client.disconnect(&error);
                 return None;
             }
@@ -226,15 +255,15 @@ impl Hub {
     }
 
     /// Record a started call and send its start event to every client.
-    pub fn call_started(&mut self, call_id: CallId, frame: SharedFrame) {
-        self.open_calls.insert(call_id, Arc::clone(&frame));
+    pub fn call_started(&mut self, call_id: CallId, frame: F) {
+        self.open_calls.insert(call_id, frame.clone());
         self.broadcast(&frame);
     }
 
     /// Send an open call's update event to every client, and replay
     /// `start` (the call's start event with the update applied) to clients
     /// that join later. Updates for calls that are not open are dropped.
-    pub fn call_updated(&mut self, call_id: CallId, start: SharedFrame, frame: SharedFrame) {
+    pub fn call_updated(&mut self, call_id: CallId, start: F, frame: F) {
         let Some(replay) = self.open_calls.get_mut(&call_id) else {
             return;
         };
@@ -243,13 +272,13 @@ impl Hub {
     }
 
     /// Forget an ended call and send its end event to every client.
-    pub fn call_ended(&mut self, call_id: CallId, frame: SharedFrame) {
+    pub fn call_ended(&mut self, call_id: CallId, frame: F) {
         self.open_calls.remove(&call_id);
         self.broadcast(&frame);
     }
 
     /// Send an audio frame to clients subscribed to `(system, talkgroup)`.
-    pub fn send_audio(&mut self, system: &str, talkgroup: u32, frame: &SharedFrame) {
+    pub fn send_audio(&mut self, system: &str, talkgroup: u32, frame: &F) {
         self.clients.retain(|_, client| {
             if !lock(&client.filter).wants(system, talkgroup) {
                 return true;
@@ -267,7 +296,7 @@ impl Hub {
         self.open_calls.clear();
         std::mem::take(&mut self.clients)
             .into_values()
-            .map(Client::into_closing_writer)
+            .map(Client::<F>::into_closing_writer)
             .collect()
     }
 
@@ -292,14 +321,14 @@ impl Hub {
     }
 
     /// Send a frame to every client, dropping any that cannot take it.
-    fn broadcast(&mut self, frame: &SharedFrame) {
+    fn broadcast(&mut self, frame: &F) {
         self.clients.retain(|_, client| try_send(client, frame));
     }
 }
 
 /// Queue a frame for one client; on failure disconnect it and return false.
-fn try_send(client: &Client, frame: &SharedFrame) -> bool {
-    match client.sender.try_send(Arc::clone(frame)) {
+fn try_send<F: Clone>(client: &Client<F>, frame: &F) -> bool {
+    match client.sender.try_send(frame.clone()) {
         Ok(()) => true,
         Err(error) => {
             client.disconnect(&error);
@@ -333,30 +362,39 @@ pub fn join_writers(writers: Vec<ClosingWriter>, flush_timeout: Duration) {
     }
 }
 
-/// Accept connections until the hub is closed, registering each client.
+/// Accept connections until the hub is closed, handing each to `connect`.
 ///
 /// The loop checks the closed flag on each connection, so it notices the
 /// close on its next one; [`stop_accept_loop`] makes that connection.
-pub fn accept_loop(listener: TcpListener, hub: Arc<Mutex<Hub>>, hello: SharedFrame) {
+/// `connect` runs on the accept thread, so it must not wait on the peer.
+pub fn accept_loop<F: Clone>(
+    listener: TcpListener,
+    hub: &Mutex<Hub<F>>,
+    mut connect: impl FnMut(TcpStream) -> io::Result<()>,
+) {
     for stream in listener.incoming() {
-        if lock(&hub).is_closed() {
+        if lock(hub).is_closed() {
             break;
         }
-        accept_one(stream, &hub, &hello);
+        accept_one(stream, &mut connect);
     }
-    tracing::debug!("wire accept loop stopped");
+    tracing::debug!("accept loop stopped");
 }
 
-/// Register one accepted connection, or back off after a failed accept.
-fn accept_one(stream: io::Result<TcpStream>, hub: &Arc<Mutex<Hub>>, hello: &SharedFrame) {
+/// Hand one accepted connection to `connect`, or back off after a failed
+/// accept.
+fn accept_one(
+    stream: io::Result<TcpStream>,
+    connect: &mut impl FnMut(TcpStream) -> io::Result<()>,
+) {
     match stream {
         Ok(stream) => {
-            if let Err(error) = connect_client(stream, hub, hello) {
-                tracing::warn!(%error, "failed to set up wire client");
+            if let Err(error) = connect(stream) {
+                tracing::warn!(%error, "failed to set up client");
             }
         }
         Err(error) => {
-            tracing::warn!(%error, backoff = ?ACCEPT_ERROR_BACKOFF, "failed to accept wire client");
+            tracing::warn!(%error, backoff = ?ACCEPT_ERROR_BACKOFF, "failed to accept client");
             thread::sleep(ACCEPT_ERROR_BACKOFF);
         }
     }
@@ -400,11 +438,15 @@ fn wake_address(mut address: SocketAddr) -> SocketAddr {
     address
 }
 
-/// Register a client and spawn its writer and reader threads.
+/// Register a wire client and spawn its writer and reader threads.
 ///
 /// The reader starts only once the client is registered, so the client
 /// is removed however soon its connection ends.
-fn connect_client(stream: TcpStream, hub: &Arc<Mutex<Hub>>, hello: &SharedFrame) -> io::Result<()> {
+pub fn connect_client(
+    stream: TcpStream,
+    hub: &Arc<Mutex<Hub>>,
+    hello: &SharedFrame,
+) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let peer = stream.peer_addr()?;
@@ -424,7 +466,7 @@ fn connect_client(stream: TcpStream, hub: &Arc<Mutex<Hub>>, hello: &SharedFrame)
         socket: stream,
         writer,
     };
-    let Some(id) = lock(hub).add_client(client, hello) else {
+    let Some(id) = lock(hub).add_client(client, std::slice::from_ref(hello)) else {
         return Ok(());
     };
     let reader_hub = Arc::clone(hub);
@@ -516,7 +558,11 @@ mod tests {
     /// writer thread that does nothing; the test holds its receiver.
     fn test_client(
         filter: AudioFilter,
-    ) -> (Client, Receiver<SharedFrame>, Arc<Mutex<AudioFilter>>) {
+    ) -> (
+        Client<SharedFrame>,
+        Receiver<SharedFrame>,
+        Arc<Mutex<AudioFilter>>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (socket, _) = listener.accept().unwrap();
@@ -579,7 +625,7 @@ mod tests {
     fn subscribe_replaces_prior() {
         let mut hub = Hub::default();
         let (client, receiver, filter) = test_client(AudioFilter::All);
-        hub.add_client(client, &frame(1));
+        hub.add_client(client, &[frame(1)]);
         *lock(&filter) = AudioFilter::from(Command::Subscribe {
             targets: vec![target("srrcs", 100)],
         });
@@ -596,7 +642,7 @@ mod tests {
     fn events_ignore_subscription() {
         let mut hub = Hub::default();
         let (client, receiver, _) = test_client(AudioFilter::Targets(vec![]));
-        hub.add_client(client, &frame(1));
+        hub.add_client(client, &[frame(1)]);
 
         hub.call_started(CallId(7), frame(2));
         hub.send_audio("srrcs", 100, &frame(3));
@@ -609,8 +655,8 @@ mod tests {
         let mut hub = Hub::default();
         let (wanted, wanted_rx, _) = test_client(AudioFilter::Targets(vec![target("srrcs", 100)]));
         let (other, other_rx, _) = test_client(AudioFilter::Targets(vec![target("srrcs", 200)]));
-        hub.add_client(wanted, &frame(1));
-        hub.add_client(other, &frame(1));
+        hub.add_client(wanted, &[frame(1)]);
+        hub.add_client(other, &[frame(1)]);
 
         hub.send_audio("srrcs", 100, &frame(3));
         assert_eq!(received(&wanted_rx), [1, 3]);
@@ -621,14 +667,14 @@ mod tests {
     fn update_replaces_replayed_start() {
         let mut hub = Hub::default();
         let (client, receiver, _) = test_client(AudioFilter::All);
-        hub.add_client(client, &frame(1));
+        hub.add_client(client, &[frame(1)]);
         hub.call_started(CallId(1), frame(10));
         hub.call_updated(CallId(1), frame(12), frame(13));
         hub.call_updated(CallId(9), frame(92), frame(93)); // not open: dropped
         assert_eq!(received(&receiver), [1, 10, 13]);
 
         let (late, late_receiver, _) = test_client(AudioFilter::All);
-        hub.add_client(late, &frame(1));
+        hub.add_client(late, &[frame(1)]);
         assert_eq!(
             received(&late_receiver),
             [1, 12],
@@ -644,7 +690,7 @@ mod tests {
         hub.call_ended(CallId(1), frame(11));
 
         let (late, receiver, _) = test_client(AudioFilter::All);
-        hub.add_client(late, &frame(1));
+        hub.add_client(late, &[frame(1)]);
         // Hello, then the original start frame of the still-open call only.
         assert_eq!(received(&receiver), [1, 20]);
     }
@@ -657,7 +703,7 @@ mod tests {
             hub.call_started(CallId(id as u64), frame(2));
         }
         let (client, _receiver, _) = test_client(AudioFilter::All);
-        hub.add_client(client, &frame(1));
+        hub.add_client(client, &[frame(1)]);
         assert_eq!(hub.client_count(), 0);
     }
 
@@ -666,8 +712,8 @@ mod tests {
         let mut hub = Hub::default();
         let (slow, _slow_rx, _) = test_client(AudioFilter::All);
         let (fast, fast_rx, _) = test_client(AudioFilter::All);
-        hub.add_client(slow, &frame(1));
-        hub.add_client(fast, &frame(1));
+        hub.add_client(slow, &[frame(1)]);
+        hub.add_client(fast, &[frame(1)]);
         assert_eq!(hub.client_count(), 2);
 
         // The fast client drains its queue; the slow one never does. The
@@ -744,7 +790,7 @@ mod tests {
     fn disconnected_client_removed_on_next_send() {
         let mut hub = Hub::default();
         let (client, receiver, _) = test_client(AudioFilter::All);
-        hub.add_client(client, &frame(1));
+        hub.add_client(client, &[frame(1)]);
         drop(receiver);
 
         hub.call_started(CallId(1), frame(2));
@@ -755,7 +801,7 @@ mod tests {
     fn close_removes_clients_and_calls() {
         let mut hub = Hub::default();
         let (client, _receiver, _) = test_client(AudioFilter::All);
-        hub.add_client(client, &frame(1));
+        hub.add_client(client, &[frame(1)]);
         hub.call_started(CallId(1), frame(2));
 
         assert!(!hub.is_closed());
@@ -773,7 +819,7 @@ mod tests {
         let _ = hub.close();
 
         let (late, receiver, _) = test_client(AudioFilter::All);
-        hub.add_client(late, &frame(1));
+        hub.add_client(late, &[frame(1)]);
         assert_eq!(hub.client_count(), 0, "not registered after close");
         assert!(
             receiver.recv().is_err(),
@@ -800,7 +846,12 @@ mod tests {
         let held = listener.try_clone().unwrap();
         let hub = Arc::new(Mutex::new(Hub::default()));
         let accept_hub = Arc::clone(&hub);
-        let thread = thread::spawn(move || accept_loop(listener, accept_hub, frame(1)));
+        let thread = thread::spawn(move || {
+            let hello = frame(1);
+            accept_loop(listener, &accept_hub.clone(), |stream| {
+                connect_client(stream, &accept_hub, &hello)
+            });
+        });
 
         let _ = lock(&hub).close();
         assert!(stop_accept_loop(thread, &held), "joined");
@@ -818,7 +869,12 @@ mod tests {
         let held = listener.try_clone().unwrap();
         let hub = Arc::new(Mutex::new(Hub::default()));
         let accept_hub = Arc::clone(&hub);
-        let thread = thread::spawn(move || accept_loop(listener, accept_hub, frame(1)));
+        let thread = thread::spawn(move || {
+            let hello = frame(1);
+            accept_loop(listener, &accept_hub.clone(), |stream| {
+                connect_client(stream, &accept_hub, &hello)
+            });
+        });
 
         let _ = lock(&hub).close();
         // A real client, not the wake-up, stops the loop.
@@ -897,12 +953,12 @@ mod tests {
         let mut receivers = Vec::new();
         for _ in 0..MAX_CLIENTS {
             let (client, receiver, _) = test_client(AudioFilter::All);
-            assert!(hub.add_client(client, &frame(1)).is_some());
+            assert!(hub.add_client(client, &[frame(1)]).is_some());
             receivers.push(receiver);
         }
 
         let (extra, extra_receiver, _) = test_client(AudioFilter::All);
-        assert_eq!(hub.add_client(extra, &frame(1)), None);
+        assert_eq!(hub.add_client(extra, &[frame(1)]), None);
         assert_eq!(hub.client_count(), MAX_CLIENTS);
         assert!(
             extra_receiver.recv().is_err(),
@@ -914,9 +970,9 @@ mod tests {
     fn removed_client_frees_its_slot_and_queue() {
         let mut hub = Hub::default();
         let (client, receiver, _) = test_client(AudioFilter::All);
-        let id = hub.add_client(client, &frame(1)).unwrap();
+        let id = hub.add_client(client, &[frame(1)]).unwrap();
         let (other, other_receiver, _) = test_client(AudioFilter::All);
-        let other_id = hub.add_client(other, &frame(1)).unwrap();
+        let other_id = hub.add_client(other, &[frame(1)]).unwrap();
         assert_ne!(id, other_id);
 
         hub.remove_client(id);
@@ -965,15 +1021,14 @@ mod tests {
 
     #[test]
     fn accept_error_backs_off_and_registers_nothing() {
-        let hub = Arc::new(Mutex::new(Hub::default()));
         let started = Instant::now();
-        accept_one(
-            Err(io::Error::other("too many open files")),
-            &hub,
-            &frame(1),
-        );
+        let mut connected = 0;
+        accept_one(Err(io::Error::other("too many open files")), &mut |_| {
+            connected += 1;
+            Ok(())
+        });
         assert!(started.elapsed() >= ACCEPT_ERROR_BACKOFF);
-        assert_eq!(lock(&hub).client_count(), 0);
+        assert_eq!(connected, 0);
     }
 
     #[test]

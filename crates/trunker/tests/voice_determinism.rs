@@ -324,9 +324,13 @@ fn describe_call(event: &CallEvent) -> String {
             start.frequency.hz()
         ),
         CallEvent::Audio(audio) => format!("audio {} #{}", audio.id.value(), audio.sequence),
-        CallEvent::Updated(update) => {
-            format!("update {} src{}", update.id.value(), update.source.value())
-        }
+        CallEvent::Updated(update) => format!(
+            "update {} src{:?} emergency{:?} encrypted{:?}",
+            update.id.value(),
+            update.source.map(|source| source.value()),
+            update.emergency,
+            update.encrypted
+        ),
         CallEvent::Ended(end) => format!(
             "end {} {:?} frames{}",
             end.id.value(),

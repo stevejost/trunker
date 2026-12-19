@@ -1,0 +1,381 @@
+//! `p25 trunk --web`: the desk scanner page and its live feed, over plain
+//! HTTP on the LAN. There is no authentication, so never expose it to the
+//! internet (the same rule as `--serve`).
+//!
+//! One port serves the page (compiled into the binary, see [`http`]) and a
+//! WebSocket at `/ws` carrying web protocol v1:
+//!
+//! 1. a `hello` text message naming the protocol, the system and the
+//!    audio format (8 kHz mono `pcm_s16le` in 20 ms blocks);
+//! 2. a `talkgroups` text message with the `--talkgroups` table (empty
+//!    without one);
+//! 3. a `call_start` for every call in progress, then live events: the
+//!    trunker-wire [`Event`](trunker_wire::Event) JSON as text messages;
+//! 4. audio as binary messages, one per 20 ms block of one call: call id
+//!    (u64 LE), sequence (u32 LE), then 160 i16 LE samples, levelled like
+//!    the wire stream: one block behind, so a call's last block comes
+//!    just before its `call_end`, or is dropped if the call timed out or
+//!    was displaced. Every call's audio goes to every client; the page
+//!    chooses what to play. Encrypted calls never carry audio (#161).
+//!
+//! Clients send nothing in v1. Each client has a bounded queue, as in
+//! [`hub`](crate::hub): the decode thread never waits for a client, and a
+//! client that falls behind is dropped (the page reconnects).
+
+mod client;
+mod http;
+
+use std::io;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use crossbeam_channel::bounded;
+use serde::Serialize;
+use trunker::call_stream::{CallAudio, CallEvent};
+use trunker_wire::{
+    AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ, CallId, Event,
+};
+use tungstenite::protocol::{Role, WebSocketConfig};
+use tungstenite::{Message, WebSocket};
+
+use crate::feed::{AudioBlock, CallBook};
+use crate::hub::{self, CLIENT_QUEUE_FRAMES, Client, Hub};
+use crate::lock;
+use crate::talkgroups::{Talkgroup, TalkgroupTable};
+
+/// Protocol name in the `hello` message.
+pub const WEB_PROTOCOL_NAME: &str = "trunker-web";
+
+/// Web protocol version in the `hello` message.
+pub const WEB_PROTOCOL_VERSION: u32 = 1;
+
+/// Codec of the audio messages: raw signed 16-bit little-endian PCM.
+pub const WEB_AUDIO_CODEC: &str = "pcm_s16le";
+
+/// Bytes of the call id at the start of an audio message.
+const CALL_ID_BYTES: usize = 8;
+/// Bytes of the sequence number after the call id.
+const SEQUENCE_BYTES: usize = 4;
+/// Bytes of one i16 sample.
+const SAMPLE_BYTES: usize = 2;
+/// Bytes of one audio message: header and one 20 ms block.
+pub const AUDIO_MESSAGE_BYTES: usize =
+    CALL_ID_BYTES + SEQUENCE_BYTES + AUDIO_FRAME_SAMPLES * SAMPLE_BYTES;
+
+/// How long a connection may take to send its request head, and the
+/// longest any socket write may block before the client is dropped.
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Most connections reading their request at once; more are closed. Each
+/// costs a thread for up to [`SOCKET_TIMEOUT`].
+const MAX_PENDING_CONNECTIONS: usize = 32;
+
+/// Largest message accepted from a client. v1 clients send none; this
+/// bounds what a misbehaving one can make the server buffer.
+const MAX_CLIENT_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// The `hello` message.
+#[derive(Serialize)]
+struct WebHello<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    protocol: &'static str,
+    version: u32,
+    system: &'a str,
+    audio: WebAudioFormat,
+}
+
+/// The audio format named in `hello`.
+#[derive(Serialize)]
+struct WebAudioFormat {
+    codec: &'static str,
+    sample_rate: u32,
+    channels: u8,
+    frame_ms: u32,
+}
+
+/// The `talkgroups` message.
+#[derive(Serialize)]
+struct WebTalkgroups<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    talkgroups: Vec<&'a Talkgroup>,
+}
+
+/// Start the web server on `address` and return the sink that feeds it.
+///
+/// The listener is bound before returning so a bad address fails before
+/// decoding starts. `system` names the system in `hello` and in events.
+pub fn start(address: &str, system: String, talkgroups: &TalkgroupTable) -> Result<WebSink> {
+    let listener = TcpListener::bind(address).with_context(|| {
+        format!("cannot listen on {address} for --web; use HOST:PORT such as 0.0.0.0:8080")
+    })?;
+    serve(listener, system, talkgroups)
+}
+
+/// Serve the page and feed from an already-bound listener.
+fn serve(listener: TcpListener, system: String, talkgroups: &TalkgroupTable) -> Result<WebSink> {
+    let local_addr = listener.local_addr()?;
+    let greeting = Arc::new([hello_message(&system)?, talkgroups_message(talkgroups)?]);
+    let hub = Arc::new(Mutex::new(Hub::default()));
+    let accept_listener = listener
+        .try_clone()
+        .context("cannot share the web listener with its accept thread")?;
+    let accept_hub = Arc::clone(&hub);
+    let pending = Arc::new(AtomicUsize::new(0));
+    let accept = thread::Builder::new()
+        .name("web-accept".into())
+        .spawn(move || {
+            hub::accept_loop(accept_listener, &accept_hub, |stream| {
+                spawn_connection(stream, &accept_hub, &greeting, &pending)
+            });
+        })
+        .context("cannot spawn the web accept thread")?;
+
+    tracing::info!(
+        %local_addr,
+        %system,
+        talkgroups = talkgroups.len(),
+        "web scanner listening (plain HTTP, no authentication: LAN only)"
+    );
+    Ok(WebSink {
+        book: CallBook::new(system),
+        hub,
+        accept,
+        listener,
+    })
+}
+
+/// Event sink that publishes call events and audio to web clients.
+pub struct WebSink {
+    /// The open calls as wire events.
+    book: CallBook,
+    hub: Arc<Mutex<Hub<Message>>>,
+    /// Thread accepting connections, stopped on shutdown.
+    accept: JoinHandle<()>,
+    /// The accept thread's listener, held open until shutdown so the
+    /// accept thread can always be woken.
+    listener: TcpListener,
+}
+
+impl WebSink {
+    /// Stop accepting connections and close every client after flushing
+    /// what is already queued, within [`hub::SHUTDOWN_FLUSH_TIMEOUT`].
+    pub fn shutdown(self) {
+        let writers = lock(&self.hub).close();
+        hub::stop_accept_loop(self.accept, &self.listener);
+        hub::join_writers(writers, hub::SHUTDOWN_FLUSH_TIMEOUT);
+    }
+
+    /// Publish one call event.
+    pub fn handle_call(&mut self, event: &CallEvent) {
+        match event {
+            CallEvent::Started(start) => {
+                let (call_id, event) = self.book.start(start);
+                if let Some(message) = event_message(&event) {
+                    lock(&self.hub).call_started(call_id, message);
+                }
+            }
+            CallEvent::Audio(audio) => self.call_audio(audio),
+            CallEvent::Updated(update) => {
+                let Some((call_id, start, event)) = self.book.update(update) else {
+                    return;
+                };
+                if let (Some(start), Some(message)) = (event_message(&start), event_message(&event))
+                {
+                    lock(&self.hub).call_updated(call_id, start, message);
+                }
+            }
+            CallEvent::Ended(end) => {
+                let (call_id, event, last_block) = self.book.end(end);
+                if let Some(block) = last_block {
+                    send_audio(&self.hub, &block);
+                }
+                if let Some(message) = event_message(&event) {
+                    lock(&self.hub).call_ended(call_id, message);
+                }
+            }
+        }
+    }
+
+    fn call_audio(&mut self, audio: &CallAudio) {
+        if let Some(block) = self.book.level_audio(audio) {
+            send_audio(&self.hub, &block);
+        }
+    }
+}
+
+/// Send one leveled block of a call's audio to every client.
+fn send_audio(hub: &Mutex<Hub<Message>>, block: &AudioBlock) {
+    let message = audio_message(block.call_id, block.sequence, block.pcm);
+    lock(hub).send_audio(block.system, block.talkgroup, &message);
+}
+
+/// The `hello` text message.
+fn hello_message(system: &str) -> Result<Message> {
+    let hello = WebHello {
+        kind: "hello",
+        protocol: WEB_PROTOCOL_NAME,
+        version: WEB_PROTOCOL_VERSION,
+        system,
+        audio: WebAudioFormat {
+            codec: WEB_AUDIO_CODEC,
+            sample_rate: AUDIO_SAMPLE_RATE_HZ,
+            channels: AUDIO_CHANNELS,
+            frame_ms: AUDIO_FRAME_MS,
+        },
+    };
+    let json = serde_json::to_string(&hello).context("cannot encode the web hello")?;
+    Ok(Message::text(json))
+}
+
+/// The `talkgroups` text message.
+fn talkgroups_message(table: &TalkgroupTable) -> Result<Message> {
+    let talkgroups = WebTalkgroups {
+        kind: "talkgroups",
+        talkgroups: table.talkgroups().collect(),
+    };
+    let json = serde_json::to_string(&talkgroups).context("cannot encode the talkgroup table")?;
+    Ok(Message::text(json))
+}
+
+/// A wire event as a text message, logging on failure.
+fn event_message(event: &Event) -> Option<Message> {
+    match serde_json::to_string(event) {
+        Ok(json) => Some(Message::text(json)),
+        Err(error) => {
+            tracing::warn!(%error, "cannot serialize web event");
+            None
+        }
+    }
+}
+
+/// One block of a call's audio as a binary message.
+fn audio_message(call_id: CallId, sequence: u32, pcm: &[i16]) -> Message {
+    let mut bytes = Vec::with_capacity(AUDIO_MESSAGE_BYTES);
+    bytes.extend_from_slice(&call_id.0.to_le_bytes());
+    bytes.extend_from_slice(&sequence.to_le_bytes());
+    for sample in pcm {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    Message::binary(bytes)
+}
+
+/// Releases a pending-connection slot when the connection's request is
+/// done.
+struct PendingSlot(Arc<AtomicUsize>);
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Hand a new connection to its own thread, so a slow peer never holds up
+/// the accept thread. Beyond [`MAX_PENDING_CONNECTIONS`] it is closed.
+fn spawn_connection(
+    stream: TcpStream,
+    hub: &Arc<Mutex<Hub<Message>>>,
+    greeting: &Arc<[Message; 2]>,
+    pending: &Arc<AtomicUsize>,
+) -> io::Result<()> {
+    if pending.fetch_add(1, Ordering::Relaxed) >= MAX_PENDING_CONNECTIONS {
+        pending.fetch_sub(1, Ordering::Relaxed);
+        tracing::warn!(
+            limit = MAX_PENDING_CONNECTIONS,
+            "too many web connections opening at once; closing one"
+        );
+        return Ok(());
+    }
+    let slot = PendingSlot(Arc::clone(pending));
+    let peer = stream.peer_addr()?;
+    let hub = Arc::clone(hub);
+    let greeting = Arc::clone(greeting);
+    thread::Builder::new()
+        .name(format!("web-conn-{peer}"))
+        .spawn(move || {
+            if let Err(error) = handle_connection(stream, peer, &hub, &greeting[..], slot) {
+                tracing::debug!(%peer, %error, "web connection failed");
+            }
+        })?;
+    Ok(())
+}
+
+/// Read one request and answer it; an upgrade becomes a feed client.
+fn handle_connection(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    hub: &Arc<Mutex<Hub<Message>>>,
+    greeting: &[Message],
+    slot: PendingSlot,
+) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+    stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+    let request = match http::read_request(&mut stream) {
+        Ok(request) => request,
+        Err(error) => {
+            tracing::debug!(%peer, %error, "unreadable web request");
+            return match error.status() {
+                Some(status) => http::write_status(&mut stream, status),
+                None => Ok(()),
+            };
+        }
+    };
+    drop(slot);
+    match http::route(&request) {
+        http::Route::File(file) => http::write_file(&mut stream, file),
+        http::Route::Reject(status) => {
+            tracing::debug!(%peer, path = %request.path, ?status, "web request refused");
+            http::write_status(&mut stream, status)
+        }
+        http::Route::Upgrade(accept_key) => {
+            http::write_upgrade(&mut stream, &accept_key)?;
+            start_client(stream, request.rest, peer, hub, greeting)
+        }
+    }
+}
+
+/// Register an upgraded connection with the hub and start its thread.
+///
+/// The thread learns its client id once registration is done, so it can
+/// remove the client however soon its connection ends.
+fn start_client(
+    stream: TcpStream,
+    received: Vec<u8>,
+    peer: SocketAddr,
+    hub: &Arc<Mutex<Hub<Message>>>,
+    greeting: &[Message],
+) -> io::Result<()> {
+    stream.set_read_timeout(None)?;
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_CLIENT_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_CLIENT_MESSAGE_BYTES));
+    let socket =
+        WebSocket::from_partially_read(stream.try_clone()?, received, Role::Server, Some(config));
+    let (sender, queue) = bounded(CLIENT_QUEUE_FRAMES);
+    let (id_sender, id_receiver) = bounded(1);
+    let thread_hub = Arc::clone(hub);
+    let peer_name = peer.to_string();
+    let writer = thread::Builder::new()
+        .name(format!("web-client-{peer}"))
+        .spawn(move || {
+            client::run(socket, &queue, &peer_name, client::Keepalive::V1);
+            if let Ok(id) = id_receiver.recv() {
+                lock(&thread_hub).remove_client(id);
+            }
+        })?;
+    let client = Client::new(peer.to_string(), sender, stream, writer);
+    if let Some(id) = lock(hub).add_client(client, greeting) {
+        // The thread may already have ended; then nobody needs the id.
+        let _ = id_sender.send(id);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
