@@ -1210,6 +1210,12 @@ of the capture (md5 f83589e142a3ea34cad512f19745b554).
   occurs. RUSH1M (3 GRP_AFF_Q, 9 SN-DATA_PAGE_REQ, 8 DENY_RSP), OLD (18,
   2, 4) and the CC recording (renames and status fields only) change the
   same way, with voice unchanged.
+- **Withheld arguments (#182 review):** the decode is unchanged (voice
+  frames, calls, all 12,151 TSBKs in place, 94,407 lines); every
+  `--quality` line is byte-identical. The 116 UNKNOWN 0x2B lines (78 with
+  `last_block` false, 38 true) lose `data` and nothing else; no 0x18 or
+  0x1C occurs. RUSH1M (28), OLD (54) and the CC recording (48) change the
+  same way and only so.
 
 ### Wideband capture (`tests/cc_follow_wideband.rs`, single frequency)
 

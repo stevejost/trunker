@@ -83,8 +83,16 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// TSBK fields (#183: AABC-E field meanings and spec names; #182: eleven more
-// outbound TSBKs), on top of #221 below. The decode is the same: voice
+// Withheld arguments (#182 review), on top of the TSBK fields below. The
+// decode is the same: voice frames, calls, talkgroups, voice frequencies,
+// TSBK lines (12,151, every one in place) and lines (94,407); the --quality
+// run's other lines are byte-identical. The 116 UNKNOWN 0x2B lines (78
+// with last_block false, 38 true) lose `data` and nothing else; no 0x18
+// or 0x1C occurs. tools/score.py --extends: 116 changed (UNKNOWN.data),
+// none missing, extra or moved.
+//
+// Change before (TSBK fields: #183, AABC-E field meanings and spec names;
+// #182, eleven more outbound TSBKs), on top of #221 below. The decode is the same: voice
 // frames (59,296), calls (331), talkgroups, voice frequencies, TSBK lines
 // (12,151) and lines (94,407) are unchanged, and every TSBK is in its old
 // place. The --quality run's other lines are byte-identical. Of the default
@@ -151,7 +159,7 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 /// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for
 /// the CPU at run time, and another CPU's rounding may change a few
 /// marginal frames.
-const EXPECTED_DECODE_DIGEST: u64 = 0xae20_7235_c226_0684;
+const EXPECTED_DECODE_DIGEST: u64 = 0x6b35_c1ad_2a56_bdf6;
 /// JSON lines in the default output.
 const EXPECTED_LINES: usize = 94_407;
 
