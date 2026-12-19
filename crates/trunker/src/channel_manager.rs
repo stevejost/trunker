@@ -31,10 +31,10 @@
 //!
 //! With [`IqDelivery::DropWhenLagging`] (live input: an SDR, a FIFO or a
 //! pipe) the manager never waits. A lagging voice thread holds the
-//! watermark back, by at most one full IQ queue (about 0.44 s at 2.4 MS/s); a voice event that arrives
-//! after the watermark has passed it is dropped and counted (see
-//! [`ChannelManager::late_voice_events`]), so a grant is never applied
-//! before earlier voice.
+//! watermark back, by at most one full IQ queue (about 0.44 s at
+//! 2.4 MS/s); a voice event that arrives after the watermark has passed
+//! it is dropped and counted (see [`ChannelManager::late_voice_events`]),
+//! so a grant is never applied before earlier voice.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::thread;
