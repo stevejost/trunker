@@ -9,7 +9,15 @@ use crate::p25::consts::{FRAME_SYNC, FRAME_SYNC_BITS};
 use crate::p25::types::Dibit;
 
 /// Number of dibits in the frame sync pattern.
-const SYNC_DIBITS: usize = FRAME_SYNC_BITS / 2;
+pub const SYNC_DIBITS: usize = FRAME_SYNC_BITS / 2;
+
+/// Positions of the +3 symbols (dibit 01) in the frame sync, first sent
+/// first (TIA-102.BAAA-B §7.3).
+const SYNC_POSITIVE_INDICES: [usize; 11] = [0, 1, 2, 3, 4, 6, 7, 10, 11, 16, 18];
+
+/// Positions of the -3 symbols (dibit 11) in the frame sync, first sent
+/// first.
+const SYNC_NEGATIVE_INDICES: [usize; 13] = [5, 8, 9, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23];
 
 /// Mask of the 48 bits the detector's shift register holds.
 const SYNC_MASK: u64 = (1 << FRAME_SYNC_BITS) - 1;
@@ -209,6 +217,23 @@ pub fn sync_pattern_to_dibits() -> [Dibit; SYNC_DIBITS] {
     dibits
 }
 
+/// The mean received level of the frame sync's +3 symbols and of its -3
+/// symbols, as `(positive, negative)`, from `levels`, whose last
+/// [`SYNC_DIBITS`] entries are the sync's symbols in the order received.
+/// A slicer calibrates its thresholds from them.
+///
+/// Returns `None` when `levels` holds fewer than [`SYNC_DIBITS`] symbols.
+pub fn outer_levels_from_sync(levels: &[f32]) -> Option<(f32, f32)> {
+    let start = levels.len().checked_sub(SYNC_DIBITS)?;
+    let sync = &levels[start..];
+    let positive_sum: f32 = SYNC_POSITIVE_INDICES.iter().map(|&i| sync[i]).sum();
+    let negative_sum: f32 = SYNC_NEGATIVE_INDICES.iter().map(|&i| sync[i]).sum();
+    Some((
+        positive_sum / SYNC_POSITIVE_INDICES.len() as f32,
+        negative_sum / SYNC_NEGATIVE_INDICES.len() as f32,
+    ))
+}
+
 /// Symbols in a logical link data unit (LDU1 or LDU2), from the start of
 /// its frame sync to the start of the next: 1728 bits, 180 ms
 /// (TIA-102.BAAA-B §7.2.2).
@@ -337,6 +362,34 @@ mod tests {
         (0..SYNC_DIBITS)
             .map(|i| Dibit::new(((word >> (2 * (SYNC_DIBITS - 1 - i))) & 0x03) as u8))
             .collect()
+    }
+
+    #[test]
+    fn sync_level_indices_are_the_patterns_outer_symbols() {
+        let pattern = sync_pattern_to_dibits();
+        let with_bits = |bits: u8| -> Vec<usize> {
+            (0..SYNC_DIBITS)
+                .filter(|&i| pattern[i].bits() == bits)
+                .collect()
+        };
+        assert_eq!(with_bits(0b01), SYNC_POSITIVE_INDICES);
+        assert_eq!(with_bits(0b11), SYNC_NEGATIVE_INDICES);
+    }
+
+    #[test]
+    fn outer_levels_are_the_means_of_the_last_sync() {
+        let level = |dibit: &Dibit| if dibit.bits() == 0b01 { 2.0 } else { -1.0 };
+        // A leading junk symbol, then the sync at +2 / -1.
+        let levels: Vec<f32> = std::iter::once(9.0)
+            .chain(sync_dibits().iter().map(level))
+            .collect();
+        assert_eq!(outer_levels_from_sync(&levels), Some((2.0, -1.0)));
+    }
+
+    #[test]
+    fn outer_levels_need_a_whole_sync() {
+        assert_eq!(outer_levels_from_sync(&[1.0; SYNC_DIBITS - 1]), None);
+        assert_eq!(outer_levels_from_sync(&[]), None);
     }
 
     /// Whether a detector with limit `max_bit_errors` reports a sync on

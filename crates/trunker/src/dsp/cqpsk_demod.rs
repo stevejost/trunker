@@ -23,18 +23,11 @@ use super::probe::{NoProbe, Probe};
 use super::quality::level_error;
 use super::rrc_filter::ComplexRrcFilter;
 use super::slicer::DibitSlicer;
-use super::sync::{LDU_SYMBOLS, QuadrantRotation, SyncDetector};
+use super::sync::{
+    LDU_SYMBOLS, QuadrantRotation, SYNC_DIBITS, SyncDetector, outer_levels_from_sync,
+};
 use super::timing::SymbolEvent;
 use crate::params::ReceiverParams;
-
-/// Number of dibits in the frame sync pattern.
-const SYNC_DIBITS: usize = 24;
-
-/// Indices of dibit 01 (+3 deviation) positions in the sync pattern.
-const SYNC_POSITIVE_INDICES: [usize; 11] = [0, 1, 2, 3, 4, 6, 7, 10, 11, 16, 18];
-
-/// Indices of dibit 11 (-3 deviation) positions in the sync pattern.
-const SYNC_NEGATIVE_INDICES: [usize; 13] = [5, 8, 9, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23];
 
 /// Most bit errors in a frame sync whose symbols recalibrate the slicer:
 /// 3, as strict as the frame sync rule before #156.
@@ -426,20 +419,9 @@ impl CqpskDemodulator {
 
     /// Calibrate slicer thresholds from the sync pattern samples.
     fn calibrate_from_sync(&mut self) {
-        if self.sync_samples.len() < SYNC_DIBITS {
-            return;
+        if let Some((positive, negative)) = outer_levels_from_sync(&self.sync_samples) {
+            self.slicer.calibrate(positive, negative);
         }
-
-        let start = self.sync_samples.len() - SYNC_DIBITS;
-        let sync_slice = &self.sync_samples[start..];
-
-        let positive_sum: f32 = SYNC_POSITIVE_INDICES.iter().map(|&i| sync_slice[i]).sum();
-        let negative_sum: f32 = SYNC_NEGATIVE_INDICES.iter().map(|&i| sync_slice[i]).sum();
-
-        let positive_avg = positive_sum / SYNC_POSITIVE_INDICES.len() as f32;
-        let negative_avg = negative_sum / SYNC_NEGATIVE_INDICES.len() as f32;
-
-        self.slicer.calibrate(positive_avg, negative_avg);
     }
 }
 

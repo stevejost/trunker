@@ -9,20 +9,11 @@ use crate::p25::types::Dibit;
 
 use super::probe::{NoProbe, Probe};
 use super::slicer::DibitSlicer;
-use super::sync::SyncDetector;
+use super::sync::{SYNC_DIBITS, SyncDetector, outer_levels_from_sync};
 use crate::params::ReceiverParams;
 
 /// Number of baseband samples per symbol at 24 kHz output rate.
 const SAMPLES_PER_SYMBOL: usize = 5; // 24000 / 4800
-
-/// Number of dibits in the frame sync pattern.
-const SYNC_DIBITS: usize = 24;
-
-/// Indices of dibit 01 (+3 deviation) positions in the sync pattern.
-const SYNC_POSITIVE_INDICES: [usize; 11] = [0, 1, 2, 3, 4, 6, 7, 10, 11, 16, 18];
-
-/// Indices of dibit 11 (-3 deviation) positions in the sync pattern.
-const SYNC_NEGATIVE_INDICES: [usize; 13] = [5, 8, 9, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23];
 
 /// Soft levels per unit of slicer threshold spread (`upper - lower`):
 /// the outer levels (±3) sit 0.75 spreads either side of mid, so one
@@ -178,20 +169,9 @@ impl SymbolTiming {
 
     /// Calibrate slicer thresholds from the sync pattern samples.
     fn calibrate_from_sync(&mut self) {
-        if self.sync_samples.len() < SYNC_DIBITS {
-            return;
+        if let Some((positive, negative)) = outer_levels_from_sync(&self.sync_samples) {
+            self.slicer.calibrate(positive, negative);
         }
-
-        let start = self.sync_samples.len() - SYNC_DIBITS;
-        let sync_slice = &self.sync_samples[start..];
-
-        let positive_sum: f32 = SYNC_POSITIVE_INDICES.iter().map(|&i| sync_slice[i]).sum();
-        let negative_sum: f32 = SYNC_NEGATIVE_INDICES.iter().map(|&i| sync_slice[i]).sum();
-
-        let positive_avg = positive_sum / SYNC_POSITIVE_INDICES.len() as f32;
-        let negative_avg = negative_sum / SYNC_NEGATIVE_INDICES.len() as f32;
-
-        self.slicer.calibrate(positive_avg, negative_avg);
     }
 }
 
@@ -344,15 +324,5 @@ mod tests {
     #[test]
     fn symbol_rate_is_4800() {
         assert_eq!(SymbolTiming::symbol_rate(), 4800);
-    }
-
-    #[test]
-    fn sync_positive_and_negative_indices_are_complete() {
-        let mut all_indices: Vec<usize> = Vec::new();
-        all_indices.extend_from_slice(&SYNC_POSITIVE_INDICES);
-        all_indices.extend_from_slice(&SYNC_NEGATIVE_INDICES);
-        all_indices.sort();
-        let expected: Vec<usize> = (0..SYNC_DIBITS).collect();
-        assert_eq!(all_indices, expected);
     }
 }
