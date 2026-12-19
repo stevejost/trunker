@@ -2148,11 +2148,11 @@ mod tests {
         let mut manager = ChannelManager::new(make_config());
         let ident_table = make_ident_table();
 
-        let grant = make_motorola_grant_tsbk(0x6009, 3705, 9_030_523);
+        let grant = make_motorola_grant_tsbk(0x6009, 3705, 1002);
         manager.handle_grants(&voice_grants(&grant, &ident_table));
 
         assert_eq!(manager.active_channel_count(), 1);
-        assert_eq!(channel_metadata(&manager, 0x6009), (3705, 9_030_523));
+        assert_eq!(channel_metadata(&manager, 0x6009), (3705, 1002));
     }
 
     #[test]

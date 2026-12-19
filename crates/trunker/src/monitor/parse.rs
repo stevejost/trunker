@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn parse_group_voice_grant() {
-        let json = r#"{"nac":"0x5FC","opcode":"0x00","name":"GRP_V_CH_GRANT","last_block":false,"manufacturer_id":144,"channel":3851,"frequency":null,"talkgroup":3851,"source":985871}"#;
+        let json = r#"{"nac":"0x5FC","opcode":"0x00","name":"GRP_V_CH_GRANT","last_block":false,"manufacturer_id":144,"channel":3851,"frequency":null,"talkgroup":3851,"source":1001}"#;
         let msg = parse_json_line(json).unwrap();
         assert_eq!(
             msg,
@@ -349,7 +349,7 @@ mod tests {
                 channel: 3851,
                 frequency: None,
                 talkgroup: 3851,
-                source: 985871,
+                source: 1001,
             }
         );
     }
@@ -429,7 +429,7 @@ mod tests {
     #[test]
     fn parse_ack_rsp_fne_as_other() {
         // Opcode 0x20 is ACK_RSP_FNE, not an identifier update.
-        let json = r#"{"nac":"0x5FC","opcode":"0x20","name":"ACK_RSP_FNE","last_block":true,"manufacturer_id":0,"additional_info_valid":true,"service_type":35,"source":16777213,"wacn":null,"system_id":null,"target":9051988}"#;
+        let json = r#"{"nac":"0x5FC","opcode":"0x20","name":"ACK_RSP_FNE","last_block":true,"manufacturer_id":0,"additional_info_valid":true,"service_type":35,"source":16777213,"wacn":null,"system_id":null,"target":1003}"#;
         let msg = parse_json_line(json).unwrap();
         assert_eq!(
             msg,
@@ -473,14 +473,14 @@ mod tests {
 
     #[test]
     fn parse_supergroup_grant_as_group_voice_grant() {
-        let json = r#"{"nac":"0x5FC","opcode":"0x02","name":"MOT_GRG_CN_GRANT","last_block":true,"manufacturer_id":144,"service_options":0,"channel":207,"frequency":852.3,"supergroup":3705,"source":9030523}"#;
+        let json = r#"{"nac":"0x5FC","opcode":"0x02","name":"MOT_GRG_CN_GRANT","last_block":true,"manufacturer_id":144,"service_options":0,"channel":207,"frequency":852.3,"supergroup":3705,"source":1002}"#;
         assert_eq!(
             parse_json_line(json).unwrap(),
             ParsedMessage::GroupVoiceGrant {
                 channel: 207,
                 frequency: Some(852.3),
                 talkgroup: 3705,
-                source: 9030523,
+                source: 1002,
             }
         );
     }

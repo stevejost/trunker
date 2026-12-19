@@ -1752,7 +1752,7 @@ mod tests {
 
     #[test]
     fn json_motorola_group_regroup_channel_grant() {
-        let data = [0x82, 0x90, 0x00, 0x00, 0xCF, 0x0E, 0x79, 0x89, 0xCB, 0x7B];
+        let data = [0x82, 0x90, 0x00, 0x00, 0xCF, 0x0E, 0x79, 0x23, 0x45, 0x67];
         let v = json_value(&data, &srrcs_ident_table());
 
         assert_eq!(v["name"], "MOT_GRG_CN_GRANT");
@@ -1764,7 +1764,7 @@ mod tests {
         assert_eq!(v["channel"], 207);
         assert_eq!(v["frequency"], 852.3);
         assert_eq!(v["supergroup"], 3705);
-        assert_eq!(v["source"], 9_030_523);
+        assert_eq!(v["source"], 0x234567);
     }
 
     #[test]
@@ -1887,12 +1887,12 @@ mod tests {
     #[test]
     fn json_protected_tsbk_is_raw() {
         // P = 1 over GRP_V_CH_GRANT's opcode bits: nothing is decoded.
-        let data = [0xC0, 0x00, 0x04, 0x01, 0x59, 0x0D, 0xF9, 0x89, 0x81, 0xEA];
+        let data = [0xC0, 0x00, 0x04, 0x01, 0x59, 0x0D, 0xF9, 0x12, 0x34, 0x56];
         let v = json_value(&data, &srrcs_ident_table());
 
         assert_eq!(v["name"], "PROTECTED");
         assert_eq!(v["opcode"], "0x00");
-        assert_eq!(v["data"], "0401590DF98981EA");
+        assert_eq!(v["data"], "0401590DF9123456");
         for field in ["channel", "frequency", "talkgroup", "source", "emergency"] {
             assert!(v.get(field).is_none(), "{field} must not be decoded: {v}");
         }
@@ -1900,7 +1900,7 @@ mod tests {
 
     #[test]
     fn json_clear_tsbk_is_decoded() {
-        let data = [0x80, 0x00, 0x04, 0x01, 0x59, 0x0D, 0xF9, 0x89, 0x81, 0xEA];
+        let data = [0x80, 0x00, 0x04, 0x01, 0x59, 0x0D, 0xF9, 0x12, 0x34, 0x56];
         let v = json_value(&data, &srrcs_ident_table());
         assert_eq!(v["name"], "GRP_V_CH_GRANT");
         assert!(v.get("data").is_none(), "{v}");
@@ -1917,7 +1917,7 @@ mod tests {
 
     #[test]
     fn json_sndcp_data_channel_grant() {
-        let data = [0x94, 0x00, 0x00, 0x00, 0x07, 0xFF, 0xFF, 0x8A, 0x1F, 0x74];
+        let data = [0x94, 0x00, 0x00, 0x00, 0x07, 0xFF, 0xFF, 0x34, 0x56, 0x78];
         let v = json_value(&data, &srrcs_ident_table());
 
         assert_eq!(v["name"], "SNDCP_DATA_CH_GRANT");
@@ -1926,7 +1926,7 @@ mod tests {
         assert_eq!(v["receive_channel"], 0xFFFF);
         // Channel (R) = $FFFF: the implicit uplink, 45 MHz below.
         assert_eq!(v["receive_frequency"], 806.05);
-        assert_eq!(v["target"], 0x8A1F74);
+        assert_eq!(v["target"], 0x345678);
         assert_eq!(v["service_options"], 0);
         assert_eq!(v["encrypted"], false);
         assert_eq!(v["nsapi"], 0);
@@ -2087,7 +2087,7 @@ mod tests {
 
     #[test]
     fn json_acknowledge_response_fne_unit() {
-        let data = [0xA0, 0x00, 0xA3, 0x00, 0xFF, 0xFF, 0xFD, 0x8A, 0x1F, 0x74];
+        let data = [0xA0, 0x00, 0xA3, 0x00, 0xFF, 0xFF, 0xFD, 0x34, 0x56, 0x78];
         let v = json_value(&data, &IdentTable::new());
 
         assert_eq!(v["name"], "ACK_RSP_FNE");
@@ -2097,12 +2097,12 @@ mod tests {
         assert_eq!(v["source"], 0xFFFFFD);
         assert!(v["wacn"].is_null());
         assert!(v["system_id"].is_null());
-        assert_eq!(v["target"], 0x8A1F74);
+        assert_eq!(v["target"], 0x345678);
     }
 
     #[test]
     fn json_acknowledge_response_fne_emergency_alarm() {
-        let data = [0xA0, 0x00, 0xA7, 0x00, 0x8A, 0x1F, 0x74, 0x8A, 0x1F, 0x74];
+        let data = [0xA0, 0x00, 0xA7, 0x00, 0x34, 0x56, 0x78, 0x34, 0x56, 0x78];
         let v = json_value(&data, &IdentTable::new());
 
         assert_eq!(v["service_type"], 0x27);
@@ -2111,7 +2111,7 @@ mod tests {
 
     #[test]
     fn json_acknowledge_response_fne_system() {
-        let data = [0xA0, 0x00, 0xE9, 0xBE, 0xE0, 0x05, 0xF2, 0x8A, 0x29, 0x51];
+        let data = [0xA0, 0x00, 0xE9, 0xBE, 0xE0, 0x05, 0xF2, 0x45, 0x67, 0x89];
         let v = json_value(&data, &IdentTable::new());
 
         assert!(v["source"].is_null());
@@ -2121,7 +2121,7 @@ mod tests {
 
     #[test]
     fn json_deny_response() {
-        let data = [0xA7, 0x00, 0x80, 0x77, 0x00, 0x0E, 0xBD, 0x89, 0xDD, 0xD6];
+        let data = [0xA7, 0x00, 0x80, 0x77, 0x00, 0x0E, 0xBD, 0x56, 0x78, 0x9A];
         let v = json_value(&data, &IdentTable::new());
 
         assert_eq!(v["name"], "DENY_RSP");
@@ -2134,13 +2134,13 @@ mod tests {
 
     #[test]
     fn json_telephone_interconnect_grant_update() {
-        let data = [0x89, 0x00, 0x80, 0x00, 0x07, 0x02, 0x58, 0x8A, 0x1F, 0x74];
+        let data = [0x89, 0x00, 0x80, 0x00, 0x07, 0x02, 0x58, 0x34, 0x56, 0x78];
         let v = json_value(&data, &srrcs_ident_table());
 
         assert_eq!(v["name"], "TELE_INT_CH_GRANT_UPDT");
         assert_eq!(v["frequency"], 851.05);
         assert_eq!(v["call_timer_ms"], 60_000);
-        assert_eq!(v["target"], 0x8A1F74);
+        assert_eq!(v["target"], 0x345678);
     }
 
     #[test]
@@ -2457,7 +2457,7 @@ mod tests {
             id: crate::call_tracker::CallId::new(12),
             frequency: Frequency::from_hz(851_625_000),
             talkgroup: TalkgroupId::new(3277),
-            source: Some(SourceId::new(9_025_055)),
+            source: Some(SourceId::new(1001)),
             service_options: Some(ServiceOptions::new(0x04)),
             quality: sample_call_quality(),
         };
@@ -2466,7 +2466,7 @@ mod tests {
             line,
             concat!(
                 r#"{"type":"call_quality","call_id":12,"frequency":851.625,"talkgroup":3277,"#,
-                r#""source":9025055,"encrypted":false,"#,
+                r#""source":1001,"encrypted":false,"#,
                 r#""grant_options":{"service_options":4,"emergency":false,"encrypted":false,"#,
                 r#""duplex":false,"packet":false,"priority":4},"frames_expected":640,"clean":300,"#,
                 r#""corrected":250,"repeated":40,"muted":0,"silence":2,"lost":48,"#,

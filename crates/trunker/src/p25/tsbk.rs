@@ -1287,9 +1287,9 @@ mod tests {
         make_tsbk_with_crc(&data)
     }
 
-    /// Bytes 2-9 of a real SRRCS GRP_V_CH_GRANT: options 0x04, channel
-    /// 345, talkgroup 3605, source 9090037.
-    const SRRCS_GRANT_BODY: [u8; 8] = [0x04, 0x01, 0x59, 0x0E, 0x15, 0x8A, 0xB3, 0xF5];
+    /// Bytes 2-9 of an SRRCS GRP_V_CH_GRANT: options 0x04, channel 345,
+    /// talkgroup 3605, synthetic source 0x123456.
+    const SRRCS_GRANT_BODY: [u8; 8] = [0x04, 0x01, 0x59, 0x0E, 0x15, 0x12, 0x34, 0x56];
 
     fn assert_srrcs_grant(payload: &TsbkPayload) {
         match payload {
@@ -1302,7 +1302,7 @@ mod tests {
                 assert_eq!(*service_options, ServiceOptions::new(0x04));
                 assert_eq!(channel.value(), 345);
                 assert_eq!(talkgroup.value(), 3605);
-                assert_eq!(source.value(), 9_090_037);
+                assert_eq!(source.value(), 0x123456);
             }
             other => panic!("expected GroupVoiceChannelGrant, got {other:?}"),
         }
@@ -1395,7 +1395,7 @@ mod tests {
 
     #[test]
     fn parse_motorola_group_regroup_channel_grant() {
-        let body = [0x00, 0x00, 0xCF, 0x0E, 0x79, 0x89, 0xCB, 0x7B];
+        let body = [0x00, 0x00, 0xCF, 0x0E, 0x79, 0x23, 0x45, 0x67];
         let parsed = parse(&make_tsbk(0x82, MFID_MOTOROLA, body)).unwrap();
         assert_eq!(parsed.header.message_name(), "MOT_GRG_CN_GRANT");
         match parsed.payload {
@@ -1408,7 +1408,7 @@ mod tests {
                 assert_eq!(service_options, 0);
                 assert_eq!(channel.value(), 207);
                 assert_eq!(supergroup.value(), 3705);
-                assert_eq!(source.value(), 9_030_523);
+                assert_eq!(source.value(), 0x234567);
             }
             other => panic!("expected MotorolaGroupRegroupChannelGrant, got {other:?}"),
         }
@@ -1591,7 +1591,7 @@ mod tests {
 
     #[test]
     fn parse_unchecked_dispatches_on_motorola_mfid() {
-        let body = [0x00, 0x00, 0xCF, 0x0E, 0x79, 0x89, 0xCB, 0x7B];
+        let body = [0x00, 0x00, 0xCF, 0x0E, 0x79, 0x23, 0x45, 0x67];
         let mut tsbk = make_tsbk(0x82, MFID_MOTOROLA, body);
         tsbk[10..].copy_from_slice(&[0xD7, 0xD7]);
         assert!(parse(&tsbk).is_err(), "the CRC must be bad for this test");
@@ -2244,8 +2244,8 @@ mod tests {
 
     #[test]
     fn parse_telephone_interconnect_grant_update() {
-        // options 0x80, channel 0x0115, call timer 600 (60 s), target 0x8A1F74
-        let body = [0x80, 0x01, 0x15, 0x02, 0x58, 0x8A, 0x1F, 0x74];
+        // options 0x80, channel 0x0115, call timer 600 (60 s), target 0x345678
+        let body = [0x80, 0x01, 0x15, 0x02, 0x58, 0x34, 0x56, 0x78];
         let parsed = parse(&make_tsbk(0x89, MFID_STANDARD, body)).unwrap();
         assert_eq!(parsed.header.message_name(), "TELE_INT_CH_GRANT_UPDT");
         match parsed.payload {
@@ -2259,7 +2259,7 @@ mod tests {
                 assert!(service_options.emergency());
                 assert_eq!(channel.value(), 0x0115);
                 assert_eq!(call_timer, Duration::from_secs(60));
-                assert_eq!(target.value(), 0x8A1F74);
+                assert_eq!(target.value(), 0x345678);
             }
             other => panic!("expected TelephoneInterconnectChannelGrantUpdate, got {other:?}"),
         }
@@ -2268,8 +2268,8 @@ mod tests {
     #[test]
     fn parse_sndcp_data_channel_grant() {
         // SRRCS: options 0, transmit channel 7, receive channel $FFFF,
-        // target 0x8A1F74.
-        let body = [0x00, 0x00, 0x07, 0xFF, 0xFF, 0x8A, 0x1F, 0x74];
+        // target 0x345678.
+        let body = [0x00, 0x00, 0x07, 0xFF, 0xFF, 0x34, 0x56, 0x78];
         let parsed = parse(&make_tsbk(0x94, MFID_STANDARD, body)).unwrap();
         assert_eq!(parsed.header.message_name(), "SNDCP_DATA_CH_GRANT");
         match parsed.payload {
@@ -2282,7 +2282,7 @@ mod tests {
                 assert_eq!(service_options.raw(), 0);
                 assert_eq!(transmit_channel.value(), 0x0007);
                 assert!(receive_channel.is_implicit());
-                assert_eq!(target.value(), 0x8A1F74);
+                assert_eq!(target.value(), 0x345678);
                 let table = srrcs_ident_table();
                 let frequency = table.resolve_frequency(transmit_channel).unwrap();
                 assert_eq!(frequency.hz(), 851_050_000);
@@ -2369,8 +2369,8 @@ mod tests {
     #[test]
     fn parse_acknowledge_response_fne_unit_address() {
         // SRRCS: AIV=1, EX=0, service 0x23 (CAN_SRV_REQ), source $FFFFFD,
-        // target 0x8A1F74.
-        let body = [0xA3, 0x00, 0xFF, 0xFF, 0xFD, 0x8A, 0x1F, 0x74];
+        // target 0x345678.
+        let body = [0xA3, 0x00, 0xFF, 0xFF, 0xFD, 0x34, 0x56, 0x78];
         let parsed = parse(&make_tsbk(0xA0, MFID_STANDARD, body)).unwrap();
         assert_eq!(parsed.header.message_name(), "ACK_RSP_FNE");
         match parsed.payload {
@@ -2383,7 +2383,7 @@ mod tests {
                 assert!(additional_info_valid);
                 assert_eq!(service_type, 0x23);
                 assert_eq!(address, AcknowledgedAddress::Unit(SourceId::new(0xFFFFFD)));
-                assert_eq!(target.value(), 0x8A1F74);
+                assert_eq!(target.value(), 0x345678);
             }
             other => panic!("expected AcknowledgeResponseFne, got {other:?}"),
         }
@@ -2392,8 +2392,8 @@ mod tests {
     #[test]
     fn parse_acknowledge_response_fne_system_address() {
         // AIV=1, EX=1, service 0x29 (GRP_AFF_Q_RSP), WACN 0xBEE00,
-        // system 0x5F2, target 0x8A2951.
-        let body = [0xE9, 0xBE, 0xE0, 0x05, 0xF2, 0x8A, 0x29, 0x51];
+        // system 0x5F2, target 0x456789.
+        let body = [0xE9, 0xBE, 0xE0, 0x05, 0xF2, 0x45, 0x67, 0x89];
         let parsed = parse(&make_tsbk(0xA0, MFID_STANDARD, body)).unwrap();
         match parsed.payload {
             TsbkPayload::AcknowledgeResponseFne {
@@ -2410,7 +2410,7 @@ mod tests {
                         system_id: SystemId::new(0x5F2),
                     }
                 );
-                assert_eq!(target.value(), 0x8A2951);
+                assert_eq!(target.value(), 0x456789);
             }
             other => panic!("expected AcknowledgeResponseFne, got {other:?}"),
         }
@@ -2418,9 +2418,9 @@ mod tests {
 
     #[test]
     fn acknowledged_emergency_alarm_has_service_type_0x27() {
-        // AIV=1, EX=0, service $27 (EMRG_ALRM_REQ), source 0x8A1F74,
-        // target 0x8A1F74.
-        let body = [0xA7, 0x00, 0x8A, 0x1F, 0x74, 0x8A, 0x1F, 0x74];
+        // AIV=1, EX=0, service $27 (EMRG_ALRM_REQ), source 0x345678,
+        // target 0x345678.
+        let body = [0xA7, 0x00, 0x34, 0x56, 0x78, 0x34, 0x56, 0x78];
         let parsed = parse(&make_tsbk(0xA0, MFID_STANDARD, body)).unwrap();
         match parsed.payload {
             TsbkPayload::AcknowledgeResponseFne { service_type, .. } => {
@@ -2433,7 +2433,7 @@ mod tests {
     #[test]
     fn ack_rsp_fne_does_not_update_ident_table() {
         // The old IDENT_UP reading of 0x20 produced a 21 GHz base frequency.
-        let body = [0xA3, 0x00, 0xFF, 0xFF, 0xFD, 0x8A, 0x1F, 0x74];
+        let body = [0xA3, 0x00, 0xFF, 0xFF, 0xFD, 0x34, 0x56, 0x78];
         let parsed = parse(&make_tsbk(0xA0, MFID_STANDARD, body)).unwrap();
         let mut table = IdentTable::new();
         assert!(!table.update(&parsed));
@@ -2442,8 +2442,8 @@ mod tests {
     #[test]
     fn parse_deny_response() {
         // SRRCS: AIV=1, service 0x00 (GRP_V_REQ), reason 0x77, additional
-        // = talkgroup 3773, target 0x89DDD6.
-        let body = [0x80, 0x77, 0x00, 0x0E, 0xBD, 0x89, 0xDD, 0xD6];
+        // = talkgroup 3773, target 0x56789A.
+        let body = [0x80, 0x77, 0x00, 0x0E, 0xBD, 0x56, 0x78, 0x9A];
         let parsed = parse(&make_tsbk(0xA7, MFID_STANDARD, body)).unwrap();
         assert_eq!(parsed.header.opcode, TsbkOpcode::DenyResponse);
         assert_eq!(parsed.header.message_name(), "DENY_RSP");
@@ -2459,7 +2459,7 @@ mod tests {
                 assert_eq!(service_type, 0x00);
                 assert_eq!(reason, 0x77);
                 assert_eq!(additional.value(), 3773);
-                assert_eq!(target.value(), 0x89DDD6);
+                assert_eq!(target.value(), 0x56789A);
             }
             other => panic!("expected DenyResponse, got {other:?}"),
         }
@@ -2488,7 +2488,7 @@ mod tests {
     #[test]
     fn group_affiliation_value_is_the_low_two_bits() {
         // lg=0, reserved bits 4-5 set, gav=2: only bits 1-0 are the GAV.
-        let body = [0x32, 0x00, 0x00, 0x0D, 0xF9, 0x8A, 0xB8, 0x87];
+        let body = [0x32, 0x00, 0x00, 0x0D, 0xF9, 0x67, 0x89, 0xAB];
         let parsed = parse(&make_tsbk(0xA8, MFID_STANDARD, body)).unwrap();
         match parsed.payload {
             TsbkPayload::GroupAffiliationResponse {

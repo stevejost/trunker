@@ -8,7 +8,9 @@ use trunker::monitor::state::MonitorState;
 /// Feed all 1219 lines from the SRRCS CQPSK sample through MonitorState.
 ///
 /// The sample is `p25 cc --modulation cqpsk` on the SRRCS control channel
-/// recording, regenerated after the opcode audit (#118).
+/// recording, regenerated after the opcode audit (#118). Its unit IDs
+/// (source, target, source_id, source_address) were then replaced with
+/// synthetic ones from 2001 up (#199); special addresses are unchanged.
 fn load_sample_state() -> MonitorState {
     let mut state = MonitorState::new(Duration::from_secs(3));
     let jsonl = include_str!("../../../samples/op25_reference/trunker_cqpsk_output.jsonl");
@@ -189,11 +191,11 @@ fn frequency_resolution_works_after_ident_table_populated() {
     );
 }
 
-// --- Parse module tests with real sample lines ---
+// --- Parse module tests with sample lines (synthetic unit IDs) ---
 
 #[test]
 fn parse_real_group_voice_grant() {
-    let line = r#"{"nac":"0x5FC","opcode":"0x00","name":"GRP_V_CH_GRANT","last_block":true,"manufacturer_id":0,"channel":433,"frequency":null,"talkgroup":2821,"source":9180201}"#;
+    let line = r#"{"nac":"0x5FC","opcode":"0x00","name":"GRP_V_CH_GRANT","last_block":true,"manufacturer_id":0,"channel":433,"frequency":null,"talkgroup":2821,"source":2001}"#;
     let msg = parse_json_line(line).unwrap();
     match msg {
         ParsedMessage::GroupVoiceGrant {
@@ -204,7 +206,7 @@ fn parse_real_group_voice_grant() {
         } => {
             assert_eq!(channel, 433);
             assert_eq!(talkgroup, 2821);
-            assert_eq!(source, 9180201);
+            assert_eq!(source, 2001);
             assert!(frequency.is_none());
         }
         other => panic!("expected GroupVoiceGrant, got {other:?}"),
@@ -331,7 +333,7 @@ fn parse_unknown_opcode_from_sample() {
 #[test]
 fn parse_grant_with_resolved_frequency() {
     // Grants after the first IDEN_UP have resolved frequencies
-    let line = r#"{"nac":"0x5FC","opcode":"0x00","name":"GRP_V_CH_GRANT","last_block":true,"manufacturer_id":0,"channel":433,"frequency":853.7125,"talkgroup":2821,"source":9180201}"#;
+    let line = r#"{"nac":"0x5FC","opcode":"0x00","name":"GRP_V_CH_GRANT","last_block":true,"manufacturer_id":0,"channel":433,"frequency":853.7125,"talkgroup":2821,"source":2001}"#;
     let msg = parse_json_line(line).unwrap();
     match msg {
         ParsedMessage::GroupVoiceGrant {
@@ -343,7 +345,7 @@ fn parse_grant_with_resolved_frequency() {
             assert_eq!(channel, 433);
             assert!((frequency.unwrap() - 853.7125).abs() < 0.001);
             assert_eq!(talkgroup, 2821);
-            assert_eq!(source, 9180201);
+            assert_eq!(source, 2001);
         }
         other => panic!("expected GroupVoiceGrant, got {other:?}"),
     }
