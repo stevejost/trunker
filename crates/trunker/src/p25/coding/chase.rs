@@ -292,6 +292,9 @@ mod monte_carlo {
         soft_undetected: u64,
         /// Chase-2 was wrong where hard decoding was right.
         soft_induced: u64,
+        /// Chase-2 reported t or fewer errors for a codeword other than
+        /// the hard decoder's: must never happen.
+        within_radius_not_hard: u64,
         /// Soft ML (every codeword) was wrong; counted only on request.
         ml_wrong: u64,
     }
@@ -347,7 +350,8 @@ mod monte_carlo {
         for _ in 0..words {
             let sent = (code.encode)(rng.random::<u32>() & ((1 << code.data_bits) - 1));
             let (word, reliabilities) = receive::<N>(sent, &noise, reliability, &mut rng);
-            let hard_wrong = (code.nearest)(word) != sent;
+            let hard = (code.nearest)(word);
+            let hard_wrong = hard != sent;
             let (unguarded, _) = decode_with_margin(word, &reliabilities, code.nearest, 0.0);
             let (soft, soft_errors) =
                 decode_with_margin(word, &reliabilities, code.nearest, OVERRIDE_MARGIN);
@@ -357,6 +361,7 @@ mod monte_carlo {
             counts.soft_wrong += u64::from(soft != sent);
             counts.soft_undetected += u64::from(soft != sent && soft_errors <= code.radius);
             counts.soft_induced += u64::from(!hard_wrong && soft != sent);
+            counts.within_radius_not_hard += u64::from(soft_errors <= code.radius && soft != hard);
             if with_ml {
                 let ml = maximum_likelihood(word, &reliabilities, &codewords);
                 counts.ml_wrong += u64::from(ml != sent);
@@ -413,19 +418,19 @@ mod monte_carlo {
 
     #[test]
     fn chase_adds_no_undetected_errors() {
-        // Every wrong codeword Chase-2 reports with t or fewer errors is
-        // the hard decoder's own, even when the reliabilities say nothing.
+        // Every codeword Chase-2 reports with t or fewer errors is the
+        // hard decoder's own, even when the reliabilities say nothing: a
+        // soft choice the hard decoder would not make is always counted
+        // above t.
         for counts in [
             run::<23>(&GOLAY, 2.0, Reliability::Uninformative, 5_000, false, 5),
             run::<15>(&HAMMING, 2.0, Reliability::Uninformative, 5_000, false, 6),
             run::<23>(&GOLAY, 2.0, Reliability::Matched, 5_000, false, 7),
             run::<15>(&HAMMING, 2.0, Reliability::Matched, 5_000, false, 8),
         ] {
-            assert!(
-                counts.soft_undetected + counts.soft_induced <= counts.soft_wrong,
-                "{counts:?}"
-            );
-            assert!(counts.soft_undetected <= counts.hard_wrong, "{counts:?}");
+            assert_eq!(counts.within_radius_not_hard, 0, "{counts:?}");
+            // The test sees soft choices that differ from hard ones.
+            assert!(counts.soft_wrong != counts.hard_wrong, "{counts:?}");
         }
     }
 

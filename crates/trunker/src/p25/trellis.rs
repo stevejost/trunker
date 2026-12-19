@@ -373,6 +373,49 @@ mod tests {
         );
     }
 
+    /// Bit errors between two coded blocks.
+    fn hamming_distance(a: &[Dibit; CODING_DIBITS], b: &[Dibit; CODING_DIBITS]) -> u32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x.bits() ^ y.bits()).count_ones())
+            .sum()
+    }
+
+    #[test]
+    fn hard_decode_finds_a_nearest_codeword() {
+        use rand::rngs::SmallRng;
+        use rand::{Rng, SeedableRng};
+        // A maximum-likelihood decoder's codeword (every encoded payload
+        // ends in state 0) is never farther from the received block than
+        // the one sent, and no other payload one dibit away is nearer.
+        let mut rng = SmallRng::seed_from_u64(241);
+        for bit_error_percent in [0u32, 2, 5, 10, 50] {
+            for _ in 0..100 {
+                let sent: [Dibit; TSBK_DIBITS] =
+                    std::array::from_fn(|_| Dibit::new(rng.random_range(0..4)));
+                let coded = encode(&sent);
+                let received: [Dibit; CODING_DIBITS] = std::array::from_fn(|i| {
+                    let flip = (0..2).fold(0, |flip, bit| {
+                        let error = rng.random_range(0..100) < bit_error_percent;
+                        flip | (u8::from(error) << bit)
+                    });
+                    Dibit::new(coded[i].bits() ^ flip)
+                });
+                let decoded = decode(&received);
+                let distance = hamming_distance(&encode(&decoded), &received);
+                assert!(distance <= hamming_distance(&coded, &received));
+                for at in 0..TSBK_DIBITS {
+                    for change in 1..4 {
+                        let mut neighbour = decoded;
+                        neighbour[at] = Dibit::new(decoded[at].bits() ^ change);
+                        let other = hamming_distance(&encode(&neighbour), &received);
+                        assert!(distance <= other, "{bit_error_percent}%: dibit {at}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn traceback_starts_from_state_zero_after_the_flush() {
         // Every state came from the next one up: from state 0 after the
