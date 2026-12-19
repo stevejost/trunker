@@ -377,6 +377,7 @@ fn decode(signal: &[Complex<f32>]) -> (Decoded, String) {
         heartbeat_seconds: 0,
         control_channels: vec![CONTROL_HZ],
         realtime: false,
+        investigate: None,
     };
     let reader = Cf32Reader::open(file.path(), SAMPLE_RATE).expect("open the capture");
     let mut source = SampleSource::Cf32(reader);

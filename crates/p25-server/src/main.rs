@@ -592,6 +592,7 @@ async fn main() -> Result<()> {
             heartbeat_seconds: 10,
             control_channels,
             realtime: false,
+            investigate: None,
         };
         trunker::decode::trunked::decode_trunked(
             &mut source,

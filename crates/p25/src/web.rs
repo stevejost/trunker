@@ -5,8 +5,10 @@
 //! One port serves the page (compiled into the binary, see [`http`]) and a
 //! WebSocket at `/ws` carrying web protocol v1:
 //!
-//! 1. a `hello` text message naming the protocol, the system and the
-//!    audio format (8 kHz mono `pcm_s16le` in 20 ms blocks);
+//! 1. a `hello` text message naming the protocol, the system, the
+//!    audio format (8 kHz mono `pcm_s16le` in 20 ms blocks) and whether
+//!    the investigate buffer is on: `investigate: {enabled, window_s}`
+//!    (#236). With it off the page disables its Investigate feature;
 //! 2. a `talkgroups` text message with the `--talkgroups` table (empty
 //!    without one);
 //! 3. a `patch_started` for every active supergroup patch (#174) and a
@@ -19,9 +21,14 @@
 //!    was displaced. Every call's audio goes to every client; the page
 //!    chooses what to play. Encrypted calls never carry audio (#161).
 //!
-//! Clients send nothing in v1. Each client has a bounded queue, as in
-//! [`hub`](crate::hub): the decode thread never waits for a client, and a
-//! client that falls behind is dropped (the page reconnects).
+//! A client may send one request, `{"type":"investigate","call_id":N}`:
+//! save the conversation of that call's talkgroup (see
+//! [`trunker::investigate`]). The answer goes to that client alone:
+//! `{"type":"investigate_reply","call_id":N,"accepted":true,"bundle":..,
+//! "talkgroup":..}`, or `"accepted":false` with a `reason`. Other text is
+//! ignored. Each client has a bounded queue, as in [`hub`](crate::hub):
+//! the decode thread never waits for a client, and a client that falls
+//! behind is dropped (the page reconnects).
 
 mod client;
 mod http;
@@ -35,8 +42,9 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use crossbeam_channel::bounded;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use trunker::call_stream::{CallAudio, CallEvent};
+use trunker::investigate::{InvestigateHandle, SaveRefusal};
 use trunker::patch::PatchEvent;
 use trunker_wire::{
     AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ, CallId, Event,
@@ -89,6 +97,38 @@ struct WebHello<'a> {
     version: u32,
     system: &'a str,
     audio: WebAudioFormat,
+    investigate: WebInvestigate,
+}
+
+/// Whether the investigate buffer is on, named in `hello`.
+#[derive(Serialize)]
+struct WebInvestigate {
+    enabled: bool,
+    /// The window in seconds; 0 when off.
+    window_s: u32,
+}
+
+/// A text message from the page; only `investigate` is understood.
+#[derive(Deserialize)]
+struct ClientRequest {
+    #[serde(rename = "type")]
+    kind: String,
+    call_id: Option<u64>,
+}
+
+/// The answer to an `investigate` request.
+#[derive(Debug, Serialize)]
+struct InvestigateReply {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    call_id: Option<u64>,
+    accepted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    talkgroup: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 /// The audio format named in `hello`.
@@ -112,28 +152,50 @@ struct WebTalkgroups<'a> {
 ///
 /// The listener is bound before returning so a bad address fails before
 /// decoding starts. `system` names the system in `hello` and in events.
-pub fn start(address: &str, system: String, talkgroups: &TalkgroupTable) -> Result<WebSink> {
+/// With `investigate`, `hello` says the investigate buffer is on and the
+/// page's requests are answered from it; without, it says off and every
+/// request is refused.
+pub fn start(
+    address: &str,
+    system: String,
+    talkgroups: &TalkgroupTable,
+    investigate: Option<InvestigateHandle>,
+) -> Result<WebSink> {
     let listener = TcpListener::bind(address).with_context(|| {
         format!("cannot listen on {address} for --web; use HOST:PORT such as 0.0.0.0:8080")
     })?;
-    serve(listener, system, talkgroups)
+    serve(listener, system, talkgroups, investigate)
 }
 
 /// Serve the page and feed from an already-bound listener.
-fn serve(listener: TcpListener, system: String, talkgroups: &TalkgroupTable) -> Result<WebSink> {
+fn serve(
+    listener: TcpListener,
+    system: String,
+    talkgroups: &TalkgroupTable,
+    investigate: Option<InvestigateHandle>,
+) -> Result<WebSink> {
     let local_addr = listener.local_addr()?;
-    let greeting = Arc::new([hello_message(&system)?, talkgroups_message(talkgroups)?]);
+    let greeting = Arc::new([
+        hello_message(&system, investigate.as_ref())?,
+        talkgroups_message(talkgroups)?,
+    ]);
     let hub = Arc::new(Mutex::new(Hub::default()));
     let accept_listener = listener
         .try_clone()
         .context("cannot share the web listener with its accept thread")?;
     let accept_hub = Arc::clone(&hub);
     let pending = Arc::new(AtomicUsize::new(0));
+    let requests = investigate.clone();
     let accept = thread::Builder::new()
         .name("web-accept".into())
         .spawn(move || {
             hub::accept_loop(accept_listener, &accept_hub, |stream| {
-                spawn_connection(stream, &accept_hub, &greeting, &pending)
+                let peer = Peer {
+                    hub: &accept_hub,
+                    greeting: &greeting,
+                    investigate: requests.as_ref(),
+                };
+                spawn_connection(stream, &peer, &pending)
             });
         })
         .context("cannot spawn the web accept thread")?;
@@ -149,6 +211,7 @@ fn serve(listener: TcpListener, system: String, talkgroups: &TalkgroupTable) -> 
         hub,
         accept,
         listener,
+        investigate,
     })
 }
 
@@ -162,6 +225,8 @@ pub struct WebSink {
     /// The accept thread's listener, held open until shutdown so the
     /// accept thread can always be woken.
     listener: TcpListener,
+    /// The investigate buffer, kept the audio the page receives, if on.
+    investigate: Option<InvestigateHandle>,
 }
 
 impl WebSink {
@@ -195,6 +260,7 @@ impl WebSink {
             CallEvent::Ended(end) => {
                 let (call_id, event, last_block) = self.book.end(end);
                 if let Some(block) = last_block {
+                    note_heard(self.investigate.as_ref(), &block);
                     send_audio(&self.hub, &block);
                 }
                 if let Some(message) = event_message(&event) {
@@ -216,9 +282,55 @@ impl WebSink {
 
     fn call_audio(&mut self, audio: &CallAudio) {
         if let Some(block) = self.book.level_audio(audio) {
+            note_heard(self.investigate.as_ref(), &block);
             send_audio(&self.hub, &block);
         }
     }
+}
+
+/// Keep a block the page receives in the investigate buffer, if on.
+fn note_heard(investigate: Option<&InvestigateHandle>, block: &AudioBlock) {
+    if let Some(investigate) = investigate {
+        investigate.note_heard(block.call_id.0, block.pcm);
+    }
+}
+
+/// Answer a text message from the page: an `investigate` request gets an
+/// `investigate_reply`; anything else is ignored.
+fn answer_request(text: &str, investigate: Option<&InvestigateHandle>) -> Option<Message> {
+    let request: ClientRequest = serde_json::from_str(text).ok()?;
+    if request.kind != "investigate" {
+        return None;
+    }
+    let result = match (request.call_id, investigate) {
+        (_, None) => Err(SaveRefusal::Off.to_string()),
+        (None, Some(_)) => Err("the request names no call_id".to_string()),
+        (Some(call_id), Some(investigate)) => investigate
+            .request_save(call_id)
+            .map_err(|refusal| refusal.to_string()),
+    };
+    let reply = match result {
+        Ok(accepted) => InvestigateReply {
+            kind: "investigate_reply",
+            call_id: request.call_id,
+            accepted: true,
+            bundle: Some(accepted.bundle),
+            talkgroup: Some(accepted.talkgroup.value()),
+            reason: None,
+        },
+        Err(reason) => {
+            tracing::info!(call_id = ?request.call_id, %reason, "investigation refused");
+            InvestigateReply {
+                kind: "investigate_reply",
+                call_id: request.call_id,
+                accepted: false,
+                bundle: None,
+                talkgroup: None,
+                reason: Some(reason),
+            }
+        }
+    };
+    serde_json::to_string(&reply).ok().map(Message::text)
 }
 
 /// Send one leveled block of a call's audio to every client.
@@ -228,7 +340,7 @@ fn send_audio(hub: &Mutex<Hub<Message>>, block: &AudioBlock) {
 }
 
 /// The `hello` text message.
-fn hello_message(system: &str) -> Result<Message> {
+fn hello_message(system: &str, investigate: Option<&InvestigateHandle>) -> Result<Message> {
     let hello = WebHello {
         kind: "hello",
         protocol: WEB_PROTOCOL_NAME,
@@ -239,6 +351,10 @@ fn hello_message(system: &str) -> Result<Message> {
             sample_rate: AUDIO_SAMPLE_RATE_HZ,
             channels: AUDIO_CHANNELS,
             frame_ms: AUDIO_FRAME_MS,
+        },
+        investigate: WebInvestigate {
+            enabled: investigate.is_some(),
+            window_s: investigate.map_or(0, InvestigateHandle::window_seconds),
         },
     };
     let json = serde_json::to_string(&hello).context("cannot encode the web hello")?;
@@ -287,12 +403,19 @@ impl Drop for PendingSlot {
     }
 }
 
+/// What every connection shares: the hub, the greeting and the
+/// investigate buffer.
+struct Peer<'a> {
+    hub: &'a Arc<Mutex<Hub<Message>>>,
+    greeting: &'a Arc<[Message; 2]>,
+    investigate: Option<&'a InvestigateHandle>,
+}
+
 /// Hand a new connection to its own thread, so a slow peer never holds up
 /// the accept thread. Beyond [`MAX_PENDING_CONNECTIONS`] it is closed.
 fn spawn_connection(
     stream: TcpStream,
-    hub: &Arc<Mutex<Hub<Message>>>,
-    greeting: &Arc<[Message; 2]>,
+    shared: &Peer<'_>,
     pending: &Arc<AtomicUsize>,
 ) -> io::Result<()> {
     if pending.fetch_add(1, Ordering::Relaxed) >= MAX_PENDING_CONNECTIONS {
@@ -305,26 +428,40 @@ fn spawn_connection(
     }
     let slot = PendingSlot(Arc::clone(pending));
     let peer = stream.peer_addr()?;
-    let hub = Arc::clone(hub);
-    let greeting = Arc::clone(greeting);
+    let hub = Arc::clone(shared.hub);
+    let greeting = Arc::clone(shared.greeting);
+    let investigate = shared.investigate.cloned();
     thread::Builder::new()
         .name(format!("web-conn-{peer}"))
         .spawn(move || {
-            if let Err(error) = handle_connection(stream, peer, &hub, &greeting[..], slot) {
+            let connection = Connection {
+                peer,
+                hub: &hub,
+                greeting: &greeting[..],
+                investigate,
+            };
+            if let Err(error) = handle_connection(stream, connection, slot) {
                 tracing::debug!(%peer, %error, "web connection failed");
             }
         })?;
     Ok(())
 }
 
+/// One connection's peer and what it shares with the others.
+struct Connection<'a> {
+    peer: SocketAddr,
+    hub: &'a Arc<Mutex<Hub<Message>>>,
+    greeting: &'a [Message],
+    investigate: Option<InvestigateHandle>,
+}
+
 /// Read one request and answer it; an upgrade becomes a feed client.
 fn handle_connection(
     mut stream: TcpStream,
-    peer: SocketAddr,
-    hub: &Arc<Mutex<Hub<Message>>>,
-    greeting: &[Message],
+    connection: Connection<'_>,
     slot: PendingSlot,
 ) -> io::Result<()> {
+    let peer = connection.peer;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
     stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
@@ -347,7 +484,7 @@ fn handle_connection(
         }
         http::Route::Upgrade(accept_key) => {
             http::write_upgrade(&mut stream, &accept_key)?;
-            start_client(stream, request.rest, peer, hub, greeting)
+            start_client(stream, request.rest, connection)
         }
     }
 }
@@ -359,10 +496,14 @@ fn handle_connection(
 fn start_client(
     stream: TcpStream,
     received: Vec<u8>,
-    peer: SocketAddr,
-    hub: &Arc<Mutex<Hub<Message>>>,
-    greeting: &[Message],
+    connection: Connection<'_>,
 ) -> io::Result<()> {
+    let Connection {
+        peer,
+        hub,
+        greeting,
+        investigate,
+    } = connection;
     stream.set_read_timeout(None)?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_CLIENT_MESSAGE_BYTES))
@@ -376,7 +517,14 @@ fn start_client(
     let writer = thread::Builder::new()
         .name(format!("web-client-{peer}"))
         .spawn(move || {
-            client::run(socket, &queue, &peer_name, client::Keepalive::V1);
+            let mut requests = |text: &str| answer_request(text, investigate.as_ref());
+            client::run(
+                socket,
+                &queue,
+                &peer_name,
+                client::Keepalive::V1,
+                &mut requests,
+            );
             if let Ok(id) = id_receiver.recv() {
                 lock(&thread_hub).remove_client(id);
             }
