@@ -206,8 +206,11 @@ def superset_check(tsbks_a, tsbks_b):
     """Check that every TSBK of A appears in B, in order.
 
     A line of A left over is `moved` if the same TSBK is among B's left
-    over lines (it is there, out of order) and `missing` if not. Matched
-    lines whose frequencies changed other than from null are `changed`.
+    over lines (it is there, out of order) and `missing` if not. A lost
+    periodic TSBK also shows as `moved` when an identical copy is left
+    over elsewhere, so `moved` fails the check like `missing` and needs
+    a look before it is called harmless. Matched lines whose frequencies
+    changed other than from null are `changed`.
     """
     pairs, left_a, left_b = unmatched_tsbks(tsbks_a, tsbks_b)
     spare = collections.Counter(tsbk_match_key(value) for _, value in left_b)
