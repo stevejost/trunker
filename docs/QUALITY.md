@@ -222,7 +222,8 @@ out of `corrected_bits`, into `fill`; the vocoder error rate εR is set
 back to its value before the run. A run the proof does not reach stays
 as it was counted: one followed by more speech, one in an LDU that lost
 a frame, one before a missed LDU or no terminator, and the part of a run
-before a frame noise turned into another vector. A run followed by
+before a frame noise turned into another vector (see
+[below](#tails-split-by-a-damaged-fill-frame-225)). A run followed by
 more speech is a source erasure if it qualifies (see below), or stays
 as counted. So the rule never hides RF loss; it can only leave some
 fill counted as loss.
@@ -268,7 +269,7 @@ byte-identical.
 | OLD | 98 (75 / 23) | 3.12 → 3.50 | 20 → 4 | 1.53 → 0.89% |
 
 Still counted as repeated on the rush-hour capture: 19 `FC0` frames in
-tails split by a corrupted fill frame (#225). The 50 in
+tails split by a corrupted fill frame (see below). The 50 in
 mid-transmission runs are now source erasures. The listener calibration
 of Ie and Bpl (#136) should be fitted on figures with the fill
 excluded.
@@ -290,7 +291,7 @@ place. The frames are not RF damage: each is the `FC0` pattern,
 received bit for bit. Of the 86,951 voice frames of the three
 recordings, the 399 that decode to the exact vector are all the
 received pattern itself, 0 bits off; 16 more lie 1 to 9 bits off
-(`FC0` frames with bit errors, #225), one 24 bits off, and
+(`FC0` frames with bit errors, see #225 below), one 24 bits off, and
 every other frame 48 or more.
 
 The spec has no mid-transmission fill. b0 = 252 is reserved (BAAA-B
@@ -336,6 +337,38 @@ does.
 With them out, every rush-hour channel with less than 5° phase error
 reads 0.0% impaired; the impaired share is left on the six channels
 with 6.2 to 11° phase error.
+
+## Tails split by a damaged fill frame (#225)
+
+The `FC0` frame is fragile: each of its seven codewords is received at
+its correction limit (3 bits off in each Golay word, 1 in each Hamming
+word), so one channel bit error almost anywhere in the frame moves a
+word to another codeword and the frame no longer decodes to the vector.
+On the rush-hour capture 8 fill runs are split this way (25 frames, 19
+of them `FC0`), on RUSH1M 2 (6 frames), on OLD none. Of the 12 odd
+frames after them, 11 are `FC0` frames 1 to 6 bits from the pattern
+(all other frames lie 24 or more bits from it, see above) that decode
+with every word at its limit, like the vector itself; one is a `D80`
+frame with one word moved by noise. Where the moved word is u_0, the PN
+sequence of u_1 to u_6 changes with it, and the frame decodes to
+unrelated values.
+
+The exact frames before the split stay counted as classified (`FC0` as
+repeated, `D80` as silence). They are not RF damage, but which of two
+things they are cannot be proven from the decode:
+
+- if the odd frame is a damaged `FC0`, they are end-of-transmission
+  fill, in no figure;
+- if it is a damaged speech frame, they are a source erasure, loss in
+  `mos_estimate`. Single speech frames between `FC0` frames do occur in
+  the transmissions with source erasures.
+
+The decoded frame cannot tell the two apart: its error counts (every
+word at its limit) are also what about half of all random words give.
+Only its received bits' distance from the `FC0` pattern can, and the
+frame decoder does not keep the received bits. Moving them to `fill`
+on a guess would hide a source erasure from `mos_estimate` if the guess
+were wrong, so they stay as counted (#225).
 
 ## Reading the figures
 
