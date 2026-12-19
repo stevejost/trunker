@@ -2,24 +2,32 @@
 //!
 //! A transmitter completes the last LDU of a transmission with silence
 //! (TIA-102.BAAA-B §7.2.3), and SRRCS often does it with fixed vectors
-//! ([`TRANSMITTER_FILL_VECTORS`](crate::p25::voice::frame::TRANSMITTER_FILL_VECTORS))
-//! that are not speech. Fed to the vocoder as they are, the `FC0` vector's invalid b0 makes it repeat the previous
-//! frame (TIA-102.BABA-A §7.7): a talker cut off mid-word buzzes on for up
-//! to 160 ms. The `D80` vector (b0 = 216) gives comfort noise, but leaves
-//! the last speech frame to be repeated by an `FC0` after it.
+//! that are not speech
+//! ([`TRANSMITTER_FILL_VECTORS`](crate::p25::voice::frame::TRANSMITTER_FILL_VECTORS)).
+//! Fed to the vocoder as they are, the `FC0` vector's invalid b0 makes
+//! it repeat the previous frame (TIA-102.BABA-A §7.7): a talker cut off
+//! mid-word buzzes on for up to 160 ms. The `D80` vector (b0 = 216)
+//! gives comfort noise, but leaves the last speech frame to be repeated
+//! by an `FC0` after it.
 //!
-//! So playback decodes every fill frame as [`IMBE_SILENCE_FRAME`], the
-//! silence frame SRRCS ends most of its transmissions with. The vocoder
-//! then synthesizes the change from the last speech frame to silence
-//! itself, overlapping the two frames as it does between any two, so the
-//! speech fades out within the frame with no step (no click).
+//! So playback decodes every fill frame as the IMBE silence frame
+//! `040CFD7BFB7DF27B3D9E44`, the one SRRCS ends most of its
+//! transmissions with. The vocoder then synthesizes the change from the
+//! last speech frame to silence itself, overlapping the two frames as it
+//! does between any two, so the speech fades out within the frame with
+//! no step (no click). The substituted frame has no bit errors, so it
+//! also draws the vocoder's error rate εR towards zero, where an invalid
+//! `FC0` frame would leave it unchanged. The quality classifier instead
+//! counts the `FC0` frame's 15 corrected bits until the run is proven to
+//! be the end-of-transmission fill, so across an unproven run the two
+//! error rates drift apart (by under one bit in the repeat threshold).
 //!
 //! Playback cannot look ahead, so it does this wherever a fill vector
 //! arrives. A run in mid-transmission (on SRRCS rare, about 50 frames in
 //! the 5-minute rush-hour capture) is the source sending no voice; it
 //! plays as silence too, where BABA-A §7.7 would repeat the last frame.
-//! The quality figures count such a run as repeated, as before
-//! (`decode/quality.rs`).
+//! The quality figures count such a run as repeated, as the BABA-A
+//! vocoder would play it, not as trunker plays it (`decode/quality.rs`).
 
 use crate::p25::voice::frame::VoiceFrame;
 use crate::vocoder::ReceivedFrame;
@@ -27,11 +35,11 @@ use crate::vocoder::ReceivedFrame;
 /// The IMBE silence frame `040CFD7BFB7DF27B3D9E44`, as chunks u_0..u_7:
 /// a valid voice frame (b0 = 6) at background level. Most SRRCS
 /// transmissions that do not end with the fixed fill end with it.
-pub const IMBE_SILENCE_FRAME: [u32; 8] = [0x040, 0xCFD, 0x7BF, 0xB7D, 0x793, 0x6CF, 0x33C, 0x44];
+const IMBE_SILENCE_FRAME: [u32; 8] = [0x040, 0xCFD, 0x7BF, 0xB7D, 0x793, 0x6CF, 0x33C, 0x44];
 
 /// The frame to feed the vocoder for a received voice frame: the frame
-/// itself, or [`IMBE_SILENCE_FRAME`] (with no bit errors) for the
-/// transmitter's fill.
+/// itself, or the IMBE silence frame `040CFD7BFB7DF27B3D9E44` (with no
+/// bit errors) for the transmitter's fill.
 pub fn playback_frame(frame: &VoiceFrame) -> ReceivedFrame {
     if frame.is_transmitter_fill() {
         ReceivedFrame::new(IMBE_SILENCE_FRAME, [0; 7])
@@ -43,7 +51,7 @@ pub fn playback_frame(frame: &VoiceFrame) -> ReceivedFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::p25::voice::frame::TRANSMITTER_FILL_VECTORS;
+    use crate::p25::voice::frame::{D80_FILL, FC0_FILL};
     use crate::vocoder::{AudioBuffer, ImbeDecoder, SAMPLES_PER_FRAME};
 
     /// A voiced frame (b0 = 32, L = 16), as the vocoder's own tests use.
@@ -63,16 +71,19 @@ mod tests {
         }
     }
 
-    /// A fill frame as received (`FC0` with its 15 bits, or `D80`).
-    fn fill(vector: usize) -> VoiceFrame {
-        let errors = if vector == 1 {
-            [3, 3, 3, 3, 1, 1, 1]
-        } else {
-            [0; 7]
-        };
+    /// The `D80` fill as received: no bit errors.
+    fn d80() -> VoiceFrame {
         VoiceFrame {
-            chunks: TRANSMITTER_FILL_VECTORS[vector],
-            errors,
+            chunks: D80_FILL,
+            errors: [0; 7],
+        }
+    }
+
+    /// The `FC0` fill as received: every word at its correction limit.
+    fn fc0() -> VoiceFrame {
+        VoiceFrame {
+            chunks: FC0_FILL,
+            errors: [3, 3, 3, 3, 1, 1, 1],
         }
     }
 
@@ -114,7 +125,7 @@ mod tests {
     fn speech_plays_as_received() {
         let frame = playback_frame(&speech());
         assert_eq!(frame.chunks, speech().chunks);
-        let frame = playback_frame(&fill(1));
+        let frame = playback_frame(&fc0());
         assert_eq!((frame.chunks, frame.errors), (IMBE_SILENCE_FRAME, [0; 7]));
     }
 
@@ -122,8 +133,8 @@ mod tests {
     fn a_fill_run_after_speech_plays_silence_not_the_last_frame() {
         // Speech cut off mid-word, then D80 D80 FC0 x 4 to the LDU's end.
         let mut frames = vec![speech(); 5];
-        frames.extend([fill(0), fill(0)]);
-        frames.extend(std::iter::repeat_n(fill(1), 4));
+        frames.extend([d80(), d80()]);
+        frames.extend(std::iter::repeat_n(fc0(), 4));
         let raw = render(&frames, as_received);
         let played = render(&frames, playback_frame);
         let speech_rms = rms(&played[4]);

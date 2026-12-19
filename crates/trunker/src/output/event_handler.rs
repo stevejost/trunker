@@ -21,13 +21,14 @@ use crate::vocoder::{AudioBuffer, ImbeDecoder, SAMPLES_PER_FRAME};
 /// The IMBE vocoder of a single-channel decode, gated by the channel's
 /// encryption votes (#161).
 ///
-/// The transmitter's fill plays as silence ([`playback_frame`], #221).
 /// A voice frame is decoded only while the current transmission's clear
 /// votes (header and ESS algorithm IDs, link control's protected option)
 /// strictly outnumber its encrypted ones, the rule the trunked call stream
 /// uses. Encrypted, tied and not-yet-voted transmissions give no audio;
 /// with no hold buffer here, a clear transmission joined late (no header)
 /// is silent until its first link control or ESS.
+///
+/// The transmitter's fill plays as silence ([`playback_frame`], #221).
 #[derive(Default)]
 pub struct GatedVocoder {
     decoder: ImbeDecoder,

@@ -125,27 +125,34 @@ impl VoiceFrame {
     }
 }
 
+/// The `D80` fill vector `D800000000000000000000` (#221), as chunks
+/// u_0..u_7: b0 = 216, the TIA-102.BAAA-B §3 silence value (216 to 219),
+/// every other bit 0. A clean encoding: it nearly always arrives with no
+/// bit errors.
+pub const D80_FILL: [u32; 8] = [0xD80, 0, 0, 0, 0, 0, 0, 0];
+
+/// The `FC0` fill vector `FC00000000000000000000` (#221), as chunks
+/// u_0..u_7: b0 = 252, reserved in TIA-102.BAAA-B §3 and invalid in
+/// TIA-102.BABA-A §6.1. Its received bits are the same on every
+/// recording and are no IMBE codeword: they decode to this vector with
+/// every Golay and Hamming word at its correction limit (15 bits), which
+/// channel noise cannot do frame after frame.
+pub const FC0_FILL: [u32; 8] = [0xFC0, 0, 0, 0, 0, 0, 0, 0];
+
 /// The fixed vectors SRRCS (Motorola ASTRO 25 simulcast) sends to fill
-/// out the last LDU of a transmission (#221), as chunks u_0..u_7.
+/// out the last LDU of a transmission (#221): [`D80_FILL`] and
+/// [`FC0_FILL`].
 ///
 /// TIA-102.BAAA-B §7.2.3: at the end of a voice message the transmitter
 /// completes the LDU "by encoding silence for the voice". SRRCS mostly
 /// does that with ordinary low-level voice frames, but 15 to 35% of its
 /// clear transmissions in our recordings end with zero to two `D80`
-/// frames and then `FC0` frames up to the LDU's ninth frame:
-///
-/// - `D800000000000000000000`: b0 = 216, the BAAA-B §3 silence value
-///   (216 to 219), every other bit 0. It arrives with no bit errors.
-/// - `FC00000000000000000000`: b0 = 252, reserved in BAAA-B §3 and
-///   invalid in TIA-102.BABA-A §6.1. Its received bits are the same on
-///   every recording and are no IMBE codeword: they decode to this
-///   vector with every Golay and Hamming word at its correction limit
-///   (15 bits), which channel noise cannot do frame after frame.
+/// frames, then usually `FC0` frames, up to the LDU's ninth frame. A
+/// frame matches either vector wherever it is: the order is not checked.
 ///
 /// Only these two measured vectors are listed. Other systems may fill
 /// differently; this is deliberately not every b0 ≥ 208.
-pub const TRANSMITTER_FILL_VECTORS: [[u32; 8]; 2] =
-    [[0xD80, 0, 0, 0, 0, 0, 0, 0], [0xFC0, 0, 0, 0, 0, 0, 0, 0]];
+pub const TRANSMITTER_FILL_VECTORS: [[u32; 8]; 2] = [D80_FILL, FC0_FILL];
 
 /// Decodes the FEC-protected chunks of one voice frame.
 struct ChunkDecoder<'a> {
@@ -633,7 +640,7 @@ mod tests {
         let dibits: [Dibit; VOICE_FRAME_DIBITS] =
             std::array::from_fn(|index| Dibit::new(FC0_FILL_DIBITS.as_bytes()[index] - b'0'));
         let frame = decode(&dibits, VoiceDecoding::Hard);
-        assert_eq!(frame.chunks, TRANSMITTER_FILL_VECTORS[1]);
+        assert_eq!(frame.chunks, FC0_FILL);
         assert_eq!(frame.errors, [3, 3, 3, 3, 1, 1, 1]);
         assert!(frame.is_transmitter_fill());
     }
