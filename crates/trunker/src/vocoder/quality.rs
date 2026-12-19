@@ -22,7 +22,8 @@ pub enum FrameClass {
     Repeated,
     /// Replaced by comfort noise: the error rate εR exceeds 0.0875 (§7.8).
     Muted,
-    /// The encoder sent silence (b0 216–219); not an error.
+    /// The encoder sent silence (b0 216–219, TIA-102.BAAA-B §3); not an
+    /// error.
     Silence,
 }
 

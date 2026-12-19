@@ -83,7 +83,17 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// Last change (#174: supergroup patches), on top of #180 below. The decode
+// Quality lines only (#221: the end-of-transmission fill), on top of #174
+// below. The default output, and so the digest and every count here, is
+// unchanged; the --quality run's other lines are byte-identical. The
+// call_quality and channel_quality lines gain `fill`: 302 frames (227
+// counted repeated before, all FC0, and 75 silence, all D80) in 71 of the
+// 320 clear calls move out of every figure, so frames_expected falls by
+// 302. Clear calls' mean mos_estimate 3.29 -> 3.47, calls below 3.0
+// 69 -> 32, impaired share 0.93 -> 0.53 %. docs/DECODER.md lists the
+// channels.
+//
+// Change before (#174: supergroup patches), on top of #180 below. The decode
 // is the same: voice frames (59,296), calls (331), talkgroups, voice
 // frequencies and all 12,151 TSBKs are unchanged and in place. Lines
 // 94,397 -> 94,407. With the patch lines and the new field removed, the
@@ -174,8 +184,10 @@ const GOOD_CHANNELS_MHZ: [f64; 3] = [851.05, 853.9, 853.2625];
 
 // Quality thresholds sit in the gaps between the two groups, with margin
 // on both sides. Measured on the current decode: the weak channels
-// 7.2-11.0 degrees, 15.1-18.8 dB, 0.99-3.2 % impaired; the good ones
-// 1.8-3.2 degrees, 26.5-32.9 dB, 0.0-0.96 % impaired. (#165 moved both
+// 7.2-11.0 degrees, 15.1-18.8 dB, 0.99-3.12 % impaired; the good ones
+// 1.8-3.2 degrees, 26.5-32.9 dB, 0.0-0.57 % impaired. (#221 took the
+// end-of-transmission fill out of the impaired share: the weak channels
+// were 0.99-3.2 %, the good ones 0.0-0.96 %. #165 moved both
 // groups: the weak channels from 11.3-13.4 degrees and 5.1-9.2 %, the good
 // ones from 4.1-6.3 degrees.) The receiver round decodes 851.625 with
 // only 0.99 % impaired, as clean as 851.05, so the impaired share no
