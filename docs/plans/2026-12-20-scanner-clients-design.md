@@ -230,6 +230,65 @@ Capacitor, from the same bundle. Native work (#184):
 **iOS background audio is the biggest risk in this design.** Spike it before
 building the mobile app.
 
+## Library, scan lists and re-import
+
+Terms, as the desktop mockups use them:
+
+- **Department**: who talks. Starts from a RadioReference category; the user
+  can rename, split, merge, reorder and move talkgroups between departments.
+- **Type**: what kind of traffic (Law Dispatch, Fire Tac), from
+  RadioReference's Tag column.
+- **Scan list**: what the user wants to hear: departments × types, minus
+  talkgroups unticked by hand. *Everything* is a special list: every call,
+  including talkgroups not in the library.
+- **Never listen**: per talkgroup, left out of every list, Everything included.
+
+**Ownership (maintainer, 2026-12-20):** one library per user, stored in their
+profile. RadioReference data is shared: the gateway keeps one snapshot for
+its system, and a user's library is their overrides on that snapshot.
+Everything is keyed by talkgroup number, never by name.
+
+**Splitting a department** adds the new department to every scan list that
+used the original, so nothing the user listens to goes quiet (maintainer
+approved).
+
+**Re-import is a reviewed diff (option B, maintainer, 2026-12-20).** Each
+library records the snapshot it was last reconciled to. A newer snapshot
+gives each user their own change list:
+
+| RadioReference changed the field | The user overrode it | Shown as |
+|---|---|---|
+| no | either | nothing |
+| yes | no | a change, ticked |
+| yes | yes | a conflict, side by side, unticked |
+
+- A new talkgroup goes to the department its category maps to, or to the
+  **inbox** when the user has split that category.
+- A removed talkgroup is labelled "No longer in RadioReference", never
+  deleted for the user.
+- A declined change is remembered by its value, so it returns only if
+  RadioReference changes the field again.
+- The RadioReference CSV carries category names, not ids: a category rename
+  looks like every member moving. The review groups that as one rename.
+- The inbox also holds talkgroups **heard on air but not in the library**.
+  The gateway records first and last heard once; each user's inbox shows the
+  ones they have not placed.
+
+The diff is one pure function (snapshot, new snapshot, overrides) → changes,
+covered by table-driven tests. It needs the gateway's storage, so it lands
+with or after the gateway MVP.
+
+**Managing for someone else.** A user can grant another user "manage my
+profile", and revoke it. The manager switches to "Managing: <name>" and edits
+that library, its scan lists and priorities, and does its reviews. The
+manager sees with their own role; the profile's owner keeps theirs. Changes
+are labelled with who made them. "Start from another user's library" copies
+it; a live link (following another library) is deferred.
+
+**To check before building the shared snapshot:** whether RadioReference's
+terms let a hosted service serve their data to many users. If not, each user
+imports with their own RadioReference account; the per-user design holds.
+
 ## Content rules the gateway enforces
 
 Going public raises the stakes of the existing rules, so the gateway enforces
@@ -294,5 +353,8 @@ IDs go to operators and admins only. See "Decisions so far".
    Anything missing or not wanted?
 3. How the #177 focus model (hold at system, department or talkgroup;
    hold-busting policies; instant replay) appears in the UI.
-4. Multiple systems: one at a time with a switcher, or a merged scanner
-   across systems?
+4. ~~Multiple systems~~: one system per gateway for now (maintainer,
+   2026-12-20); a gateway fed by several SDRs on different systems is later.
+5. Desktop mockups (desktop first): the Design canvas "trunker scanner UI",
+   boards "Scanner · desktop v2" and "Library". The re-import review and
+   inbox screens are not drawn yet.
