@@ -166,12 +166,14 @@ impl Subscriptions {
                 *lock(&self.signal) = None;
             }
             Command::SignalTune { param, value } => {
-                return vec![
-                    self.tune_shadow(|subscription| subscription.tune(&param, value), peer),
-                ];
+                return vec![self.tune_shadow(
+                    "tune",
+                    |subscription| subscription.tune(&param, value),
+                    peer,
+                )];
             }
             Command::SignalTuneReset => {
-                return vec![self.tune_shadow(SignalSubscription::tune_reset, peer)];
+                return vec![self.tune_shadow("reset", SignalSubscription::tune_reset, peer)];
             }
             Command::Unknown => {
                 tracing::debug!(%peer, "ignoring a command this version does not know")
@@ -185,10 +187,11 @@ impl Subscriptions {
         *lock(&self.audio) = filter;
     }
 
-    /// Apply a shadow receiver command, `apply`, to the client's signal
-    /// feed subscription; the reply.
+    /// Apply a shadow receiver command, `apply` (logged as `action`), to
+    /// the client's signal feed subscription; the reply.
     fn tune_shadow(
         &self,
+        action: &str,
         apply: impl FnOnce(&SignalSubscription) -> SignalEvent,
         peer: SocketAddr,
     ) -> SignalEvent {
@@ -196,13 +199,13 @@ impl Subscriptions {
             SignalRefusal::NotEnabled
         } else if let Some(subscription) = lock(&self.signal).as_ref() {
             let reply = apply(subscription);
-            tracing::info!(%peer, accepted = !matches!(reply, SignalEvent::Refused { .. }),
-                "client tuned the shadow receiver");
+            tracing::info!(%peer, action, accepted = !matches!(reply, SignalEvent::Refused { .. }),
+                "client changed the shadow receiver");
             return reply;
         } else {
             SignalRefusal::NoInspection
         };
-        tracing::info!(%peer, ?reason, "shadow receiver tune refused");
+        tracing::info!(%peer, action, ?reason, "shadow receiver change refused");
         SignalEvent::Refused { reason }
     }
 

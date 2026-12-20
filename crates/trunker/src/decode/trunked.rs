@@ -477,11 +477,10 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             return Ok(false);
         }
         let tunes = self.cc_tunes;
-        let live = self.cc.live();
         let mut probe = self
             .signal
             .as_mut()
-            .and_then(|feed| feed.take_cc_probe(&live, tunes, first_sample));
+            .and_then(|feed| feed.take_cc_probe(&self.cc.live(), tunes, first_sample));
         let mut accepting = true;
         let mut consumed = 0;
         for &sample in &if_samples {

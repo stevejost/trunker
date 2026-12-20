@@ -58,12 +58,9 @@ pub(crate) struct LiveReceiver<'a> {
 }
 
 impl LiveReceiver<'_> {
-    /// The parameters of its profile.
+    /// The parameters its pipeline runs with.
     fn params(&self) -> ReceiverParams {
-        match self.profile {
-            LoopProfile::Voice => ReceiverParams::production_voice(),
-            _ => ReceiverParams::production(),
-        }
+        *self.pipeline.params()
     }
 
     /// A pipeline with `params` seeded as a chain started now must be:
@@ -373,7 +370,9 @@ impl ShadowPair {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel_manager;
     use crate::p25::nid::NidIntegrityPolicy;
+    use crate::pipeline::CC_SYNC_TIMEOUT_SAMPLES;
     use crate::pipeline::tests::{clean_c4fm_frames, synthetic_frames};
     use crate::signal::knobs::{Override, tune};
 
@@ -386,28 +385,71 @@ mod tests {
         }
     }
 
+    /// The inspected channel.
+    const FREQUENCY: Frequency = Frequency::from_hz(851_012_500);
+
     fn spec(overrides: Vec<Override>) -> ShadowSpec {
         ShadowSpec {
             generation: 1,
-            frequency: Frequency::from_hz(851_012_500),
+            frequency: FREQUENCY,
             overrides,
         }
     }
 
-    /// A pair beside a fresh live pipeline of `profile`, and the samples
-    /// it runs: CQPSK frames at 24 kHz, or C4FM ones.
-    fn pair(modulation: Modulation, profile: LoopProfile, overrides: Vec<Override>) -> ShadowPair {
-        let live_pipeline =
-            ChannelPipeline::with_params_at_if(config(modulation), &ReceiverParams::production())
-                .unwrap();
-        let live = LiveReceiver {
-            pipeline: &live_pipeline,
-            config: config(modulation),
+    /// The configuration production builds a `profile` receiver with.
+    fn production_config(modulation: Modulation, profile: LoopProfile) -> PipelineConfig {
+        match profile {
+            LoopProfile::Voice => channel_manager::voice_pipeline_config(
+                CHANNEL_RATE,
+                modulation,
+                NidIntegrityPolicy::default(),
+            ),
+            _ => PipelineConfig {
+                sync_timeout_samples: Some(CC_SYNC_TIMEOUT_SAMPLES),
+                ..config(modulation)
+            },
+        }
+    }
+
+    /// A live `profile` receiver's pipeline, built and seeded as the
+    /// voice threads and the control channel build theirs.
+    fn production_pipeline(
+        modulation: Modulation,
+        profile: LoopProfile,
+        lo_seed: Option<LoError>,
+    ) -> ChannelPipeline {
+        let config = production_config(modulation, profile);
+        if profile == LoopProfile::Voice {
+            return channel_manager::voice_pipeline(config, FREQUENCY, lo_seed).unwrap();
+        }
+        let mut pipeline = ChannelPipeline::for_channelizer(config).unwrap();
+        if let Some(lo_seed) = lo_seed {
+            pipeline.seed_lo_error(lo_seed);
+        }
+        pipeline
+    }
+
+    /// `pipeline` as the live `profile` receiver a pair reads.
+    fn live(
+        pipeline: &ChannelPipeline,
+        modulation: Modulation,
+        profile: LoopProfile,
+        lo_seed: Option<LoError>,
+    ) -> LiveReceiver<'_> {
+        LiveReceiver {
+            pipeline,
+            config: production_config(modulation, profile),
             profile,
-            frequency: Frequency::from_hz(851_012_500),
-            lo_seed: None,
-            lo_correction_hz: 0.0,
-        };
+            frequency: FREQUENCY,
+            lo_seed,
+            lo_correction_hz: lo_seed.map_or(0.0, |lo| lo.offset_hz(FREQUENCY)),
+        }
+    }
+
+    /// A pair beside a fresh live pipeline of `profile`.
+    fn pair(modulation: Modulation, profile: LoopProfile, overrides: Vec<Override>) -> ShadowPair {
+        let pipeline = production_pipeline(modulation, profile, None);
+        let live = live(&pipeline, modulation, profile, None);
         ShadowPair::new(&spec(overrides), &live, 0).unwrap()
     }
 
@@ -516,5 +558,131 @@ mod tests {
         let compare = taken.compare(Modulation::Cqpsk, 24.0);
         assert!(compare.shadow.frames.is_some());
         assert_eq!(compare.shadow.tsbks, None);
+    }
+
+    /// `samples` in batches of `batch`, as the channelizer hands them to
+    /// a receiver: each batch with the wideband sample of its first.
+    fn batches(
+        samples: &[Complex<f32>],
+        batch: usize,
+    ) -> impl Iterator<Item = (&[Complex<f32>], u64)> {
+        samples
+            .chunks(batch)
+            .enumerate()
+            .map(move |(index, chunk)| (chunk, (index * batch) as u64))
+    }
+
+    /// Built with the live receiver (lockstep), the twin is the live
+    /// receiver: built and seeded as production builds it, run on the
+    /// same batches, it counts the same events at the same samples and
+    /// measures the same symbols, on both profiles and modulations.
+    #[test]
+    fn a_lockstep_twin_is_the_live_receiver() {
+        let lo_seed = LoError::from_ppm(1.5);
+        for modulation in [Modulation::Cqpsk, Modulation::C4fm] {
+            for profile in [LoopProfile::Control, LoopProfile::Voice] {
+                let pipeline = production_pipeline(modulation, profile, Some(lo_seed));
+                let mut pair = ShadowPair::new(
+                    &spec(Vec::new()),
+                    &live(&pipeline, modulation, profile, Some(lo_seed)),
+                    0,
+                )
+                .unwrap();
+                let twin = &pair.reference.pipeline;
+                assert_eq!(twin.params(), pipeline.params());
+                assert_eq!(twin.clock_error_ppm(), pipeline.clock_error_ppm());
+                assert_eq!(twin.carrier_offset_hz(), pipeline.carrier_offset_hz());
+                let voice = profile == LoopProfile::Voice;
+                let mut live = Chain {
+                    pipeline,
+                    probe: SignalProbe::new(modulation),
+                    tap: voice.then(|| VoiceQualityTap::new(CHANNEL_RATE)),
+                    totals: ChainTotals::default(),
+                };
+                for (batch, first) in batches(&samples(modulation), 4_000) {
+                    live.run(batch, first, 1);
+                    pair.run(batch, first, 1);
+                }
+                let case = format!("{modulation:?} {profile:?}");
+                assert!(live.totals.acquired_sample.is_some(), "{case}");
+                assert_eq!(pair.reference.totals, live.totals, "{case}");
+                let rest = live.pipeline.take_symbol_quality();
+                assert_eq!(
+                    pair.reference.pipeline.take_symbol_quality(),
+                    rest,
+                    "{case}"
+                );
+                assert!(
+                    rest.symbols() + live.totals.quality.symbols.symbols() > 0,
+                    "{case}"
+                );
+                assert_eq!(
+                    pair.reference.pipeline.costas_state(),
+                    live.pipeline.costas_state(),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// A pair started beside a live receiver that has run takes its
+    /// carrier where the live AFC has it and the clock seed the whole
+    /// offset (the tap's LO correction plus the AFC's) implies, acquires
+    /// within a frame of the live receiver's next NID, and tracks the
+    /// carrier with it.
+    #[test]
+    fn a_pair_started_mid_stream_starts_on_the_live_carrier() {
+        // The carrier the tap's LO correction leaves, in hertz.
+        const RESIDUAL_HZ: f32 = 60.0;
+        let step = std::f32::consts::TAU * RESIDUAL_HZ / CHANNEL_RATE as f32;
+        let frames = samples(Modulation::Cqpsk);
+        let settled = frames.len() * 2;
+        let signal: Vec<Complex<f32>> = std::iter::repeat_n(frames, 4)
+            .flatten()
+            .enumerate()
+            .map(|(n, sample)| sample * Complex::from_polar(1.0, step * n as f32))
+            .collect();
+        let profile = LoopProfile::Control;
+        let lo_seed = Some(LoError::from_ppm(0.5));
+        let mut pipeline = production_pipeline(Modulation::Cqpsk, profile, lo_seed);
+        for &sample in &signal[..settled] {
+            pipeline.process_sample(sample);
+        }
+        let afc = pipeline.carrier_offset_hz().expect("seeded: settled");
+        assert!(afc > 1.0, "the live AFC tracked the residual: {afc} Hz");
+        let live = live(&pipeline, Modulation::Cqpsk, profile, lo_seed);
+        let offset = live.lo_correction_hz + afc;
+        let mut pair = ShadowPair::new(&spec(Vec::new()), &live, settled as u64).unwrap();
+        let clock = LoError::from_offset(offset, FREQUENCY).map(LoError::clock_error_ppm);
+        assert_ne!(clock, pipeline.clock_error_ppm(), "the AFC moved it");
+        for chain in [&pair.reference, &pair.shadow] {
+            assert_eq!(chain.pipeline.carrier_offset_hz(), Some(afc));
+            assert_eq!(chain.pipeline.clock_error_ppm(), clock);
+        }
+
+        let rest = &signal[settled..];
+        let mut live_nid = None;
+        for (offset, &sample) in rest.iter().enumerate() {
+            if let Some(ReceiverEvent::Nid(nid)) = pipeline.process_sample(sample)
+                && nid.integrity_ok
+            {
+                live_nid.get_or_insert((settled + offset) as u64);
+            }
+        }
+        let live_nid = live_nid.expect("the live receiver decodes on");
+        pair.run(rest, settled as u64, 1);
+        let report = pair.report();
+        // One synthetic frame: 180 symbols of 5 IF samples.
+        let latest = live_nid + 180 * 5;
+        for totals in [&report.reference, &report.shadow] {
+            let acquired = totals.acquired_sample.expect("acquired");
+            assert!(
+                acquired <= latest,
+                "acquired at {acquired}, live NID at {live_nid}"
+            );
+        }
+        let live = pipeline.carrier_offset_hz().unwrap();
+        let twin = pair.reference.pipeline.carrier_offset_hz().unwrap();
+        assert!((twin - live).abs() < 1.0, "twin {twin} Hz, live {live} Hz");
     }
 }

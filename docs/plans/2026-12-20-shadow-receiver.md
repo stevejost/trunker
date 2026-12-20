@@ -137,7 +137,10 @@ hard-coded. Checks beyond the ranges, each refused as `out_of_range`, on
 the params the overrides make over both profiles:
 
 - `registry::validate`; `rx_filter.taps` odd;
-- stopband − passband ≥ 500 Hz (about the IF rate over the taps);
+- stopband − passband ≥ 500 Hz, a sanity floor on the designed taper
+  (the Blackman window limits the realised transition to about
+  5.5 × IF / taps, 2.6 kHz at 51 taps; below that the edges mostly move
+  the centre);
 - with `rx_filter.rrc` 1, no passband or stopband override (no-ops);
 - Gardner damping ζ = μ·S / (2·√(ω·S)) ≥ 0.3 when ω > 0, S the detector
   slope 0.68 (live: 3.5 control, 0.87 voice).
@@ -266,12 +269,19 @@ Tests: end to end in `tests/trunk_synthetic.rs`; unit, wire and hub tests.
 4. **Refusals:** each reason in §4, including a C4FM knob on CQPSK, a
    `decimation.*` key, inconsistent filter edges, a low damping, an even
    tap count, NaN.
-5. **Lifecycle:** every row of §2.3 (voice teardown, lockstep restart on
-   the next call, CC retune, a window-only change keeping the session, the
-   owner's disconnect ending it while another inspects); a second tuner
-   gets `shadow_busy`, and succeeds after the owner's reset.
+5. **Lifecycle:** the rows of §2.3 (voice teardown, lockstep restart on
+   the next call, a window-only change keeping the session, the owner's
+   disconnect ending it while another inspects); a second tuner gets
+   `shadow_busy`, and succeeds after the owner's reset. The CC retune row
+   has no test yet: the synthetic capture has one control channel (a
+   follow-up). Unit tests prove a lockstep twin is the live receiver
+   (same events, symbols and loop state on both profiles and
+   modulations), and that a pair started mid-stream takes the live
+   carrier and clock seed.
 6. **Logging:** one captured `trunker::signal` line per change (param,
-   old, new); no synthetic unit ID in any message.
+   old, new); no synthetic unit ID in any message. The capture is the
+   only test in its binary (`tests/shadow_log.rs`), as it installs the
+   global subscriber.
 7. **#274 on the synthetic capture:** `tsbks` and `tsbk_per_s` match the
    TSBKs decoded; `locked` in the call, `searching` from 100 ms after it.
 8. **Every knob at its extremes** builds and runs without a panic.

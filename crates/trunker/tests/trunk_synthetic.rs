@@ -42,7 +42,8 @@ use trunker::sdr::sample_source::SampleSource;
 use trunker::signal::{SignalControl, SignalOutput, SignalSetup, SignalSubscription};
 use trunker::vocoder::{AudioBuffer, ImbeDecoder, ReceivedFrame, SAMPLES_PER_FRAME};
 use trunker_wire::{
-    CompareSide, ShadowInspect, ShadowState, SignalEvent, SignalInspect, SignalWindow,
+    CompareSide, ShadowCompare, ShadowInspect, ShadowState, SignalEvent, SignalInspect,
+    SignalWindow,
 };
 
 use synthetic::{
@@ -216,11 +217,22 @@ fn imbe_frames() -> Vec<ImbeChunks> {
         .collect()
 }
 
-/// Control channel dibits, `length` long.
+/// Control channel dibits, `length` long, granting the call.
 fn control_channel(length: usize) -> Vec<Dibit> {
+    control_channel_granting(length, &[VOICE_START_SYMBOL])
+}
+
+/// Control channel dibits, `length` long, granting a call starting at
+/// each of `call_starts` for the [`GRANT_START_SYMBOL`] to
+/// [`VOICE_START_SYMBOL`] lead before it.
+fn control_channel_granting(length: usize, call_starts: &[usize]) -> Vec<Dibit> {
+    let lead = VOICE_START_SYMBOL - GRANT_START_SYMBOL;
     let mut dibits = synthetic::idle_dibits(CONTROL_WARMUP_SYMBOLS);
     while dibits.len() < length {
-        let granting = (GRANT_START_SYMBOL..VOICE_START_SYMBOL).contains(&dibits.len());
+        let position = dibits.len();
+        let granting = call_starts
+            .iter()
+            .any(|&start| (start - lead..start).contains(&position));
         let second = if granting {
             group_voice_grant()
         } else {
@@ -234,20 +246,30 @@ fn control_channel(length: usize) -> Vec<Dibit> {
 
 /// Voice channel dibits: idle, the call, then idle.
 fn voice_channel(frames: &[ImbeChunks]) -> Vec<Dibit> {
+    voice_channel_calls(frames, &[VOICE_START_SYMBOL])
+}
+
+/// Voice channel dibits: idle, then the call starting at each of
+/// `call_starts` (in order, each after the last ended), then idle.
+fn voice_channel_calls(frames: &[ImbeChunks], call_starts: &[usize]) -> Vec<Dibit> {
     let link_control = synthetic::link_control_pieces(&group_voice_link_control());
     let encryption_sync = synthetic::encryption_sync_pieces(&clear_encryption_sync());
-    let mut dibits = synthetic::idle_dibits(VOICE_START_SYMBOL);
-    dibits.extend(synthetic::hdu(NAC, TALKGROUP));
-    for (index, ldu_frames) in frames.chunks_exact(FRAMES_PER_LDU).enumerate() {
-        let (duid, pieces) = if index % 2 == 0 {
-            (DUID_LDU1, &link_control)
-        } else {
-            (DUID_LDU2, &encryption_sync)
-        };
-        let ldu_frames = ldu_frames.try_into().expect("9 frames per LDU");
-        dibits.extend(synthetic::ldu(NAC, duid, ldu_frames, pieces));
+    let mut dibits = Vec::new();
+    for &call_start in call_starts {
+        let idle_start = dibits.len();
+        dibits.extend((idle_start..call_start).map(synthetic::idle));
+        dibits.extend(synthetic::hdu(NAC, TALKGROUP));
+        for (index, ldu_frames) in frames.chunks_exact(FRAMES_PER_LDU).enumerate() {
+            let (duid, pieces) = if index % 2 == 0 {
+                (DUID_LDU1, &link_control)
+            } else {
+                (DUID_LDU2, &encryption_sync)
+            };
+            let ldu_frames = ldu_frames.try_into().expect("9 frames per LDU");
+            dibits.extend(synthetic::ldu(NAC, duid, ldu_frames, pieces));
+        }
+        dibits.extend(synthetic::tdu(NAC));
     }
-    dibits.extend(synthetic::tdu(NAC));
     let start = dibits.len();
     dibits.extend((start..start + TAIL_SYMBOLS).map(synthetic::idle));
     dibits
@@ -255,8 +277,13 @@ fn voice_channel(frames: &[ImbeChunks]) -> Vec<Dibit> {
 
 /// The two channels, each shifted to its offset from the center.
 fn wideband_signal(frames: &[ImbeChunks]) -> Vec<Complex<f32>> {
-    let voice = voice_channel(frames);
-    let control = control_channel(voice.len());
+    wideband_signal_calls(frames, &[VOICE_START_SYMBOL])
+}
+
+/// [`wideband_signal`] with the call made at each of `call_starts`.
+fn wideband_signal_calls(frames: &[ImbeChunks], call_starts: &[usize]) -> Vec<Complex<f32>> {
+    let voice = voice_channel_calls(frames, call_starts);
+    let control = control_channel_granting(voice.len(), call_starts);
     let channels = [(control, CONTROL_HZ), (voice, VOICE_HZ)].map(|(dibits, hz)| {
         let offset = hz as f64 - CENTER_HZ as f64;
         (
@@ -1085,7 +1112,10 @@ fn a_live_value_makes_the_shadow_the_twin_and_the_twin_is_live() {
         }
         let tsbks = tsbk_lines(&json);
         assert!(tsbks > 0);
-        // The last inspect may precede the last TSBKs by up to its 250 ms.
+        // The last inspect may precede the last TSBKs by up to its 250 ms,
+        // and the lines count what the follower kept, so this is loose;
+        // `signal::shadow`'s unit tests prove the twin is the live
+        // receiver exactly.
         let twin = last.tsbks.expect("the control channel's TSBKs");
         assert!(
             twin <= tsbks && tsbks - twin <= 12,
@@ -1112,8 +1142,8 @@ fn a_live_value_makes_the_shadow_the_twin_and_the_twin_is_live() {
     }
 }
 
-/// A session opened on a channel with no receiver says so, and one on
-/// the control channel starts acquiring (design §5, test 5).
+/// A session opened on a channel with no receiver says so (design §8,
+/// test 5).
 #[test]
 fn a_session_without_a_receiver_says_so() {
     let signal = wideband_signal(&imbe_frames());
@@ -1129,5 +1159,73 @@ fn a_session_without_a_receiver_says_so() {
             .all(|shadow| shadow.state == ShadowState::NoReceiver
                 && shadow.compare.is_none()
                 && shadow.overrides.len() == 1)
+    );
+}
+
+/// Symbols from the end of the first call to the start of the second in
+/// [`the_pair_restarts_in_lockstep_with_the_next_call`]: 4 s, past the
+/// 3 s call timeout, so the first call's voice thread is gone.
+const SECOND_CALL_GAP_SYMBOLS: usize = 4 * 4_800;
+
+/// Milliseconds of stream time at symbol `symbol` (4800 baud).
+fn symbol_ms(symbol: usize) -> u64 {
+    (symbol * 1_000 / 4_800) as u64
+}
+
+/// The pair lives and dies with the voice thread (design §2.3): the
+/// session outlasts the first call's thread, says it has no receiver
+/// while none runs, and its pair restarts with the next call's thread,
+/// in lockstep: from that thread's start, the shadow is the twin and the
+/// twin hears the whole second call (design §8, test 5).
+#[test]
+fn the_pair_restarts_in_lockstep_with_the_next_call() {
+    let frames = imbe_frames();
+    let call_symbols = voice_channel_calls(&frames, &[0]).len() - TAIL_SYMBOLS;
+    let first_end = VOICE_START_SYMBOL + call_symbols;
+    let second_start = first_end + SECOND_CALL_GAP_SYMBOLS;
+    let signal = wideband_signal_calls(&frames, &[VOICE_START_SYMBOL, second_start]);
+    let control = signal_control();
+    let live = live_value(&control, "costas.alpha", false);
+    let changes = [(0, Change::Tune("costas.alpha", live))];
+    let (tuning, _) = decode_tuning(&signal, &control, VOICE_HZ, &changes);
+    let shadows = tuning.shadows(VOICE_HZ);
+
+    let mut epochs: Vec<u64> = shadows
+        .iter()
+        .filter_map(|shadow| shadow.epoch_ms)
+        .collect();
+    epochs.dedup();
+    let [first, second] = epochs[..] else {
+        panic!("one pair per call: epochs {epochs:?}");
+    };
+    let lead = VOICE_START_SYMBOL - GRANT_START_SYMBOL;
+    assert!((symbol_ms(GRANT_START_SYMBOL)..symbol_ms(VOICE_START_SYMBOL)).contains(&first));
+    let second_grant = symbol_ms(second_start - lead);
+    assert!(
+        (second_grant..symbol_ms(second_start)).contains(&second),
+        "second pair from {second} ms, granted at {second_grant} ms"
+    );
+    assert!(
+        shadows
+            .iter()
+            .any(|shadow| shadow.state == ShadowState::NoReceiver),
+        "no receiver between the calls"
+    );
+
+    let compares: Vec<&ShadowCompare> = shadows
+        .iter()
+        .filter(|shadow| shadow.epoch_ms == Some(second))
+        .filter_map(|shadow| shadow.compare.as_ref())
+        .collect();
+    assert!(!compares.is_empty(), "the second pair compared");
+    for compare in &compares {
+        assert_eq!(compare.shadow, compare.reference);
+    }
+    let last = &compares.last().expect("a comparison").reference;
+    let frames = last.frames.as_ref().expect("the voice channel's frames");
+    let received = frames.clean + frames.corrected + frames.repeated + frames.muted;
+    assert_eq!(
+        received, FRAMES as u64,
+        "the twin heard the whole second call"
     );
 }

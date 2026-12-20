@@ -16,12 +16,18 @@ use crate::params::ReceiverParams;
 use crate::params::registry::{self, ParamError, ParamSpec, ValueKind};
 use crate::pipeline::Modulation;
 
-/// Narrowest transition of the spec receive filter, from passband to
-/// stopband edge: about the IF rate over the taps (RF review §7).
+/// Narrowest gap a session may set between the spec receive filter's
+/// passband and stopband edges (RF review §7): a sanity floor on the
+/// designed raised cosine taper, not the realised transition. The
+/// Blackman window that truncates the design widens that to about
+/// 5.5 × IF / taps (2.6 kHz at 51 taps), so below that width the edge
+/// knobs mostly move the filter's centre, (passband + stopband) / 2.
 pub(crate) const MIN_TRANSITION_HZ: f64 = 500.0;
 
 /// Lowest damping of the Gardner loop with an integral gain: below it
 /// the timing loop rings (RF review §7; live 3.5 control, 0.87 voice).
+/// Computed with the detector slope through the default receive filter,
+/// so only approximate when a session also moves the filter.
 pub(crate) const MIN_GARDNER_DAMPING: f64 = 0.3;
 
 /// The receive filter edge keys: no-ops under the RRC.

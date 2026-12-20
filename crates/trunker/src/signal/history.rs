@@ -185,7 +185,10 @@ pub(crate) struct WindowSums {
     offset_hz: Moments,
     crc_failures: u64,
     /// TSBKs, and of them those of the seconds the control channel was
-    /// locked, and those seconds.
+    /// locked, and those seconds. A second counts as locked by its state
+    /// when it closes, so around an acquisition or a retune the rate
+    /// reads a little off (a partial second counts whole, or a second
+    /// that lost lock drops its TSBKs).
     tsbks: u64,
     locked_tsbks: u64,
     locked_seconds: u32,

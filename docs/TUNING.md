@@ -1346,7 +1346,7 @@ whichever receiver runs on the channel.
 |---|---|---|
 | `agc.alpha` | 1e-4 to 0.02, log | |
 | `rx_filter.rrc` | 0 or 1 | 1 is the old RRC; the edges below then refused |
-| `rx_filter.passband_edge_hz` | 2,500 to 5,500 | the transition must stay 500 Hz or wider |
+| `rx_filter.passband_edge_hz` | 2,500 to 5,500 | the edges must stay 500 Hz or more apart (see below) |
 | `rx_filter.stopband_edge_hz` | 4,500 to 7,000 | |
 | `rx_filter.taps` | 21 to 101, odd | 21 taps cannot make the 4 to 6 kHz taper |
 | `gardner.gain_mu` | 0.0015 to 0.05, log | |
@@ -1356,13 +1356,21 @@ whichever receiver runs on the channel.
 | `costas.normalize_detector` | 0 or 1 | also scales the loop gain, by about 0.64 |
 | `costas.error_clip` | 0.25 to 4 | |
 | `afc.tracking_gain` | 0 to 0.004 | |
-| `afc.costas_hold_symbols` | 0 to 4,800 | CQPSK voice only; no effect on a control channel |
+| `afc.costas_hold_symbols` | 0 to 4,800 | offered for CQPSK voice; on a control channel, 1 to 23 hold the loop through part of each 24-symbol frame sync, and any value acts after a sync loss |
 | `c4fm.initial_outer_deviation_hz` | 1,200 to 2,400 | C4FM only; acquisition only |
 
 The other CQPSK knobs are the CQPSK receiver's only; a C4FM decode offers
 the last alone. A tune is refused unless the result passes the registry's
-checks and the two above (filter transition, Gardner damping
+checks and the two above (filter edges, Gardner damping
 ζ = μ·S/(2·√(ω·S)), S the detector slope 0.68) for both profiles.
+
+- The 500 Hz between the filter edges is a sanity floor on the designed
+  taper, not the realised transition: the Blackman window that truncates
+  the design limits that to about 5.5 × 24 kHz / taps (2.6 kHz at 51
+  taps, 1.3 kHz at 101). Edges closer than that mostly move the filter's
+  centre, (passband + stopband) / 2, not its sharpness.
+- The damping floor uses the detector slope through the default filter;
+  with a filter knob set too, ζ is approximate.
 
 ### What the shadow reports
 
