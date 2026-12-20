@@ -9,7 +9,8 @@ trunker is a clean-room Rust decoder for APCO Project 25 (P25) trunked radio. It
 ```
 SDR or IQ file → channelizer (per-channel NCO + decimation) → CQPSK/C4FM demod → P25 protocol
   → CallStream (calls, events, IMBE audio) → JSON lines / wire server (--serve) / recorder
-  → clients: p25 listen (audio), p25 monitor (TUI), a Tauri v2 UI later (#130)
+  → clients: p25 listen (audio), p25 monitor (TUI), the --web page; later a public gateway
+    with web, Capacitor mobile and Tauri desktop clients (docs/plans/2026-12-20-scanner-clients-design.md)
 ```
 
 The binary is `p25`. Its commands:
@@ -29,7 +30,8 @@ The first target system is Sacramento SRRCS: P25 Phase 1, CQPSK simulcast, NAC 0
 - **Licensed specs stay private.** TIA-102 PDFs live in the private submodule `docs/external-refs` (stevejost/trunker-refs; run `git submodule update --init`). Never commit a PDF to this public repo. Cite section and table numbers, not long passages.
 - **No user RF knobs.** Users get no calibration or tuning settings. RF parameters are compiled-in defaults chosen by measurement and adaptive loops. Tuning tools live under `p25 debug` and hidden flags, documented in `docs/TUNING.md` only, never in README or user help.
 - **Encryption: detect, label, stay silent.** Never decrypt, and make no legal claims in docs. This wins over every other rule, research included.
-- **Privacy.** Never put personal details (names, emails, radio serial numbers, addresses) in public issues, commits or docs. `--serve` has no authentication: it is LAN only, so never suggest exposing it to the internet.
+- **Privacy.** Never put personal details (names, emails, radio serial numbers, addresses) in public issues, commits or docs.
+- **Network exposure.** The target is public access over the internet, behind OIDC authentication and TLS, for the thin clients (web, mobile, remote desktop); no VPN required (maintainer decision, 2026-12-20). A server without both auth and TLS stays LAN only. Today that is `--serve` and `--web`, so never suggest exposing either to the internet.
 - **Location data.** Never decode, log, label or emit unit location, and never write down how or where it is carried: that helps forks unmask it. If you find data that is, or probably is, location, finish the immediate task, put the details in a file outside the repo, and ask the maintainer without quoting them. Location research happens only in the maintainer's private, access-controlled fork.
 - **Other sensitive data.** Stop and ask the same way for any unexpected personal content (text or status messages, anything tied to a person). Never ship or help build a table from unit IDs to people; talkgroup names are fine. Committed tests and docs use synthetic unit IDs. Never build transmitter geolocation (signal strength, arrival time or similar).
 - **Research scope needs the maintainer's approval first:** receiving the subscriber uplink, and decoding data-channel contents. The location rule applies inside it.

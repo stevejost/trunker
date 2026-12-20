@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>trunker · import and review</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#09090B}
+a{color:#E4E4E7}a:hover{color:#FFFFFF}
+button,select,input{font-family:inherit}
+button{cursor:pointer}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #FAFAFA;outline-offset:2px}
+.mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+</style>
+</helmet>
+<div style="min-height:100vh;background:#09090B;color:#F4F4F5;font-family:Inter,system-ui,sans-serif;font-size:14px;line-height:1.45">
+
+<header style="display:flex;flex-wrap:wrap;align-items:center;gap:20px;padding:12px 24px;border-bottom:1px solid #27272A;background:#0C0C0F">
+  <div style="display:flex;align-items:center;gap:10px">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#F4F4F5" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="2"></circle><path d="M8.5 8.5a5 5 0 0 0 0 7"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M5.6 5.6a9 9 0 0 0 0 12.8"></path><path d="M18.4 5.6a9 9 0 0 1 0 12.8"></path></svg>
+    <span style="font-weight:700;font-size:18px;letter-spacing:-0.01em">trunker</span>
+  </div>
+  <div style="display:flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid #27272A;border-radius:999px;background:#18181B">
+    <span style="width:8px;height:8px;border-radius:50%;background:#4ADE80"></span>
+    <span style="font-weight:600">SRRCS</span>
+    <span style="color:#A1A1AA">Live</span>
+  </div>
+  <nav aria-label="Main" style="display:flex;gap:2px">
+    <a href="ScannerDesktop.dc.html" style="padding:8px 14px;border-radius:8px;color:#A1A1AA;text-decoration:none;font-weight:500">Scanner</a>
+    <a href="Library.dc.html" aria-current="page" style="padding:8px 14px;border-radius:8px;background:#27272A;color:#FAFAFA;text-decoration:none;font-weight:600">Library</a>
+    <a href="ScannerDesktop.dc.html#recent" style="padding:8px 14px;border-radius:8px;color:#A1A1AA;text-decoration:none;font-weight:500">History</a>
+  </nav>
+  <div style="flex:1"></div>
+  <a href="Profiles.dc.html" style="display:flex;align-items:center;gap:10px;padding:5px 12px 5px 5px;border:1px solid #27272A;border-radius:999px;background:#18181B;color:#F4F4F5;text-decoration:none">
+    <span style="width:30px;height:30px;border-radius:50%;background:#3F3F46;display:grid;place-items:center;font-weight:700;font-size:12px">AR</span>
+    <span style="line-height:1.2"><span style="display:block;font-weight:600">Alex R.</span><span style="display:block;color:#A1A1AA;font-size:12px">Operator</span></span>
+  </a>
+</header>
+
+<sc-if value="{{ managing }}" hint-placeholder-val="{{ false }}">
+  <div role="status" style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:10px 24px;background:#F59E0B;color:#1C1100">
+    <span style="font-weight:700">Managing Mom's profile</span>
+    <span>Changes are labelled with your name.</span>
+    <div style="flex:1"></div>
+    <a href="Profiles.dc.html" style="color:#1C1100;font-weight:700">Back to my profile</a>
+  </div>
+</sc-if>
+
+<div style="max-width:1080px;margin:0 auto;padding:24px;box-sizing:border-box;display:flex;flex-direction:column;gap:20px">
+  <div>
+    <a href="Library.dc.html" style="color:#A1A1AA;font-size:13px;text-decoration:none">← Library</a>
+    <h1 style="margin:6px 0 0;font-size:28px;font-weight:700;letter-spacing:-0.02em">Import from RadioReference</h1>
+    <p style="margin:4px 0 0;color:#A1A1AA">Nothing changes until you review and apply. Last import into {{ targetName }}: 19 Dec.</p>
+  </div>
+
+  <ol aria-label="Steps" style="display:flex;gap:8px;margin:0;padding:0;list-style:none">
+    <sc-for list="{{ steps }}" as="s" hint-placeholder-count="3">
+      <li style="display:flex;align-items:center;gap:8px;padding:6px 12px;border-radius:999px;font-size:13px;font-weight:600;{{ s.style }}"><span class="mono">{{ s.n }}</span>{{ s.label }}</li>
+    </sc-for>
+  </ol>
+
+  <sc-if value="{{ isForm }}" hint-placeholder-val="{{ true }}">
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:24px;display:flex;flex-direction:column;gap:22px">
+      <div>
+        <h2 style="margin:0 0 8px;font-size:15px;font-weight:600">Import into</h2>
+        <div style="display:flex;flex-wrap:wrap;gap:8px">
+          <sc-for list="{{ targets }}" as="t" hint-placeholder-count="2">
+            <button onClick="{{ t.pick }}" aria-pressed="{{ t.pressed }}" style="padding:10px 16px;border-radius:10px;font-weight:600;{{ t.style }}">{{ t.label }}</button>
+          </sc-for>
+        </div>
+      </div>
+
+      <div>
+        <h2 style="margin:0 0 8px;font-size:15px;font-weight:600">Source</h2>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px">
+          <sc-for list="{{ sources }}" as="s" hint-placeholder-count="2">
+            <button onClick="{{ s.pick }}" aria-pressed="{{ s.pressed }}" style="text-align:left;padding:16px;border-radius:14px;color:#F4F4F5;{{ s.style }}">
+              <span style="display:block;font-weight:700;font-size:15px">{{ s.title }}</span>
+              <span style="display:block;color:#A1A1AA;font-size:13px;margin-top:4px">{{ s.detail }}</span>
+            </button>
+          </sc-for>
+        </div>
+      </div>
+
+      <sc-if value="{{ isRR }}" hint-placeholder-val="{{ true }}">
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px">
+            <div>
+              <label for="rruser" style="display:block;color:#A1A1AA;font-size:12px;margin-bottom:4px">RadioReference username</label>
+              <input id="rruser" autocomplete="off" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid #3F3F46;background:#09090B;color:#F4F4F5">
+            </div>
+            <div>
+              <label for="rrpass" style="display:block;color:#A1A1AA;font-size:12px;margin-bottom:4px">Password</label>
+              <input id="rrpass" type="password" autocomplete="off" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid #3F3F46;background:#09090B;color:#F4F4F5">
+            </div>
+          </div>
+          <div style="display:flex;gap:10px;align-items:flex-start;padding:12px 14px;border-radius:12px;background:#09090B;border:1px solid #27272A;color:#D4D4D8;font-size:13px">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#A1A1AA" stroke-width="2" stroke-linecap="round" aria-hidden="true" style="flex:none;margin-top:2px"><rect x="5" y="11" width="14" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
+            <span>Used for this one import, then discarded. trunker never stores or logs your RadioReference login. Needs a premium account.</span>
+          </div>
+        </div>
+      </sc-if>
+      <sc-if value="{{ isCsv }}" hint-placeholder-val="{{ false }}">
+        <div>
+          <label for="csv" style="display:block;color:#A1A1AA;font-size:12px;margin-bottom:4px">Talkgroup CSV exported from RadioReference</label>
+          <input id="csv" type="file" accept=".csv" style="color:#D4D4D8">
+        </div>
+      </sc-if>
+
+      <div style="display:flex;justify-content:flex-end;gap:10px">
+        <a href="Library.dc.html" style="padding:10px 16px;border-radius:10px;border:1px solid #3F3F46;color:#F4F4F5;text-decoration:none;font-weight:600">Cancel</a>
+        <button onClick="{{ fetch }}" style="padding:10px 18px;border-radius:10px;border:0;background:#FAFAFA;color:#09090B;font-weight:700">Fetch and compare</button>
+      </div>
+    </section>
+  </sc-if>
+
+  <sc-if value="{{ isReview }}" hint-placeholder-val="{{ false }}">
+    <section style="display:flex;flex-wrap:wrap;gap:10px">
+      <sc-for list="{{ summary }}" as="m" hint-placeholder-count="4">
+        <div style="flex:1 1 180px;padding:14px 16px;border-radius:14px;background:#18181B;border:1px solid #27272A">
+          <div class="mono" style="font-size:24px;font-weight:600;color:{{ m.color }}">{{ m.n }}</div>
+          <div style="color:#A1A1AA;font-size:13px">{{ m.label }}</div>
+        </div>
+      </sc-for>
+    </section>
+
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:18px 20px">
+      <h2 style="margin:0;font-size:15px;font-weight:600">Needs your call</h2>
+      <p style="margin:2px 0 8px;color:#A1A1AA;font-size:13px">RadioReference changed something you also changed. Your version stays unless you pick theirs.</p>
+      <sc-for list="{{ conflicts }}" as="k" hint-placeholder-count="2">
+        <div style="padding:14px 0;border-top:1px solid #27272A;display:flex;flex-direction:column;gap:10px">
+          <div style="display:flex;flex-wrap:wrap;align-items:baseline;gap:8px"><span class="mono" style="color:#A1A1AA">{{ k.num }}</span><span style="font-weight:600">{{ k.title }}</span></div>
+          <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px">
+            <button onClick="{{ k.keepMine }}" aria-pressed="{{ k.minePressed }}" style="text-align:left;padding:12px 14px;border-radius:12px;color:#F4F4F5;{{ k.mineStyle }}">
+              <span style="display:block;color:#A1A1AA;font-size:12px">Keep yours</span>
+              <span style="display:block;font-weight:600">{{ k.mine }}</span>
+            </button>
+            <button onClick="{{ k.takeTheirs }}" aria-pressed="{{ k.theirsPressed }}" style="text-align:left;padding:12px 14px;border-radius:12px;color:#F4F4F5;{{ k.theirsStyle }}">
+              <span style="display:block;color:#A1A1AA;font-size:12px">Take RadioReference's</span>
+              <span style="display:block;font-weight:600">{{ k.theirs }}</span>
+            </button>
+          </div>
+        </div>
+      </sc-for>
+    </section>
+
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:18px 20px">
+      <h2 style="margin:0;font-size:15px;font-weight:600">New talkgroups</h2>
+      <p style="margin:2px 0 8px;color:#A1A1AA;font-size:13px">Placed in the department their category maps to. Where you split that category, they wait in the inbox for you.</p>
+      <sc-for list="{{ added }}" as="a" hint-placeholder-count="3">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:10px 0;border-top:1px solid #27272A">
+          <input type="checkbox" checked="{{ a.on }}" onChange="{{ a.toggle }}" aria-label="{{ a.label }}" style="width:18px;height:18px;accent-color:#FAFAFA">
+          <span class="mono" style="color:#A1A1AA;width:44px">{{ a.num }}</span>
+          <span style="font-weight:600;flex:1 1 200px">{{ a.name }} <span style="color:#A1A1AA;font-weight:400">· {{ a.tag }} · RadioReference category {{ a.cat }}</span></span>
+          <span style="color:#A1A1AA;font-size:13px">to</span>
+          <select value="{{ a.dest }}" onChange="{{ a.setDest }}" aria-label="{{ a.destLabel }}" style="padding:7px 8px;border-radius:8px;border:1px solid #3F3F46;background:#09090B;color:#F4F4F5">
+            <sc-for list="{{ destOptions }}" as="o" hint-placeholder-count="5">
+              <option value="{{ o.key }}">{{ o.name }}</option>
+            </sc-for>
+          </select>
+        </div>
+      </sc-for>
+    </section>
+
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:18px 20px">
+      <h2 style="margin:0;font-size:15px;font-weight:600">Ready to apply</h2>
+      <p style="margin:2px 0 8px;color:#A1A1AA;font-size:13px">Changes to things you never edited. Untick any you don't want; we'll remember and not ask again unless it changes once more.</p>
+      <sc-for list="{{ ready }}" as="r" hint-placeholder-count="4">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:10px 0;border-top:1px solid #27272A">
+          <input type="checkbox" checked="{{ r.on }}" onChange="{{ r.toggle }}" aria-label="{{ r.label }}" style="width:18px;height:18px;accent-color:#FAFAFA">
+          <span style="padding:2px 8px;border-radius:6px;background:#27272A;color:#D4D4D8;font-size:11px;font-weight:700;letter-spacing:0.06em">{{ r.kind }}</span>
+          <span style="flex:1 1 300px"><span style="font-weight:600">{{ r.title }}</span> <span style="color:#A1A1AA">{{ r.detail }}</span></span>
+        </div>
+      </sc-for>
+    </section>
+
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:18px 20px">
+      <h2 style="margin:0;font-size:15px;font-weight:600">No longer in RadioReference</h2>
+      <p style="margin:2px 0 8px;color:#A1A1AA;font-size:13px">Never removed for you: it may still be on the air.</p>
+      <sc-for list="{{ removed }}" as="x" hint-placeholder-count="1">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:10px 0;border-top:1px solid #27272A">
+          <span class="mono" style="color:#A1A1AA;width:44px">{{ x.num }}</span>
+          <span style="font-weight:600;flex:1 1 200px">{{ x.name }} <span style="color:#A1A1AA;font-weight:400">· last heard {{ x.heard }}</span></span>
+          <sc-for list="{{ x.choices }}" as="c" hint-placeholder-count="2">
+            <button onClick="{{ c.pick }}" aria-pressed="{{ c.pressed }}" style="padding:7px 12px;border-radius:8px;font-weight:600;font-size:13px;{{ c.style }}">{{ c.label }}</button>
+          </sc-for>
+        </div>
+      </sc-for>
+    </section>
+
+    <div style="position:sticky;bottom:0;display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:14px 18px;border-radius:16px;background:#27272A;border:1px solid #3F3F46">
+      <span style="flex:1;color:#D4D4D8">{{ applyNote }}</span>
+      <button onClick="{{ back }}" style="padding:10px 16px;border-radius:10px;border:1px solid #52525B;background:transparent;color:#F4F4F5;font-weight:600">Back</button>
+      <button onClick="{{ apply }}" style="padding:10px 18px;border-radius:10px;border:0;background:#FAFAFA;color:#09090B;font-weight:700">{{ applyLabel }}</button>
+    </div>
+  </sc-if>
+
+  <sc-if value="{{ isDone }}" hint-placeholder-val="{{ false }}">
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:28px;display:flex;flex-direction:column;align-items:flex-start;gap:10px">
+      <div style="width:40px;height:40px;border-radius:50%;background:#052E16;display:grid;place-items:center">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#4ADE80" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+      </div>
+      <h2 style="margin:0;font-size:20px;font-weight:700">{{ doneTitle }}</h2>
+      <p style="margin:0;color:#D4D4D8">{{ doneDetail }}</p>
+      <div style="display:flex;gap:10px;margin-top:6px">
+        <a href="Inbox.dc.html" style="padding:10px 16px;border-radius:10px;background:#FAFAFA;color:#09090B;text-decoration:none;font-weight:700">Open the inbox</a>
+        <a href="Library.dc.html" style="padding:10px 16px;border-radius:10px;border:1px solid #3F3F46;color:#F4F4F5;text-decoration:none;font-weight:600">Back to Library</a>
+      </div>
+    </section>
+  </sc-if>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1300}}'>
+class Component extends DCLogic {
+  constructor(p) {
+    super(p);
+    this.state = {
+      step: 'review', target: 'me', source: 'rr',
+      ready: { r1: true, r2: true, r3: true, r4: true },
+      conflict: { k1: 'mine', k2: 'mine' },
+      added: { n1: true, n2: true, n3: true },
+      dest: { n1: 'inbox', n2: 'ems', n3: 'sheriff' },
+      removed: { x1: 'keep' },
+    };
+  }
+
+  pill(on) {
+    return on ? 'border:1px solid #FAFAFA;background:#FAFAFA;color:#09090B' : 'border:1px solid #3F3F46;background:#18181B;color:#D4D4D8';
+  }
+
+  card(on) {
+    return on ? 'border:2px solid #FAFAFA;background:#27272A' : 'border:2px solid #27272A;background:#09090B';
+  }
+
+  reviewVals() {
+    const st = this.state;
+    const flip = (group, id) => () => this.setState({ [group]: { ...st[group], [id]: !st[group][id] } });
+    const readyData = [
+      { id: 'r1', kind: 'RENAMED', title: '4301 Police Dispatch → City PD Dispatch', detail: '· alpha tag' },
+      { id: 'r2', kind: 'TYPE', title: '4141 Sheriff Ops 2', detail: '· Law Tac → Law Talk' },
+      { id: 'r3', kind: 'CATEGORY', title: 'EMS → EMS Services', detail: '· a category rename (2 talkgroups). Your department County EMS keeps its name; nothing moves.' },
+      { id: 'r4', kind: 'DESCRIPTION', title: '4520 Public Works Ops', detail: '· new description' },
+    ];
+    const ready = readyData.map((r) => ({ ...r, on: !!st.ready[r.id], label: 'Apply: ' + r.title, toggle: flip('ready', r.id) }));
+    const conflictData = [
+      { id: 'k1', num: 4231, title: 'Name', mine: 'Metro Tac 3 (Ops)', theirs: 'Metro Fire Command 3' },
+      { id: 'k2', num: 4262, title: 'Department', mine: 'City Fire (your split)', theirs: 'Interop (new RadioReference category)' },
+    ];
+    const conflicts = conflictData.map((k) => {
+      const mine = st.conflict[k.id] === 'mine';
+      return { ...k, minePressed: mine ? 'true' : 'false', theirsPressed: mine ? 'false' : 'true',
+        mineStyle: this.card(mine), theirsStyle: this.card(!mine),
+        keepMine: () => this.setState({ conflict: { ...st.conflict, [k.id]: 'mine' } }),
+        takeTheirs: () => this.setState({ conflict: { ...st.conflict, [k.id]: 'theirs' } }) };
+    });
+    const addedData = [
+      { id: 'n1', num: 4255, name: 'City Fire Tac 5', tag: 'Fire Tac', cat: 'Fire' },
+      { id: 'n2', num: 4615, name: 'EMS Med 6', tag: 'EMS Tac', cat: 'EMS Services' },
+      { id: 'n3', num: 4130, name: 'Sheriff Ops 3', tag: 'Law Tac', cat: 'Sheriff' },
+    ];
+    const added = addedData.map((a) => ({ ...a, on: !!st.added[a.id], dest: st.dest[a.id], label: 'Add ' + a.name,
+      destLabel: 'Department for ' + a.name, toggle: flip('added', a.id),
+      setDest: (e) => this.setState({ dest: { ...st.dest, [a.id]: e.target.value } }) }));
+    const removed = [{ id: 'x1', num: 4950, name: 'Parking Enforcement', heard: '3 days ago' }].map((x) => ({ ...x,
+      choices: [['keep', 'Keep, labelled'], ['remove', 'Remove']].map(([v, label]) => ({ label,
+        pressed: st.removed[x.id] === v ? 'true' : 'false', style: this.pill(st.removed[x.id] === v),
+        pick: () => this.setState({ removed: { ...st.removed, [x.id]: v } }) })) }));
+    const nReady = ready.filter((r) => r.on).length;
+    const nTheirs = conflicts.filter((k) => st.conflict[k.id] === 'theirs').length;
+    const nAdded = added.filter((a) => a.on).length;
+    const nInbox = added.filter((a) => a.on && a.dest === 'inbox').length;
+    const nRemove = removed.filter((x) => st.removed[x.id] === 'remove').length;
+    const total = nReady + nTheirs + nAdded + nRemove;
+    return {
+      ready, conflicts, added, removed,
+      summary: [
+        { n: String(conflicts.length), label: 'need your call', color: '#FDE047' },
+        { n: String(added.length), label: 'new talkgroups', color: '#F4F4F5' },
+        { n: String(ready.length), label: 'ready to apply', color: '#4ADE80' },
+        { n: String(removed.length), label: 'no longer listed', color: '#A1A1AA' },
+      ],
+      destOptions: [
+        { key: 'inbox', name: 'Inbox (place later)' }, { key: 'sheriff', name: 'Sheriff' }, { key: 'police', name: 'City Police' },
+        { key: 'metro', name: 'Metro Fire' }, { key: 'city', name: 'City Fire' }, { key: 'ems', name: 'County EMS' },
+      ],
+      applyLabel: 'Apply ' + total + ' change' + (total === 1 ? '' : 's'),
+      applyNote: nInbox ? nInbox + ' new talkgroup will wait in the inbox. Your other edits are untouched.' : 'Your other edits are untouched.',
+      apply: () => this.setState({ step: 'done', applied: total, inbox: nInbox }),
+      back: () => this.setState({ step: 'form' }),
+    };
+  }
+
+  renderVals() {
+    const st = this.state;
+    const targetName = st.target === 'me' ? 'your library' : "Mom's library";
+    const order = ['form', 'review', 'done'];
+    const labels = { form: 'Fetch', review: 'Review changes', done: 'Applied' };
+    const steps = order.map((s, i) => ({ n: String(i + 1), label: labels[s],
+      style: s === st.step ? 'background:#FAFAFA;color:#09090B' : (order.indexOf(s) < order.indexOf(st.step) ? 'background:#27272A;color:#D4D4D8' : 'background:transparent;color:#A1A1AA;border:1px solid #27272A') }));
+    const targets = [['me', 'My library'], ['mom', 'Mom (you manage this profile)']].map(([k, label]) => ({ label,
+      pressed: st.target === k ? 'true' : 'false', style: this.pill(st.target === k), pick: () => this.setState({ target: k }) }));
+    const sources = [
+      ['rr', 'RadioReference account', 'Fetch with a premium login. Works for any profile you manage.'],
+      ['csv', 'CSV export', 'Upload the talkgroup CSV you exported from RadioReference.'],
+    ].map(([k, title, detail]) => ({ title, detail, pressed: st.source === k ? 'true' : 'false', style: this.card(st.source === k),
+      pick: () => this.setState({ source: k }) }));
+    return {
+      ...this.reviewVals(),
+      managing: st.target === 'mom', targetName, steps, targets, sources,
+      isForm: st.step === 'form', isReview: st.step === 'review', isDone: st.step === 'done',
+      isRR: st.source === 'rr', isCsv: st.source === 'csv',
+      fetch: () => this.setState({ step: 'review' }),
+      doneTitle: 'Applied ' + (st.applied ?? 0) + ' changes to ' + targetName,
+      doneDetail: (st.inbox ? st.inbox + ' talkgroup is waiting in the inbox. ' : '') + 'Changes you declined are remembered and will not come back unless RadioReference changes them again.',
+    };
+  }
+}
+</script>
+</body>
+</html>

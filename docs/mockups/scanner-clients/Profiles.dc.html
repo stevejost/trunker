@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>trunker · people and access</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#09090B}
+a{color:#E4E4E7}a:hover{color:#FFFFFF}
+button,select,input{font-family:inherit}
+button{cursor:pointer}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #FAFAFA;outline-offset:2px}
+.mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+</style>
+</helmet>
+<div style="min-height:100vh;background:#09090B;color:#F4F4F5;font-family:Inter,system-ui,sans-serif;font-size:14px;line-height:1.45">
+
+<header style="display:flex;flex-wrap:wrap;align-items:center;gap:20px;padding:12px 24px;border-bottom:1px solid #27272A;background:#0C0C0F">
+  <div style="display:flex;align-items:center;gap:10px">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#F4F4F5" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="2"></circle><path d="M8.5 8.5a5 5 0 0 0 0 7"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M5.6 5.6a9 9 0 0 0 0 12.8"></path><path d="M18.4 5.6a9 9 0 0 1 0 12.8"></path></svg>
+    <span style="font-weight:700;font-size:18px;letter-spacing:-0.01em">trunker</span>
+  </div>
+  <div style="display:flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid #27272A;border-radius:999px;background:#18181B">
+    <span style="width:8px;height:8px;border-radius:50%;background:#4ADE80"></span>
+    <span style="font-weight:600">SRRCS</span>
+    <span style="color:#A1A1AA">Live</span>
+  </div>
+  <nav aria-label="Main" style="display:flex;gap:2px">
+    <a href="ScannerDesktop.dc.html" style="padding:8px 14px;border-radius:8px;color:#A1A1AA;text-decoration:none;font-weight:500">Scanner</a>
+    <a href="Library.dc.html" style="padding:8px 14px;border-radius:8px;color:#A1A1AA;text-decoration:none;font-weight:500">Library</a>
+    <a href="ScannerDesktop.dc.html#recent" style="padding:8px 14px;border-radius:8px;color:#A1A1AA;text-decoration:none;font-weight:500">History</a>
+  </nav>
+  <div style="flex:1"></div>
+  <div style="position:relative">
+    <button onClick="{{ toggleMenu }}" aria-expanded="{{ menuOpenText }}" aria-haspopup="menu" style="display:flex;align-items:center;gap:10px;padding:5px 12px 5px 5px;border-radius:999px;color:#F4F4F5;{{ chipStyle }}">
+      <span style="width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-weight:700;font-size:12px;{{ avatarStyle }}">{{ who.initials }}</span>
+      <span style="text-align:left;line-height:1.2"><span style="display:block;font-weight:600">{{ who.name }}</span><span style="display:block;font-size:12px;{{ whoSubStyle }}">{{ who.sub }}</span></span>
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+    </button>
+    <sc-if value="{{ menuOpen }}" hint-placeholder-val="{{ false }}">
+      <div role="menu" style="position:absolute;right:0;top:50px;z-index:5;width:260px;background:#27272A;border:1px solid #3F3F46;border-radius:14px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,0.5)">
+        <div style="padding:8px 10px 4px;color:#A1A1AA;font-size:12px">Use trunker as</div>
+        <button role="menuitemradio" aria-checked="{{ meChecked }}" onClick="{{ switchToMe }}" style="display:flex;width:100%;align-items:center;gap:10px;padding:10px;border:0;border-radius:8px;background:transparent;color:#F4F4F5;text-align:left">
+          <span style="width:26px;height:26px;border-radius:50%;background:#3F3F46;display:grid;place-items:center;font-weight:700;font-size:11px">AR</span>
+          <span style="flex:1">Alex R. <span style="color:#A1A1AA">(you)</span></span>
+          <span style="color:#4ADE80;font-weight:700">{{ meMark }}</span>
+        </button>
+        <button role="menuitemradio" aria-checked="{{ momChecked }}" onClick="{{ switchToMom }}" style="display:flex;width:100%;align-items:center;gap:10px;padding:10px;border:0;border-radius:8px;background:transparent;color:#F4F4F5;text-align:left">
+          <span style="width:26px;height:26px;border-radius:50%;background:#78350F;color:#FDE68A;display:grid;place-items:center;font-weight:700;font-size:11px">M</span>
+          <span style="flex:1">Mom <span style="color:#A1A1AA">(you manage)</span></span>
+          <span style="color:#4ADE80;font-weight:700">{{ momMark }}</span>
+        </button>
+        <div style="height:1px;background:#3F3F46;margin:4px 6px"></div>
+        <button role="menuitem" onClick="{{ closeMenu }}" style="display:block;width:100%;text-align:left;padding:10px;border:0;border-radius:8px;background:transparent;color:#F4F4F5">People and access</button>
+        <button role="menuitem" style="display:block;width:100%;text-align:left;padding:10px;border:0;border-radius:8px;background:transparent;color:#F4F4F5">Sign out</button>
+      </div>
+    </sc-if>
+  </div>
+</header>
+
+<sc-if value="{{ managing }}" hint-placeholder-val="{{ false }}">
+  <div role="status" style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:10px 24px;background:#F59E0B;color:#1C1100">
+    <span style="font-weight:700">Managing Mom's profile</span>
+    <span>Scanner and Library show her setup. Changes are labelled with your name.</span>
+    <div style="flex:1"></div>
+    <button onClick="{{ switchToMe }}" style="padding:6px 12px;border-radius:8px;border:1px solid #1C1100;background:transparent;color:#1C1100;font-weight:700">Back to my profile</button>
+  </div>
+</sc-if>
+
+<div style="max-width:1280px;margin:0 auto;display:flex;flex-wrap:wrap;gap:20px;padding:24px;align-items:flex-start;box-sizing:border-box">
+  <main style="flex:999 1 620px;min-width:0;display:flex;flex-direction:column;gap:20px">
+    <div>
+      <h1 style="margin:0;font-size:28px;font-weight:700;letter-spacing:-0.02em">People and access</h1>
+      <p style="margin:4px 0 0;color:#A1A1AA">Who you manage, and who can manage you.</p>
+    </div>
+
+    <sc-if value="{{ showToast }}" hint-placeholder-val="{{ false }}">
+      <div role="status" style="padding:12px 16px;border-radius:12px;background:#27272A;border:1px solid #3F3F46">{{ toast }}</div>
+    </sc-if>
+
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:20px;display:flex;flex-wrap:wrap;align-items:center;gap:16px">
+      <span style="width:52px;height:52px;border-radius:50%;background:#3F3F46;display:grid;place-items:center;font-weight:700;font-size:18px">AR</span>
+      <div style="flex:1 1 260px;min-width:0">
+        <label for="dname" style="display:block;color:#A1A1AA;font-size:12px;margin-bottom:4px">Display name</label>
+        <input id="dname" value="Alex R." style="width:100%;max-width:320px;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid #3F3F46;background:#09090B;color:#F4F4F5;font-weight:600">
+        <div style="color:#A1A1AA;font-size:12px;margin-top:6px">Operator, set by this gateway's admin · trunker keeps your display name and settings, never your email.</div>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button style="padding:9px 14px;border-radius:10px;border:1px solid #3F3F46;background:#27272A;color:#F4F4F5;font-weight:600">Sign-in and security</button>
+        <button style="padding:9px 14px;border-radius:10px;border:1px solid #3F3F46;background:transparent;color:#F4F4F5;font-weight:600">Sign out</button>
+      </div>
+    </section>
+
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:20px;display:flex;flex-direction:column;gap:14px">
+      <div>
+        <h2 style="margin:0;font-size:17px;font-weight:700">Profiles you manage</h2>
+        <p style="margin:2px 0 0;color:#A1A1AA;font-size:13px">They gave you edit rights. You set up their library and lists; they just listen.</p>
+      </div>
+      <div style="padding:16px;border-radius:14px;background:#09090B;border:1px solid #27272A;display:flex;flex-direction:column;gap:14px">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:14px">
+          <span style="width:44px;height:44px;border-radius:50%;background:#78350F;color:#FDE68A;display:grid;place-items:center;font-weight:700;font-size:16px">M</span>
+          <div style="flex:1 1 200px">
+            <div style="font-weight:700;font-size:16px">Mom</div>
+            <div style="color:#A1A1AA;font-size:13px">Listener · 3 scan lists · last listened 2 h ago</div>
+          </div>
+          <button onClick="{{ switchToMom }}" style="padding:9px 14px;border-radius:10px;border:0;background:#FAFAFA;color:#09090B;font-weight:700">{{ switchLabel }}</button>
+          <button onClick="{{ toggleCopy }}" aria-expanded="{{ copyOpenText }}" style="padding:9px 14px;border-radius:10px;border:1px solid #3F3F46;background:#27272A;color:#F4F4F5;font-weight:600">Copy my setup to Mom…</button>
+          <a href="Import.dc.html" style="padding:9px 14px;border-radius:10px;border:1px solid #3F3F46;color:#F4F4F5;text-decoration:none;font-weight:600">Import for Mom</a>
+        </div>
+        <sc-if value="{{ copyOpen }}" hint-placeholder-val="{{ true }}">
+          <div style="border-top:1px solid #27272A;padding-top:14px;display:flex;flex-direction:column;gap:10px">
+            <h3 style="margin:0;font-size:14px;font-weight:600">Copy from your profile to Mom's</h3>
+            <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
+              <sc-for list="{{ copyItems }}" as="c" hint-placeholder-count="5">
+                <label style="display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border-radius:10px;border:1px solid #27272A;background:#18181B">
+                  <input type="checkbox" checked="{{ c.on }}" onChange="{{ c.toggle }}" style="width:18px;height:18px;margin-top:1px;accent-color:#FAFAFA">
+                  <span><span style="display:block;font-weight:600">{{ c.label }}</span><span style="display:block;color:#A1A1AA;font-size:12px">{{ c.detail }}</span></span>
+                </label>
+              </sc-for>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px">
+              <span style="flex:1 1 280px;color:#FCD34D;font-size:13px">Replaces what Mom has for the ticked items. Her copy is independent afterwards: later changes to yours don't reach hers.</span>
+              <button onClick="{{ toggleCopy }}" style="padding:9px 14px;border-radius:10px;border:1px solid #3F3F46;background:transparent;color:#F4F4F5;font-weight:600">Cancel</button>
+              <button onClick="{{ doCopy }}" style="padding:9px 16px;border-radius:10px;border:0;background:#FAFAFA;color:#09090B;font-weight:700">{{ copyLabel }}</button>
+            </div>
+          </div>
+        </sc-if>
+      </div>
+    </section>
+
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:20px;display:flex;flex-direction:column;gap:12px">
+      <div>
+        <h2 style="margin:0;font-size:17px;font-weight:700">Who can edit your profile</h2>
+        <p style="margin:2px 0 0;color:#A1A1AA;font-size:13px">They can change your library, scan lists and priorities, and import for you. You can take it back any time.</p>
+      </div>
+      <sc-for list="{{ editors }}" as="e" hint-placeholder-count="1">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:10px 0;border-top:1px solid #27272A">
+          <span style="width:32px;height:32px;border-radius:50%;background:#1E3A8A;color:#BFDBFE;display:grid;place-items:center;font-weight:700;font-size:12px">{{ e.initials }}</span>
+          <span style="flex:1"><span style="font-weight:600">{{ e.name }}</span> <span style="color:#A1A1AA">· can edit since {{ e.since }}</span></span>
+          <button onClick="{{ e.revoke }}" style="padding:7px 12px;border-radius:8px;border:1px solid #F87171;background:transparent;color:#FECACA;font-weight:600">Revoke</button>
+        </div>
+      </sc-for>
+      <sc-if value="{{ noEditors }}" hint-placeholder-val="{{ false }}">
+        <p style="margin:0;color:#A1A1AA">Nobody else can edit your profile.</p>
+      </sc-if>
+      <sc-if value="{{ inviteOpen }}" hint-placeholder-val="{{ false }}">
+        <div style="padding:14px;border-radius:12px;background:#09090B;border:1px solid #27272A;display:flex;flex-direction:column;gap:8px">
+          <label for="invite" style="color:#A1A1AA;font-size:12px">Send this link to the person. It works once and expires in 24 hours.</label>
+          <div style="display:flex;gap:8px">
+            <input id="invite" readonly="{{ true }}" value="https://gateway.example/invite/7KQ2-XR9P" class="mono" style="flex:1;min-width:0;padding:8px 10px;border-radius:8px;border:1px solid #3F3F46;background:#18181B;color:#F4F4F5">
+            <button onClick="{{ copyLink }}" style="padding:8px 14px;border-radius:8px;border:0;background:#FAFAFA;color:#09090B;font-weight:700">Copy link</button>
+            <button onClick="{{ cancelInvite }}" style="padding:8px 14px;border-radius:8px;border:1px solid #3F3F46;background:transparent;color:#F4F4F5;font-weight:600">Cancel</button>
+          </div>
+        </div>
+      </sc-if>
+      <div>
+        <button onClick="{{ openInvite }}" style="padding:9px 14px;border-radius:10px;border:1px solid #3F3F46;background:#27272A;color:#F4F4F5;font-weight:600">+ Let someone manage your profile</button>
+      </div>
+    </section>
+  </main>
+
+  <aside style="flex:1 1 300px;max-width:380px;display:flex;flex-direction:column;gap:16px">
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px">
+      <h2 style="margin:0 0 2px;font-size:15px;font-weight:600">{{ logTitle }}</h2>
+      <p style="margin:0 0 8px;color:#A1A1AA;font-size:12px">Every change says who made it.</p>
+      <sc-for list="{{ log }}" as="l" hint-placeholder-count="4">
+        <div style="padding:9px 0;border-top:1px solid #27272A">
+          <div><span style="font-weight:600">{{ l.who }}</span> <span style="color:#D4D4D8">{{ l.what }}</span></div>
+          <div style="color:#A1A1AA;font-size:12px">{{ l.when }}</div>
+        </div>
+      </sc-for>
+    </section>
+  </aside>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1250}}'>
+class Component extends DCLogic {
+  constructor(p) {
+    super(p);
+    this.state = {
+      managing: false, menuOpen: false, copyOpen: true, inviteOpen: false, toast: '',
+      copy: { library: true, lists: true, priority: true, avoid: false, prefs: false },
+      editors: [{ initials: 'JT', name: 'Jordan T.', since: '2 Dec' }],
+      momLog: [
+        { who: 'Alex R.', what: 'imported RadioReference: 9 changes applied', when: '19 Dec' },
+        { who: 'Mom', what: 'avoided Public Works Ops for 1 hour', when: 'yesterday' },
+        { who: 'Alex R.', what: 'added EMS Med 4 to scan list EMS', when: '14 Dec' },
+      ],
+    };
+  }
+
+  renderVals() {
+    const st = this.state;
+    const copyDefs = [
+      ['library', 'Library', 'Departments, names, splits and moves'],
+      ['lists', 'Scan lists', 'All your lists, Everything included'],
+      ['priority', 'Priorities', 'P1, P2 and P3 talkgroups'],
+      ['avoid', 'Avoids and never-listen', 'Timed avoids are not copied'],
+      ['prefs', 'Listening settings', 'Skip time, per-talkgroup volume'],
+    ];
+    const copyItems = copyDefs.map(([k, label, detail]) => ({ label, detail, on: !!st.copy[k],
+      toggle: () => this.setState({ copy: { ...st.copy, [k]: !st.copy[k] } }) }));
+    const picked = copyDefs.filter(([k]) => st.copy[k]).map(([, label]) => label.toLowerCase());
+    const myLog = [
+      { who: 'Jordan T.', what: 'changed scan list Dispatch: added Interop', when: '2 days ago' },
+      { who: 'You', what: 'split Fire into Metro Fire and City Fire', when: '19 Dec' },
+      { who: 'You', what: 'made Sheriff Dispatch priority P1', when: '18 Dec' },
+    ];
+    const editors = st.editors.map((e) => ({ ...e,
+      revoke: () => this.setState({ editors: st.editors.filter((x) => x.name !== e.name), toast: e.name + ' can no longer edit your profile.' }) }));
+    const toMom = () => this.setState({ managing: true, menuOpen: false, toast: '' });
+    return {
+      managing: st.managing,
+      who: st.managing ? { initials: 'M', name: 'Managing Mom', sub: 'as Alex R.' } : { initials: 'AR', name: 'Alex R.', sub: 'Operator' },
+      chipStyle: st.managing ? 'border:2px solid #F59E0B;background:#18181B' : 'border:1px solid #27272A;background:#18181B',
+      avatarStyle: st.managing ? 'background:#78350F;color:#FDE68A' : 'background:#3F3F46;color:#F4F4F5',
+      whoSubStyle: st.managing ? 'color:#FCD34D' : 'color:#A1A1AA',
+      menuOpen: st.menuOpen, menuOpenText: st.menuOpen ? 'true' : 'false',
+      toggleMenu: () => this.setState({ menuOpen: !st.menuOpen }),
+      closeMenu: () => this.setState({ menuOpen: false }),
+      meChecked: st.managing ? 'false' : 'true', momChecked: st.managing ? 'true' : 'false',
+      meMark: st.managing ? '' : '✓', momMark: st.managing ? '✓' : '',
+      switchToMe: () => this.setState({ managing: false, menuOpen: false }),
+      switchToMom: toMom,
+      switchLabel: st.managing ? 'Managing now' : 'Switch to Mom',
+      copyOpen: st.copyOpen, copyOpenText: st.copyOpen ? 'true' : 'false',
+      toggleCopy: () => this.setState({ copyOpen: !st.copyOpen }),
+      copyItems,
+      copyLabel: picked.length ? 'Copy ' + picked.length + ' to Mom' : 'Pick something to copy',
+      doCopy: () => {
+        if (!picked.length) return;
+        this.setState({ copyOpen: false, toast: 'Copied your ' + picked.join(', ') + ' to Mom. Her log shows "copied by Alex R.".',
+          momLog: [{ who: 'Alex R.', what: 'copied ' + picked.join(', ') + ' from their profile', when: 'just now' }, ...st.momLog] });
+      },
+      editors, noEditors: editors.length === 0,
+      inviteOpen: st.inviteOpen,
+      openInvite: () => this.setState({ inviteOpen: true }),
+      cancelInvite: () => this.setState({ inviteOpen: false, toast: 'Invite cancelled. The link no longer works.' }),
+      copyLink: () => this.setState({ toast: 'Link copied. Whoever opens it signs in and accepts; then they can edit your profile.' }),
+      showToast: !!st.toast, toast: st.toast,
+      logTitle: st.managing ? "Changes to Mom's profile" : 'Changes to your profile',
+      log: st.managing ? st.momLog : myLog,
+    };
+  }
+}
+</script>
+</body>
+</html>

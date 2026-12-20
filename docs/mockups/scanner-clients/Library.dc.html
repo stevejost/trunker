@@ -1,0 +1,542 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>trunker library · scan lists and departments</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#09090B}
+a{color:#E4E4E7}a:hover{color:#FFFFFF}
+button,select,input{font-family:inherit}
+button{cursor:pointer}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #FAFAFA;outline-offset:2px}
+.mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+.tgt{width:100%;border-collapse:separate;border-spacing:0;overflow:clip}
+.tgt th{padding:8px 10px;color:#A1A1AA;font-size:12px;font-weight:500;text-align:left;border-bottom:1px solid #27272A}
+.tgt td{padding:8px 10px;border-bottom:1px solid #27272A;vertical-align:middle}
+.tgt tbody tr:last-child td{border-bottom:0}
+</style>
+</helmet>
+<div style="min-height:100vh;background:#09090B;color:#F4F4F5;font-family:Inter,system-ui,sans-serif;font-size:14px;line-height:1.45">
+
+<header style="display:flex;flex-wrap:wrap;align-items:center;gap:20px;padding:12px 24px;border-bottom:1px solid #27272A;background:#0C0C0F">
+  <div style="display:flex;align-items:center;gap:10px">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#F4F4F5" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="2"></circle><path d="M8.5 8.5a5 5 0 0 0 0 7"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M5.6 5.6a9 9 0 0 0 0 12.8"></path><path d="M18.4 5.6a9 9 0 0 1 0 12.8"></path></svg>
+    <span style="font-weight:700;font-size:18px;letter-spacing:-0.01em">trunker</span>
+  </div>
+  <div style="display:flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid #27272A;border-radius:999px;background:#18181B">
+    <span style="width:8px;height:8px;border-radius:50%;background:#4ADE80"></span>
+    <span style="font-weight:600">SRRCS</span>
+    <span style="color:#A1A1AA">Live</span>
+  </div>
+  <nav aria-label="Main" style="display:flex;gap:2px">
+    <a href="ScannerDesktop.dc.html" style="padding:8px 14px;border-radius:8px;color:#A1A1AA;text-decoration:none;font-weight:500">Scanner</a>
+    <a href="Library.dc.html" aria-current="page" style="padding:8px 14px;border-radius:8px;background:#27272A;color:#FAFAFA;text-decoration:none;font-weight:600">Library</a>
+    <a href="ScannerDesktop.dc.html#recent" style="padding:8px 14px;border-radius:8px;color:#A1A1AA;text-decoration:none;font-weight:500">History</a>
+  </nav>
+  <div style="flex:1"></div>
+  <button aria-label="Account and settings" style="display:flex;align-items:center;gap:10px;padding:5px 12px 5px 5px;border:1px solid #27272A;border-radius:999px;background:#18181B;color:#F4F4F5">
+    <span style="width:30px;height:30px;border-radius:50%;background:#3F3F46;display:grid;place-items:center;font-weight:700;font-size:12px">AR</span>
+    <span style="text-align:left;line-height:1.2"><span style="display:block;font-weight:600">Alex R.</span><span style="display:block;color:#A1A1AA;font-size:12px">Listener</span></span>
+  </button>
+</header>
+
+<div style="max-width:1440px;margin:0 auto;padding:20px 24px 0;box-sizing:border-box;display:flex;flex-wrap:wrap;align-items:flex-end;gap:16px">
+  <div style="flex:1 1 420px">
+    <h1 style="margin:0;font-size:28px;font-weight:700;letter-spacing:-0.02em">Library</h1>
+    <p style="margin:4px 0 0;color:#A1A1AA">Imported from RadioReference on 19 Dec · 15 talkgroups in 8 departments. Your changes survive a re-import.</p>
+  </div>
+  <a href="Inbox.dc.html" style="padding:10px 16px;border-radius:10px;border:1px solid #3F3F46;background:#18181B;color:#F4F4F5;font-weight:600;text-decoration:none">Inbox <span class="mono" style="margin-left:4px;padding:1px 6px;border-radius:999px;background:#FAFAFA;color:#09090B;font-size:11px">5</span></a>
+  <a href="Import.dc.html" style="padding:10px 16px;border-radius:10px;border:1px solid #3F3F46;background:#18181B;color:#F4F4F5;font-weight:600;text-decoration:none">Import from RadioReference</a>
+  <button onClick="{{ newList }}" style="padding:10px 16px;border-radius:10px;border:0;background:#FAFAFA;color:#09090B;font-weight:700">+ New scan list</button>
+</div>
+
+<div style="max-width:1440px;margin:0 auto;display:flex;flex-wrap:wrap;gap:20px;padding:20px 24px;align-items:flex-start;box-sizing:border-box">
+
+  <aside aria-label="Scan lists" style="flex:1 1 240px;max-width:280px;display:flex;flex-direction:column;gap:16px">
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:12px">
+      <h2 style="margin:4px 6px 4px;font-size:15px;font-weight:600">Scan lists</h2>
+      <p style="margin:0 6px 8px;color:#A1A1AA;font-size:12px">What you want to hear, built from departments and talkgroup types.</p>
+      <sc-for list="{{ lists }}" as="l" hint-placeholder-count="5">
+        <button onClick="{{ l.pick }}" aria-pressed="{{ l.pressed }}" style="display:block;width:100%;text-align:left;padding:10px;border-radius:10px;margin-bottom:2px;color:#F4F4F5;{{ l.style }}">
+          <span style="display:flex;justify-content:space-between;gap:8px"><span style="font-weight:600">{{ l.name }}</span><span class="mono" style="color:#A1A1AA;font-size:12px">{{ l.count }}</span></span>
+          <span style="display:block;color:#A1A1AA;font-size:12px">{{ l.summary }}</span>
+        </button>
+      </sc-for>
+    </section>
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px">
+      <h2 style="margin:0 0 4px;font-size:15px;font-weight:600">Never listen</h2>
+      <p style="margin:0 0 6px;color:#A1A1AA;font-size:12px">Left out of every scan list, Everything included.</p>
+      <sc-for list="{{ neverRows }}" as="n" hint-placeholder-count="1">
+        <div style="display:flex;align-items:center;gap:8px;padding:7px 0;border-top:1px solid #27272A">
+          <span style="flex:1">{{ n.name }}</span>
+          <button onClick="{{ n.undo }}" style="padding:4px 10px;border-radius:8px;border:1px solid #3F3F46;background:transparent;color:#F4F4F5;font-size:12px;font-weight:600">Undo</button>
+        </div>
+      </sc-for>
+    </section>
+  </aside>
+
+  <main style="flex:999 1 560px;min-width:0;display:flex;flex-direction:column;gap:20px">
+    <sc-if value="{{ showToast }}" hint-placeholder-val="{{ false }}">
+      <div role="status" style="padding:12px 16px;border-radius:12px;background:#27272A;border:1px solid #3F3F46;color:#F4F4F5">{{ toast }}</div>
+    </sc-if>
+
+    <sc-if value="{{ isDeptEdit }}" hint-placeholder-val="{{ false }}">
+      <section aria-label="Edit department" style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:22px;display:flex;flex-direction:column;gap:18px">
+        <div style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px">
+          <div style="flex:1 1 280px">
+            <label for="deptname" style="display:block;color:#A1A1AA;font-size:12px;margin-bottom:4px">Department name</label>
+            <input id="deptname" value="{{ ed.name }}" onChange="{{ renameDept }}" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid #3F3F46;background:#09090B;color:#F4F4F5;font-size:18px;font-weight:700">
+          </div>
+          <button onClick="{{ closeEditor }}" style="padding:10px 18px;border-radius:10px;border:0;background:#FAFAFA;color:#09090B;font-weight:700">Done</button>
+        </div>
+        <div style="color:#A1A1AA;font-size:12px;margin-top:-10px">{{ ed.origin }}</div>
+        <div>
+          <h3 style="margin:0 0 2px;font-size:13px;font-weight:600">Service</h3>
+          <p style="margin:0 0 8px;color:#A1A1AA;font-size:12px">Sets the tag and colour shown on this department's calls.</p>
+          <div style="display:flex;flex-wrap:wrap;gap:8px">
+            <sc-for list="{{ svcChips }}" as="v" hint-placeholder-count="4">
+              <button onClick="{{ v.pick }}" aria-pressed="{{ v.pressed }}" style="display:flex;align-items:center;gap:6px;padding:7px 12px;border-radius:999px;font-weight:600;font-size:13px;{{ v.style }}">
+                <span style="width:8px;height:8px;border-radius:50%;background:{{ v.dot }}"></span>{{ v.name }}
+              </button>
+            </sc-for>
+          </div>
+        </div>
+        <div style="padding:12px 14px;border-radius:12px;background:#09090B;border:1px solid #27272A;color:#D4D4D8">{{ usedIn }}</div>
+      </section>
+
+      <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px 18px;display:flex;flex-direction:column;gap:10px">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px">
+          <h2 style="margin:0;font-size:15px;font-weight:600">Talkgroups in {{ ed.name }}</h2>
+          <span style="color:#A1A1AA;font-size:12px">Tick talkgroups, then move them or split them off.</span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:10px 12px;border-radius:12px;background:#09090B;border:1px solid #27272A">
+          <span class="mono" style="color:#F4F4F5;font-size:13px;min-width:90px">{{ selText }}</span>
+          <label for="moveto" style="color:#A1A1AA;font-size:13px">Move to</label>
+          <select id="moveto" value="{{ moveTarget }}" onChange="{{ setMoveTarget }}" style="padding:7px 8px;border-radius:8px;border:1px solid #3F3F46;background:#18181B;color:#F4F4F5">
+            <sc-for list="{{ otherDepts }}" as="o" hint-placeholder-count="6">
+              <option value="{{ o.key }}">{{ o.name }}</option>
+            </sc-for>
+          </select>
+          <button onClick="{{ moveSelected }}" disabled="{{ noneSelected }}" style="padding:7px 14px;border-radius:8px;border:1px solid #3F3F46;background:#27272A;color:#F4F4F5;font-weight:600;{{ selBtnStyle }}">Move</button>
+          <div style="flex:1"></div>
+          <button onClick="{{ splitSelected }}" disabled="{{ noneSelected }}" style="padding:7px 14px;border-radius:8px;border:0;background:#FAFAFA;color:#09090B;font-weight:700;{{ selBtnStyle }}">Split into new department</button>
+        </div>
+        <div style="overflow-x:auto">
+        <table class="tgt" style="min-width:520px">
+          <thead><tr>
+            <th scope="col" style="width:12%">Select</th>
+            <th scope="col" style="width:14%">TG</th>
+            <th scope="col" style="width:46%">Talkgroup</th>
+            <th scope="col" style="width:28%">Type</th>
+          </tr></thead>
+          <tbody>
+            <sc-for list="{{ edRows }}" as="r" hint-placeholder-count="3">
+              <tr>
+                <td><input type="checkbox" checked="{{ r.checked }}" onChange="{{ r.toggle }}" aria-label="{{ r.label }}" style="width:18px;height:18px;accent-color:#FAFAFA"></td>
+                <td class="mono" style="color:#A1A1AA">{{ r.num }}</td>
+                <td style="font-weight:600">{{ r.name }}</td>
+                <td style="color:#D4D4D8">{{ r.tagName }}</td>
+              </tr>
+            </sc-for>
+          </tbody>
+        </table>
+        </div>
+        <sc-if value="{{ edEmpty }}" hint-placeholder-val="{{ false }}">
+          <p style="margin:0;color:#A1A1AA">No talkgroups here. Move some in from another department, or delete this one.</p>
+        </sc-if>
+      </section>
+
+      <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px 18px;display:flex;flex-direction:column;gap:10px">
+        <h2 style="margin:0;font-size:15px;font-weight:600">Merge or delete</h2>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px">
+          <label for="mergeto" style="color:#D4D4D8">Merge {{ ed.name }} into</label>
+          <select id="mergeto" value="{{ mergeTarget }}" onChange="{{ setMergeTarget }}" style="padding:7px 8px;border-radius:8px;border:1px solid #3F3F46;background:#09090B;color:#F4F4F5">
+            <sc-for list="{{ otherDepts }}" as="o" hint-placeholder-count="6">
+              <option value="{{ o.key }}">{{ o.name }}</option>
+            </sc-for>
+          </select>
+          <button onClick="{{ mergeDept }}" style="padding:7px 14px;border-radius:8px;border:1px solid #3F3F46;background:#27272A;color:#F4F4F5;font-weight:600">Merge</button>
+          <div style="flex:1"></div>
+          <button onClick="{{ deleteDept }}" disabled="{{ cannotDelete }}" style="padding:7px 14px;border-radius:8px;border:1px solid #F87171;background:transparent;color:#FECACA;font-weight:600;{{ deleteStyle }}">Delete department</button>
+        </div>
+        <p style="margin:0;color:#A1A1AA;font-size:12px">Merging moves every talkgroup and swaps the department in your scan lists. Only an empty department can be deleted.</p>
+      </section>
+    </sc-if>
+
+    <sc-if value="{{ isEverything }}" hint-placeholder-val="{{ false }}">
+      <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:22px">
+        <h2 style="margin:0;font-size:22px;font-weight:700">Everything</h2>
+        <p style="margin:8px 0 0;color:#D4D4D8;max-width:640px">Plays every call on the system, including talkgroups that are not in your library yet. Use it to find new talkgroups: an unknown one shows as its number until you name it and give it a department.</p>
+        <p style="margin:8px 0 0;color:#A1A1AA;max-width:640px">Never-listen talkgroups stay silent here too. Encrypted calls are labelled and never play.</p>
+      </section>
+    </sc-if>
+
+    <sc-if value="{{ isRuleList }}" hint-placeholder-val="{{ true }}">
+      <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:22px;display:flex;flex-direction:column;gap:18px">
+        <div style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px">
+          <div style="flex:1 1 280px">
+            <label for="listname" style="display:block;color:#A1A1AA;font-size:12px;margin-bottom:4px">Scan list name</label>
+            <input id="listname" value="{{ cur.name }}" onChange="{{ rename }}" style="width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid #3F3F46;background:#09090B;color:#F4F4F5;font-size:18px;font-weight:700">
+          </div>
+          <div class="mono" style="padding:10px 14px;border-radius:10px;background:#27272A;color:#F4F4F5">{{ matchCount }}</div>
+        </div>
+
+        <div>
+          <h3 style="margin:0 0 2px;font-size:13px;font-weight:600">1 · Departments</h3>
+          <p style="margin:0 0 8px;color:#A1A1AA;font-size:12px">Who. Your departments, not RadioReference's categories: rearrange them on the right.</p>
+          <div style="display:flex;flex-wrap:wrap;gap:8px">
+            <sc-for list="{{ deptChips }}" as="d" hint-placeholder-count="8">
+              <button onClick="{{ d.toggle }}" aria-pressed="{{ d.pressed }}" style="display:flex;align-items:center;gap:6px;padding:7px 12px;border-radius:999px;font-weight:600;font-size:13px;{{ d.style }}">
+                <span style="width:8px;height:8px;border-radius:50%;background:{{ d.dot }}"></span>{{ d.name }}
+              </button>
+            </sc-for>
+          </div>
+        </div>
+
+        <div>
+          <h3 style="margin:0 0 2px;font-size:13px;font-weight:600">2 · Talkgroup types</h3>
+          <p style="margin:0 0 8px;color:#A1A1AA;font-size:12px">What kind of traffic. From RadioReference's tags.</p>
+          <div style="display:flex;flex-wrap:wrap;gap:8px">
+            <sc-for list="{{ tagChips }}" as="t" hint-placeholder-count="8">
+              <button onClick="{{ t.toggle }}" aria-pressed="{{ t.pressed }}" style="padding:7px 12px;border-radius:999px;font-weight:600;font-size:13px;{{ t.style }}">{{ t.name }}</button>
+            </sc-for>
+          </div>
+        </div>
+
+        <div style="padding:12px 14px;border-radius:12px;background:#09090B;border:1px solid #27272A;color:#D4D4D8">{{ sentence }}</div>
+      </section>
+
+      <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px 18px">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:6px">
+          <h2 style="margin:0;font-size:15px;font-weight:600">3 · Talkgroups in this list</h2>
+          <span style="color:#A1A1AA;font-size:12px">Untick to leave one out of this list only. Change a department to move a talkgroup.</span>
+        </div>
+        <div style="overflow-x:auto">
+        <table class="tgt" style="min-width:680px">
+          <thead><tr>
+            <th scope="col" style="width:10%">In list</th>
+            <th scope="col" style="width:10%">TG</th>
+            <th scope="col" style="width:28%">Talkgroup</th>
+            <th scope="col" style="width:24%">Department</th>
+            <th scope="col" style="width:16%">Type</th>
+            <th scope="col" style="width:12%;text-align:right">Never</th>
+          </tr></thead>
+          <tbody>
+            <sc-for list="{{ rows }}" as="r" hint-placeholder-count="8">
+              <tr style="{{ r.rowStyle }}">
+                <td><input type="checkbox" checked="{{ r.inList }}" onChange="{{ r.toggleIn }}" aria-label="{{ r.inLabel }}" style="width:18px;height:18px;accent-color:#FAFAFA"></td>
+                <td class="mono" style="color:#A1A1AA">{{ r.num }}</td>
+                <td><div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px"><span style="font-weight:600">{{ r.name }}</span><span style="font-size:11px;color:#A1A1AA">{{ r.note }}</span></div></td>
+                <td>
+                  <select value="{{ r.dept }}" onChange="{{ r.moveDept }}" aria-label="{{ r.deptLabel }}" style="width:100%;padding:6px 8px;border-radius:8px;border:1px solid #3F3F46;background:#09090B;color:#F4F4F5">
+                    <sc-for list="{{ deptOptions }}" as="o" hint-placeholder-count="8">
+                      <option value="{{ o.key }}">{{ o.name }}</option>
+                    </sc-for>
+                  </select>
+                </td>
+                <td style="color:#D4D4D8">{{ r.tagName }}</td>
+                <td style="text-align:right"><button onClick="{{ r.toggleNever }}" aria-pressed="{{ r.neverPressed }}" aria-label="{{ r.neverLabel }}" style="padding:5px 10px;border-radius:8px;font-size:12px;font-weight:600;{{ r.neverStyle }}">{{ r.neverText }}</button></td>
+              </tr>
+            </sc-for>
+          </tbody>
+        </table>
+        </div>
+        <sc-if value="{{ noRows }}" hint-placeholder-val="{{ false }}">
+          <p style="margin:10px 0 0;color:#A1A1AA">Pick at least one department and one type.</p>
+        </sc-if>
+      </section>
+    </sc-if>
+  </main>
+
+  <aside aria-label="Departments" style="flex:1 1 280px;max-width:340px;display:flex;flex-direction:column;gap:16px">
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+        <h2 style="margin:0;font-size:15px;font-weight:600">Departments</h2>
+        <button onClick="{{ newDept }}" style="padding:6px 10px;border-radius:8px;border:1px solid #3F3F46;background:transparent;color:#F4F4F5;font-size:12px;font-weight:600">+ New</button>
+      </div>
+      <p style="margin:0 0 8px;color:#A1A1AA;font-size:12px">Start from RadioReference, then click one to rename, split or merge it. Order here is the order everywhere.</p>
+      <sc-for list="{{ deptRows }}" as="d" hint-placeholder-count="8">
+        <div style="display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid #27272A">
+          <span style="width:10px;height:10px;border-radius:50%;background:{{ d.dot }};flex:none"></span>
+          <button onClick="{{ d.edit }}" aria-label="{{ d.editLabel }}" aria-pressed="{{ d.pressed }}" style="flex:1;min-width:0;display:flex;align-items:center;gap:6px;text-align:left;padding:4px 6px;border-radius:8px;color:#F4F4F5;{{ d.selStyle }}">
+            <span style="flex:1;min-width:0"><span style="display:block;font-weight:600">{{ d.name }}</span><span style="display:block;color:#A1A1AA;font-size:12px">{{ d.origin }}</span></span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#A1A1AA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path></svg>
+          </button>
+          <span class="mono" style="color:#A1A1AA;font-size:12px">{{ d.count }}</span>
+          <button onClick="{{ d.up }}" aria-label="{{ d.upLabel }}" style="width:28px;height:28px;display:grid;place-items:center;border:1px solid #3F3F46;border-radius:8px;background:transparent;color:#F4F4F5">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"></polyline></svg>
+          </button>
+          <button onClick="{{ d.down }}" aria-label="{{ d.downLabel }}" style="width:28px;height:28px;display:grid;place-items:center;border:1px solid #3F3F46;border-radius:8px;background:transparent;color:#F4F4F5">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+          </button>
+        </div>
+      </sc-for>
+    </section>
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px">
+      <h2 style="margin:0 0 6px;font-size:15px;font-weight:600">How it fits together</h2>
+      <p style="margin:0 0 6px;color:#D4D4D8;font-size:13px"><b>Department</b>: who talks. Imported, then yours to edit.</p>
+      <p style="margin:0 0 6px;color:#D4D4D8;font-size:13px"><b>Type</b>: what kind of traffic (Dispatch, Tac).</p>
+      <p style="margin:0;color:#D4D4D8;font-size:13px"><b>Scan list</b>: what you want to hear: departments × types, plus your own picks.</p>
+    </section>
+  </aside>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1300}}'>
+class Component extends DCLogic {
+  constructor(p) {
+    super(p);
+    this.state = {
+      sel: 'fire', mode: 'list', editDept: null, checked: {}, moveTarget: null, mergeTarget: null, toast: '', seq: 0,
+      depts: this.depts(),
+      deptOrder: ['sheriff', 'police', 'metro', 'city', 'ems', 'works', 'interop'],
+      moved: {},
+      never: { 4950: true },
+      lists: {
+        disp: { name: 'Dispatch', depts: ['sheriff', 'police', 'metro', 'city', 'ems'], tags: ['ld', 'fd', 'ed'], out: [] },
+        fire: { name: 'Metro + City Fire', depts: ['metro', 'city'], tags: ['fd', 'ft'], out: [4232] },
+        law: { name: 'Law tac', depts: ['sheriff', 'police'], tags: ['lt'], out: [] },
+        ems: { name: 'EMS', depts: ['ems'], tags: ['ed', 'et'], out: [] },
+      },
+      extraLists: 0,
+    };
+  }
+
+  depts() {
+    return {
+      sheriff: { name: 'Sheriff', origin: 'RadioReference: Sheriff', svc: 'law' },
+      police: { name: 'City Police', origin: 'RadioReference: City Police', svc: 'law' },
+      metro: { name: 'Metro Fire', origin: 'Split from RadioReference: Fire', svc: 'fire' },
+      city: { name: 'City Fire', origin: 'Split from RadioReference: Fire', svc: 'fire' },
+      ems: { name: 'County EMS', origin: 'RadioReference: EMS', svc: 'ems' },
+      works: { name: 'Public Works', origin: 'RadioReference: Public Works', svc: 'other' },
+      interop: { name: 'Interop', origin: 'RadioReference: Interop', svc: 'other' },
+    };
+  }
+
+  tags() {
+    return { ld: 'Law Dispatch', lt: 'Law Tac', fd: 'Fire Dispatch', ft: 'Fire Tac', ed: 'EMS Dispatch', et: 'EMS Tac', pw: 'Public Works', io: 'Interop' };
+  }
+
+  talkgroups() {
+    return [
+      { num: 4101, name: 'Sheriff Dispatch', dept: 'sheriff', tag: 'ld' },
+      { num: 4140, name: 'Sheriff Ops 1', dept: 'sheriff', tag: 'lt' },
+      { num: 4141, name: 'Sheriff Ops 2', dept: 'sheriff', tag: 'lt' },
+      { num: 4388, name: 'Investigations', dept: 'sheriff', tag: 'lt', note: 'encrypted, never plays' },
+      { num: 4301, name: 'Police Dispatch', dept: 'police', tag: 'ld' },
+      { num: 4312, name: 'Police Ops 2', dept: 'police', tag: 'lt' },
+      { num: 4205, name: 'Metro Fire Dispatch', dept: 'metro', tag: 'fd' },
+      { num: 4231, name: 'Metro Fire Tac 3', dept: 'metro', tag: 'ft' },
+      { num: 4232, name: 'Metro Fire Tac 4', dept: 'metro', tag: 'ft' },
+      { num: 4250, name: 'City Fire Dispatch', dept: 'city', tag: 'fd' },
+      { num: 4262, name: 'City Fire Tac 2', dept: 'city', tag: 'ft' },
+      { num: 4601, name: 'County EMS Dispatch', dept: 'ems', tag: 'ed' },
+      { num: 4610, name: 'EMS Med 4', dept: 'ems', tag: 'et' },
+      { num: 4520, name: 'Public Works Ops', dept: 'works', tag: 'pw' },
+      { num: 4950, name: 'Parking Enforcement', dept: 'works', tag: 'pw' },
+    ];
+  }
+
+  dotFor(svc) {
+    return { law: '#60A5FA', fire: '#FB923C', ems: '#2DD4BF', other: '#A1A1AA' }[svc];
+  }
+
+  updateList(key, change) {
+    const st = this.state;
+    this.setState({ lists: { ...st.lists, [key]: { ...st.lists[key], ...change } } });
+  }
+
+  openDept(k) {
+    const other = this.state.deptOrder.find((d) => d !== k) || null;
+    this.setState({ mode: 'dept', editDept: k, checked: {}, moveTarget: other, mergeTarget: other, toast: '' });
+  }
+
+  // Scan lists that name `from` also name `to`; with `drop`, `from` leaves them.
+  relist(from, to, drop) {
+    const out = {};
+    Object.keys(this.state.lists).forEach((key) => {
+      const l = this.state.lists[key];
+      let depts = l.depts;
+      if (depts.includes(from)) {
+        if (to && !depts.includes(to)) depts = [...depts, to];
+        if (drop) depts = depts.filter((d) => d !== from);
+      }
+      out[key] = { ...l, depts };
+    });
+    return out;
+  }
+
+  editorVals(tgs, T) {
+    const st = this.state;
+    const D = st.depts;
+    const k = st.editDept;
+    if (st.mode !== 'dept' || !D[k]) return { ed: { name: '', origin: '' }, svcChips: [], edRows: [], otherDepts: [], usedIn: '', selText: '', edEmpty: false };
+    const ed = D[k];
+    const mine = tgs.filter((t) => t.dept === k).sort((a, b) => a.num - b.num);
+    const picked = mine.filter((t) => st.checked[t.num]);
+    const otherDepts = st.deptOrder.filter((d) => d !== k).map((d) => ({ key: d, name: D[d].name }));
+    const users = Object.keys(st.lists).filter((key) => st.lists[key].depts.includes(k)).map((key) => st.lists[key].name);
+    const setDept = (change) => this.setState({ depts: { ...D, [k]: { ...ed, ...change } } });
+    const moveAll = (nums, to) => { const moved = { ...st.moved }; nums.forEach((n) => { moved[n] = to; }); return moved; };
+    const svcNames = { law: 'Law', fire: 'Fire', ems: 'EMS', other: 'Other' };
+    return {
+      ed,
+      svcChips: Object.keys(svcNames).map((v) => ({ name: svcNames[v], dot: this.dotFor(v), pressed: ed.svc === v ? 'true' : 'false',
+        style: ed.svc === v ? 'border:1px solid #FAFAFA;background:#FAFAFA;color:#09090B' : 'border:1px solid #3F3F46;background:#18181B;color:#D4D4D8',
+        pick: () => setDept({ svc: v }) })),
+      usedIn: users.length ? 'Used by scan lists: ' + users.join(', ') + '. Renaming or splitting keeps them working.' : 'Not in any scan list yet. Add it from a scan list\'s Departments.',
+      renameDept: (e) => setDept({ name: e.target.value }),
+      closeEditor: () => this.setState({ mode: 'list', checked: {}, toast: '' }),
+      edRows: mine.map((t) => ({ num: t.num, name: t.name, tagName: T[t.tag], checked: !!st.checked[t.num], label: 'Select ' + t.name,
+        toggle: () => this.setState({ checked: { ...st.checked, [t.num]: !st.checked[t.num] } }) })),
+      edEmpty: mine.length === 0,
+      selText: picked.length + ' of ' + mine.length + ' selected',
+      noneSelected: picked.length === 0,
+      selBtnStyle: picked.length === 0 ? 'opacity:0.4;cursor:not-allowed' : '',
+      otherDepts,
+      moveTarget: st.moveTarget, mergeTarget: st.mergeTarget,
+      setMoveTarget: (e) => this.setState({ moveTarget: e.target.value }),
+      setMergeTarget: (e) => this.setState({ mergeTarget: e.target.value }),
+      moveSelected: () => {
+        if (!picked.length || !st.moveTarget) return;
+        this.setState({ moved: moveAll(picked.map((t) => t.num), st.moveTarget), checked: {},
+          toast: 'Moved ' + picked.length + ' talkgroup' + (picked.length > 1 ? 's' : '') + ' to ' + D[st.moveTarget].name + '.' });
+      },
+      splitSelected: () => {
+        if (!picked.length) return;
+        const key = 's' + (st.seq + 1);
+        const order = st.deptOrder.slice();
+        order.splice(order.indexOf(k) + 1, 0, key);
+        this.setState({ seq: st.seq + 1, deptOrder: order, moved: moveAll(picked.map((t) => t.num), key),
+          depts: { ...D, [key]: { name: ed.name + ' (split)', origin: 'Split from ' + ed.name, svc: ed.svc } },
+          lists: this.relist(k, key, false), mode: 'dept', editDept: key, checked: {}, moveTarget: k, mergeTarget: k,
+          toast: 'Split ' + picked.length + ' talkgroup' + (picked.length > 1 ? 's' : '') + ' off ' + ed.name + '. Name the new department above. It joined every scan list that used ' + ed.name + ', so nothing you listen to goes quiet.' });
+      },
+      mergeDept: () => {
+        const to = st.mergeTarget;
+        if (!to || !D[to]) return;
+        this.setState({ moved: moveAll(mine.map((t) => t.num), to), lists: this.relist(k, to, true),
+          deptOrder: st.deptOrder.filter((d) => d !== k), editDept: to, checked: {},
+          moveTarget: st.deptOrder.find((d) => d !== to && d !== k) || null, mergeTarget: st.deptOrder.find((d) => d !== to && d !== k) || null,
+          toast: ed.name + ' merged into ' + D[to].name + ': ' + mine.length + ' talkgroups moved, scan lists updated.' });
+      },
+      cannotDelete: mine.length > 0,
+      deleteStyle: mine.length > 0 ? 'opacity:0.4;cursor:not-allowed' : '',
+      deleteDept: () => {
+        if (mine.length) return;
+        this.setState({ deptOrder: st.deptOrder.filter((d) => d !== k), lists: this.relist(k, null, true), mode: 'list', toast: ed.name + ' deleted.' });
+      },
+    };
+  }
+
+  renderVals() {
+    const st = this.state;
+    const D = st.depts;
+    const T = this.tags();
+    const tgs = this.talkgroups().map((t) => ({ ...t, dept: st.moved[t.num] || t.dept }));
+    const isList = st.mode === 'list';
+    const isEverything = isList && st.sel === 'all';
+    const cur = st.lists[st.sel] || { name: 'Everything', depts: [], tags: [], out: [] };
+    const toggleIn = (arr, v) => (arr.includes(v) ? arr.filter((x) => x !== v) : [...arr, v]);
+    const matches = (l) => tgs.filter((t) => l.depts.includes(t.dept) && l.tags.includes(t.tag));
+    const playing = (l) => matches(l).filter((t) => !l.out.includes(t.num) && !st.never[t.num]).length;
+
+    const lists = Object.keys(st.lists).map((k) => {
+      const l = st.lists[k];
+      const dn = l.depts.map((d) => D[d].name);
+      const summary = (dn.length > 2 ? dn.length + ' departments' : dn.join(', ') || 'No departments') + ' · ' + (l.tags.map((t) => T[t]).join(', ') || 'no types');
+      return { name: l.name, summary, count: String(playing(l)), pressed: st.sel === k ? 'true' : 'false',
+        style: st.sel === k ? 'border:1px solid #52525B;background:#27272A' : 'border:1px solid transparent;background:transparent',
+        pick: () => this.setState({ sel: k, mode: 'list', toast: '' }) };
+    });
+    lists.push({ name: 'Everything', summary: 'Every call, including unknown talkgroups', count: 'all',
+      pressed: isEverything ? 'true' : 'false',
+      style: isEverything ? 'border:1px solid #52525B;background:#27272A' : 'border:1px dashed #3F3F46;background:transparent',
+      pick: () => this.setState({ sel: 'all', mode: 'list', toast: '' }) });
+
+    const deptChips = st.deptOrder.map((k) => {
+      const on = cur.depts.includes(k);
+      return { name: D[k].name, dot: this.dotFor(D[k].svc), pressed: on ? 'true' : 'false',
+        style: on ? 'border:1px solid #FAFAFA;background:#FAFAFA;color:#09090B' : 'border:1px solid #3F3F46;background:#18181B;color:#D4D4D8',
+        toggle: () => this.updateList(st.sel, { depts: toggleIn(cur.depts, k) }) };
+    });
+    const tagChips = Object.keys(T).map((k) => {
+      const on = cur.tags.includes(k);
+      return { name: T[k], pressed: on ? 'true' : 'false',
+        style: on ? 'border:1px solid #FAFAFA;background:#FAFAFA;color:#09090B' : 'border:1px solid #3F3F46;background:#18181B;color:#D4D4D8',
+        toggle: () => this.updateList(st.sel, { tags: toggleIn(cur.tags, k) }) };
+    });
+
+    const orList = (arr) => (arr.length <= 1 ? arr.join('') : arr.slice(0, -1).join(', ') + ' or ' + arr[arr.length - 1]);
+    const sentence = cur.depts.length && cur.tags.length
+      ? 'Plays ' + orList(cur.tags.map((t) => T[t])) + ' talkgroups from ' + orList(st.deptOrder.filter((d) => cur.depts.includes(d)).map((d) => D[d].name))
+        + (cur.out.length ? ', leaving out ' + cur.out.length + ' you unticked' : '') + '.'
+      : 'Pick at least one department and one type.';
+
+    const rows = matches(cur)
+      .sort((a, b) => st.deptOrder.indexOf(a.dept) - st.deptOrder.indexOf(b.dept) || a.num - b.num)
+      .map((t) => {
+        const never = !!st.never[t.num];
+        const inList = !cur.out.includes(t.num) && !never;
+        const note = never ? 'never listen' : (t.note || (st.moved[t.num] ? 'moved by you' : ''));
+        return { num: t.num, name: t.name, dept: t.dept, tagName: T[t.tag], inList, note,
+          rowStyle: inList ? '' : 'opacity:0.6',
+          inLabel: 'Include ' + t.name + ' in this list',
+          deptLabel: 'Department of ' + t.name,
+          toggleIn: () => this.updateList(st.sel, { out: toggleIn(cur.out, t.num) }),
+          moveDept: (e) => this.setState({ moved: { ...st.moved, [t.num]: e.target.value } }),
+          neverPressed: never ? 'true' : 'false', neverText: never ? 'Never' : 'Never',
+          neverLabel: (never ? 'Allow ' : 'Never listen to ') + t.name,
+          neverStyle: never ? 'border:1px solid #F87171;background:#450A0A;color:#FECACA' : 'border:1px solid #3F3F46;background:transparent;color:#A1A1AA',
+          toggleNever: () => this.setState({ never: { ...st.never, [t.num]: !never } }) };
+      });
+
+    const deptOptions = st.deptOrder.map((k) => ({ key: k, name: D[k].name }));
+    const move = (i, dir) => () => {
+      const j = i + dir;
+      if (j < 0 || j >= st.deptOrder.length) return;
+      const order = st.deptOrder.slice();
+      [order[i], order[j]] = [order[j], order[i]];
+      this.setState({ deptOrder: order });
+    };
+    const deptRows = st.deptOrder.map((k, i) => ({ name: D[k].name, origin: D[k].origin, dot: this.dotFor(D[k].svc),
+      edit: () => this.openDept(k), editLabel: 'Edit ' + D[k].name,
+      pressed: st.mode === 'dept' && st.editDept === k ? 'true' : 'false',
+      selStyle: st.mode === 'dept' && st.editDept === k ? 'border:1px solid #52525B;background:#27272A' : 'border:1px solid transparent;background:transparent',
+      count: String(tgs.filter((t) => t.dept === k).length),
+      up: move(i, -1), down: move(i, 1), upLabel: 'Move ' + D[k].name + ' up', downLabel: 'Move ' + D[k].name + ' down' }));
+
+    const neverRows = tgs.filter((t) => st.never[t.num]).map((t) => ({ name: t.name,
+      undo: () => this.setState({ never: { ...st.never, [t.num]: false } }) }));
+
+    return {
+      ...this.editorVals(tgs, T),
+      showToast: !!st.toast, toast: st.toast,
+      newDept: () => {
+        const key = 'n' + (st.seq + 1);
+        this.setState({ seq: st.seq + 1, depts: { ...D, [key]: { name: 'New department', origin: 'Created by you', svc: 'other' } },
+          deptOrder: [...st.deptOrder, key] }, () => this.openDept(key));
+      },
+      rename: (e) => this.updateList(st.sel, { name: e.target.value }),
+      lists, cur, isEverything, isRuleList: isList && !isEverything, isDeptEdit: st.mode === 'dept', deptChips, tagChips, sentence,
+      rows, noRows: rows.length === 0, deptOptions, deptRows, neverRows,
+      matchCount: playing(cur) + ' playing · ' + rows.length + ' matched',
+      newList: () => {
+        const n = st.extraLists + 1;
+        const key = 'new' + n;
+        this.setState({ extraLists: n, sel: key, lists: { ...st.lists, [key]: { name: 'New scan list ' + n, depts: [], tags: [], out: [] } } });
+      },
+    };
+  }
+}
+</script>
+</body>
+</html>
