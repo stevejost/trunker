@@ -244,17 +244,29 @@ Terms, as the desktop mockups use them:
 - **Never listen**: per talkgroup, left out of every list, Everything included.
 
 **Ownership (maintainer, 2026-12-20):** one library per user, stored in their
-profile. RadioReference data is shared: the gateway keeps one snapshot for
-its system, and a user's library is their overrides on that snapshot.
-Everything is keyed by talkgroup number, never by name.
+profile. Each user imports RadioReference data themselves: nothing imported
+by one user is served to another. A library keeps the values of its own last
+import plus the user's overrides. Everything is keyed by talkgroup number,
+never by name.
+
+**RadioReference import (maintainer, 2026-12-20):** the web service takes the
+application's API key plus the user's own RadioReference credentials (#206).
+
+- The API key is the gateway operator's secret, in gateway configuration:
+  never in this repository (it is public, so self-hosters bring their own
+  key) and never sent to a client.
+- The user's credentials are entered for each import, used for that request
+  and discarded. They are never stored or logged. Scheduled re-imports would
+  need stored, encrypted credentials; not planned.
+- A RadioReference CSV upload (the export `--talkgroups` reads) stays as the
+  path without a premium account, through the same review.
 
 **Splitting a department** adds the new department to every scan list that
 used the original, so nothing the user listens to goes quiet (maintainer
 approved).
 
-**Re-import is a reviewed diff (option B, maintainer, 2026-12-20).** Each
-library records the snapshot it was last reconciled to. A newer snapshot
-gives each user their own change list:
+**Re-import is a reviewed diff (option B, maintainer, 2026-12-20).** A new
+import is compared with the same user's previous import and their overrides:
 
 | RadioReference changed the field | The user overrode it | Shown as |
 |---|---|---|
@@ -274,7 +286,7 @@ gives each user their own change list:
   The gateway records first and last heard once; each user's inbox shows the
   ones they have not placed.
 
-The diff is one pure function (snapshot, new snapshot, overrides) → changes,
+The diff is one pure function (previous import, new import, overrides) → changes,
 covered by table-driven tests. It needs the gateway's storage, so it lands
 with or after the gateway MVP.
 
@@ -282,12 +294,14 @@ with or after the gateway MVP.
 profile", and revoke it. The manager switches to "Managing: <name>" and edits
 that library, its scan lists and priorities, and does its reviews. The
 manager sees with their own role; the profile's owner keeps theirs. Changes
-are labelled with who made them. "Start from another user's library" copies
-it; a live link (following another library) is deferred.
+are labelled with who made them. A live link (following another library) is
+deferred.
 
-**To check before building the shared snapshot:** whether RadioReference's
-terms let a hosted service serve their data to many users. If not, each user
-imports with their own RadioReference account; the per-user design holds.
+**Open:** whose RadioReference credentials an import uses while a manager
+acts for another user, and whether "start from another user's library" may
+copy imported data between accounts. Check RadioReference's terms first;
+until then, an import into a managed profile asks for that profile owner's
+credentials, and copying is not built.
 
 ## Content rules the gateway enforces
 
