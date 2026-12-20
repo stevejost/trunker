@@ -125,9 +125,9 @@ variant, so older peers skip it):
 
 - **Auth:** an `authenticate { token }` command, first after `Hello` and again
   on refresh; an `auth_failed` / `auth_expired` event before close.
-- **Systems:** a gateway serves several systems, so `Hello` lists them and
-  every call names its system. `CallStart.system` exists; a system id is
-  needed alongside the display name.
+- **Systems:** a gateway serves several systems, so `Hello` lists them.
+  Calls already name theirs (`CallStart.system`, an operator-assigned name
+  such as `srrcs`); the gateway must keep those names unique across engines.
 - **Talkgroup table:** web protocol v1's `talkgroups` message moves into wire.
 - **Investigate (#236):** the request and reply move into wire.
 - **Profile sync:** get and put of the user's profile.
