@@ -150,6 +150,25 @@ field is absent otherwise. To compare with older output, drop the patch
 lines and the field:
 `jq -c 'select(.type // "" | startswith("patch_") | not) | del(.patched_talkgroups)'`.
 
+**Clear the air.** While a dispatcher holds a talkgroup clear for
+priority traffic, some consoles send a short alert tone on it every 10 s.
+Each beep is an ordinary call, and you hear it as one. When audio is
+decoded (`--decode-audio`, which `--serve`, `--web` and `--output-dir`
+imply), `p25 trunk` recognises the tone and prints a line when a
+talkgroup's alert starts (at its first beep) and when it ends (25 s with
+no beep and no call on the talkgroup, or when the decoder stops):
+
+```jsonl
+{"type":"clear_the_air_started","talkgroup":3775,"beeps":1,"stream_seconds":12.54}
+{"type":"clear_the_air_ended","talkgroup":3775,"beeps":6,"stream_seconds":87.62}
+```
+
+`beeps` counts the beeps heard so far. The tone is recognised from the
+audio alone, since nothing in the grant marks it. trunker knows the tone
+measured on SRRCS; other consoles' tones may not be recognised. To
+compare with older output, drop these lines:
+`jq -c 'select(.type // "" | startswith("clear_the_air_") | not)'`.
+
 **Measuring voice quality.** Add `--quality` to see how each call sounded
 and why. With `--json-output` it adds a `call_quality` line as each call
 ends, and a `channel_quality` line per channel at the end. The lines show
@@ -278,7 +297,10 @@ A `--talkgroup` also plays the calls of any patch it is in: when the
 system patches 3565 into supergroup 3571, `--talkgroup 3565:L` plays the
 calls on 3571 on the left too. The server sends `patch_started`,
 `patch_updated` and `patch_ended` events, and each `call_start` on a
-patched supergroup lists its `patched_talkgroups`.
+patched supergroup lists its `patched_talkgroups`. It also sends
+`clear_the_air_started` and `clear_the_air_ended` events, with the
+`talkgroup` and its `beeps`; a client that joins during an alert gets its
+`clear_the_air_started` first.
 
 trunker does not decrypt encrypted traffic; encrypted calls are labelled
 and produce no audio.

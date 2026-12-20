@@ -435,13 +435,16 @@ fn handle_event(
             tracing::info!(?call_id, "call became encrypted: no more audio");
             lock(mixer).end_call(call_id);
         }
-        // Logged above; the mixer does not need the talker, labels or
-        // patches (a call carries its patch in its `call_start`).
+        // Logged above; the mixer does not need the talker, labels,
+        // patches (a call carries its patch in its `call_start`) or
+        // clear-the-air alerts (the beeps are ordinary calls).
         Ok(
             Event::CallUpdate { .. }
             | Event::PatchStarted(_)
             | Event::PatchUpdated(_)
             | Event::PatchEnded(_)
+            | Event::ClearTheAirStarted(_)
+            | Event::ClearTheAirEnded(_)
             | Event::Unknown,
         ) => {}
         Err(error) => tracing::warn!(%error, "ignoring malformed event"),

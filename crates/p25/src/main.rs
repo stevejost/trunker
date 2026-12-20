@@ -641,10 +641,11 @@ fn run() -> Result<()> {
         _ => false,
     };
     // `p25 find` runs two control channel pipelines per candidate, and
-    // their sync-timeout resets would bury its own lines at info.
+    // their sync-timeout resets would bury its own lines at info. Study
+    // logs (#176) are for research: only `RUST_LOG` turns them on.
     let default_filter = match &cli.command {
-        Command::Find { .. } => "info,trunker::pipeline=warn",
-        _ => "info",
+        Command::Find { .. } => "info,trunker::pipeline=warn,trunker::study=off",
+        _ => "info,trunker::study=off",
     };
     if !std::io::stdout().is_terminal()
         && std::io::stderr().is_terminal()

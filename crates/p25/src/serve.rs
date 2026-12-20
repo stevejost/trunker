@@ -20,6 +20,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
+use trunker::call_processor::ClearTheAirEvent;
 use trunker::call_stream::{CallAudio, CallEnd, CallEvent, CallStart, CallUpdate};
 use trunker::decode::{DecoderEvent, EventSink};
 use trunker::patch::PatchEvent;
@@ -131,6 +132,16 @@ impl WireSink {
         }
     }
 
+    /// Publish one clear-the-air change, and keep the alert for late
+    /// joiners while it is active.
+    pub fn handle_clear_the_air(&mut self, event: &ClearTheAirEvent) {
+        let (talkgroup, event, replay) = self.book.clear_the_air(event, SystemTime::now());
+        let replay = replay.and_then(|replay| json_frame(FrameKind::Event, &replay));
+        if let Some(frame) = json_frame(FrameKind::Event, &event) {
+            lock(&self.hub).clear_the_air_changed(talkgroup, replay, frame);
+        }
+    }
+
     fn call_started(&mut self, start: &CallStart) {
         let (call_id, event) = self.book.start(start);
         if let Some(frame) = json_frame(FrameKind::Event, &event) {
@@ -217,6 +228,7 @@ impl EventSink for WireSink {
         match &event {
             DecoderEvent::Call(call) => self.handle_call(call),
             DecoderEvent::Patch(patch) => self.handle_patch(patch),
+            DecoderEvent::ClearTheAir(alert) => self.handle_clear_the_air(alert),
             _ => {}
         }
         true
@@ -282,6 +294,7 @@ mod tests {
     use std::io::{ErrorKind, Write as _};
     use std::net::{SocketAddr, TcpStream};
     use std::time::{Duration, Instant, SystemTime};
+    use trunker::call_processor::ClearTheAirChange;
     use trunker::call_tracker::{CallId as EngineCallId, EndReason};
     use trunker::p25::types::{Frequency, SourceId, TalkgroupId};
     use trunker::patch::PatchChange;
@@ -614,6 +627,53 @@ mod tests {
         assert_eq!(read_audio(&mut member).sequence, 1);
         expect_end(&mut member, 1, CallEndReason::Terminator);
         assert!(matches!(read_event(&mut member), Event::PatchEnded(_)));
+        sink.shutdown();
+    }
+
+    fn clear_the_air_event(started: bool, beeps: u32) -> DecoderEvent {
+        let change = ClearTheAirChange {
+            talkgroup: TalkgroupId::new(4101),
+            beeps,
+            stream_time: Duration::ZERO,
+        };
+        DecoderEvent::ClearTheAir(if started {
+            ClearTheAirEvent::Started(change)
+        } else {
+            ClearTheAirEvent::Ended(change)
+        })
+    }
+
+    #[test]
+    fn clear_the_air_goes_live_and_is_replayed_to_late_joiners() {
+        let (mut sink, address) = start_server();
+        let mut live = connect(address);
+        wait_for_filter(&sink, &hub::AudioFilter::All);
+
+        sink.handle(clear_the_air_event(true, 1));
+        let Event::ClearTheAirStarted(alert) = read_event(&mut live) else {
+            panic!("expected clear_the_air_started");
+        };
+        assert_eq!((alert.system.as_str(), alert.talkgroup), (SYSTEM, 4101));
+        assert_eq!(alert.beeps, 1);
+
+        let mut late = connect(address);
+        assert!(matches!(
+            read_event(&mut late),
+            Event::ClearTheAirStarted(_)
+        ));
+
+        sink.handle(clear_the_air_event(false, 3));
+        let Event::ClearTheAirEnded(alert) = read_event(&mut live) else {
+            panic!("expected clear_the_air_ended");
+        };
+        assert_eq!(alert.beeps, 3);
+        assert!(matches!(read_event(&mut late), Event::ClearTheAirEnded(_)));
+
+        // Once ended, a new client is not told of it: its first event is
+        // the next call.
+        let mut after = connect(address);
+        sink.handle(started(1, 100, None));
+        expect_start(&mut after, 1);
         sink.shutdown();
     }
 

@@ -7,19 +7,21 @@
 //! its updates, decides which calls may carry audio, and levels each
 //! call's audio with its own [`Leveler`]. It does the same for supergroup
 //! patches (#174), keeping each active patch's `patch_started` current for
-//! late joiners. [`Servers`] hands the decoder's call and patch events to
+//! late joiners, and maps clear-the-air alerts (#176) the same way.
+//! [`Servers`] hands the decoder's call, patch and clear-the-air events to
 //! whichever servers are running.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::SystemTime;
 
+use trunker::call_processor::ClearTheAirEvent;
 use trunker::call_stream::{CallAudio, CallEnd, CallStart, CallUpdate};
 use trunker::call_tracker::{CallId as EngineCallId, EndReason};
 use trunker::decode::{DecoderEvent, EventSink};
 use trunker::output::level::Leveler;
 use trunker::p25::types::TalkgroupId;
 use trunker::patch::PatchEvent;
-use trunker_wire::{AUDIO_FRAME_SAMPLES, CallEndReason, CallId, Event, Patch};
+use trunker_wire::{AUDIO_FRAME_SAMPLES, CallEndReason, CallId, ClearTheAir, Event, Patch};
 
 use crate::serve::WireSink;
 use crate::web::WebSink;
@@ -260,6 +262,32 @@ impl CallBook {
         (supergroup, event, replay.map(Event::PatchStarted))
     }
 
+    /// Map a clear-the-air change made at `now` to the event to send every
+    /// client, with the alert's `clear_the_air_started` to replay to
+    /// clients that join later, or `None` once it has ended. Both are keyed
+    /// by the talkgroup, the first value returned.
+    pub fn clear_the_air(
+        &self,
+        event: &ClearTheAirEvent,
+        now: SystemTime,
+    ) -> (u32, Event, Option<Event>) {
+        let change = event.change();
+        let talkgroup = u32::from(change.talkgroup.value());
+        let alert = ClearTheAir {
+            system: self.system.clone(),
+            talkgroup,
+            beeps: change.beeps,
+            timestamp_ms: unix_millis(now),
+        };
+        match event {
+            ClearTheAirEvent::Started(_) => {
+                let started = Event::ClearTheAirStarted(alert);
+                (talkgroup, started.clone(), Some(started))
+            }
+            ClearTheAirEvent::Ended(_) => (talkgroup, Event::ClearTheAirEnded(alert), None),
+        }
+    }
+
     /// Number of open calls.
     #[cfg(test)]
     pub fn len(&self) -> usize {
@@ -311,6 +339,14 @@ impl EventSink for Servers {
                     web.handle_patch(patch);
                 }
             }
+            DecoderEvent::ClearTheAir(alert) => {
+                if let Some(wire) = self.wire.as_mut() {
+                    wire.handle_clear_the_air(alert);
+                }
+                if let Some(web) = self.web.as_mut() {
+                    web.handle_clear_the_air(alert);
+                }
+            }
             _ => {}
         }
         true
@@ -351,6 +387,7 @@ pub fn unix_millis(time: SystemTime) -> u64 {
 mod tests {
     use super::*;
     use std::time::Duration;
+    use trunker::call_processor::ClearTheAirChange;
     use trunker::p25::types::{Frequency, SourceId};
     use trunker::patch::PatchChange;
 
@@ -494,6 +531,35 @@ mod tests {
         assert!(matches!(event, Event::PatchEnded(_)), "{event:?}");
         assert!(replay.is_none(), "an ended patch is not replayed");
         assert!(book.patches.is_empty());
+    }
+
+    #[test]
+    fn clear_the_air_events_map_to_wire_events_and_replays() {
+        let book = CallBook::new("srrcs".into());
+        let change = |beeps| ClearTheAirChange {
+            talkgroup: TalkgroupId::new(4101),
+            beeps,
+            stream_time: Duration::from_secs(3),
+        };
+        let started = ClearTheAirEvent::Started(change(1));
+        let (talkgroup, event, replay) = book.clear_the_air(&started, at_ms(STARTED_MS));
+        assert_eq!(talkgroup, 4101);
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({
+                "type": "clear_the_air_started", "system": "srrcs", "talkgroup": 4101,
+                "beeps": 1, "timestamp_ms": STARTED_MS
+            })
+        );
+        assert_eq!(replay.as_ref(), Some(&event), "replayed while active");
+
+        let ended = ClearTheAirEvent::Ended(change(4));
+        let (_, event, replay) = book.clear_the_air(&ended, at_ms(STARTED_MS + 45_000));
+        let Event::ClearTheAirEnded(alert) = event else {
+            panic!("not an end: {event:?}");
+        };
+        assert_eq!((alert.beeps, alert.timestamp_ms), (4, STARTED_MS + 45_000));
+        assert!(replay.is_none(), "an ended alert is not replayed");
     }
 
     #[test]

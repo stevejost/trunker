@@ -1139,3 +1139,29 @@ A run saved whole replays to the live decode's frames: the stored IF is
 the voice thread's input, quantized to 16 bits per block. Use replay to
 try a receiver or vocoder change on the exact signal a listener
 flagged, then compare its `frames.jsonl` with the bundle's.
+
+## Study logs (#176)
+
+Some messages are logged only to study them, at info under the tracing
+target `trunker::study`. `p25`'s default log filter turns them off
+(`trunker::study=off`); any `RUST_LOG` replaces that default, so
+`RUST_LOG=info` shows them too. `RUST_LOG=info,trunker::study=info`
+turns them on, `RUST_LOG=trunker::study=info` shows them alone, and
+`RUST_LOG=info,trunker::study=off` hides them. They go to stderr with
+the other logs. They carry stream times and short fingerprints, never
+message contents or unit IDs.
+
+A study ends when its question is answered (here: does 0x0B track
+clear-the-air alerts?). A confirmed signal moves into the decoder
+proper; then, or if none is found, `study.rs` and its filter entry are
+removed.
+
+- `motorola 0x0B payload changed`: the Motorola ($90) opcode 0x0B
+  broadcast normally repeats one fixed payload; in the one capture with a
+  clear-the-air alert a second payload appeared about 6 s after the beeps
+  stopped. Each change is logged with `stream_seconds` and `fingerprint`,
+  the top 24 bits of the new payload's FNV-1a hash in hex (`first` marks
+  the first payload heard). Its fields are not decoded.
+- `clear_the_air_started` and `clear_the_air_ended`: the alert changes,
+  with `talkgroup`, `beeps` and `stream_seconds`, so they line up with the
+  0x0B changes in one log.

@@ -367,7 +367,8 @@ export class Scanner {
   /**
    * Apply one server event; unknown types and fields are ignored. Patch
    * events (#174) carry no call id and are ignored too: a call's patched
-   * talkgroups come with its call_start.
+   * talkgroups come with its call_start. So are clear-the-air events
+   * (#176): the beeps themselves are ordinary calls.
    */
   handleEvent(event, now) {
     if (!event || typeof event !== 'object' || !isId(event.call_id)) return false;

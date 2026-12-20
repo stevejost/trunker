@@ -3,6 +3,7 @@
 //! Processes IQ samples from software-defined radios and decodes
 //! APCO Project 25 control channel messages into structured data.
 
+pub mod call_processor;
 pub mod call_stream;
 pub mod call_tracker;
 pub mod channel_manager;
@@ -17,6 +18,7 @@ pub mod params;
 pub mod patch;
 pub mod pipeline;
 pub mod sdr;
+pub mod study;
 pub mod vocoder;
 
 /// The integration tests' missing-sample helper, shared with unit tests so

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use num_complex::Complex;
 
+use crate::call_processor::{CallProcessor, ClearTheAirDetector, ProcessorEvent};
 use crate::call_stream::{CallEvent, CallInput, CallStream, voice_grants};
 use crate::channel_manager::{ChannelManager, ChannelManagerConfig, IqDelivery, VoiceChannelEvent};
 use crate::decode::cc_follow::{CcFollower, FollowEvent, FollowTimings};
@@ -34,6 +35,7 @@ use crate::pipeline::{self, ChannelPipeline, PipelineConfig};
 use crate::sdr::pacer::Pacer;
 use crate::sdr::passband::Passband;
 use crate::sdr::sample_source::{SampleSource, SdrStatsHandles};
+use crate::study::MotorolaBroadcastStudy;
 
 /// Configuration for the wideband trunked decoder.
 pub struct TrunkedDecoderConfig {
@@ -255,6 +257,8 @@ struct TrunkedDecoder<'a, W: Write> {
     voice: VoiceCalls,
     /// Patch table changes not yet reported (reused buffer).
     patch_events: Vec<PatchEvent>,
+    /// Logs changes of the Motorola 0x0B broadcast for study (#176).
+    study: MotorolaBroadcastStudy,
     /// Call stream inputs of the current step: voice events, channel
     /// expiries and held grants, in sample order (reused buffer).
     voice_events: Vec<CallInput>,
@@ -315,6 +319,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             tsbk_count: 0,
             voice,
             patch_events: Vec::new(),
+            study: MotorolaBroadcastStudy::new(),
             voice_events: Vec::new(),
             pacer: config
                 .realtime
@@ -407,11 +412,15 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         self.handle_follow_events(sink)
     }
 
-    /// When the sample just fed completed a channelizer block, run the
-    /// control channel's IF of it through its pipeline and handle each
-    /// event. A retune in mid block, asked for or done, ends the block for
-    /// the old channel; the new one starts with the next. Returns `Ok(false)` if the sink
-    /// requested shutdown.
+    /// When the sample just fed completed a channelizer block, tick the
+    /// call processors, then run the control channel's IF of the block
+    /// through its pipeline and handle each event. A retune in mid block,
+    /// asked for or done, ends the block for the old channel; the new one
+    /// starts with the next. Returns `Ok(false)` if the sink requested
+    /// shutdown.
+    ///
+    /// Ticking the processors once a block keeps the per-sample path free
+    /// of the work.
     fn process_cc_block<S: EventSink + ?Sized>(
         &mut self,
         mut sink: Option<&mut S>,
@@ -428,6 +437,10 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
                 recorder.record_block(channelizer.block_start() + 1, &if_samples);
             }
             investigate.set_now(self.voice.channel_manager.sample_count());
+        }
+        if !self.tick_processors(sink.as_deref_mut()) {
+            self.cc_if = if_samples;
+            return Ok(false);
         }
         let tunes = self.cc_tunes;
         let mut accepting = true;
@@ -489,10 +502,19 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         Ok(self.report_patch_events(sink))
     }
 
-    /// Time since the decode began, on the stream's sample clock.
+    /// Time since the decode began, on the stream's sample clock: the one
+    /// clock of patches, call processors and study logs.
     fn stream_time(&self) -> Duration {
         let samples = self.cc_follower.samples_seen();
         Duration::from_secs_f64(samples as f64 / f64::from(self.config.sample_rate))
+    }
+
+    /// Let the call processors act on the time passed and report what
+    /// they found. Returns `false` if the sink requested shutdown.
+    fn tick_processors<S: EventSink + ?Sized>(&mut self, sink: Option<&mut S>) -> bool {
+        self.voice.tick_processors(self.stream_time());
+        self.voice
+            .report_processor_events(self.config.json_output, &mut self.out, sink)
     }
 
     /// Print a JSON line (in JSON mode) and send the sink an event for
@@ -645,6 +667,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
                 self.voice
                     .patches
                     .on_tsbk(&tsbk, now, &mut self.patch_events);
+                self.study.on_tsbk(&tsbk, now);
                 self.report_dropped_calls();
             }
             ReceiverEvent::Error(err) => {
@@ -670,19 +693,28 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
     ///
     /// This runs on every wideband sample, and almost every one has
     /// nothing to hand on, so that case returns at once.
-    fn dispatch_voice_events<S: EventSink + ?Sized>(&mut self, sink: Option<&mut S>) -> bool {
+    fn dispatch_voice_events<S: EventSink + ?Sized>(&mut self, mut sink: Option<&mut S>) -> bool {
         if self.voice_events.is_empty() && self.voice.is_idle() {
             return true;
         }
-        dispatch_voice_events(
+        let json_output = self.config.json_output;
+        take_voice_events(
             &mut self.voice,
             &self.voice_events,
             &mut self.stats,
-            self.config.json_output,
+            json_output,
             &mut self.out,
             self.quality.as_mut(),
-            sink,
-        )
+        );
+        // Forward voice frames, decoded audio and call events to the sink,
+        // then what the call processors made of the call events.
+        let now = self.stream_time();
+        let accepting = forward_voice_events(&self.voice_events, sink.as_deref_mut())
+            && self.voice.deliver_call_events(now, sink.as_deref_mut());
+        let sink = if accepting { sink } else { None };
+        self.voice
+            .report_processor_events(json_output, &mut self.out, sink)
+            && accepting
     }
 
     /// Emit a heartbeat if one is due. Returns `false` if the sink
@@ -726,7 +758,8 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
 
     /// Handle the voice events of samples already fed, then end every open
     /// call, which finalizes its recording, and deliver the end events.
-    /// Then end every active patch, as every call was.
+    /// Then end every call processor's states and every active patch, as
+    /// every call was.
     fn finish<S: EventSink + ?Sized>(&mut self, mut sink: Option<&mut S>) {
         let active_voice_channels = self.voice.channel_manager.active_channel_count();
         self.voice_events.clear();
@@ -740,8 +773,14 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             self.config.json_output,
             &mut self.out,
         );
-        self.voice.deliver_call_events(sink.as_deref_mut());
         let now = self.stream_time();
+        self.voice.deliver_call_events(now, sink.as_deref_mut());
+        self.voice.finish_processors(now);
+        self.voice.report_processor_events(
+            self.config.json_output,
+            &mut self.out,
+            sink.as_deref_mut(),
+        );
         self.voice.patches.finish(now, &mut self.patch_events);
         self.report_patch_events(sink);
         self.report_channel_quality();
@@ -835,20 +874,18 @@ fn iq_delivery_for(source: &SampleSource) -> IqDelivery {
     }
 }
 
-/// Hand released call stream inputs to every consumer: voice events to
-/// stats and JSON output, every input to the call stream, then voice
-/// events and call events to the recorder and the event sink.
-///
-/// Returns `false` if the sink requested shutdown.
-fn dispatch_voice_events<S: EventSink + ?Sized>(
+/// Take released call stream inputs: voice events to stats and JSON
+/// output, every input to the call stream, and ended calls' quality to
+/// its report. The caller then hands the voice events and the call
+/// events they made to the sink.
+fn take_voice_events(
     voice: &mut VoiceCalls,
     voice_events: &[CallInput],
     stats: &mut TrunkStats,
     json_output: bool,
     out: &mut impl Write,
     mut quality: Option<&mut QualityTally>,
-    mut sink: Option<&mut S>,
-) -> bool {
+) {
     process_voice_events(voice_events, &voice.patches, stats, json_output, out);
     if !json_output && let Some(tally) = quality.as_deref_mut() {
         note_interval_quality(voice_events, tally);
@@ -863,9 +900,6 @@ fn dispatch_voice_events<S: EventSink + ?Sized>(
             out,
         );
     }
-
-    // Forward voice frames, decoded audio and call events to the sink.
-    forward_voice_events(voice_events, sink.as_deref_mut()) && voice.deliver_call_events(sink)
 }
 
 /// Process voice channel events: count frames and emit JSON, labelled
@@ -985,10 +1019,15 @@ struct VoiceCalls {
     patches: PatchTable,
     /// The investigate buffer, told of every call event, if on.
     investigate: Option<InvestigateHandle>,
+    /// Plug-ins shown every call event (#176).
+    processors: Vec<Box<dyn CallProcessor>>,
+    /// What the call processors reported, not yet output (reused buffer).
+    processor_events: Vec<ProcessorEvent>,
 }
 
 impl VoiceCalls {
-    /// Build the channel manager and the recorder from the decoder config.
+    /// Build the channel manager and the recorder from the decoder config,
+    /// and, when audio is decoded, the call processors that listen to it.
     /// Fails when the sample rate is not a multiple of the IF.
     fn new(
         config: &TrunkedDecoderConfig,
@@ -1016,10 +1055,14 @@ impl VoiceCalls {
             .map(|dir| CallRecorder::new(dir, config.audio_format));
         let mut voice = Self::with_parts(channel_manager, recorder);
         voice.investigate = config.investigate.clone();
+        if config.decode_audio {
+            voice.processors.push(Box::new(ClearTheAirDetector::new()));
+        }
         Ok(voice)
     }
 
-    /// Assemble from an existing channel manager and recorder.
+    /// Assemble from an existing channel manager and recorder, with no
+    /// call processors.
     fn with_parts(channel_manager: ChannelManager, recorder: Option<CallRecorder>) -> Self {
         Self {
             channel_manager,
@@ -1028,6 +1071,8 @@ impl VoiceCalls {
             call_events: Vec::new(),
             patches: PatchTable::new(),
             investigate: None,
+            processors: Vec::new(),
+            processor_events: Vec::new(),
         }
     }
 
@@ -1061,15 +1106,21 @@ impl VoiceCalls {
         self.call_stream.finish(&mut self.call_events);
     }
 
-    /// Hand pending call events to the recorder, then to the event sink,
-    /// emptying the buffer. A call starting on a patched supergroup gets
-    /// its patch's members.
+    /// Hand pending call events to the recorder and the call processors,
+    /// then to the event sink, emptying the buffer. A call starting on a
+    /// patched supergroup gets its patch's members.
     ///
-    /// The recorder sees every event, so each announced call is recorded
-    /// with the boundaries it is served with. The sink gets events until
-    /// it asks to stop; the rest are dropped for it. Returns `false` if the
-    /// sink requested shutdown.
-    fn deliver_call_events<S: EventSink + ?Sized>(&mut self, mut sink: Option<&mut S>) -> bool {
+    /// The recorder and the processors see every event, so each announced
+    /// call is recorded with the boundaries it is served with. What the
+    /// processors report waits in `processor_events`. The sink gets events
+    /// until it asks to stop; the rest are dropped for it. `now` is the
+    /// stream time the processors see. Returns `false` if the sink
+    /// requested shutdown.
+    fn deliver_call_events<S: EventSink + ?Sized>(
+        &mut self,
+        now: Duration,
+        mut sink: Option<&mut S>,
+    ) -> bool {
         let mut accepting = true;
         for mut event in self.call_events.drain(..) {
             if let CallEvent::Started(start) = &mut event {
@@ -1083,9 +1134,46 @@ impl VoiceCalls {
             if let Some(investigate) = &self.investigate {
                 investigate.note_call(&event, self.channel_manager.sample_count());
             }
+            for processor in &mut self.processors {
+                processor.on_call_event(&event, now, &mut self.processor_events);
+            }
             if accepting && let Some(sink) = sink.as_deref_mut() {
                 accepting = sink.handle(DecoderEvent::Call(event));
             }
+        }
+        accepting
+    }
+
+    /// Let the call processors act on the time passed, up to `now`.
+    fn tick_processors(&mut self, now: Duration) {
+        for processor in &mut self.processors {
+            processor.tick(now, &mut self.processor_events);
+        }
+    }
+
+    /// End every call processor's states at `now` (for shutdown).
+    fn finish_processors(&mut self, now: Duration) {
+        for processor in &mut self.processors {
+            processor.finish(now, &mut self.processor_events);
+        }
+    }
+
+    /// Print a JSON line (in JSON mode) and send the sink an event for
+    /// each call processor report since the last, emptying the buffer.
+    /// Returns `false` if the sink requested shutdown.
+    fn report_processor_events<S: EventSink + ?Sized>(
+        &mut self,
+        json_output: bool,
+        out: &mut impl Write,
+        mut sink: Option<&mut S>,
+    ) -> bool {
+        let mut accepting = true;
+        for event in self.processor_events.drain(..) {
+            let ProcessorEvent::ClearTheAir(event) = event;
+            if json_output {
+                let _ = writeln!(out, "{}", json::clear_the_air_line(&event));
+            }
+            accepting = accepting && send(sink.as_deref_mut(), DecoderEvent::ClearTheAir(event));
         }
         accepting
     }
@@ -1378,6 +1466,7 @@ fn write_count_if_any(out: &mut impl Write, name: &str, total: u64, previous: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::call_processor::{ClearTheAirChange, ClearTheAirEvent};
     use crate::call_stream::CallStart;
     use crate::call_tracker::EndReason;
     use crate::decode::cc_follow::CcAcquired;
@@ -1536,6 +1625,8 @@ mod tests {
     /// A sink that keeps call events and can refuse after a limit.
     struct CollectingSink {
         calls: Vec<CallEvent>,
+        /// Clear-the-air events, by name.
+        clear_the_air: Vec<&'static str>,
         accept_limit: usize,
         /// Control channel events, as "acquired <Hz>" or "lost <Hz>".
         control_channel: Vec<String>,
@@ -1545,6 +1636,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 calls: Vec::new(),
+                clear_the_air: Vec::new(),
                 accept_limit: usize::MAX,
                 control_channel: Vec::new(),
             }
@@ -1555,6 +1647,7 @@ mod tests {
         fn handle(&mut self, event: DecoderEvent) -> bool {
             match event {
                 DecoderEvent::Call(call) => self.calls.push(call),
+                DecoderEvent::ClearTheAir(event) => self.clear_the_air.push(event.name()),
                 DecoderEvent::CcAcquired(acquired) => self
                     .control_channel
                     .push(format!("acquired {}", acquired.frequency.hz())),
@@ -1614,7 +1707,7 @@ mod tests {
         voice.handle_call_inputs(&[frame_with_audio(), frame_with_audio(), terminator()]);
 
         let mut sink = CollectingSink::new();
-        assert!(voice.deliver_call_events(Some(&mut sink)));
+        assert!(voice.deliver_call_events(Duration::ZERO, Some(&mut sink)));
 
         assert!(voice.call_events.is_empty(), "forwarded events are drained");
         let [
@@ -1640,7 +1733,7 @@ mod tests {
         voice.handle_call_inputs(&[frame_with_audio(), link_control(100, 55)]);
 
         let mut sink = CollectingSink::new();
-        assert!(voice.deliver_call_events(Some(&mut sink)));
+        assert!(voice.deliver_call_events(Duration::ZERO, Some(&mut sink)));
 
         let [
             CallEvent::Started(start),
@@ -1665,7 +1758,7 @@ mod tests {
 
         let mut sink = CollectingSink::new();
         sink.accept_limit = 1;
-        assert!(!voice.deliver_call_events(Some(&mut sink)));
+        assert!(!voice.deliver_call_events(Duration::ZERO, Some(&mut sink)));
         assert_eq!(sink.calls.len(), 1);
         assert!(voice.call_events.is_empty(), "the rest are dropped");
     }
@@ -1678,8 +1771,188 @@ mod tests {
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
         voice.handle_call_inputs(&[frame_with_audio()]);
 
-        assert!(voice.deliver_call_events::<CollectingSink>(None));
+        assert!(voice.deliver_call_events::<CollectingSink>(Duration::ZERO, None));
         assert!(voice.call_events.is_empty());
+    }
+
+    /// A call processor that reports each call's end as an alert start,
+    /// and each tick and the finish as an alert end.
+    struct EndsAsAlerts;
+
+    impl EndsAsAlerts {
+        fn alert(started: bool, now: Duration) -> ProcessorEvent {
+            let change = ClearTheAirChange {
+                talkgroup: TalkgroupId::new(100),
+                beeps: 1,
+                stream_time: now,
+            };
+            ProcessorEvent::ClearTheAir(if started {
+                ClearTheAirEvent::Started(change)
+            } else {
+                ClearTheAirEvent::Ended(change)
+            })
+        }
+    }
+
+    impl CallProcessor for EndsAsAlerts {
+        fn on_call_event(
+            &mut self,
+            event: &CallEvent,
+            now: Duration,
+            out: &mut Vec<ProcessorEvent>,
+        ) {
+            if matches!(event, CallEvent::Ended(_)) {
+                out.push(Self::alert(true, now));
+            }
+        }
+
+        fn tick(&mut self, now: Duration, out: &mut Vec<ProcessorEvent>) {
+            out.push(Self::alert(false, now));
+        }
+
+        fn finish(&mut self, now: Duration, out: &mut Vec<ProcessorEvent>) {
+            out.push(Self::alert(false, now));
+        }
+    }
+
+    /// Voice calls with the [`EndsAsAlerts`] processor and one call on
+    /// talkgroup 100 delivered up to its end.
+    fn voice_with_processor() -> VoiceCalls {
+        let table = ident_table();
+        let mut voice =
+            VoiceCalls::with_parts(ChannelManager::new(manager_config()).unwrap(), None);
+        voice.processors.push(Box::new(EndsAsAlerts));
+        voice.handle_grants(&grant(0x6009, 100, 4242), &table);
+        voice.handle_call_inputs(&[frame_with_audio(), terminator()]);
+        voice
+    }
+
+    #[test]
+    fn processors_see_call_events_and_their_reports_are_output() {
+        let mut voice = voice_with_processor();
+        let mut sink = CollectingSink::new();
+        assert!(voice.deliver_call_events(Duration::ZERO, Some(&mut sink)));
+        assert_eq!(sink.calls.len(), 3, "the call is delivered unchanged");
+
+        let mut out = Vec::new();
+        assert!(voice.report_processor_events(true, &mut out, Some(&mut sink)));
+        assert_eq!(sink.clear_the_air, ["clear_the_air_started"]);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\"type\":\"clear_the_air_started\",\"talkgroup\":100,\"beeps\":1,\
+             \"stream_seconds\":0.0}\n"
+        );
+        assert!(voice.processor_events.is_empty(), "reported once");
+
+        voice.tick_processors(Duration::ZERO);
+        voice.finish_processors(Duration::ZERO);
+        let mut out = Vec::new();
+        assert!(voice.report_processor_events(false, &mut out, Some(&mut sink)));
+        assert!(out.is_empty(), "no JSON lines outside JSON mode");
+        assert_eq!(
+            sink.clear_the_air,
+            [
+                "clear_the_air_started",
+                "clear_the_air_ended",
+                "clear_the_air_ended"
+            ]
+        );
+    }
+
+    #[test]
+    fn processors_see_events_the_sink_refused_and_still_print() {
+        let mut voice = voice_with_processor();
+        let mut sink = CollectingSink::new();
+        sink.accept_limit = 1;
+        assert!(!voice.deliver_call_events(Duration::ZERO, Some(&mut sink)));
+        let mut out = Vec::new();
+        assert!(voice.report_processor_events::<CollectingSink>(true, &mut out, None));
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("clear_the_air_started")
+        );
+    }
+
+    #[test]
+    fn the_detector_hears_a_beep_through_voice_calls() {
+        let table = ident_table();
+        let mut voice =
+            VoiceCalls::with_parts(ChannelManager::new(manager_config()).unwrap(), None);
+        voice.processors.push(Box::new(ClearTheAirDetector::new()));
+        voice.handle_grants(&grant(0x6009, 100, 4242), &table);
+        let frame = VoiceFrame {
+            chunks: [0; 8],
+            errors: [0; 7],
+        };
+        let mut inputs: Vec<CallInput> =
+            crate::call_processor::clear_the_air::fixture::beep_audio()
+                .into_iter()
+                .map(|block| voice_event(ReceiverEvent::VoiceFrame(frame.clone()), Some(block)))
+                .collect();
+        inputs.push(terminator());
+        voice.handle_call_inputs(&inputs);
+
+        let mut sink = CollectingSink::new();
+        let now = Duration::from_secs(7);
+        assert!(voice.deliver_call_events(now, Some(&mut sink)));
+        let mut out = Vec::new();
+        assert!(voice.report_processor_events(true, &mut out, Some(&mut sink)));
+        assert_eq!(sink.clear_the_air, ["clear_the_air_started"]);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\"type\":\"clear_the_air_started\",\"talkgroup\":100,\"beeps\":1,\
+             \"stream_seconds\":7.0}\n"
+        );
+    }
+
+    /// A call processor that notes the time of each tick.
+    struct TickTimes(std::rc::Rc<std::cell::RefCell<Vec<Duration>>>);
+
+    impl CallProcessor for TickTimes {
+        fn on_call_event(&mut self, _: &CallEvent, _: Duration, _: &mut Vec<ProcessorEvent>) {}
+
+        fn tick(&mut self, now: Duration, _: &mut Vec<ProcessorEvent>) {
+            self.0.borrow_mut().push(now);
+        }
+
+        fn finish(&mut self, _: Duration, _: &mut Vec<ProcessorEvent>) {}
+    }
+
+    #[test]
+    fn the_decoder_ticks_processors_each_block_on_the_stream_clock() {
+        let config = decoder_config(None);
+        let mut decoder = capped_decoder(&config);
+        let ticks = std::rc::Rc::default();
+        decoder
+            .voice
+            .processors
+            .push(Box::new(TickTimes(std::rc::Rc::clone(&ticks))));
+        // 20 ms of signal: several channelizer blocks.
+        for _ in 0..config.sample_rate / 50 {
+            let fed = decoder.process_sample(Complex::new(0.0, 0.0), None::<&mut CollectingSink>);
+            assert!(fed.unwrap());
+        }
+        let ticks = ticks.borrow();
+        assert!(ticks.len() >= 2, "ticked {} times", ticks.len());
+        assert!(ticks.windows(2).all(|pair| pair[0] < pair[1]), "{ticks:?}");
+        let last = *ticks.last().unwrap();
+        assert!(last > Duration::ZERO && last <= decoder.stream_time());
+    }
+
+    #[test]
+    fn processors_listen_only_when_audio_is_decoded() {
+        let config = |decode_audio| TrunkedDecoderConfig {
+            decode_audio,
+            ..decoder_config(None)
+        };
+        let processors = |decode_audio| {
+            VoiceCalls::new(&config(decode_audio), IqDelivery::Lossless, Passband::Flat)
+                .unwrap()
+                .processors
+                .len()
+        };
+        assert_eq!((processors(true), processors(false)), (1, 0));
     }
 
     #[test]
@@ -1726,7 +1999,7 @@ mod tests {
         voice.handle_call_inputs(&[clear_header(), frame_with_audio(), terminator()]);
 
         let mut sink = CollectingSink::new();
-        assert!(voice.deliver_call_events(Some(&mut sink)));
+        assert!(voice.deliver_call_events(Duration::ZERO, Some(&mut sink)));
 
         let served: Vec<(u64, u32)> = sink
             .calls
@@ -1764,7 +2037,7 @@ mod tests {
         ]);
 
         let mut sink = CollectingSink::new();
-        assert!(voice.deliver_call_events(Some(&mut sink)));
+        assert!(voice.deliver_call_events(Duration::ZERO, Some(&mut sink)));
 
         let [CallEvent::Started(start), CallEvent::Ended(end)] = sink.calls.as_slice() else {
             panic!("expected Started, Ended and no audio: {:?}", sink.calls);
@@ -1784,7 +2057,7 @@ mod tests {
         voice.handle_grants(&grant(0x6009, 200, 7), &table);
         voice.handle_call_inputs(&[frame_with_audio()]);
 
-        assert!(voice.deliver_call_events::<CollectingSink>(None));
+        assert!(voice.deliver_call_events::<CollectingSink>(Duration::ZERO, None));
 
         assert_eq!(recording_names(dir.path()), ["100_1.wav", "200_2.wav"]);
         assert_eq!(recorder_of(&voice).active_recording_count(), 1, "200 open");
@@ -1799,7 +2072,7 @@ mod tests {
         let mut voice = recording_voice(dir.path(), config);
         voice.handle_grants(&grant(0x6009, 100, 4242), &table);
         voice.handle_call_inputs(&[frame_with_audio()]);
-        assert!(voice.deliver_call_events::<CollectingSink>(None));
+        assert!(voice.deliver_call_events::<CollectingSink>(Duration::ZERO, None));
         assert_eq!(recorder_of(&voice).active_recording_count(), 1);
 
         let mut sink = CollectingSink::new();
@@ -1810,7 +2083,7 @@ mod tests {
                 .channel_manager
                 .process_sample(Complex::new(0.0, 0.0), &mut inputs);
             voice.handle_call_inputs(&inputs);
-            assert!(voice.deliver_call_events(Some(&mut sink)));
+            assert!(voice.deliver_call_events(Duration::ZERO, Some(&mut sink)));
         }
 
         assert_eq!(recorder_of(&voice).active_recording_count(), 0);
@@ -1836,7 +2109,7 @@ mod tests {
 
         let mut sink = CollectingSink::new();
         sink.accept_limit = 1;
-        assert!(!voice.deliver_call_events(Some(&mut sink)));
+        assert!(!voice.deliver_call_events(Duration::ZERO, Some(&mut sink)));
 
         assert_eq!(sink.calls.len(), 1, "only the start was accepted");
         assert_eq!(recorder_of(&voice).active_recording_count(), 0, "ended");
