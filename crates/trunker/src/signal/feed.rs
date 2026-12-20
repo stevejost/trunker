@@ -677,14 +677,11 @@ impl SignalFeed {
                     ChannelRole::AlternateControl
                 };
                 let lo_offset_hz = lo_error.map_or(0.0, |lo| lo.offset_hz(frequency));
-                let row = sums.row(frequency, role, self.modulation, lo_offset_hz);
-                ChannelRow {
-                    nac: view
-                        .cc_nac
-                        .filter(|_| role == ChannelRole::Control)
-                        .map(Nac::value),
-                    ..row
+                let mut row = sums.row(frequency, role, self.modulation, lo_offset_hz);
+                if role == ChannelRole::Control {
+                    row.nac = view.cc_nac.map(Nac::value);
                 }
+                row
             })
             .collect()
     }

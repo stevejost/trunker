@@ -37,8 +37,9 @@ pub const PROTOCOL_NAME: &str = "trunker";
 ///
 /// Still 1 after the signal-only endpoint (#280): `/wire/signal` speaks
 /// this protocol unchanged and only leaves frames out (no events, no
-/// audio), as a server on a quiet system would; and `info`'s `system` and the control row's `nac`
-/// are optional fields, which old clients ignore and new ones default.
+/// audio), as a server on a quiet system would; and `info`'s `system`
+/// and the control row's `nac` are optional fields, which old clients
+/// ignore and new ones default.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// How long a server lets a connection go without a frame before it sends

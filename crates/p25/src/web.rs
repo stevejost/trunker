@@ -555,18 +555,27 @@ fn start_session(
             let subscriptions = lock(&connection.hub).new_subscriptions();
             start_client(upgraded, &connection.hub, greeting, subscriptions, session)
         }
-        http::Endpoint::Wire | http::Endpoint::SignalWire => {
-            let wire = connection.wire;
-            let subscriptions = if endpoint == http::Endpoint::Wire {
-                lock(&wire.hub).new_subscriptions()
-            } else {
-                lock(&wire.hub).new_signal_only_subscriptions()
-            };
-            let session = wire::WireSession::new(Arc::clone(&subscriptions), upgraded.peer);
-            let greeting = std::slice::from_ref(&wire.hello);
-            start_client(upgraded, &wire.hub, greeting, subscriptions, session)
+        http::Endpoint::Wire => {
+            let subscriptions = lock(&connection.wire.hub).new_subscriptions();
+            start_wire_client(upgraded, &connection.wire, subscriptions)
+        }
+        http::Endpoint::SignalWire => {
+            let subscriptions = lock(&connection.wire.hub).new_signal_only_subscriptions();
+            start_wire_client(upgraded, &connection.wire, subscriptions)
         }
     }
+}
+
+/// Start an upgraded trunker-wire connection's client with
+/// `subscriptions`, greeting it with the hello.
+fn start_wire_client(
+    upgraded: Upgraded,
+    wire: &WireEndpoint,
+    subscriptions: Arc<Subscriptions>,
+) -> io::Result<()> {
+    let session = wire::WireSession::new(Arc::clone(&subscriptions), upgraded.peer);
+    let greeting = std::slice::from_ref(&wire.hello);
+    start_client(upgraded, &wire.hub, greeting, subscriptions, session)
 }
 
 /// A connection that has just switched to WebSocket.

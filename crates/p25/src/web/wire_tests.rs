@@ -59,9 +59,7 @@ fn connect(address: SocketAddr) -> Client {
 
 /// Open `path` and read the hello, after which the client is registered.
 fn connect_to(address: SocketAddr, path: &str) -> Client {
-    let stream = TcpStream::connect(address).unwrap();
-    stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
-    let (mut client, _) = tungstenite::client(format!("ws://{address}{path}"), stream).unwrap();
+    let mut client = connect_raw_to(address, path);
     let hello: Hello = next_frame(&mut client).json(FrameKind::Hello).unwrap();
     assert_eq!(
         hello,
@@ -76,9 +74,14 @@ fn connect_to(address: SocketAddr, path: &str) -> Client {
 
 /// Open `/wire` without reading anything.
 fn connect_raw(address: SocketAddr) -> Client {
+    connect_raw_to(address, "/wire")
+}
+
+/// Open `path` without reading anything.
+fn connect_raw_to(address: SocketAddr, path: &str) -> Client {
     let stream = TcpStream::connect(address).unwrap();
     stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
-    let (client, _) = tungstenite::client(format!("ws://{address}/wire"), stream).unwrap();
+    let (client, _) = tungstenite::client(format!("ws://{address}{path}"), stream).unwrap();
     client
 }
 

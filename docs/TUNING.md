@@ -1175,9 +1175,9 @@ with two commands (kind 4):
 `window` (`30s`, `5m`, `1h`) sets the span of the table and of the
 inspected channel's frame counts. The reply is `info` (the `--system`
 name, device, sample rate, centre, the spectrum axis), then `log` with
-the backlog of the receiver log. A new subscribe on a connection that already has one changes
-it in place: the reply is `info` alone, the backlog already sent. A
-disconnect unsubscribes. At most 4 connections subscribe (`refused` /
+the backlog of the receiver log. A new subscribe on a connection that
+already has one changes it in place: the reply is `info` alone, the
+backlog already sent. A disconnect unsubscribes. At most 4 connections subscribe (`refused` /
 `busy`), so at most 4 channels are inspected. An `inspect_hz` outside the
 usable band gets `out_of_band` and the rest of the feed still comes; any
 other value is accepted, and one off the channel raster reads

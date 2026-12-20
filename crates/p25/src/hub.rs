@@ -122,9 +122,9 @@ impl AudioFilter {
 /// thread that applies its commands.
 #[derive(Debug)]
 pub struct Subscriptions {
-    /// Whether it gets events and audio at all: false for a signal-only
-    /// connection (`/wire/signal`, #280), which never does.
-    calls: bool,
+    /// Whether it is a signal-only connection (`/wire/signal`, #280),
+    /// which never gets events or audio.
+    signal_only: bool,
     /// Which calls' audio it gets.
     pub(crate) audio: Mutex<AudioFilter>,
     /// Its signal feed subscription; dropping it unsubscribes.
@@ -138,7 +138,7 @@ impl Subscriptions {
     /// the server's signal feed, if it runs one.
     pub fn new(feed: Option<Arc<SignalControl>>) -> Self {
         Self {
-            calls: true,
+            signal_only: false,
             audio: Mutex::new(AudioFilter::All),
             signal: Mutex::new(None),
             feed,
@@ -151,15 +151,16 @@ impl Subscriptions {
     /// ID.
     pub fn signal_only(feed: Option<Arc<SignalControl>>) -> Self {
         Self {
-            calls: false,
+            signal_only: true,
             audio: Mutex::new(AudioFilter::Targets(Vec::new())),
             ..Self::new(feed)
         }
     }
 
-    /// Whether audio for a call on `system` with `talkgroups` passes.
+    /// Whether audio for a call on `system` with `talkgroups` passes;
+    /// never on a signal-only connection, whatever its filter says.
     fn wants_audio(&self, system: &str, talkgroups: &[u32]) -> bool {
-        lock(&self.audio).wants(system, talkgroups)
+        !self.signal_only && lock(&self.audio).wants(system, talkgroups)
     }
 
     /// Whether the client gets `output` of the signal feed.
@@ -199,7 +200,7 @@ impl Subscriptions {
     }
 
     fn set_audio(&self, filter: AudioFilter, peer: SocketAddr) {
-        if !self.calls {
+        if self.signal_only {
             tracing::debug!(%peer, "ignoring an audio subscription on a signal-only connection");
             return;
         }
@@ -437,15 +438,17 @@ impl<F: Clone> Hub<F> {
             shut_down(&client.socket);
             return None;
         }
-        let replay = self
-            .open_patches
-            .values()
-            .chain(self.open_alerts.values())
-            .chain(self.open_calls.values())
-            .filter(|_| client.subscriptions.calls);
-        for frame in greeting.iter().chain(replay) {
-            if let Err(error) = client.sender.try_send(frame.clone()) {
-                client.disconnect(&error);
+        if !send_all(&client, greeting) {
+            return None;
+        }
+        // A signal-only client never gets events, so not the open ones.
+        if !client.subscriptions.signal_only {
+            let replay = self
+                .open_patches
+                .values()
+                .chain(self.open_alerts.values())
+                .chain(self.open_calls.values());
+            if !send_all(&client, replay) {
                 return None;
             }
         }
@@ -598,8 +601,17 @@ impl<F: Clone> Hub<F> {
     /// dropping any that cannot take it.
     fn broadcast(&mut self, frame: &F) {
         self.clients
-            .retain(|_, client| !client.subscriptions.calls || try_send(client, frame));
+            .retain(|_, client| client.subscriptions.signal_only || try_send(client, frame));
     }
+}
+
+/// Queue `frames` for one client; on the first failure disconnect it and
+/// return false.
+fn send_all<'a, F: Clone + 'a>(
+    client: &Client<F>,
+    frames: impl IntoIterator<Item = &'a F>,
+) -> bool {
+    frames.into_iter().all(|frame| try_send(client, frame))
 }
 
 /// Queue a frame for one client; on failure disconnect it and return false.
@@ -1708,6 +1720,22 @@ mod tests {
             "the other client unchanged"
         );
         assert_eq!(hub.client_count(), 2, "nobody dropped");
+    }
+
+    /// A signal-only client on a server without the feed is refused like
+    /// any other, and gets no audio even if its filter were opened.
+    #[test]
+    fn a_signal_only_client_without_the_feed_is_refused_and_never_gets_audio() {
+        let hub: Hub<SharedFrame> = Hub::default();
+        let only = hub.new_signal_only_subscriptions();
+        let replies = only.apply(
+            signal_subscribe(SignalWindow::ThirtySeconds, None),
+            test_peer(),
+        );
+        assert_eq!(reply_types(&replies), ["refused NotEnabled"]);
+
+        *lock(&only.audio) = AudioFilter::All;
+        assert!(!only.wants_audio("srrcs", &[100]), "the flag decides");
     }
 
     #[test]
