@@ -102,13 +102,18 @@ Responsibilities, in build order:
    each client subscribes to (`Command::Subscribe` already exists), so a
    phone on cellular gets only the calls it plays. Bounded per-client
    queues: a slow client never slows the engine link.
-3. **Auth (#204).** Verify OIDC/JWT itself (issuer, JWKS, audience, role
-   claim), vendor-neutral, with a local mode for people without a provider.
-   Token refresh over the open socket; drop the connection when the token
-   expires.
-4. **Roles enforced on the server.** Listener: calls and audio. Operator:
-   shared settings, talkgroup tables. Admin: signal page (#203), any raw IQ.
-   An admin-only message is never sent to a listener's socket.
+3. **Auth (#204).** Clerk is the provider for development and the hosted
+   gateway (maintainer, 2026-12-20), used only as a standard OIDC provider:
+   every client is a public client with PKCE required, and the gateway
+   verifies Clerk's JWT access tokens offline against the JWKS (signature,
+   expiry, issuer, `typ` = `at+jwt`, audience). Any other OIDC provider works
+   by configuration; a local mode stays for self-hosters. Token refresh over
+   the open socket; drop the connection when the token expires.
+4. **Roles held and enforced by the gateway**, keyed by the token's subject,
+   not read from token claims; the first admin is named in configuration.
+   Listener: calls and audio. Operator: shared settings. Admin: signal page
+   (#203), any raw IQ. An admin-only message is never sent to a listener's
+   socket.
 5. **Profiles.** Stored on the gateway: scan lists, priorities, avoids with
    expiry, Continue time, per-talkgroup volume, focus settings (#177). A
    profile is the provider's subject ID, a display name and settings; no
