@@ -21,10 +21,13 @@ pub(crate) const BLOCK_STRIDE: u64 = 4;
 /// Most columns of a spectrum row.
 const MAX_COLUMNS: usize = 2_048;
 
-/// PSD of spectrum level 0, in dBFS/Hz.
-const MIN_DBFS_HZ: f64 = -170.0;
+/// PSD of spectrum level 0, in dBFS/Hz: below any radio's noise floor
+/// (an SDRplay's is about −107 dBFS/Hz, an 8-bit radio's higher).
+const MIN_DBFS_HZ: f64 = -150.0;
 
-/// dB per spectrum level step: 0 to 255 covers −170 to −42.5 dBFS/Hz.
+/// dB per spectrum level step: 0 to 255 covers −150 to −22.5 dBFS/Hz, so
+/// a CW interferer of −9 dBFS in a 2250 Hz column at 6 MS/s still reads
+/// below the top.
 const STEP_DB: f64 = 0.5;
 
 /// Highest spectrum level.
@@ -198,6 +201,8 @@ impl BandSpectrum {
     /// windowed: Xh[k] = X[k]/2 − (X[k−1] + X[k+1])/4.
     pub(crate) fn add_block(&mut self, spectrum: &[Complex<f32>]) {
         let n = spectrum.len();
+        // The layout is made for the channelizer's own N (`SignalControl`).
+        debug_assert_eq!(n, self.layout.block_len, "spectrum of another channelizer");
         if n != self.layout.block_len {
             return;
         }
@@ -509,7 +514,7 @@ mod tests {
         assert_eq!(level(0.0), 0);
         assert_eq!(level(1e-30), 0);
         assert_eq!(level(1.0), 255);
-        assert_eq!(level(10f64.powf(-12.0)), 100);
+        assert_eq!(level(10f64.powf(-12.0)), 60);
     }
 
     /// Es/N0 of a CQPSK carrier of power `power` in white noise of

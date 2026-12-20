@@ -461,7 +461,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         let mut probe = self
             .signal
             .as_mut()
-            .and_then(|feed| feed.take_cc_probe(frequency));
+            .and_then(|feed| feed.take_cc_probe(frequency, tunes));
         let mut accepting = true;
         for &sample in &if_samples {
             // The rest of the block is the old channel's once the
@@ -485,7 +485,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         }
         self.cc_if = if_samples;
         if let (Some(feed), Some(probe)) = (self.signal.as_mut(), probe) {
-            feed.return_cc_probe(frequency, probe);
+            feed.return_cc_probe(tunes, probe);
         }
         Ok(accepting && self.run_signal_feed(sink))
     }
@@ -503,8 +503,10 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         let view = ReceiverView {
             sample_count: manager.sample_count(),
             cc_frequency: self.cc.frequency,
+            cc_tune: self.cc_tunes,
             cc_locked: self.cc_follower.is_locked(),
             cc_pipeline: &self.cc.pipeline,
+            cc_offset_hz: self.cc.offset_hz(),
             candidates: self.cc_follower.candidates(),
             manager,
             sdr: self.sdr_handles.as_ref(),

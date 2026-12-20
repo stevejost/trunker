@@ -3,4 +3,4 @@
 /**
  * Why a `signal_subscribe` was refused, in whole or in part.
  */
-export type SignalRefusal = "not_enabled" | "busy" | "inspect_busy" | "out_of_band";
+export type SignalRefusal = "not_enabled" | "busy" | "out_of_band";

@@ -16,12 +16,9 @@ use crate::sdr::passband::{Passband, UsableBand};
 use crate::signal::probe::ChannelScope;
 use crate::signal::spectrum::SpectrumLayout;
 
-/// Most connections the feed serves at once.
+/// Most connections the feed serves at once, and so most channels
+/// inspected at once.
 pub const MAX_SUBSCRIBERS: usize = 4;
-
-/// Most distinct channels inspected at once, engine-wide. Equal to
-/// [`MAX_SUBSCRIBERS`], so it binds only if that cap is ever raised.
-pub const MAX_INSPECTED: usize = 4;
 
 /// Receiver log entries kept for a new subscriber's backlog.
 const LOG_CAPACITY: usize = 256;
@@ -75,6 +72,23 @@ pub struct SignalSubscription {
 }
 
 impl SignalSubscription {
+    /// Change the subscription to `window`, inspecting `inspect_hz` if
+    /// given and in band, in place: it keeps its place under the cap and
+    /// the feed its records. Returns the reply: `info` (after a `refused`
+    /// if the inspection was), with no log backlog, which the subscriber
+    /// already has.
+    pub fn change(&mut self, window: SignalWindow, inspect_hz: Option<u64>) -> Vec<SignalEvent> {
+        let mut replies = Vec::new();
+        let choice = self.control.choice(window, inspect_hz, &mut replies);
+        if let Some(held) = lock(&self.control.subscribers).choices.get_mut(&self.key) {
+            *held = choice;
+        }
+        self.control.generation.fetch_add(1, Ordering::Relaxed);
+        self.choice = choice;
+        replies.push(SignalEvent::Info(self.control.info(choice)));
+        replies
+    }
+
     /// The window of the subscriber's table and frame counts.
     pub fn window(&self) -> SignalWindow {
         self.choice.window
@@ -99,7 +113,10 @@ pub struct Subscribed {
     /// The subscription; `None` if refused.
     pub subscription: Option<SignalSubscription>,
     /// The reply: `refused`, or `info` (after a `refused` for the
-    /// inspection, if that was refused) and the log's backlog.
+    /// inspection, if that was refused) and the log's backlog. Feed
+    /// messages queued before the reply may still reach the client after
+    /// it: clients ignore the feed until `info`, and keep tables of their
+    /// window and inspects of their frequency.
     pub replies: Vec<SignalEvent>,
 }
 
@@ -112,14 +129,10 @@ impl SignalControl {
     /// The feed's state for `setup`. Fails when the sample rate is not a
     /// multiple of the 24 kHz IF.
     pub fn new(setup: SignalSetup) -> Result<Self, DecimationError> {
-        let channelizer =
-            Channelizer::new(setup.sample_rate, &ReceiverParams::production().decimation)?;
+        let block_len =
+            Channelizer::block_len(setup.sample_rate, &ReceiverParams::production().decimation)?;
         let band = UsableBand::new(setup.sample_rate, setup.passband);
-        let layout = SpectrumLayout::new(
-            f64::from(setup.sample_rate),
-            channelizer.last_spectrum().len(),
-            &band,
-        );
+        let layout = SpectrumLayout::new(f64::from(setup.sample_rate), block_len, &band);
         Ok(Self {
             setup,
             band,
@@ -148,12 +161,7 @@ impl SignalControl {
             };
         }
         let mut replies = Vec::new();
-        let inspect = inspect_hz.map(Frequency::from_hz).and_then(|frequency| {
-            let refusal = self.inspect_refusal(&subscribers, frequency);
-            replies.extend(refusal.map(|reason| SignalEvent::Refused { reason }));
-            refusal.is_none().then_some(frequency)
-        });
-        let choice = Choice { window, inspect };
+        let choice = self.choice(window, inspect_hz, &mut replies);
         let key = subscribers.next_key;
         subscribers.next_key += 1;
         subscribers.choices.insert(key, choice);
@@ -173,24 +181,25 @@ impl SignalControl {
         }
     }
 
-    /// Why `frequency` may not be inspected, if it may not.
-    fn inspect_refusal(
+    /// The choice of `window` and `inspect_hz`, the inspection dropped
+    /// (and its refusal added to `replies`) if out of band.
+    fn choice(
         &self,
-        subscribers: &Subscribers,
-        frequency: Frequency,
-    ) -> Option<SignalRefusal> {
-        if !self.in_band(frequency) {
-            return Some(SignalRefusal::OutOfBand);
+        window: SignalWindow,
+        inspect_hz: Option<u64>,
+        replies: &mut Vec<SignalEvent>,
+    ) -> Choice {
+        let inspect = inspect_hz.map(Frequency::from_hz);
+        if inspect.is_some_and(|frequency| !self.in_band(frequency)) {
+            replies.push(SignalEvent::Refused {
+                reason: SignalRefusal::OutOfBand,
+            });
+            return Choice {
+                window,
+                inspect: None,
+            };
         }
-        let mut inspected: Vec<Frequency> = subscribers
-            .choices
-            .values()
-            .filter_map(|choice| choice.inspect)
-            .collect();
-        inspected.sort_unstable();
-        inspected.dedup();
-        (!inspected.contains(&frequency) && inspected.len() >= MAX_INSPECTED)
-            .then_some(SignalRefusal::InspectBusy)
+        Choice { window, inspect }
     }
 
     fn info(&self, choice: Choice) -> SignalInfo {
@@ -252,15 +261,19 @@ impl SignalControl {
 
     /// Switch inspection on for the voice channels at `inspected` and
     /// off for every other. An inspected channel with no thread yet gets
-    /// its scope now, so the thread that starts later inherits the flag.
+    /// its scope now, so the thread that starts later inherits the flag;
+    /// the scope of a channel neither inspected nor held by a thread is
+    /// forgotten.
     pub(crate) fn inspect_only(&self, inspected: &[Frequency]) {
         let mut scopes = lock(&self.scopes);
         for frequency in inspected {
             scopes.entry(*frequency).or_default();
         }
-        for (frequency, scope) in scopes.iter() {
-            scope.set_inspected(inspected.contains(frequency));
-        }
+        scopes.retain(|frequency, scope| {
+            let on = inspected.contains(frequency);
+            scope.set_inspected(on);
+            on || Arc::strong_count(scope) > 1
+        });
     }
 
     /// Keep `entries` for the backlog of later subscribers.
@@ -328,36 +341,46 @@ mod tests {
     }
 
     #[test]
-    fn inspection_is_refused_out_of_band_and_past_the_cap() {
+    fn inspection_is_refused_out_of_band() {
         let control = control();
         let far = control.subscribe(SignalWindow::FiveMinutes, Some(CENTER + 60_000));
         assert_eq!(reasons(&far.replies), [SignalRefusal::OutOfBand]);
         let subscription = far.subscription.unwrap();
         assert_eq!(subscription.inspect_hz(), None, "the band feed goes on");
-        drop(subscription);
+    }
 
-        // With as many subscribers allowed as channels inspected, the
-        // inspection cap is reached only past the subscriber cap; check
-        // the rule itself on a full set of inspected channels.
-        let frequency = |n: u64| Frequency::from_hz(CENTER - 12_500 + 6_250 * n);
-        let mut subscribers = Subscribers::default();
-        for n in 0..MAX_INSPECTED as u64 {
-            let choice = Choice {
-                window: SignalWindow::FiveMinutes,
-                inspect: Some(frequency(n)),
-            };
-            subscribers.choices.insert(n, choice);
-        }
-        let past_cap = Frequency::from_hz(CENTER + 25_000);
-        assert_eq!(
-            control.inspect_refusal(&subscribers, past_cap),
-            Some(SignalRefusal::InspectBusy)
-        );
-        assert_eq!(
-            control.inspect_refusal(&subscribers, frequency(0)),
-            None,
-            "shared"
-        );
+    #[test]
+    fn a_change_is_made_in_place_without_the_backlog() {
+        let control = control();
+        control.record(&[crate::signal::log::entry(LogKind::Started, 0)]);
+        let mut held: Vec<SignalSubscription> = (0..MAX_SUBSCRIBERS)
+            .map(|_| {
+                control
+                    .subscribe(SignalWindow::ThirtySeconds, None)
+                    .subscription
+                    .unwrap()
+            })
+            .collect();
+        let generation = control.generation();
+        let inspected = CENTER + 12_500;
+        let replies = held[0].change(SignalWindow::OneHour, Some(inspected));
+        let [SignalEvent::Info(info)] = &replies[..] else {
+            panic!("{replies:?}");
+        };
+        assert_eq!(info.window, SignalWindow::OneHour);
+        assert_eq!(info.inspect_hz, Some(inspected));
+        assert_eq!(control.subscriber_count(), MAX_SUBSCRIBERS, "same place");
+        assert!(control.generation() > generation);
+        let choice = Choice {
+            window: SignalWindow::OneHour,
+            inspect: Some(Frequency::from_hz(inspected)),
+        };
+        assert!(control.choices().contains(&choice));
+        assert_eq!(held[0].window(), SignalWindow::OneHour);
+
+        let replies = held[1].change(SignalWindow::FiveMinutes, Some(CENTER + 60_000));
+        assert_eq!(reasons(&replies), [SignalRefusal::OutOfBand]);
+        assert_eq!(held[1].inspect_hz(), None);
     }
 
     #[test]
@@ -373,7 +396,9 @@ mod tests {
             "made with the flag on"
         );
         control.inspect_only(&[]);
-        assert!(!control.scope(waiting).is_inspected());
+        let scopes = lock(&control.scopes);
+        assert!(!scopes.contains_key(&waiting), "no thread: forgotten");
+        assert!(scopes.contains_key(&busy), "held by its thread");
     }
 
     #[test]

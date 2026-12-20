@@ -105,6 +105,15 @@ const MIN_CHANNEL_BINS: usize = 128;
 /// into a channel's IF: −120 dB.
 const FOLD_FLOOR: f32 = 1e-6;
 
+/// The overlap in IF samples, and the channel bins M, of a channelizer
+/// whose channel filter has `taps` taps at `decimation` input samples per
+/// IF sample: blocks of at least twice the overlap.
+fn block_shape(taps: usize, decimation: usize) -> (usize, usize) {
+    let overlap_if = (taps - 1).div_ceil(decimation);
+    let channel_bins = (2 * overlap_if).next_power_of_two().max(MIN_CHANNEL_BINS);
+    (overlap_if, channel_bins)
+}
+
 /// The shared half of the channelizer: the blocks of the wideband stream
 /// and their spectra.
 pub struct Channelizer {
@@ -147,9 +156,7 @@ impl Channelizer {
         let config = DecimationConfig::compute_with(sample_rate, CHANNEL_RATE, params)?;
         let prototype = cascade_impulse_response(&config);
         let decimation = config.total_decimation();
-        // Blocks of at least twice the overlap, in IF samples.
-        let overlap_if = (prototype.len() - 1).div_ceil(decimation);
-        let channel_bins = (2 * overlap_if).next_power_of_two().max(MIN_CHANNEL_BINS);
+        let (overlap_if, channel_bins) = block_shape(prototype.len(), decimation);
         let block_len = decimation * channel_bins;
         let mut planner = FftPlanner::new();
         let forward = planner.plan_fft_forward(block_len);
@@ -173,6 +180,18 @@ impl Channelizer {
             scratch,
             blocks: 0,
         })
+    }
+
+    /// The FFT length N of the channelizer [`new`](Self::new) builds for
+    /// `sample_rate` and `params`, without building it.
+    pub fn block_len(
+        sample_rate: u32,
+        params: &DecimationParams,
+    ) -> Result<usize, DecimationError> {
+        let config = DecimationConfig::compute_with(sample_rate, CHANNEL_RATE, params)?;
+        let decimation = config.total_decimation();
+        let (_, channel_bins) = block_shape(cascade_impulse_response(&config).len(), decimation);
+        Ok(decimation * channel_bins)
     }
 
     /// Add one wideband sample, its DC removed. Returns `true` when it
@@ -586,6 +605,8 @@ mod tests {
             assert_eq!(channelizer.samples_per_block(), new_per_block, "{rate}");
             let overlap = decimation * MIN_CHANNEL_BINS - new_per_block;
             assert!(overlap >= channelizer.prototype().len() - 1, "{rate}");
+            let block_len = Channelizer::block_len(rate, &DecimationParams::default()).unwrap();
+            assert_eq!(block_len, channelizer.last_spectrum().len(), "{rate}");
         }
     }
 

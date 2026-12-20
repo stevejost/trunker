@@ -18,8 +18,9 @@
 //! optional, as are the `serde(default)` fields older servers left out.
 //! [`Event::Unknown`] is left out: the TypeScript codec hands an event type
 //! newer than the client to the caller as an `unknown_event` message
-//! instead, and so [`SignalEvent::Unknown`] as `unknown_signal_event`. [`CallEndReason::Unknown`] stays in, as `"unknown"`, which is
-//! what the codec turns an end reason newer than the client into.
+//! instead, and so [`SignalEvent::Unknown`] as `unknown_signal_event`.
+//! [`CallEndReason::Unknown`] stays in, as `"unknown"`, which is what the
+//! codec turns an end reason newer than the client into.
 //!
 //! [`Event::Unknown`]: crate::Event::Unknown
 //! [`SignalEvent::Unknown`]: crate::SignalEvent::Unknown

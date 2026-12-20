@@ -204,8 +204,9 @@ pub struct EventQuality {
     pub sync_losses: u16,
     /// Symbols demodulated since the previous report.
     pub symbols: SymbolQuality,
-    /// The carrier offset the channel's AFC removes, in hertz, once it is
-    /// settled (see
+    /// The carrier's offset from the channel's nominal frequency, in
+    /// hertz: the tap's LO correction plus what the AFC removes, once it
+    /// is settled (see
     /// [`ChannelPipeline::carrier_offset_hz`](crate::pipeline::ChannelPipeline::carrier_offset_hz));
     /// for the signal feed, never in any output.
     pub carrier_offset_hz: Option<f64>,

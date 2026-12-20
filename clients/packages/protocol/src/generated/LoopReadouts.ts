@@ -21,10 +21,11 @@ carrier_residual_hz: number | null,
  */
 carrier_hz: number | null, 
 /**
- * RMS timing error in percent of a symbol, the timing detector's
- * pattern noise included (CQPSK).
+ * RMS of the timing detector's output, in percent of a symbol at
+ * the detector's slope (CQPSK). Mostly the detector's own pattern
+ * noise at correct timing: not timing jitter.
  */
-timing_error_pct: number | null, 
+timing_detector_rms_pct: number | null, 
 /**
  * Symbols whose timing error hit the clip, in percent (CQPSK).
  */

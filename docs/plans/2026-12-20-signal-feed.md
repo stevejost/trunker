@@ -44,13 +44,14 @@ stops being total.
 
 - `window` is `"30s" | "5m" | "1h"`. It sets the span of the table and of
   the inspected channel's frame counts.
-- Each `signal_subscribe` replaces the connection's previous one.
+- A `signal_subscribe` on a connection that has a subscription changes it
+  in place (reply `info` alone, no log backlog).
 - An `inspect_hz` outside the usable band gets `refused {reason:
   "out_of_band"}`; the band feed continues uninspected. An in-band
   frequency with no receiver on it now is accepted; its inspect events say
   `state: "no_receiver"` until a pipeline runs there.
-- Caps: at most **4 signal subscribers** (`busy`) and **4 distinct
-  inspected channels** engine-wide (`inspect_busy`, band feed kept).
+- Cap: at most **4 signal subscribers** (`busy`), so at most 4 inspected
+  channels.
 - A disconnect counts as an unsubscribe.
 
 ### 2.2 `signal_event` (kind 6, JSON, server to client)
@@ -62,7 +63,7 @@ and a separate kind lets a gateway filter it.
 | type | when | content |
 |---|---|---|
 | `info` | reply to each subscribe | window; device (driver and model, or `"file"`: never a path or a serial number); sample rate; centre; spectrum axis (`first_hz`, `column_hz`, `columns`, `min_dbfs_hz`, `step_db`, `interval_ms`); the inspected frequency |
-| `refused` | reply | `reason`: `not_enabled`, `busy`, `inspect_busy`, `out_of_band` |
+| `refused` | reply | `reason`: `not_enabled`, `busy`, `out_of_band` |
 | `table` | 1 Hz per window in use | `stream_ms`, window, `coverage_s`, the receiver strip (§3.5), one row per channel (§3.2) |
 | `inspect` | 4 Hz per inspected channel | `stream_ms`, frequency, state, loop profile, modulation, readouts (§3.3), constellation points and eye traces as JSON integer arrays; once a second also `frames` (§3.4) |
 | `log` | on subscribe (backlog), then as entries arrive | receiver log entries (§3.6) |
@@ -77,7 +78,7 @@ Binary only where the volume demands it. The payload is
 
 | subtype | body | scale |
 |---|---|---|
-| 1 spectrum row | `columns × u8` | dBFS/Hz = `min_dbfs_hz + step_db·q`; −170 and 0.5, so 0 to 255 covers −170 to −42.5 dBFS/Hz; clamped at both ends |
+| 1 spectrum row | `columns × u8` | dBFS/Hz = `min_dbfs_hz + step_db·q`; −150 and 0.5, so 0 to 255 covers −150 to −22.5 dBFS/Hz; clamped at both ends |
 
 Scales of the inspect arrays, also exported as constants:
 - constellation `[I, Q]` as i8: CQPSK, 64 = the running mean magnitude of
@@ -126,8 +127,9 @@ The library gets `crates/trunker/src/signal/`: `mod.rs` (`SignalControl`,
 snapshots), `feed.rs` (`SignalFeed`, the decode thread's side),
 `spectrum.rs` (`BandSpectrum`), `history.rs` (per-second records and window
 aggregates), `probe.rs` (`SignalProbe`, `ChannelScope`), `strip.rs`
-(`FrameStrip`) and `log.rs` (`ReceiverLog`). The p25 crate maps snapshots to
-wire types; the library does not depend on `trunker-wire`.
+(`FrameStrip`) and `log.rs` (`ReceiverLog`). The feed builds the wire types
+itself; see the implementation notes (the library depends on
+`trunker-wire`).
 
 ### 3.1 Band spectrum and waterfall
 
@@ -174,7 +176,7 @@ Window figures are ratios of sums, never means of dB.
 | MER dB | `SymbolQuality` (voice: `EventQuality.symbols`; CC: the pipeline's running sums, read without taking them) | CQPSK: `snr_est_db`, the Es/N0-equivalent of the rms phase error of the differential decision variable (noise doubling, receiver floor and filter ENBW accounted for; ±0.25 dB of Es/N0 from 10 to 30 dB). C4FM: −`evm_db`. With phase error ° rms (CQPSK) and EVM % beside it, the `--quality` figures. `null` under 1,000 symbols. |
 | impaired % | voice events' `EventQuality` | `CallQuality::impaired_pct`, as `--quality` |
 | sync losses | voice: `EventQuality.sync_losses`; CC: `sync_timeout_resets` delta plus `CcLost` | |
-| offset Hz | voice: `EventQuality.carrier_offset_hz` (new, set beside `symbols`, never serialized); CC: `carrier_offset_hz()` per second | mean; the residual after the LO correction, so about 0 on the CC by construction |
+| offset Hz | voice: `EventQuality.carrier_offset_hz` (new, set beside `symbols`, never serialized: the tap's LO correction plus the AFC's offset); CC: `ControlReceiver::offset_hz()` per second (the same) | mean, less the LO correction at the channel now: the carrier's offset from nominal after the current LO estimate, so about 0 on the CC by construction |
 | bits corrected / min | `CallQuality.corrected_bits` | per minute of seconds with frames |
 | CRC failures | CC `ReceiverEvent::Error(CrcMismatch)` | CC only |
 
@@ -364,6 +366,46 @@ in the rows: a carrier drawn at d has its image at 2c − d on the nominal
 axis (d = f + `LoError::offset_hz(f)`), valid only when the hardware LO is
 the nominal centre.
 
+## Gate fixes
+
+From the four gate reviews of the first implementation:
+
+- **A second's spectrum is the second's.** The row due at a second's end
+  is taken before the second closes, so the spectrum covers the same
+  stream second as the symbols and lock state (it had covered the 200 ms
+  before; the first second had only 0.8 s). Tested with a carrier keyed on
+  at a second boundary.
+- **SNR needs a carrier**: `null` unless ΣC ≥ ΣN0·band (in-band C/N ≥
+  0 dB). Idle alternates had read −5.5 and −13 dB.
+- **Control channel baselines and probe are keyed by the receiver's tune**,
+  not its frequency: a fresh receiver on the same frequency counts from
+  its start.
+- **Spectrum levels** span −150 to −22.5 dBFS/Hz (was −170 to −42.5), so
+  strong narrowband interferers stay below the top.
+- **Subscriptions**: a resubscribe changes the subscription in place
+  (`info` only, no backlog again, no transient zero-subscriber state);
+  TCP replies are queued under the hub lock with the subscription, so
+  `info` comes first; the signal feed is handed to the wire server when it
+  starts, so no early client is told `not_enabled`; scopes of channels
+  neither inspected nor running are forgotten.
+- **History is dropped** when the last subscriber leaves, matching "only
+  while subscribed". The 1 h window re-sums its seconds every second:
+  measured 0.96 ms for 20 channels (release), against 5 ms for the
+  spectrum, so no per-minute partial sums. About 250 bytes per channel
+  and second: 18 MB for 20 channels over the hour.
+- **The loop readout** `timing_error_pct` is `timing_detector_rms_pct`:
+  the detector's output rms, mostly its pattern noise, not jitter.
+- Constants shared with the DSP (`DETECTOR_SLOPE`, `SAMPLES_PER_SYMBOL`,
+  `HERTZ_PER_LEVEL`, `SYMBOL_RATE`), and `Channelizer::block_len` instead
+  of building a channelizer to learn N.
+
+Re-measured after the fixes (release): stdout byte-identical to the first
+implementation's on RUSH1M and RUSH, with and without `--decode-audio`, and
+on RUSH1M paced with a subscriber inspecting the control channel. In that
+run's last 30 s table every row's offset was within ±1 Hz (the control
+channel −0.1 Hz) while the inspect loops still read the 451 Hz AFC offset,
+and the three idle alternates read SNR `null` (−66 dBFS of noise).
+
 ## Questions for the maintainer
 
 1. **History when nobody watches.** The recorded decision is "off until
@@ -412,24 +454,29 @@ Where the code departs from the text above:
   sender clone held by the reader thread: a clone would keep the client's
   queue open after `Hub::close`, and shutdown would wait for the reader.
   A reply that does not fit is dropped, like a skipped feed frame.
-- **C4FM eye** is centred 4 samples back from the sample where TP7 fires
-  (the integrate-and-dump decision delay), not on it.
+- **C4FM eye** is centred on the timing lock's decision instant: 4
+  samples (the integrate-and-dump decision delay) less the lock's
+  fractional offset, which the timing block reports through a new probe
+  hook, `Probe::c4fm_timing` (empty in production).
 - **Scopes of inspected channels are made eagerly.** A subscriber may
   inspect an idle voice channel; its scope is created with the flag on, so
   the voice thread that starts there later inherits it.
-- **`inspect_busy` cannot bind yet**: with 4 subscribers and 4 inspected
-  channels allowed, the subscriber cap is reached first. The rule is kept
-  for when the caps differ, and tested directly.
+- **No inspection cap** beyond the subscriber cap: with 4 subscribers an
+  inspection cap of 4 could never bind, so it and `inspect_busy` were
+  dropped (gate review). The shadow-receiver round adds a cap if it needs
+  one; `SignalRefusal` takes new reasons without breaking clients.
 - **Power cross-check.** On the synthetic capture the table's power and
   `--quality`'s symbol power cover different spans (the first stream
   second, idle warmup included, against the symbols after sync), which
   differ by 0.4 dB in true power. The test checks each against the
   signal's own power over its span (±0.2 dB; measured 0.1 and 0.07 dB).
-- **Offset Hz is not about 0 on the control channel.** The first control
-  channel is tapped at nominal and its AFC offset is the LO estimate, so
-  its row reads the whole LO error (452 Hz, 0.53 ppm, on RUSH1M). A voice
-  receiver started before the estimate keeps the whole error too (852.575
-  on RUSH1M). The figure is the offset relative to the tap, as documented.
+- **Offset Hz** first shipped relative to each receiver's tap, so the
+  control channel read the whole LO error (452 Hz on RUSH1M) and so did
+  voice receivers started before the estimate, beside about 0 on the
+  others. The gate review moved it to the §3.2 definition: the tap's
+  correction is added back and the current correction taken off, so
+  every row reads its transmitter's offset and the control channel about
+  0. The inspect loops keep the raw AFC offset.
 - **Measured on RUSH1M** (release, `--serve --no-realtime`): stdout
   byte-identical without the flag, with it idle, and with two subscribers
   inspecting the control channel and 852.7375. User CPU, ABBA: flag off

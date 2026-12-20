@@ -50,17 +50,27 @@ const MAX_PACKET_BYTES: usize = 4000;
 ///
 /// The listener is bound before returning so a bad address fails before
 /// decoding starts. `system` names this system in events and subscriptions.
-pub fn start(address: &str, system: String) -> Result<WireSink> {
+/// Clients may subscribe to `signal`, the signal feed, from the first
+/// connection on.
+pub fn start(
+    address: &str,
+    system: String,
+    signal: Option<Arc<SignalControl>>,
+) -> Result<WireSink> {
     let listener = TcpListener::bind(address).with_context(|| {
         format!("cannot listen on {address} for --serve; use HOST:PORT such as 127.0.0.1:7355")
     })?;
-    serve(listener, system)
+    serve(listener, system, signal)
 }
 
 /// Serve TCP clients from an already-bound listener.
-fn serve(listener: TcpListener, system: String) -> Result<WireSink> {
+fn serve(
+    listener: TcpListener,
+    system: String,
+    signal: Option<Arc<SignalControl>>,
+) -> Result<WireSink> {
     let local_addr = listener.local_addr()?;
-    let mut sink = feed(system.clone())?;
+    let mut sink = feed(system.clone(), signal)?;
     let accept_listener = listener
         .try_clone()
         .context("cannot share the wire listener with its accept thread")?;
@@ -82,11 +92,15 @@ fn serve(listener: TcpListener, system: String) -> Result<WireSink> {
 
 /// The wire feed with no TCP server, for `--web`'s `/wire` clients alone
 /// (`--web` without `--serve`). `system` names this system in events and
-/// subscriptions.
-pub fn feed(system: String) -> Result<WireSink> {
+/// subscriptions; clients may subscribe to `signal`, the signal feed.
+pub fn feed(system: String, signal: Option<Arc<SignalControl>>) -> Result<WireSink> {
+    let mut hub = Hub::default();
+    if let Some(signal) = signal {
+        hub.set_signal(signal);
+    }
     Ok(WireSink {
         book: CallBook::new(system),
-        hub: Arc::new(Mutex::new(Hub::default())),
+        hub: Arc::new(Mutex::new(hub)),
         hello: hello_frame().context("cannot encode the wire hello frame")?,
         tcp: None,
         encoders: HashMap::new(),
@@ -130,11 +144,6 @@ pub struct WireSink {
 }
 
 impl WireSink {
-    /// Let clients subscribe to the signal feed `signal`.
-    pub fn offer_signal(&self, signal: Arc<SignalControl>) {
-        lock(&self.hub).set_signal(signal);
-    }
-
     /// The endpoint WebSocket wire clients join.
     pub fn endpoint(&self) -> WireEndpoint {
         WireEndpoint {
@@ -398,7 +407,7 @@ mod tests {
     fn start_server() -> (WireSink, SocketAddr) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        (serve(listener, SYSTEM.into()).unwrap(), address)
+        (serve(listener, SYSTEM.into(), None).unwrap(), address)
     }
 
     /// Connect and consume the hello, after which the client is registered.
@@ -610,7 +619,7 @@ mod tests {
     #[test]
     fn audio_nobody_subscribes_to_is_not_encoded() {
         // --web alone: the feed runs for /wire clients that never come.
-        let mut sink = feed(SYSTEM.into()).unwrap();
+        let mut sink = feed(SYSTEM.into(), None).unwrap();
         sink.handle(started(1, 100, None));
         for sequence in 0..3 {
             sink.handle(audio(1, sequence));
@@ -1173,7 +1182,7 @@ mod tests {
 
     #[test]
     fn bind_failure_is_actionable() {
-        let error = start("not-an-address", SYSTEM.into()).err().unwrap();
+        let error = start("not-an-address", SYSTEM.into(), None).err().unwrap();
         assert!(format!("{error}").contains("HOST:PORT"), "{error}");
     }
 
@@ -1224,7 +1233,6 @@ mod tests {
         use trunker::signal::SignalSetup;
         use trunker_wire::{SignalData, SpectrumRow};
 
-        let (mut sink, address) = start_server();
         let feed = SignalControl::new(SignalSetup {
             device: "file".into(),
             sample_rate: 96_000,
@@ -1233,7 +1241,9 @@ mod tests {
         })
         .unwrap();
         let feed = Arc::new(feed);
-        sink.offer_signal(Arc::clone(&feed));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut sink = serve(listener, SYSTEM.into(), Some(Arc::clone(&feed))).unwrap();
         let mut subscriber = connect(address);
         let mut bystander = connect(address);
         send_command(&mut subscriber, &signal_subscribe());

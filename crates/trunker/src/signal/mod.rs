@@ -28,9 +28,7 @@ mod strip;
 
 use trunker_wire::{LogEntry, SignalInspect, SignalTable, SignalWindow, SpectrumRow};
 
-pub use control::{
-    MAX_INSPECTED, MAX_SUBSCRIBERS, SignalControl, SignalSetup, SignalSubscription, Subscribed,
-};
+pub use control::{MAX_SUBSCRIBERS, SignalControl, SignalSetup, SignalSubscription, Subscribed};
 pub(crate) use feed::{ReceiverView, SignalFeed};
 pub(crate) use probe::{ChannelScope, SignalProbe};
 

@@ -342,8 +342,10 @@ pub enum Command {
     /// Receive audio for every call (the default for new connections).
     SubscribeAll,
     /// Receive the signal debugger feed (#203; servers without it reply
-    /// `refused`), replacing this connection's earlier signal
-    /// subscription.
+    /// `refused`). On a connection already subscribed it changes the
+    /// subscription in place: the reply is `info` alone. Clients ignore
+    /// feed messages until `info`, and keep only the tables of their
+    /// window and the inspect events of their frequency.
     SignalSubscribe {
         /// The span of the table and the frame counts.
         window: crate::SignalWindow,

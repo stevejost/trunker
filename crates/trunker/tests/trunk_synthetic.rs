@@ -793,3 +793,70 @@ fn spectral_power_agrees_with_the_symbol_power() {
         "spectral {spectral_power} dBFS, symbols {symbol_power} dBFS"
     );
 }
+
+/// The capture padded with silence to `seconds`, so a later table covers
+/// the whole call.
+fn padded(signal: &[Complex<f32>], seconds: f64) -> Vec<Complex<f32>> {
+    let mut padded = signal.to_vec();
+    padded.resize(
+        (seconds * f64::from(SAMPLE_RATE)) as usize,
+        Complex::default(),
+    );
+    padded
+}
+
+/// The table's voice frame figures are `--quality`'s: the last table,
+/// whose window covers the whole call, counts the voice channel's frames
+/// and impaired share as the `channel_quality` line does.
+#[test]
+fn the_table_counts_the_frames_quality_counts() {
+    let signal = padded(&wideband_signal(&imbe_frames()), 2.1);
+    let control = signal_control();
+    let _subscription = control.subscribe(SignalWindow::ThirtySeconds, None);
+    let (watched, json) = decode_with_signal(&signal, &control, true);
+
+    let quality = json
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON"))
+        .find(|value| value["type"] == "channel_quality" && value["role"] == "voice")
+        .expect("the voice channel's quality");
+    let row = watched
+        .outputs
+        .iter()
+        .rev()
+        .find_map(|output| match output {
+            SignalOutput::Table(table) => Some(table),
+            _ => None,
+        })
+        .and_then(|table| table.rows.iter().find(|row| row.frequency_hz == VOICE_HZ))
+        .expect("the voice channel's row");
+    assert_eq!(Some(row.frames), quality["frames_expected"].as_u64());
+    assert!(row.frames > 0);
+    let impaired = quality["impaired_pct"].as_f64().expect("impaired %");
+    let row_impaired = row.impaired_pct.expect("impaired % in the row");
+    assert!(
+        (row_impaired - impaired).abs() < 0.01,
+        "{row_impaired} vs {impaired}"
+    );
+}
+
+/// The spectrum rows and the tables depend only on the stream: two runs
+/// give the same. (Inspect events read voice threads at their own pace,
+/// and log entries carry wall-clock times, so those are not compared.)
+#[test]
+fn the_spectrum_and_tables_are_reproducible() {
+    let signal = wideband_signal(&imbe_frames());
+    let run = || {
+        let control = signal_control();
+        let _subscription = control.subscribe(SignalWindow::ThirtySeconds, None);
+        let (watched, _) = decode_with_signal(&signal, &control, false);
+        watched
+            .outputs
+            .into_iter()
+            .filter(|output| matches!(output, SignalOutput::Spectrum(_) | SignalOutput::Table(_)))
+            .collect::<Vec<_>>()
+    };
+    let first = run();
+    assert!(!first.is_empty());
+    assert_eq!(first, run());
+}

@@ -268,7 +268,7 @@
           "columns": 4,
           "first_hz": 848696000.0,
           "interval_ms": 200,
-          "min_dbfs_hz": -170.0,
+          "min_dbfs_hz": -150.0,
           "step_db": 0.5
         },
         "type": "info",
@@ -371,7 +371,7 @@
       "file": "signal_inspect.bin",
       "kind": "signal_event",
       "kind_byte": 6,
-      "length": 468,
+      "length": 475,
       "message": {
         "constellation": [
           [
@@ -421,7 +421,7 @@
           "carrier_residual_hz": 0.8,
           "symbol_level_db": 1.9,
           "timing_clipped_pct": 0.0,
-          "timing_error_pct": 4.12
+          "timing_detector_rms_pct": 4.12
         },
         "state": "receiving",
         "stream_ms": 61250,
@@ -432,7 +432,7 @@
       "file": "signal_inspect_frames.bin",
       "kind": "signal_event",
       "kind_byte": 6,
-      "length": 708,
+      "length": 715,
       "message": {
         "constellation": [
           [
@@ -506,7 +506,7 @@
           "carrier_residual_hz": 0.8,
           "symbol_level_db": 1.9,
           "timing_clipped_pct": 0.0,
-          "timing_error_pct": 4.12
+          "timing_detector_rms_pct": 4.12
         },
         "state": "receiving",
         "stream_ms": 61250,

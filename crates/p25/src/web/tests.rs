@@ -34,7 +34,7 @@ type Client = tungstenite::WebSocket<TcpStream>;
 
 /// A wire feed for the web server's `/wire`, which these tests leave idle.
 fn idle_wire() -> crate::serve::WireEndpoint {
-    crate::serve::feed(SYSTEM.into()).unwrap().endpoint()
+    crate::serve::feed(SYSTEM.into(), None).unwrap().endpoint()
 }
 
 fn start_server() -> (WebSink, SocketAddr) {

@@ -177,7 +177,7 @@ impl Subscriptions {
         *lock(&self.audio) = filter;
     }
 
-    /// Subscribe to the signal feed, replacing any earlier subscription.
+    /// Subscribe to the signal feed, or change the subscription held.
     fn subscribe_signal(
         &self,
         window: trunker_wire::SignalWindow,
@@ -191,9 +191,10 @@ impl Subscriptions {
             }];
         };
         let mut signal = lock(&self.signal);
-        // Release the old subscription first, so it does not count
-        // against the caps.
-        *signal = None;
+        if let Some(subscription) = signal.as_mut() {
+            tracing::info!(%peer, ?window, ?inspect_hz, "client changed its signal feed subscription");
+            return subscription.change(window, inspect_hz);
+        }
         let subscribed = feed.subscribe(window, inspect_hz);
         tracing::info!(%peer, ?window, ?inspect_hz, accepted = subscribed.subscription.is_some(),
             "client asked for the signal feed");
@@ -315,6 +316,28 @@ impl<F> Default for Hub<F> {
             closed: false,
             signal: None,
         }
+    }
+}
+
+impl Hub {
+    /// Apply client `id`'s `frame` to its `subscriptions` and queue the
+    /// replies, all under the hub lock: no feed frame is queued between a
+    /// subscription and its `info`. Returns `false` if the client broke
+    /// the protocol.
+    pub fn apply(
+        &mut self,
+        id: ClientId,
+        frame: &Frame,
+        subscriptions: &Subscriptions,
+        peer: SocketAddr,
+    ) -> bool {
+        let Applied::Continue(events) = apply_frame(frame, subscriptions, peer) else {
+            return false;
+        };
+        for reply in events.iter().filter_map(signal_event_frame) {
+            self.reply(id, reply);
+        }
+        true
     }
 }
 
@@ -665,8 +688,8 @@ pub fn connect_client(
     let reader = thread::Builder::new()
         .name(format!("wire-read-{peer}"))
         .spawn(move || {
-            read_loop(reader_stream, &subscriptions, peer, |frame| {
-                lock(&reader_hub).reply(id, frame);
+            read_loop(reader_stream, peer, |frame| {
+                lock(&reader_hub).apply(id, frame, &subscriptions, peer)
             });
             lock(&reader_hub).remove_client(id);
         });
@@ -695,29 +718,18 @@ fn write_loop(mut stream: TcpStream, frames: &Receiver<SharedFrame>, heartbeat_i
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-/// Apply the client's commands to its subscriptions until it
-/// disconnects, handing each reply frame to `reply`.
-fn read_loop(
-    mut stream: TcpStream,
-    subscriptions: &Subscriptions,
-    peer: SocketAddr,
-    mut reply: impl FnMut(SharedFrame),
-) {
+/// Hand the client's frames to `apply` until it disconnects or `apply`
+/// says to drop it (returns `false`).
+fn read_loop(mut stream: TcpStream, peer: SocketAddr, mut apply: impl FnMut(&Frame) -> bool) {
     loop {
-        let applied = match read_frame(&mut stream) {
-            Ok(frame) => apply_frame(&frame, subscriptions, peer),
+        match read_frame(&mut stream) {
+            Ok(frame) if apply(&frame) => {}
+            Ok(_) => break,
             Err(error) => {
                 tracing::debug!(%peer, %error, "wire client read ended");
                 break;
             }
-        };
-        let Applied::Continue(events) = applied else {
-            break;
-        };
-        events
-            .iter()
-            .filter_map(signal_event_frame)
-            .for_each(&mut reply);
+        }
     }
     let _ = stream.shutdown(Shutdown::Both);
 }
@@ -1536,7 +1548,7 @@ mod tests {
     }
 
     #[test]
-    fn signal_subscribers_are_capped_and_a_resubscribe_replaces() {
+    fn signal_subscribers_are_capped_and_a_resubscribe_changes_in_place() {
         let feed = signal_feed();
         let clients: Vec<Subscriptions> = (0..MAX_SUBSCRIBERS)
             .map(|_| Subscriptions::new(Some(Arc::clone(&feed))))
@@ -1548,10 +1560,11 @@ mod tests {
             );
             assert_eq!(reply_types(&replies), ["info", "log"]);
         }
-        // Subscribing again replaces the client's own subscription, so
-        // it never counts against the cap.
+        // Subscribing again changes the client's own subscription in
+        // place: it never counts against the cap, and the client already
+        // has the log's backlog.
         let again = clients[0].apply(signal_subscribe(SignalWindow::OneHour, None), test_peer());
-        assert_eq!(reply_types(&again), ["info", "log"]);
+        assert_eq!(reply_types(&again), ["info"]);
         assert_eq!(feed.subscriber_count(), MAX_SUBSCRIBERS);
 
         let late = Subscriptions::new(Some(Arc::clone(&feed)));
@@ -1659,6 +1672,39 @@ mod tests {
 
         hub.send_signal(&spectrum(), &frame(4));
         assert_eq!(received(&queue), [4], "drained: the next row arrives");
+    }
+
+    /// On TCP the hub applies a command and queues its replies under one
+    /// lock, so no feed frame lands between a subscription and its `info`.
+    #[test]
+    fn the_hub_queues_a_subscribes_replies_with_it() {
+        let feed = signal_feed();
+        let mut hub = Hub::default();
+        let (client, queue, subscriptions) =
+            test_client_of(AudioFilter::All, Some(Arc::clone(&feed)));
+        let id = hub.add_client(client, &[]).unwrap();
+        let json = r#"{"type":"signal_subscribe","window":"30s"}"#;
+        assert!(hub.apply(id, &command_frame(json), &subscriptions, test_peer()));
+        assert_eq!(feed.subscriber_count(), 1);
+        let replies: Vec<SignalEvent> = queue
+            .try_iter()
+            .map(|frame| {
+                let frame = read_frame(&mut &frame[..]).unwrap();
+                frame.json(FrameKind::SignalEvent).unwrap()
+            })
+            .collect();
+        assert!(matches!(
+            replies[..],
+            [SignalEvent::Info(_), SignalEvent::Log { .. }]
+        ));
+        let audio = Frame {
+            kind: FrameKind::Audio,
+            payload: vec![0; 12],
+        };
+        assert!(
+            !hub.apply(id, &audio, &subscriptions, test_peer()),
+            "dropped"
+        );
     }
 
     #[test]

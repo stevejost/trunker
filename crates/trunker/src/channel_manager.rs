@@ -129,6 +129,10 @@ struct VoiceChannel {
     recorder: Option<ChannelRecorder>,
     /// The channel's signal feed scope (`--signal-debug`).
     scope: Option<VoiceScope>,
+    /// Hertz the channel's tap adds to its nominal offset to correct the
+    /// LO error known when it started; the pipeline's AFC removes the
+    /// rest.
+    lo_correction_hz: f64,
 }
 
 /// A voice channel's signal feed scope, and its probe while inspected.
@@ -549,7 +553,10 @@ impl VoiceChannel {
             .observe(&event, sample_index)
             .map(|quality| EventQuality {
                 symbols: self.pipeline.take_symbol_quality(),
-                carrier_offset_hz: self.pipeline.carrier_offset_hz(),
+                carrier_offset_hz: self
+                    .pipeline
+                    .carrier_offset_hz()
+                    .map(|afc| self.lo_correction_hz + afc),
                 ..quality
             });
         VoiceChannelEvent {
@@ -1523,6 +1530,7 @@ impl ChannelManager {
                 modulation: self.pipeline_config.modulation,
                 probe: None,
             }),
+            lo_correction_hz: self.lo_error.map_or(0.0, |lo| lo.offset_hz(frequency)),
         };
         let (iq_sender, iq_receiver) = crossbeam_channel::bounded(self.iq_channel_capacity());
         let message_sender = self.message_sender.clone();
@@ -2898,6 +2906,7 @@ mod tests {
             quality: VoiceQualityTap::new(config.sample_rate),
             recorder: None,
             scope: None,
+            lo_correction_hz: 0.0,
         }
     }
 

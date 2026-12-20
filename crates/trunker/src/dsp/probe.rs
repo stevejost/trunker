@@ -64,6 +64,12 @@ pub trait Probe {
     #[inline]
     fn c4fm(&mut self, _baseband: f32) {}
 
+    /// The C4FM timing lock is about to decide a symbol: `if_delay` is how
+    /// far its decision instant lies before the newest TP10 sample, in IF
+    /// samples (the signal feed's eye; not a `p25 debug probe` tap).
+    #[inline]
+    fn c4fm_timing(&mut self, _if_delay: f32) {}
+
     /// TP7: one symbol decision: the soft level (±1 and ±3 ideal) and the
     /// dibit sliced from it.
     #[inline]

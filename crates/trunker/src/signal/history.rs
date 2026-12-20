@@ -11,6 +11,7 @@ use trunker_wire::{ChannelRole, ChannelRow, FrameCounts};
 use crate::debug::probe::stats::Moments;
 use crate::decode::quality::{CallQuality, EventQuality, FillFrames};
 use crate::dsp::quality::{SymbolMetrics, SymbolQuality};
+use crate::p25::consts::SYMBOL_RATE;
 use crate::p25::types::{Frequency, TalkgroupId};
 use crate::pipeline::Modulation;
 use crate::signal::probe::round;
@@ -25,9 +26,6 @@ const VOICE_ON_FRAMES: u64 = 45;
 
 /// Fewest symbols for a modulation error figure.
 const MIN_MER_SYMBOLS: u64 = 1_000;
-
-/// CQPSK symbol rate, for Es/N0 from a noise density.
-const SYMBOL_RATE_HZ: f64 = 4_800.0;
 
 /// What a channel was in a second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +54,8 @@ pub(crate) struct ChannelSecond {
     pub fill: FillFrames,
     /// Frames proven to be source erasures.
     pub source_erasure: FillFrames,
-    /// Carrier offset after the LO correction, hertz.
+    /// Carrier offset from the channel's nominal frequency (the tap's LO
+    /// correction plus what the AFC removes), hertz.
     pub offset_hz: Moments,
     /// Control channel CRC failures.
     pub crc_failures: u64,
@@ -183,11 +182,13 @@ pub(crate) struct WindowSums {
     source_erasure: FillFrames,
     offset_hz: Moments,
     crc_failures: u64,
-    /// Seconds on, and of those with a noise density, Σ power, ΣC and ΣN0.
+    /// Seconds on, and of those with a noise density, Σ power, ΣC, ΣN0
+    /// and Σ N0·band (the noise in the power's band).
     on_seconds: u32,
     power: f64,
     carrier: f64,
     noise_density: f64,
+    noise_in_band: f64,
     noise_seconds: u32,
     /// Seconds with voice frames expected.
     voice_seconds: u32,
@@ -218,6 +219,7 @@ impl WindowSums {
         if let (Some(density), Some(carrier)) = (spectral.noise_density, spectral.carrier_power()) {
             self.carrier += carrier;
             self.noise_density += density;
+            self.noise_in_band += density * spectral.band_hz;
             self.noise_seconds += 1;
         }
     }
@@ -245,12 +247,14 @@ impl WindowSums {
         }
     }
 
-    /// The window's row for the channel at `frequency` in `role`.
+    /// The window's row for the channel at `frequency` in `role`, its
+    /// offset read against `lo_offset_hz`, the LO correction there now.
     pub(crate) fn row(
         &self,
         frequency: Frequency,
         role: ChannelRole,
         modulation: Modulation,
+        lo_offset_hz: f64,
     ) -> ChannelRow {
         let quality = self.frames();
         let metrics = if quality.symbols.symbols() >= MIN_MER_SYMBOLS {
@@ -279,7 +283,7 @@ impl WindowSums {
             impaired_pct: round(quality.impaired_pct().filter(|_| voice), 100.0),
             frames: quality.expected_frames(),
             sync_losses: quality.sync_losses,
-            offset_hz: round(self.offset_hz.mean(), 10.0),
+            offset_hz: round(self.offset_hz.mean().map(|hz| hz - lo_offset_hz), 10.0),
             corrected_bits_per_min: round(
                 (voice && minutes > 0.0).then(|| quality.corrected_bits as f64 / minutes),
                 10.0,
@@ -294,10 +298,14 @@ impl WindowSums {
         (self.on_seconds > 0 && mean > 0.0).then(|| 10.0 * mean.log10())
     }
 
-    /// Es/N0 over the seconds on: ΣC / (ΣN0 · 4800 Hz), dB.
+    /// Es/N0 over the seconds on: ΣC / (ΣN0 · 4800 Hz), dB. `None`
+    /// unless a carrier is detected, ΣC at least the noise in its band:
+    /// with no carrier, C = P − N0·B is only the estimators' noise and
+    /// bias, which would read as an SNR of about −10 dB.
     fn snr_db(&self) -> Option<f64> {
-        (self.noise_seconds > 0 && self.carrier > 0.0 && self.noise_density > 0.0)
-            .then(|| 10.0 * (self.carrier / (self.noise_density * SYMBOL_RATE_HZ)).log10())
+        let detected = self.carrier > 0.0 && self.carrier >= self.noise_in_band;
+        (self.noise_seconds > 0 && detected && self.noise_density > 0.0)
+            .then(|| 10.0 * (self.carrier / (self.noise_density * f64::from(SYMBOL_RATE))).log10())
     }
 }
 
@@ -368,7 +376,7 @@ mod tests {
         let sums = &window.channels[&VOICE];
         let expected = 10.0 * (5e-6_f64 / (2e-12 * 4_800.0)).log10();
         assert!((sums.snr_db().unwrap() - expected).abs() < 1e-9);
-        let row = sums.row(VOICE, ChannelRole::Voice, Modulation::Cqpsk);
+        let row = sums.row(VOICE, ChannelRole::Voice, Modulation::Cqpsk, 0.0);
         assert_eq!(row.on_s, 2);
         assert_eq!(row.frames, 110);
         assert_eq!(row.talkgroup, Some(1001));
@@ -431,7 +439,7 @@ mod tests {
             history.push(index, super::tests::second(second));
         }
         let channels = history.window(2, 30).channels;
-        let row = channels[&VOICE].row(VOICE, ChannelRole::Control, Modulation::Cqpsk);
+        let row = channels[&VOICE].row(VOICE, ChannelRole::Control, Modulation::Cqpsk, 0.0);
         let metrics = all.metrics(Modulation::Cqpsk);
         assert_eq!(row.mer_db, round(metrics.snr_est_db, 10.0));
         assert_eq!(row.evm_pct, round(metrics.evm_pct, 100.0));
@@ -440,7 +448,44 @@ mod tests {
             round(metrics.phase_error_rms_deg, 10.0)
         );
         let one = history.window(2, 1).channels;
-        let row = one[&VOICE].row(VOICE, ChannelRole::Control, Modulation::Cqpsk);
+        let row = one[&VOICE].row(VOICE, ChannelRole::Control, Modulation::Cqpsk, 0.0);
         assert_eq!(row.mer_db, None, "700 symbols are too few");
+    }
+
+    /// With no carrier, C = P − N0·B is the estimators' noise: no SNR
+    /// until the carrier is at least the noise in its band.
+    #[test]
+    fn noise_alone_has_no_snr() {
+        let density = 1e-12;
+        let snr = |carrier: f64| {
+            let mut record = ChannelSecond {
+                role: Some(Role::Alternate),
+                ..ChannelSecond::default()
+            };
+            let in_band = density * 12_000.0;
+            record.spectral = Some(spectral(in_band * (1.0 + carrier), density));
+            let mut history = History::default();
+            history.push(0, second(record));
+            history.window(0, 30).channels[&VOICE].snr_db()
+        };
+        assert_eq!(snr(0.0), None, "noise alone");
+        assert_eq!(snr(0.1), None, "C/N of −10 dB");
+        let expected = 10.0 * (12_000.0 / 4_800.0f64).log10();
+        assert!((snr(1.0).unwrap() - expected).abs() < 1e-9, "C/N of 0 dB");
+    }
+
+    /// The ring keeps the last hour: the longest window covers 3,600
+    /// seconds, the oldest dropped.
+    #[test]
+    fn the_ring_keeps_an_hour() {
+        let mut history = History::default();
+        let seconds = HISTORY_SECONDS as u64;
+        for index in 0..=seconds {
+            history.push(index, second(voice_second(50, FrameClass::Clean)));
+        }
+        let window = history.window(seconds, 3_600);
+        assert_eq!(window.coverage, 3_600);
+        assert_eq!(window.channels[&VOICE].frames().clean, 50 * 3_600);
+        assert_eq!(history.window(seconds, 300).coverage, 300);
     }
 }

@@ -26,6 +26,12 @@ use crate::params::GardnerParams;
 /// (TIA-102.BAAA-B §8.2).
 pub const NOMINAL_OMEGA: f32 = 5.0;
 
+/// Slope of the normalised detector's S-curve near lock, in error per
+/// sample of timing error, on the measured SRRCS pulse (#164) through the
+/// spec receive filter (test `detector_slope_is_the_documented_one`; see
+/// [`GAIN_MU`]).
+pub(crate) const DETECTOR_SLOPE: f64 = 0.68;
+
 /// Proportional gain while tracking: samples of timing correction per
 /// unit of normalised error.
 ///
@@ -377,11 +383,6 @@ mod tests {
 
     /// Samples per symbol of the synthetic signals.
     const SAMPLES_PER_SYMBOL: usize = 5;
-
-    /// Slope of the normalised detector's S-curve near lock, in error per
-    /// sample of timing error, on the measured pulse and the spec receive
-    /// filter (see [`GAIN_MU`]).
-    const DETECTOR_SLOPE: f64 = 0.68;
 
     /// What the timing loop sees: random dibits sent with the pulse
     /// measured on the SRRCS air (#164), sampled by a clock `clock_ppm`

@@ -40,11 +40,15 @@ on_s: number,
  */
 power_dbfs: number | null, 
 /**
- * Es/N0 from the spectrum, in dB.
+ * Es/N0 from the spectrum, in dB; `null` unless a carrier is
+ * detected (its power at least the noise in its band).
  */
 snr_db: number | null, 
 /**
- * Es/N0-equivalent modulation error ratio from the decisions, in dB.
+ * Modulation error ratio from the decisions, in dB. CQPSK: the
+ * Es/N0-equivalent of the phase error (the demodulator's own floor
+ * removed, at most 40 dB), so it reads above −EVM in dB. C4FM: −EVM
+ * in dB of the discriminator output, not Es/N0-referred.
  */
 mer_db: number | null, 
 /**
@@ -69,10 +73,10 @@ frames: number,
  */
 sync_losses: number, 
 /**
- * Mean carrier offset the receiver's AFC removes, relative to its
- * tap (nominal plus whatever LO correction the tap applied), in
- * hertz. A control channel tapped before the LO error was known
- * reads the whole LO error here.
+ * Mean carrier offset from the channel's nominal frequency less the
+ * current LO correction, in hertz: how far the transmitter is off,
+ * comparable between rows. The LO correction is measured on the
+ * control channel, so it reads about 0 there.
  */
 offset_hz: number | null, 
 /**

@@ -23,7 +23,8 @@ use crate::dsp::afc::rotation_offset_hz;
 use crate::dsp::agc::Agc;
 use crate::dsp::costas::CostasLoop;
 use crate::dsp::cqpsk_rx_filter::default_nominal_symbol_power;
-use crate::dsp::gardner::GardnerTed;
+use crate::dsp::fm_demod::{HERTZ_PER_LEVEL, SAMPLES_PER_SYMBOL};
+use crate::dsp::gardner::{DETECTOR_SLOPE, GardnerTed};
 use crate::dsp::probe::{Probe, SyncTap};
 use crate::p25::types::Dibit;
 use crate::pipeline::Modulation;
@@ -41,10 +42,6 @@ pub(crate) const MAX_POINTS: usize = 64;
 /// Most traces one inspect event carries (4800/49 a second, 4 events).
 pub(crate) const MAX_TRACES: usize = 25;
 
-/// IF samples per symbol (24 kHz IF, 4800 baud): the lag of the
-/// differential phase the CQPSK eye shows.
-const SAMPLES_PER_SYMBOL: usize = 5;
-
 /// Samples either side of an eye trace's centre.
 const TRACE_HALF: usize = (EYE_SAMPLES_PER_TRACE as usize - 1) / 2;
 
@@ -55,21 +52,9 @@ const EYE_HISTORY: usize = 24;
 /// constellation is scaled by.
 const MAGNITUDE_SMOOTHING: f64 = 1.0 / 256.0;
 
-/// How far before the newest C4FM sample the timing recovery decides, in
-/// IF samples (its decision delay; the decision instant is within half a
-/// sample of it).
-const C4FM_DECISION_DELAY: f32 = 4.0;
-
-/// Hertz of C4FM deviation per level (±3 is ±1800 Hz, TIA-102.BAAA-B §5.2).
-const C4FM_HZ_PER_LEVEL: f64 = 600.0;
-
 /// The slicer's outer thresholds sit at ±2 levels while the outer
 /// symbols are at ±3: the deviation is 3/4 of the threshold spread.
 const C4FM_OUTER_PER_SPREAD: f64 = 0.75;
-
-/// Timing detector slope, in error per sample of timing offset, at the
-/// nominal level: converts the error to samples.
-const GARDNER_SLOPE: f64 = 0.68;
 
 /// Running sums of the loops over an interval.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -77,7 +62,7 @@ pub(crate) struct LoopSums {
     agc_gain_db: Moments,
     afc_offset_hz: Moments,
     residual_hz: Moments,
-    timing_error: Moments,
+    timing_detector: Moments,
     timing_clipped: u64,
     magnitude: Moments,
     c4fm_offset_hz: Moments,
@@ -89,7 +74,7 @@ impl LoopSums {
         self.agc_gain_db.merge(&other.agc_gain_db);
         self.afc_offset_hz.merge(&other.afc_offset_hz);
         self.residual_hz.merge(&other.residual_hz);
-        self.timing_error.merge(&other.timing_error);
+        self.timing_detector.merge(&other.timing_detector);
         self.timing_clipped += other.timing_clipped;
         self.magnitude.merge(&other.magnitude);
         self.c4fm_offset_hz.merge(&other.c4fm_offset_hz);
@@ -101,7 +86,7 @@ impl LoopSums {
         let afc = self.afc_offset_hz.mean();
         let residual = self.residual_hz.mean();
         let carrier = afc.zip(residual).map(|(afc, residual)| afc + residual);
-        let timing = &self.timing_error;
+        let timing = &self.timing_detector;
         let symbols = timing.count();
         let nominal = f64::from(default_nominal_symbol_power());
         LoopReadouts {
@@ -109,10 +94,10 @@ impl LoopSums {
             afc_offset_hz: round(afc, 10.0),
             carrier_residual_hz: round(residual, 10.0),
             carrier_hz: round(carrier, 10.0),
-            timing_error_pct: round(
+            timing_detector_rms_pct: round(
                 timing
                     .rms()
-                    .map(|rms| 100.0 * rms / GARDNER_SLOPE / SAMPLES_PER_SYMBOL as f64),
+                    .map(|rms| 100.0 * rms / DETECTOR_SLOPE / SAMPLES_PER_SYMBOL as f64),
                 100.0,
             ),
             timing_clipped_pct: round(
@@ -230,7 +215,8 @@ pub(crate) struct SignalProbe {
     agc_gain: f32,
     timing_error: f32,
     timing_clipped: bool,
-    /// How far before the newest IF sample the latest decision lies.
+    /// How far before the newest IF sample the latest decision lies, in
+    /// IF samples (TP4 for CQPSK, the C4FM timing lock's instant).
     decision_delay: f32,
     /// The slicer mid (C4FM), in levels.
     mid: f32,
@@ -257,7 +243,7 @@ impl SignalProbe {
             agc_gain: 1.0,
             timing_error: 0.0,
             timing_clipped: false,
-            decision_delay: C4FM_DECISION_DELAY,
+            decision_delay: 0.0,
             mid: 0.0,
             filtered: VecDeque::with_capacity(SAMPLES_PER_SYMBOL + 1),
             eye: VecDeque::with_capacity(EYE_HISTORY + 1),
@@ -346,7 +332,7 @@ impl SignalProbe {
         loops
             .residual_hz
             .add(rotation_offset_hz(f64::from(self.costas_phase)));
-        loops.timing_error.add(f64::from(self.timing_error));
+        loops.timing_detector.add(f64::from(self.timing_error));
         loops.timing_clipped += u64::from(self.timing_clipped);
         loops.magnitude.add(f64::from(self.product.norm()));
     }
@@ -402,6 +388,10 @@ impl Probe for SignalProbe {
         self.push_eye(baseband - self.mid);
     }
 
+    fn c4fm_timing(&mut self, if_delay: f32) {
+        self.decision_delay = if_delay;
+    }
+
     fn slicer(&mut self, level: f32, _dibit: Dibit) {
         self.level = level;
     }
@@ -413,10 +403,11 @@ impl Probe for SignalProbe {
         let (upper, mid, lower) = sync.thresholds;
         self.mid = mid;
         let loops = &mut self.data.loops;
-        loops.c4fm_offset_hz.add(f64::from(mid) * C4FM_HZ_PER_LEVEL);
+        let hertz_per_level = f64::from(HERTZ_PER_LEVEL);
+        loops.c4fm_offset_hz.add(f64::from(mid) * hertz_per_level);
         loops
             .c4fm_deviation_hz
-            .add(C4FM_OUTER_PER_SPREAD * f64::from(upper - lower) * C4FM_HZ_PER_LEVEL);
+            .add(C4FM_OUTER_PER_SPREAD * f64::from(upper - lower) * hertz_per_level);
     }
 
     fn data_symbol(&mut self) {
@@ -506,7 +497,7 @@ mod tests {
         assert!((afc - mean).abs() < 0.1, "{afc} vs {mean}");
         let carrier = readouts.carrier_hz.unwrap();
         assert!(carrier.abs() < 15.0, "{carrier}");
-        assert!(readouts.timing_error_pct.unwrap() < 10.0);
+        assert!(readouts.timing_detector_rms_pct.unwrap() < 10.0);
         assert!(readouts.symbol_level_db.unwrap().abs() < 3.0);
         assert_eq!(readouts.c4fm_deviation_hz, None);
     }
@@ -531,6 +522,38 @@ mod tests {
         assert!((deviation - 1_800.0).abs() < 90.0, "{deviation}");
         assert!(readouts.c4fm_offset_hz.unwrap().abs() < 60.0);
         assert_eq!(readouts.afc_offset_hz, None);
+    }
+
+    /// With the symbol instants halfway between IF samples, the C4FM eye
+    /// traces carry the timing lock's half-sample offset, and the eye at
+    /// the decision instant sits on its level.
+    #[test]
+    fn c4fm_eye_is_centred_on_the_decision_instant() {
+        let mut pipeline = c4fm_if_pipeline();
+        let mut probe = SignalProbe::new(Modulation::C4fm);
+        for sample in clean_c4fm_frames(true) {
+            pipeline.process_sample_probed(sample, &mut probe);
+        }
+        let traces = probe.take().traces;
+        assert!(traces.len() > 5, "{}", traces.len());
+        for trace in &traces {
+            assert!(
+                (40..=50).contains(&trace.offset.unsigned_abs()),
+                "{}",
+                trace.offset
+            );
+            let fraction = f32::from(trace.offset) / 100.0;
+            let neighbour = if fraction > 0.0 {
+                TRACE_HALF + 1
+            } else {
+                TRACE_HALF - 1
+            };
+            let at = |index: usize| f32::from(trace.samples[index]);
+            let centre = at(TRACE_HALF) + fraction.abs() * (at(neighbour) - at(TRACE_HALF));
+            let level = centre / f32::from(EYE_UNITS_PER_LEVEL);
+            let nearest = (2.0 * (level / 2.0).floor() + 1.0).clamp(-3.0, 3.0);
+            assert!((level - nearest).abs() < 0.3, "{level}");
+        }
     }
 
     #[test]

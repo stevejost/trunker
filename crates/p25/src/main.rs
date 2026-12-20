@@ -865,13 +865,16 @@ fn run() -> Result<()> {
                 None
             };
             let investigate = investigation.as_ref().map(Investigation::handle);
+            let signal = signal_debug
+                .then(|| signal_control(&sample_source, sample_rate, center_freq))
+                .transpose()?;
             // --web serves the wire protocol at /wire, so it needs the
             // wire feed even without --serve.
             let wire = match &serve {
-                Some(address) => Some(serve::start(address, system.clone())?),
+                Some(address) => Some(serve::start(address, system.clone(), signal.clone())?),
                 None => web
                     .is_some()
-                    .then(|| serve::feed(system.clone()))
+                    .then(|| serve::feed(system.clone(), signal.clone()))
                     .transpose()?,
             };
             let web = web
@@ -886,12 +889,6 @@ fn run() -> Result<()> {
                     )
                 })
                 .transpose()?;
-            let signal = signal_debug
-                .then(|| signal_control(&sample_source, sample_rate, center_freq))
-                .transpose()?;
-            if let (Some(wire), Some(signal)) = (&wire, &signal) {
-                wire.offer_signal(Arc::clone(signal));
-            }
             let mut servers = feed::Servers { wire, web };
 
             let heartbeat_seconds =

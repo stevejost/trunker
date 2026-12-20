@@ -86,9 +86,6 @@ pub enum SignalRefusal {
     NotEnabled,
     /// The server already has as many signal subscribers as it serves.
     Busy,
-    /// As many channels as the server inspects are already inspected; the
-    /// band feed continues without inspection.
-    InspectBusy,
     /// The frequency to inspect lies outside the usable band; the band
     /// feed continues without inspection.
     OutOfBand,
@@ -107,6 +104,8 @@ pub enum SignalRefusal {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SignalEvent {
     /// The reply to an accepted `signal_subscribe`: what the feed covers.
+    /// Feed messages before it belong to no subscription the client knows
+    /// of yet, and are ignored.
     Info(SignalInfo),
     /// The reply to a refused `signal_subscribe`, or one whose inspection
     /// was refused.
@@ -259,9 +258,13 @@ pub struct ChannelRow {
     pub on_s: u32,
     /// Power within ±6 kHz of the carrier, signal plus noise, in dBFS.
     pub power_dbfs: Option<f64>,
-    /// Es/N0 from the spectrum, in dB.
+    /// Es/N0 from the spectrum, in dB; `null` unless a carrier is
+    /// detected (its power at least the noise in its band).
     pub snr_db: Option<f64>,
-    /// Es/N0-equivalent modulation error ratio from the decisions, in dB.
+    /// Modulation error ratio from the decisions, in dB. CQPSK: the
+    /// Es/N0-equivalent of the phase error (the demodulator's own floor
+    /// removed, at most 40 dB), so it reads above −EVM in dB. C4FM: −EVM
+    /// in dB of the discriminator output, not Es/N0-referred.
     pub mer_db: Option<f64>,
     /// RMS phase error of the CQPSK decisions, in degrees.
     pub phase_error_deg: Option<f64>,
@@ -274,10 +277,10 @@ pub struct ChannelRow {
     /// Voice transmissions that missed an LDU, or control channel sync
     /// resets and losses.
     pub sync_losses: u64,
-    /// Mean carrier offset the receiver's AFC removes, relative to its
-    /// tap (nominal plus whatever LO correction the tap applied), in
-    /// hertz. A control channel tapped before the LO error was known
-    /// reads the whole LO error here.
+    /// Mean carrier offset from the channel's nominal frequency less the
+    /// current LO correction, in hertz: how far the transmitter is off,
+    /// comparable between rows. The LO correction is measured on the
+    /// control channel, so it reads about 0 there.
     pub offset_hz: Option<f64>,
     /// FEC bit errors corrected per minute of voice.
     pub corrected_bits_per_min: Option<f64>,
@@ -372,9 +375,10 @@ pub struct LoopReadouts {
     pub carrier_residual_hz: Option<f64>,
     /// Whole carrier estimate: AFC plus residual, in hertz (CQPSK).
     pub carrier_hz: Option<f64>,
-    /// RMS timing error in percent of a symbol, the timing detector's
-    /// pattern noise included (CQPSK).
-    pub timing_error_pct: Option<f64>,
+    /// RMS of the timing detector's output, in percent of a symbol at
+    /// the detector's slope (CQPSK). Mostly the detector's own pattern
+    /// noise at correct timing: not timing jitter.
+    pub timing_detector_rms_pct: Option<f64>,
     /// Symbols whose timing error hit the clip, in percent (CQPSK).
     pub timing_clipped_pct: Option<f64>,
     /// Mean differential product magnitude against the nominal pulse's,
@@ -641,10 +645,10 @@ mod tests {
     #[test]
     fn refused_names_its_reason() {
         let json = serde_json::to_string(&SignalEvent::Refused {
-            reason: SignalRefusal::InspectBusy,
+            reason: SignalRefusal::OutOfBand,
         })
         .unwrap();
-        assert_eq!(json, r#"{"type":"refused","reason":"inspect_busy"}"#);
+        assert_eq!(json, r#"{"type":"refused","reason":"out_of_band"}"#);
     }
 
     #[test]

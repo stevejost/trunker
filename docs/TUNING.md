@@ -1150,7 +1150,7 @@ help text, and the web page does not use it yet. Without the flag nothing
 is built, and a client that asks gets `refused` / `not_enabled`. With the
 flag and no subscriber the feed keeps only its clock and the receiver log;
 the spectrum, the per-second records and the probes run only while someone
-subscribes. Nothing it does changes the decode: `tests/trunk_synthetic.rs`
+subscribes, and the records are dropped when the last subscriber leaves. Nothing it does changes the decode: `tests/trunk_synthetic.rs`
 checks the output is byte-identical without the feed, with it idle, and
 with the voice channel and the control channel inspected.
 
@@ -1172,13 +1172,22 @@ with two commands (kind 4):
 ```
 
 `window` (`30s`, `5m`, `1h`) sets the span of the table and of the
-inspected channel's frame counts. A new subscribe replaces the
-connection's last one; a disconnect unsubscribes. At most 4 connections
-subscribe (`refused` / `busy`) and at most 4 distinct channels are
-inspected (`inspect_busy`; with 4 subscribers this cap cannot bind yet).
-An `inspect_hz` outside the usable band gets `out_of_band` and the rest of
-the feed still comes. The reply is `info` (device, sample rate, centre, the
-spectrum axis), then `log` with the backlog of the receiver log.
+inspected channel's frame counts. The reply is `info` (device, sample
+rate, centre, the spectrum axis), then `log` with the backlog of the
+receiver log. A new subscribe on a connection that already has one changes
+it in place: the reply is `info` alone, the backlog already sent. A
+disconnect unsubscribes. At most 4 connections subscribe (`refused` /
+`busy`), so at most 4 channels are inspected. An `inspect_hz` outside the
+usable band gets `out_of_band` and the rest of the feed still comes; any
+other value is accepted, and one off the channel raster reads
+`no_receiver`.
+
+Clients ignore feed messages until `info`, keep only the tables of their
+window and the inspect events of their frequency, and may see a backlog
+entry again after a reconnect. On TCP the reply is queued together with
+the subscription, so `info` comes first; on `/wire`, and when a full queue
+drops a reply, feed messages of the old subscription can still arrive
+after it.
 
 Messages are kind 6 (`signal_event`, JSON: `info`, `refused`, `table`,
 `inspect`, `log`) and kind 7 (`signal_data`, binary: subtype 1, a
@@ -1196,53 +1205,74 @@ the `--quality` reference.
   every 4th block, Hann-windowed in the frequency domain, averaged over
   200 ms as PSD = mean `|X_h|²` / (0.375·N²·Δ), Δ = Fs/N. Columns cover
   the usable band (at most 2048; bins averaged per column). Level byte
-  `l` is `min_dbfs_hz + step_db · l` from `info`.
+  `l` is `min_dbfs_hz + step_db · l` from `info`: −150 to −22.5 dBFS/Hz in
+  0.5 dB steps, so a CW interferer clips only above about −9 dBFS in a
+  2250 Hz column (6 MS/s).
 - **Table** (once a second, per window in use), one row per channel: the
   followed control channel, its alternates, voice channels running or
-  heard in the window. Window figures are ratios of per-second sums.
+  heard in the window. Window figures are ratios of per-second sums. A
+  second's spectrum, symbols and lock state cover the same stream second;
+  voice events count in the second the decoder dispatched them, up to a
+  batch (about 200 ms) after their RF.
   - *power dBFS*: Σ PSD·Δ within ±6 kHz of the carrier (signal plus
     noise), from the one-second PSD at bin resolution.
   - *SNR dB*: Es/N0 from the spectrum. N0 is the 20th percentile of the
     reference bins 6.25 to 100 kHz either side (other channels, ±2 kHz
     around the centre and out-of-band bins excluded), over its bias for
     the number of spectra averaged; C = P − N0·band; SNR = ΣC/(ΣN0·4800
-    Hz). `null` under 64 reference bins. A 12.5 kHz noise bandwidth would
-    read 4.2 dB lower.
+    Hz). `null` under 64 reference bins, and unless a carrier is detected
+    (ΣC at least ΣN0·band, in-band C/N ≥ 0 dB, about Es/N0 ≥ 4 dB): on an
+    empty channel C is only the estimators' noise. N0 can read a few
+    tenths of a dB low on a floor that is not white, which raises every
+    SNR as much. A 12.5 kHz noise bandwidth would read 4.2 dB lower.
   - *MER dB*, phase error, EVM: the `--quality` symbol figures
     (`SymbolQuality`), from the voice events and, for the control channel,
     the pipeline's running sums read without taking them; `null` under
-    1,000 symbols. On a clean channel MER ≈ SNR; MER well below SNR is
-    distortion the spectrum cannot see (simulcast delay spread,
-    multipath, co-channel).
+    1,000 symbols. CQPSK MER is the Es/N0-equivalent of the phase error:
+    the demodulator's own floor removed, the noise bandwidth accounted for,
+    at most 40 dB. So it reads above −20·log10(EVM): 27.0 dB beside an EVM
+    of 5.2% (−25.7 dB) on the RUSH1M control channel. On a clean CQPSK
+    channel MER ≈ SNR; MER well below SNR is distortion the spectrum
+    cannot see (simulcast delay spread, multipath, co-channel). C4FM MER
+    is plain −EVM in dB of the discriminator output, not Es/N0-referred,
+    so it is not comparable with SNR.
   - Power and SNR count only the seconds a channel was on: the control
     channel while locked, alternates always, voice with at least 45 of 50
     frames expected.
   - *impaired %*, *frames*, *bits corrected/min*: `CallQuality`, as
     `--quality`. *sync losses*: voice transmissions that missed an LDU;
-    control channel sync resets and losses. *offset Hz*: the carrier
-    offset the channel's AFC removes, relative to its tap. The first
-    control channel is tapped at nominal (its offset is where the LO
-    estimate comes from), so it reads the whole LO error: about 450 Hz,
-    0.53 ppm, on RUSH1M. A voice channel tapped after the estimate reads
-    near 0; one whose receiver started before it keeps the whole error
-    (852.575 on RUSH1M reads +450 Hz). *CRC failures*: control channel
-    TSBKs.
+    control channel sync resets and losses. *offset Hz*: the carrier's
+    offset from its nominal frequency (the tap's LO correction plus what
+    the AFC removes) less the LO correction there now: how far the
+    transmitter is off, comparable between rows whenever each receiver
+    was tapped. The LO correction is measured on the control channel, so
+    that row reads about 0, and GPS-locked simulcast carriers should too.
+    The inspect loops keep the raw AFC offset, relative to the receiver's
+    tap. *CRC failures*: control channel TSBKs.
   - Receiver strip: SDR overflows and ADC overloads (SDRplay only) and
     dropped IQ batches over the window, the LO correction in ppm, the
     investigate buffer, the voice channels running.
 - **Inspect** (4 a second per inspected channel), from probe test points
   on the channel's own thread:
   - constellation: every 19th data symbol, the Costas output `|y|·e^{jθ}`
-    rebuilt from TP6's product and TP7's level, normalised by the running
-    mean `|y|` (64 units = the nominal radius); C4FM: the soft level × 21.
+    rebuilt from TP6's product and TP7's level, normalised by its own
+    running mean `|y|` (64 units). The median radius is 64 by
+    construction, so it shows the spread, not the level (the loops'
+    symbol level does). C4FM: the calibrated soft level × 21, outer
+    symbols at ±3.
   - eye: every 49th data symbol, 11 samples of the lag-5 differential
     phase of the receive filter output (TP3) minus the Costas phase,
     centred on the Gardner's on-time sample, 31 units per level; C4FM: the
-    integrate-and-dump output (TP10) minus the slicer midpoint.
+    integrate-and-dump output (TP10) minus the slicer midpoint, around the
+    timing lock's decision instant. The C4FM eye is in raw levels (600 Hz
+    of deviation per level), not calibrated like its points, so a low
+    deviation shows as a smaller eye.
   - loops: AGC gain (TP2), AFC offset and Costas residual (TP6; the carrier
-    is their sum), timing error rms in % of a symbol and the share clipped
-    (TP4), symbol level against the nominal (TP6); C4FM offset and outer
-    deviation from the sync thresholds (TP8).
+    is their sum), timing detector rms in % of a symbol at the detector's
+    slope and the share clipped (TP4), symbol level against the nominal
+    (TP6); C4FM offset and outer deviation from the sync thresholds (TP8).
+    The timing detector rms is mostly the detector's own pattern noise at
+    correct timing, not timing jitter.
   - voice frames (once a second): the last 144 frames' classes, fill and
     source erasures relabelled when proven, lost frames inserted,
     encrypted frames as `encrypted` alone; with the window's counts.
@@ -1251,8 +1281,22 @@ the `--quality` reference.
   `voice_cap`, ...), at most one per kind and channel per 10 s, the rest
   counted into the next. Recorded whenever the flag is on.
 
+The spectrum rows and the tables depend only on the stream: two runs of a
+file give the same (`tests/trunk_synthetic.rs`). Inspect events read the
+voice threads at their own pace, and log entries carry wall-clock times,
+so those differ between runs. The decoder's output never does.
+
+Cost: the spectrum is most of it, about 5 ms of decode-thread CPU per
+stream second at 6 MS/s (+3.3% on RUSH1M with one subscriber, +4.3% with
+two inspecting). The 1 h window re-sums its seconds once a second, about
+1 ms for 20 channels; its records take about 250 bytes per channel and
+second, so 18 MB for 20 channels over the hour, held only while someone
+subscribes.
+
 The feed carries no unit IDs, no location and nothing from a call's
-content; encrypted calls are labelled with their algorithm only.
+content. A voice row and an `encrypted_call` log entry carry the
+talkgroup; an encrypted call is labelled with its algorithm ID and
+nothing more.
 
 ## Study logs (#176)
 
