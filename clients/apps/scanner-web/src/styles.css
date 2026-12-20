@@ -1,0 +1,55 @@
+@import "tailwindcss";
+
+/* The boards' palette (docs/mockups/scanner-clients/): Tailwind's zinc
+   plus the few panel shades between zinc-950 and zinc-900. The fonts are
+   the boards' when installed; nothing is fetched from a font service. */
+@theme {
+  --font-sans: Inter, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --color-page: #09090b;
+  --color-header: #0c0c0f;
+  --color-inset: #0f0f12;
+  --color-plot: #0a0a0c;
+  --color-dashed: #111113;
+  --color-row: #232327;
+  --color-panel: #18181b;
+  --color-line: #27272a;
+  --color-edge: #3f3f46;
+}
+
+@layer base {
+  body {
+    margin: 0;
+    background: var(--color-page);
+    color: #f4f4f5;
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  button {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+  :where(button, a, input, [tabindex]):focus-visible {
+    outline: 2px solid #fafafa;
+    outline-offset: 2px;
+  }
+}
+
+@keyframes pulse-dot {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.live-dot {
+  animation: pulse-dot 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-dot {
+    animation: none;
+  }
+}

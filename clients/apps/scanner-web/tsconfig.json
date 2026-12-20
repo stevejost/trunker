@@ -1,0 +1,15 @@
+// The app is bundled by Vite, so it resolves like a bundler and keeps JSX
+// for the React transform; its pure logic (src/signal/*.ts) also runs
+// under Node's type stripping for the tests, so the base's erasable-only
+// rule and `.ts` import extensions still apply.
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "lib": ["esnext", "dom", "dom.iterable"],
+    "jsx": "react-jsx",
+    "types": ["vite/client", "node"]
+  },
+  "include": ["src", "test", "vite.config.ts"]
+}
