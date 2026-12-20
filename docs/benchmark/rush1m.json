@@ -93,17 +93,17 @@
    "channels": 23,
    "clock": "broadcast",
    "clock_shift_s": 0.073,
-   "cores": 0.108,
-   "cpu_s": 6.56,
-   "cpu_s_per_channel": 0.29,
-   "cpu_sys_known": false,
-   "cpu_sys_s": null,
-   "cpu_user_s": 6.56,
+   "cores": 0.145,
+   "cpu_s": 8.75,
+   "cpu_s_per_channel": 0.38,
+   "cpu_sys_known": true,
+   "cpu_sys_s": 1.74,
+   "cpu_user_s": 7.02,
    "decoder": "trunker",
-   "max_rss_mb": null,
-   "realtime_x_one_core": 9.2,
-   "version": "main 808a962 (sha256 00f9c6d63fe7)",
-   "wall_s": 6.0
+   "max_rss_mb": 23.0,
+   "realtime_x_one_core": 6.9,
+   "version": "main 78dbb46 (sha256 fa01c6d4ddac)",
+   "wall_s": 6.35
   },
   {
    "channels": 23,
@@ -169,9 +169,9 @@
     "captured": 72,
     "captured_pct": 100.0,
     "decoder": "trunker",
-    "first_ldu_impaired_pct": 12.5,
+    "first_ldu_impaired_pct": 11.11,
     "first_ldu_late_pct": 0.0,
-    "first_ldu_lost_pct": 12.5,
+    "first_ldu_lost_pct": 11.11,
     "latency_median_s": 0.624,
     "latency_p90_s": 0.675,
     "transmissions": 72
@@ -331,14 +331,14 @@
     "freq_mhz": 852.7375,
     "op25": 199,
     "sdrtrunk": 240,
-    "trunker": 239
+    "trunker": 240
    },
    {
     "dsd-fme": 0,
     "freq_mhz": 853.1625,
     "op25": 29,
     "sdrtrunk": 31,
-    "trunker": 32
+    "trunker": 33
    },
    {
     "dsd-fme": 0,
@@ -378,13 +378,13 @@
   ],
   "quality": [
    {
-    "clean_pct": 93.08,
-    "codewords": 15993,
+    "clean_pct": 93.3,
+    "codewords": 16011,
     "decoder": "trunker",
     "frequencies": 22,
-    "impaired_pct": 0.8,
-    "ldus": 1777,
-    "mean_corrected_bits": 0.327,
+    "impaired_pct": 0.73,
+    "ldus": 1779,
+    "mean_corrected_bits": 0.316,
     "partial_ldus": 6
    },
    {
@@ -395,10 +395,10 @@
     "impaired_pct": 1.0,
     "ldus": 1622,
     "mean_corrected_bits": 0.342,
-    "paired_clean_pct": 93.25,
+    "paired_clean_pct": 93.22,
     "paired_impaired_pct": 1.0,
-    "paired_ldus": 1617,
-    "paired_trunker_clean_pct": 93.65,
+    "paired_ldus": 1618,
+    "paired_trunker_clean_pct": 93.8,
     "paired_trunker_impaired_pct": 0.67,
     "partial_ldus": 0
    },
@@ -410,11 +410,11 @@
     "impaired_pct": 0.68,
     "ldus": 1776,
     "mean_corrected_bits": 0.322,
-    "paired_clean_pct": 92.62,
-    "paired_impaired_pct": 0.67,
-    "paired_ldus": 1775,
-    "paired_trunker_clean_pct": 93.1,
-    "paired_trunker_impaired_pct": 0.8,
+    "paired_clean_pct": 92.59,
+    "paired_impaired_pct": 0.68,
+    "paired_ldus": 1776,
+    "paired_trunker_clean_pct": 93.32,
+    "paired_trunker_impaired_pct": 0.73,
     "partial_ldus": 0
    },
    {

@@ -93,17 +93,17 @@
    "channels": 16,
    "clock": "broadcast",
    "clock_shift_s": 0.054,
-   "cores": 0.044,
-   "cpu_s": 10.85,
-   "cpu_s_per_channel": 0.68,
-   "cpu_sys_known": false,
-   "cpu_sys_s": null,
-   "cpu_user_s": 10.85,
+   "cores": 0.05,
+   "cpu_s": 12.32,
+   "cpu_s_per_channel": 0.77,
+   "cpu_sys_known": true,
+   "cpu_sys_s": 2.68,
+   "cpu_user_s": 9.64,
    "decoder": "trunker",
-   "max_rss_mb": null,
-   "realtime_x_one_core": 22.8,
-   "version": "main 808a962 (sha256 00f9c6d63fe7)",
-   "wall_s": 11.0
+   "max_rss_mb": 23.0,
+   "realtime_x_one_core": 20.1,
+   "version": "main 78dbb46 (sha256 fa01c6d4ddac)",
+   "wall_s": 10.59
   },
   {
    "channels": 19,
@@ -171,9 +171,9 @@
     "captured": 60,
     "captured_pct": 84.51,
     "decoder": "trunker",
-    "first_ldu_impaired_pct": 1.67,
+    "first_ldu_impaired_pct": 0.0,
     "first_ldu_late_pct": 0.0,
-    "first_ldu_lost_pct": 16.9,
+    "first_ldu_lost_pct": 15.49,
     "latency_median_s": 0.617,
     "latency_p90_s": 0.677,
     "transmissions": 71
@@ -352,13 +352,13 @@
   ],
   "quality": [
    {
-    "clean_pct": 94.21,
+    "clean_pct": 94.45,
     "codewords": 11628,
     "decoder": "trunker",
     "frequencies": 15,
-    "impaired_pct": 1.41,
+    "impaired_pct": 1.34,
     "ldus": 1292,
-    "mean_corrected_bits": 0.376,
+    "mean_corrected_bits": 0.362,
     "partial_ldus": 0
    },
    {
@@ -372,8 +372,8 @@
     "paired_clean_pct": 93.4,
     "paired_impaired_pct": 1.44,
     "paired_ldus": 785,
-    "paired_trunker_clean_pct": 94.17,
-    "paired_trunker_impaired_pct": 1.27,
+    "paired_trunker_clean_pct": 94.39,
+    "paired_trunker_impaired_pct": 1.25,
     "partial_ldus": 0
    },
    {
@@ -384,11 +384,11 @@
     "impaired_pct": 1.21,
     "ldus": 1519,
     "mean_corrected_bits": 0.333,
-    "paired_clean_pct": 93.85,
-    "paired_impaired_pct": 1.36,
-    "paired_ldus": 1283,
-    "paired_trunker_clean_pct": 94.43,
-    "paired_trunker_impaired_pct": 1.35,
+    "paired_clean_pct": 93.82,
+    "paired_impaired_pct": 1.38,
+    "paired_ldus": 1284,
+    "paired_trunker_clean_pct": 94.63,
+    "paired_trunker_impaired_pct": 1.32,
     "partial_ldus": 0
    },
    {

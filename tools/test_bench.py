@@ -114,6 +114,20 @@ class TsbkKeyTest(unittest.TestCase):
             line = {"opcode": "0x%02X" % opcode, "manufacturer_id": 0, "last_block": False}
             self.assertEqual(normalized.tsbk_from_trunker(line)[3], {})
 
+    def test_motorola_regroup_delete_keys_like_its_octets(self):
+        args = [0x0F, 0xAD, 0x0F, 0xAD, 0x0F, 0xAD, 0x0F, 0xAD]
+        octets = tsbk_octets(0x01, 0x90, args)
+        line = {"opcode": "0x01", "name": "MOT_GRG_DEL_CMD", "manufacturer_id": 0x90, "last_block": False,
+                "supergroup": 4013, "talkgroups": [4013, 4013, 4013]}
+        self.assertEqual(normalized.tsbk_from_octets(octets[:10].hex()), normalized.tsbk_from_trunker(line))
+        self.assertEqual(normalized.message_name(0x90, 0x01), "MOT_GRG_DEL_CMD")
+
+    def test_a_parsed_message_without_a_field_parser_is_an_error(self):
+        line = {"opcode": "0x3F", "name": "NEW_MESSAGE", "manufacturer_id": 0x90, "last_block": False,
+                "value": 1}
+        with self.assertRaisesRegex(ValueError, "NEW_MESSAGE"):
+            normalized.tsbk_from_trunker(line)
+
     def assert_octets_match_line(self, opcode, args, line):
         """The octet parse of `args` gives the same fields as trunker's `line`."""
         octets = tsbk_octets(opcode, 0x00, args)
