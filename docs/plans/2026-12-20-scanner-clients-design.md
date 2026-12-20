@@ -42,6 +42,17 @@ before it grows further.
 4. **Desktop is the fat client**: one install that runs the engine against
    a local SDR, or connects to a gateway as a thin client.
 5. **Terminology:** *thin client* and *fat client*, defined below.
+6. **The gateway is mainly a hosted public service.** The maintainer runs
+   one public instance for others first; self-hosting is supported but
+   secondary. The MVP needs account handling, abuse limits, multi-system
+   support and operations (monitoring, backups of profiles, updates).
+7. **Unit IDs are for operators and admins only.** Listeners never receive
+   them (see "Content rules").
+8. **Clients live in this repository**, so a protocol change lands in one PR.
+9. **WebSocket, not WebRTC.** The 2026-02-22 managed feeder plan (a
+   `trunker-web` API with LiveKit audio for the legacy `p25-server`) is
+   superseded and removed. Calls are discrete, buffered and replayable, and
+   Opus over a WebSocket fits that without a media server.
 
 ## Terms
 
@@ -113,6 +124,12 @@ localhost. The container image (#205) ships both.
 
 **Storage:** SQLite to start (profiles, engine credentials). Calls and audio
 stay in memory until the archive exists.
+
+**Hosted first.** Because the first deployment is one public instance for
+other people, the MVP also needs: sign-up through the OIDC provider (no
+passwords held by the gateway), a way to suspend an account, health and
+load metrics, and a backup of the profile database. Self-hosters run the
+same container with their own provider or the local mode.
 
 ## Protocol
 
@@ -222,6 +239,10 @@ them, not just the clients:
 - No location data in any message, log or profile.
 - No unit-ID-to-person table: profiles hold talkgroup names and settings,
   never unit aliases.
+- **Unit IDs only to operators and admins.** For a listener's socket the
+  gateway sends `call_start` with `source` cleared and drops any
+  `call_update` whose only change is `source`. Clients never hide unit IDs
+  themselves: a listener's client never receives them.
 - Admin and debug data (signal page, raw IQ) only to the admin role.
 
 ## Toolchain impact
@@ -259,29 +280,19 @@ Each phase is a round with the usual gates.
 
 ## Open questions for the maintainer
 
-**Architecture**
-
-1. The 2026-02-22 managed feeder plan describes a `trunker-web` API and
-   LiveKit (WebRTC) audio for the legacy `p25-server`. Is that superseded by
-   this design? (This design uses Opus over WebSocket, not WebRTC: calls are
-   discrete, buffered and replayable, and a WebSocket fits that without a
-   media server.)
-2. Is the gateway run by you for others (one public instance), or software
-   each person runs for themselves, or both? It changes how much account
-   management, abuse handling and multi-system support the MVP needs.
-3. Clients in this repository (proposed, so protocol changes land in one PR)
-   or a separate repository?
-4. Do listeners see unit IDs, or only operators and admins?
+Answered 2026-12-20: the February plan is superseded; the gateway is both
+hosted and self-hosted, hosted first; clients live in this repository; unit
+IDs go to operators and admins only. See "Decisions so far".
 
 **UX (to design together, with mockups)**
 
-5. Which scene leads: the desk (stereo hold, many panels) or the phone in a
+1. Which scene leads: the desk (stereo hold, many panels) or the phone in a
    pocket (lock screen, one hand)? It sets the layout every other screen
    follows.
-6. Screen map: Scanner (now playing, active, recent); Talkgroups and
+2. Screen map: Scanner (now playing, active, recent); Talkgroups and
    departments; History and replay; Settings and profile; Signal (admin).
    Anything missing or not wanted?
-7. How the #177 focus model (hold at system, department or talkgroup;
+3. How the #177 focus model (hold at system, department or talkgroup;
    hold-busting policies; instant replay) appears in the UI.
-8. Multiple systems: one at a time with a switcher, or a merged scanner
+4. Multiple systems: one at a time with a switcher, or a merged scanner
    across systems?
