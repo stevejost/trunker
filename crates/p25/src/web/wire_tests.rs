@@ -36,9 +36,9 @@ type Client = tungstenite::WebSocket<TcpStream>;
 /// feed also has `--serve`'s TCP server.
 fn start_servers(tcp: bool) -> (WireSink, super::WebSink, SocketAddr) {
     let wire = if tcp {
-        crate::serve::start("127.0.0.1:0", SYSTEM.into()).unwrap()
+        crate::serve::start("127.0.0.1:0", SYSTEM.into(), None).unwrap()
     } else {
-        crate::serve::feed(SYSTEM.into()).unwrap()
+        crate::serve::feed(SYSTEM.into(), None).unwrap()
     };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();

@@ -328,6 +328,7 @@ fn decode_first_minute(path: &Path) -> VoiceFrameSink {
         control_channels: Vec::new(),
         realtime: false,
         investigate: None,
+        signal: None,
     };
     let reader = Cf32Reader::open(path, WIDEBAND_RATE).expect("open wideband capture");
     let mut source = SampleSource::Cf32(reader);

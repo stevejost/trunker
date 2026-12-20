@@ -21,8 +21,12 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{Value, json};
 use trunker_wire::{
-    AudioFormat, AudioPacket, CallEndReason, CallId, ClearTheAir, Command, Event, FrameKind,
-    HEARTBEAT_INTERVAL_MS, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, Patch, Target, write_frame,
+    AudioFormat, AudioPacket, CallEndReason, CallId, ChannelRole, ChannelRow, ClearTheAir, Command,
+    Event, EyeTrace, FrameCell, FrameCounts, FrameKind, FrameStrip, HEARTBEAT_INTERVAL_MS, Hello,
+    InspectState, InvestigateBuffer, LogEntry, LogKind, LoopProfile, LoopReadouts, PROTOCOL_NAME,
+    PROTOCOL_VERSION, Patch, ReceiverStrip, SignalData, SignalEvent, SignalInfo, SignalInspect,
+    SignalModulation, SignalRefusal, SignalTable, SignalWindow, SpectrumAxis, SpectrumRow, Target,
+    write_frame,
 };
 
 /// Set to regenerate the fixtures instead of checking them.
@@ -194,6 +198,222 @@ fn commands() -> Vec<Fixture> {
             FrameKind::Command,
             &Command::SubscribeAll,
         ),
+        json_fixture(
+            "command_signal_subscribe",
+            FrameKind::Command,
+            &Command::SignalSubscribe {
+                window: SignalWindow::FiveMinutes,
+                inspect_hz: Some(851_012_500),
+            },
+        ),
+        json_fixture(
+            "command_signal_subscribe_band",
+            FrameKind::Command,
+            &Command::SignalSubscribe {
+                window: SignalWindow::OneHour,
+                inspect_hz: None,
+            },
+        ),
+        json_fixture(
+            "command_signal_unsubscribe",
+            FrameKind::Command,
+            &Command::SignalUnsubscribe,
+        ),
+    ]
+}
+
+/// The stream time of the signal fixtures, in milliseconds.
+const STREAM_MS: u64 = 61_250;
+
+fn signal_info() -> SignalEvent {
+    SignalEvent::Info(SignalInfo {
+        window: SignalWindow::FiveMinutes,
+        device: "file".into(),
+        sample_rate_hz: 6_000_000,
+        center_hz: 851_000_000,
+        spectrum: SpectrumAxis {
+            first_hz: 848_696_000.0,
+            column_hz: 2_250.0,
+            columns: 4,
+            min_dbfs_hz: -150.0,
+            step_db: 0.5,
+            interval_ms: 200,
+        },
+        inspect_hz: Some(851_012_500),
+    })
+}
+
+fn signal_table() -> SignalEvent {
+    let control = ChannelRow {
+        frequency_hz: 850_987_500,
+        role: ChannelRole::Control,
+        talkgroup: None,
+        encrypted: false,
+        algorithm_id: None,
+        on_s: 300,
+        power_dbfs: Some(-61.2),
+        snr_db: Some(24.5),
+        mer_db: Some(21.3),
+        phase_error_deg: Some(3.4),
+        evm_pct: Some(5.93),
+        impaired_pct: None,
+        frames: 0,
+        sync_losses: 1,
+        offset_hz: Some(0.3),
+        corrected_bits_per_min: None,
+        crc_failures: 2,
+    };
+    let voice = ChannelRow {
+        frequency_hz: 851_012_500,
+        role: ChannelRole::Voice,
+        talkgroup: Some(200),
+        encrypted: false,
+        algorithm_id: None,
+        on_s: 41,
+        power_dbfs: Some(-70.4),
+        snr_db: Some(15.1),
+        mer_db: Some(9.8),
+        phase_error_deg: Some(11.2),
+        evm_pct: Some(19.55),
+        impaired_pct: Some(1.27),
+        frames: 2_050,
+        sync_losses: 0,
+        offset_hz: Some(-1.5),
+        corrected_bits_per_min: Some(312.4),
+        crc_failures: 0,
+    };
+    let encrypted = ChannelRow {
+        frequency_hz: 851_037_500,
+        role: ChannelRole::VoiceIdle,
+        talkgroup: Some(300),
+        encrypted: true,
+        algorithm_id: Some(0x84),
+        on_s: 0,
+        power_dbfs: None,
+        snr_db: None,
+        mer_db: None,
+        phase_error_deg: None,
+        evm_pct: None,
+        impaired_pct: None,
+        frames: 0,
+        sync_losses: 0,
+        offset_hz: None,
+        corrected_bits_per_min: None,
+        crc_failures: 0,
+    };
+    SignalEvent::Table(SignalTable {
+        stream_ms: STREAM_MS,
+        window: SignalWindow::FiveMinutes,
+        coverage_s: 61,
+        receiver: ReceiverStrip {
+            sdr_overflows: Some(0),
+            adc_overloads: None,
+            dropped_iq_batches: 0,
+            lo_ppm: Some(0.523),
+            investigate: Some(InvestigateBuffer {
+                window_s: 120,
+                memory_bytes: 1_048_576,
+            }),
+            voice_channels: 1,
+        },
+        rows: vec![control, voice, encrypted],
+    })
+}
+
+fn signal_inspect(frames: bool) -> SignalEvent {
+    let cells = [
+        FrameCell::Clean,
+        FrameCell::Corrected,
+        FrameCell::Repeated,
+        FrameCell::Muted,
+        FrameCell::Silence,
+        FrameCell::Fill,
+        FrameCell::SourceErasure,
+        FrameCell::Lost,
+        FrameCell::Encrypted,
+    ];
+    SignalEvent::Inspect(SignalInspect {
+        stream_ms: STREAM_MS,
+        frequency_hz: 851_012_500,
+        state: InspectState::Receiving,
+        profile: LoopProfile::Voice,
+        modulation: SignalModulation::Cqpsk,
+        readouts: LoopReadouts {
+            agc_gain_db: Some(41.3),
+            afc_offset_hz: Some(-2.1),
+            carrier_residual_hz: Some(0.8),
+            carrier_hz: Some(-1.3),
+            timing_detector_rms_pct: Some(4.12),
+            timing_clipped_pct: Some(0.0),
+            symbol_level_db: Some(1.9),
+            c4fm_offset_hz: None,
+            c4fm_deviation_hz: None,
+        },
+        constellation: vec![[45, 46], [-44, 45], [-46, -45], [45, -44]],
+        eye: vec![EyeTrace {
+            offset: -12,
+            samples: vec![-60, -40, -10, 20, 50, 93, 50, 20, -10, -40, -60],
+        }],
+        frames: frames.then(|| FrameStrip {
+            cells: cells.to_vec(),
+            counts: FrameCounts {
+                clean: 1_900,
+                corrected: 120,
+                repeated: 20,
+                muted: 4,
+                silence: 0,
+                fill: 6,
+                source_erasure: 2,
+                lost: 4,
+                encrypted: 0,
+            },
+        }),
+    })
+}
+
+fn signal_log() -> SignalEvent {
+    let entry = |kind, frequency_hz, count| LogEntry {
+        timestamp_ms: TIMESTAMP_MS,
+        stream_ms: STREAM_MS,
+        kind,
+        frequency_hz,
+        talkgroup: None,
+        algorithm_id: None,
+        count,
+        ppm: None,
+    };
+    SignalEvent::Log {
+        entries: vec![
+            entry(LogKind::Started, Some(851_000_000), None),
+            LogEntry {
+                ppm: Some(0.523),
+                ..entry(LogKind::LoCorrection, None, None)
+            },
+            LogEntry {
+                talkgroup: Some(300),
+                algorithm_id: Some(0x84),
+                ..entry(LogKind::EncryptedCall, Some(851_037_500), None)
+            },
+            entry(LogKind::VoiceSyncLost, Some(851_012_500), Some(2)),
+        ],
+    }
+}
+
+/// One of every signal event, the second `inspect` with the frame strip.
+fn signal_events() -> Vec<Fixture> {
+    let event = |name, event: SignalEvent| json_fixture(name, FrameKind::SignalEvent, &event);
+    vec![
+        event("signal_info", signal_info()),
+        event(
+            "signal_refused",
+            SignalEvent::Refused {
+                reason: SignalRefusal::NotEnabled,
+            },
+        ),
+        event("signal_table", signal_table()),
+        event("signal_inspect", signal_inspect(false)),
+        event("signal_inspect_frames", signal_inspect(true)),
+        event("signal_log", signal_log()),
     ]
 }
 
@@ -205,6 +425,10 @@ fn binary_frames() -> Vec<Fixture> {
         sequence: 0,
         data: TONE_OPUS_PACKET.to_vec(),
     };
+    let spectrum = SpectrumRow {
+        stream_ms: STREAM_MS,
+        levels: vec![0, 40, 180, 255],
+    };
     vec![
         Fixture {
             name: "audio",
@@ -214,6 +438,15 @@ fn binary_frames() -> Vec<Fixture> {
                 "call_id": packet.call_id.0,
                 "sequence": packet.sequence,
                 "data": packet.data,
+            }),
+        },
+        Fixture {
+            name: "signal_spectrum",
+            kind: FrameKind::SignalData,
+            payload: spectrum.to_payload(),
+            message: json!({
+                "stream_ms": spectrum.stream_ms,
+                "levels": spectrum.levels,
             }),
         },
         Fixture {
@@ -235,6 +468,7 @@ fn all_fixtures() -> Vec<Fixture> {
     let mut fixtures = vec![hello()];
     fixtures.extend(events());
     fixtures.extend(commands());
+    fixtures.extend(signal_events());
     fixtures.extend(binary_frames());
     fixtures
 }
@@ -246,6 +480,8 @@ fn kind_name(kind: FrameKind) -> &'static str {
         FrameKind::Audio => "audio",
         FrameKind::Command => "command",
         FrameKind::Heartbeat => "heartbeat",
+        FrameKind::SignalEvent => "signal_event",
+        FrameKind::SignalData => "signal_data",
         FrameKind::Unknown(_) => "unknown",
     }
 }
@@ -336,6 +572,14 @@ fn every_frame_decodes_back_to_its_message() {
             FrameKind::Audio => {
                 let packet = AudioPacket::from_payload(&frame.payload).unwrap();
                 assert_eq!(packet.data, TONE_OPUS_PACKET);
+            }
+            FrameKind::SignalEvent => {
+                let event: SignalEvent = frame.json(FrameKind::SignalEvent).unwrap();
+                assert_ne!(event, SignalEvent::Unknown, "{}", fixture.name);
+            }
+            FrameKind::SignalData => {
+                let data = SignalData::from_payload(&frame.payload).unwrap();
+                assert!(matches!(data, SignalData::Spectrum(_)), "{}", fixture.name);
             }
             FrameKind::Heartbeat | FrameKind::Unknown(_) => {}
         }

@@ -229,6 +229,7 @@ impl SymbolTiming {
 
     /// Decide the symbol at the lock's decision instant.
     fn decide<P: Probe>(&mut self, lock: &mut Lock, probe: &mut P) -> SymbolEvent {
+        probe.c4fm_timing(DECISION_DELAY_SAMPLES as f32 - lock.offset);
         self.last_sample = self.level_at(lock.offset).unwrap_or(0.0);
         let dibit = self.slicer.slice(self.last_sample);
         probe.slicer(self.last_soft_level(), dibit);

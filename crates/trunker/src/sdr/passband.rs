@@ -166,6 +166,12 @@ impl UsableBand {
         offset_hz.abs() + CHANNEL_HALF_WIDTH_HZ <= self.edge_hz
     }
 
+    /// The band's edge: the largest distance from the centre of any part
+    /// of a channel inside it, in hertz.
+    pub fn edge_hz(&self) -> f64 {
+        self.edge_hz
+    }
+
     /// The largest offset from the centre of a channel inside the band,
     /// in hertz.
     pub fn max_offset_hz(&self) -> f64 {

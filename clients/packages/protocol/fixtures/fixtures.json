@@ -224,6 +224,334 @@
       }
     },
     {
+      "file": "command_signal_subscribe.bin",
+      "kind": "command",
+      "kind_byte": 4,
+      "length": 69,
+      "message": {
+        "inspect_hz": 851012500,
+        "type": "signal_subscribe",
+        "window": "5m"
+      }
+    },
+    {
+      "file": "command_signal_subscribe_band.bin",
+      "kind": "command",
+      "kind_byte": 4,
+      "length": 46,
+      "message": {
+        "type": "signal_subscribe",
+        "window": "1h"
+      }
+    },
+    {
+      "file": "command_signal_unsubscribe.bin",
+      "kind": "command",
+      "kind_byte": 4,
+      "length": 34,
+      "message": {
+        "type": "signal_unsubscribe"
+      }
+    },
+    {
+      "file": "signal_info.bin",
+      "kind": "signal_event",
+      "kind_byte": 6,
+      "length": 240,
+      "message": {
+        "center_hz": 851000000,
+        "device": "file",
+        "inspect_hz": 851012500,
+        "sample_rate_hz": 6000000,
+        "spectrum": {
+          "column_hz": 2250.0,
+          "columns": 4,
+          "first_hz": 848696000.0,
+          "interval_ms": 200,
+          "min_dbfs_hz": -150.0,
+          "step_db": 0.5
+        },
+        "type": "info",
+        "window": "5m"
+      }
+    },
+    {
+      "file": "signal_refused.bin",
+      "kind": "signal_event",
+      "kind_byte": 6,
+      "length": 46,
+      "message": {
+        "reason": "not_enabled",
+        "type": "refused"
+      }
+    },
+    {
+      "file": "signal_table.bin",
+      "kind": "signal_event",
+      "kind_byte": 6,
+      "length": 1154,
+      "message": {
+        "coverage_s": 61,
+        "receiver": {
+          "adc_overloads": null,
+          "dropped_iq_batches": 0,
+          "investigate": {
+            "memory_bytes": 1048576,
+            "window_s": 120
+          },
+          "lo_ppm": 0.523,
+          "sdr_overflows": 0,
+          "voice_channels": 1
+        },
+        "rows": [
+          {
+            "algorithm_id": null,
+            "corrected_bits_per_min": null,
+            "crc_failures": 2,
+            "encrypted": false,
+            "evm_pct": 5.93,
+            "frames": 0,
+            "frequency_hz": 850987500,
+            "impaired_pct": null,
+            "mer_db": 21.3,
+            "offset_hz": 0.3,
+            "on_s": 300,
+            "phase_error_deg": 3.4,
+            "power_dbfs": -61.2,
+            "role": "control",
+            "snr_db": 24.5,
+            "sync_losses": 1,
+            "talkgroup": null
+          },
+          {
+            "algorithm_id": null,
+            "corrected_bits_per_min": 312.4,
+            "crc_failures": 0,
+            "encrypted": false,
+            "evm_pct": 19.55,
+            "frames": 2050,
+            "frequency_hz": 851012500,
+            "impaired_pct": 1.27,
+            "mer_db": 9.8,
+            "offset_hz": -1.5,
+            "on_s": 41,
+            "phase_error_deg": 11.2,
+            "power_dbfs": -70.4,
+            "role": "voice",
+            "snr_db": 15.1,
+            "sync_losses": 0,
+            "talkgroup": 200
+          },
+          {
+            "algorithm_id": 132,
+            "corrected_bits_per_min": null,
+            "crc_failures": 0,
+            "encrypted": true,
+            "evm_pct": null,
+            "frames": 0,
+            "frequency_hz": 851037500,
+            "impaired_pct": null,
+            "mer_db": null,
+            "offset_hz": null,
+            "on_s": 0,
+            "phase_error_deg": null,
+            "power_dbfs": null,
+            "role": "voice_idle",
+            "snr_db": null,
+            "sync_losses": 0,
+            "talkgroup": 300
+          }
+        ],
+        "stream_ms": 61250,
+        "type": "table",
+        "window": "5m"
+      }
+    },
+    {
+      "file": "signal_inspect.bin",
+      "kind": "signal_event",
+      "kind_byte": 6,
+      "length": 475,
+      "message": {
+        "constellation": [
+          [
+            45,
+            46
+          ],
+          [
+            -44,
+            45
+          ],
+          [
+            -46,
+            -45
+          ],
+          [
+            45,
+            -44
+          ]
+        ],
+        "eye": [
+          {
+            "offset": -12,
+            "samples": [
+              -60,
+              -40,
+              -10,
+              20,
+              50,
+              93,
+              50,
+              20,
+              -10,
+              -40,
+              -60
+            ]
+          }
+        ],
+        "frequency_hz": 851012500,
+        "modulation": "cqpsk",
+        "profile": "voice",
+        "readouts": {
+          "afc_offset_hz": -2.1,
+          "agc_gain_db": 41.3,
+          "c4fm_deviation_hz": null,
+          "c4fm_offset_hz": null,
+          "carrier_hz": -1.3,
+          "carrier_residual_hz": 0.8,
+          "symbol_level_db": 1.9,
+          "timing_clipped_pct": 0.0,
+          "timing_detector_rms_pct": 4.12
+        },
+        "state": "receiving",
+        "stream_ms": 61250,
+        "type": "inspect"
+      }
+    },
+    {
+      "file": "signal_inspect_frames.bin",
+      "kind": "signal_event",
+      "kind_byte": 6,
+      "length": 715,
+      "message": {
+        "constellation": [
+          [
+            45,
+            46
+          ],
+          [
+            -44,
+            45
+          ],
+          [
+            -46,
+            -45
+          ],
+          [
+            45,
+            -44
+          ]
+        ],
+        "eye": [
+          {
+            "offset": -12,
+            "samples": [
+              -60,
+              -40,
+              -10,
+              20,
+              50,
+              93,
+              50,
+              20,
+              -10,
+              -40,
+              -60
+            ]
+          }
+        ],
+        "frames": {
+          "cells": [
+            "clean",
+            "corrected",
+            "repeated",
+            "muted",
+            "silence",
+            "fill",
+            "source_erasure",
+            "lost",
+            "encrypted"
+          ],
+          "counts": {
+            "clean": 1900,
+            "corrected": 120,
+            "encrypted": 0,
+            "fill": 6,
+            "lost": 4,
+            "muted": 4,
+            "repeated": 20,
+            "silence": 0,
+            "source_erasure": 2
+          }
+        },
+        "frequency_hz": 851012500,
+        "modulation": "cqpsk",
+        "profile": "voice",
+        "readouts": {
+          "afc_offset_hz": -2.1,
+          "agc_gain_db": 41.3,
+          "c4fm_deviation_hz": null,
+          "c4fm_offset_hz": null,
+          "carrier_hz": -1.3,
+          "carrier_residual_hz": 0.8,
+          "symbol_level_db": 1.9,
+          "timing_clipped_pct": 0.0,
+          "timing_detector_rms_pct": 4.12
+        },
+        "state": "receiving",
+        "stream_ms": 61250,
+        "type": "inspect"
+      }
+    },
+    {
+      "file": "signal_log.bin",
+      "kind": "signal_event",
+      "kind_byte": 6,
+      "length": 448,
+      "message": {
+        "entries": [
+          {
+            "frequency_hz": 851000000,
+            "kind": "started",
+            "stream_ms": 61250,
+            "timestamp_ms": 1700000000000
+          },
+          {
+            "kind": "lo_correction",
+            "ppm": 0.523,
+            "stream_ms": 61250,
+            "timestamp_ms": 1700000000000
+          },
+          {
+            "algorithm_id": 132,
+            "frequency_hz": 851037500,
+            "kind": "encrypted_call",
+            "stream_ms": 61250,
+            "talkgroup": 300,
+            "timestamp_ms": 1700000000000
+          },
+          {
+            "count": 2,
+            "frequency_hz": 851012500,
+            "kind": "voice_sync_lost",
+            "stream_ms": 61250,
+            "timestamp_ms": 1700000000000
+          }
+        ],
+        "type": "log"
+      }
+    },
+    {
       "file": "audio.bin",
       "kind": "audio",
       "kind_byte": 3,
@@ -264,6 +592,21 @@
           128
         ],
         "sequence": 0
+      }
+    },
+    {
+      "file": "signal_spectrum.bin",
+      "kind": "signal_data",
+      "kind_byte": 7,
+      "length": 18,
+      "message": {
+        "levels": [
+          0,
+          40,
+          180,
+          255
+        ],
+        "stream_ms": 61250
       }
     },
     {

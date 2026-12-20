@@ -1,0 +1,574 @@
+//! The inspected channel's probe (design §3.3): decision points, eye
+//! traces and loop readouts, read at the receiver's test points.
+//!
+//! [`SignalProbe`] only reads: it is the same [`Probe`] the pipeline
+//! calls with [`NoProbe`](crate::dsp::probe::NoProbe) in production, so
+//! the pipeline does exactly the same work with it. A voice thread hands
+//! what it gathered to its channel's [`ChannelScope`] once per batch; the
+//! decode thread takes it four times a second.
+
+use std::collections::VecDeque;
+use std::f64::consts::{FRAC_PI_4, TAU};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use num_complex::Complex;
+use trunker_wire::{
+    C4FM_LEVEL_UNIT, CONSTELLATION_UNIT, EYE_SAMPLES_PER_TRACE, EYE_UNITS_PER_LEVEL, EyeTrace,
+    LoopReadouts,
+};
+
+use crate::debug::probe::stats::Moments;
+use crate::dsp::afc::rotation_offset_hz;
+use crate::dsp::agc::Agc;
+use crate::dsp::costas::CostasLoop;
+use crate::dsp::cqpsk_rx_filter::default_nominal_symbol_power;
+use crate::dsp::fm_demod::{HERTZ_PER_LEVEL, SAMPLES_PER_SYMBOL};
+use crate::dsp::gardner::{DETECTOR_SLOPE, GardnerTed};
+use crate::dsp::probe::{Probe, SyncTap};
+use crate::p25::types::Dibit;
+use crate::pipeline::Modulation;
+
+/// A constellation point is kept every this many data symbols: coprime
+/// with the 36-symbol status cadence and the 864-symbol LDU.
+const POINT_STRIDE: u64 = 19;
+
+/// An eye trace is kept every this many data symbols (coprime as above).
+const TRACE_STRIDE: u64 = 49;
+
+/// Most points one inspect event carries (4800/19 a second, 4 events).
+pub(crate) const MAX_POINTS: usize = 64;
+
+/// Most traces one inspect event carries (4800/49 a second, 4 events).
+pub(crate) const MAX_TRACES: usize = 25;
+
+/// Samples either side of an eye trace's centre.
+const TRACE_HALF: usize = (EYE_SAMPLES_PER_TRACE as usize - 1) / 2;
+
+/// IF samples kept for the eye: a trace, its lag and room for the delay.
+const EYE_HISTORY: usize = 24;
+
+/// Weight of the newest magnitude in the running mean the CQPSK
+/// constellation is scaled by.
+const MAGNITUDE_SMOOTHING: f64 = 1.0 / 256.0;
+
+/// The slicer's outer thresholds sit at ±2 levels while the outer
+/// symbols are at ±3: the deviation is 3/4 of the threshold spread.
+const C4FM_OUTER_PER_SPREAD: f64 = 0.75;
+
+/// Running sums of the loops over an interval.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct LoopSums {
+    agc_gain_db: Moments,
+    afc_offset_hz: Moments,
+    residual_hz: Moments,
+    timing_detector: Moments,
+    timing_clipped: u64,
+    magnitude: Moments,
+    c4fm_offset_hz: Moments,
+    c4fm_deviation_hz: Moments,
+}
+
+impl LoopSums {
+    fn merge(&mut self, other: &Self) {
+        self.agc_gain_db.merge(&other.agc_gain_db);
+        self.afc_offset_hz.merge(&other.afc_offset_hz);
+        self.residual_hz.merge(&other.residual_hz);
+        self.timing_detector.merge(&other.timing_detector);
+        self.timing_clipped += other.timing_clipped;
+        self.magnitude.merge(&other.magnitude);
+        self.c4fm_offset_hz.merge(&other.c4fm_offset_hz);
+        self.c4fm_deviation_hz.merge(&other.c4fm_deviation_hz);
+    }
+
+    /// The readouts, rounded for the wire.
+    pub(crate) fn readouts(&self) -> LoopReadouts {
+        let afc = self.afc_offset_hz.mean();
+        let residual = self.residual_hz.mean();
+        let carrier = afc.zip(residual).map(|(afc, residual)| afc + residual);
+        let timing = &self.timing_detector;
+        let symbols = timing.count();
+        let nominal = f64::from(default_nominal_symbol_power());
+        LoopReadouts {
+            agc_gain_db: round(self.agc_gain_db.mean(), 10.0),
+            afc_offset_hz: round(afc, 10.0),
+            carrier_residual_hz: round(residual, 10.0),
+            carrier_hz: round(carrier, 10.0),
+            timing_detector_rms_pct: round(
+                timing
+                    .rms()
+                    .map(|rms| 100.0 * rms / DETECTOR_SLOPE / SAMPLES_PER_SYMBOL as f64),
+                100.0,
+            ),
+            timing_clipped_pct: round(
+                (symbols > 0).then(|| 100.0 * self.timing_clipped as f64 / symbols as f64),
+                100.0,
+            ),
+            symbol_level_db: round(
+                self.magnitude
+                    .mean()
+                    .filter(|mean| *mean > 0.0)
+                    .map(|mean| 10.0 * (mean / nominal).log10()),
+                10.0,
+            ),
+            c4fm_offset_hz: round(self.c4fm_offset_hz.mean(), 10.0),
+            c4fm_deviation_hz: round(self.c4fm_deviation_hz.mean(), 10.0),
+        }
+    }
+}
+
+/// `value` rounded to 1/`per` (10: tenths).
+pub(crate) fn round(value: Option<f64>, per: f64) -> Option<f64> {
+    value.map(|value| (value * per).round() / per)
+}
+
+/// What a probe gathered: points, traces and loop sums.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ScopeData {
+    /// Decision points, newest last.
+    pub points: VecDeque<[i8; 2]>,
+    /// Eye traces, newest last.
+    pub traces: VecDeque<EyeTrace>,
+    /// Loop sums.
+    pub loops: LoopSums,
+}
+
+impl ScopeData {
+    /// Append `other`, keeping the newest [`MAX_POINTS`] and
+    /// [`MAX_TRACES`].
+    fn append(&mut self, other: &mut Self) {
+        self.points.append(&mut other.points);
+        self.traces.append(&mut other.traces);
+        self.loops.merge(&other.loops);
+        other.loops = LoopSums::default();
+        let excess = self.points.len().saturating_sub(MAX_POINTS);
+        self.points.drain(..excess);
+        let excess = self.traces.len().saturating_sub(MAX_TRACES);
+        self.traces.drain(..excess);
+    }
+}
+
+/// A voice channel's inspection switch and what its probe gathered,
+/// shared between its voice thread and the decode thread.
+#[derive(Debug, Default)]
+pub(crate) struct ChannelScope {
+    inspected: AtomicBool,
+    data: Mutex<ScopeData>,
+}
+
+impl ChannelScope {
+    /// Whether the channel is inspected now.
+    pub(crate) fn is_inspected(&self) -> bool {
+        self.inspected.load(Ordering::Relaxed)
+    }
+
+    /// Turn inspection on or off; off forgets what was gathered.
+    pub(crate) fn set_inspected(&self, inspected: bool) {
+        self.inspected.store(inspected, Ordering::Relaxed);
+        if !inspected {
+            *self.lock() = ScopeData::default();
+        }
+    }
+
+    /// Move what `probe` gathered into the scope.
+    pub(crate) fn append(&self, probe: &mut SignalProbe) {
+        self.lock().append(&mut probe.data);
+    }
+
+    /// Take what was gathered since the last take.
+    pub(crate) fn take(&self) -> ScopeData {
+        std::mem::take(&mut *self.lock())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ScopeData> {
+        // The data is plain sums; a panicked holder leaves nothing half
+        // written that matters.
+        self.data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// An eye trace waiting for the samples after its centre.
+#[derive(Debug, Clone, Copy)]
+struct PendingTrace {
+    /// Index of the centre sample.
+    centre: u64,
+    /// Decision instant less centre, in 1/100 sample.
+    offset: i8,
+}
+
+/// The probe of an inspected receiver.
+#[derive(Debug, Clone)]
+pub(crate) struct SignalProbe {
+    modulation: Modulation,
+    data: ScopeData,
+    /// Data symbols seen.
+    data_symbols: u64,
+    /// Running mean of the CQPSK product magnitude.
+    mean_magnitude: Option<f64>,
+    /// The latest symbol's product (TP6), soft level (TP7) and loops.
+    product: Complex<f32>,
+    level: f32,
+    costas_phase: f32,
+    afc_offset_hz: f64,
+    agc_gain: f32,
+    timing_error: f32,
+    timing_clipped: bool,
+    /// How far before the newest IF sample the latest decision lies, in
+    /// IF samples (TP4 for CQPSK, the C4FM timing lock's instant).
+    decision_delay: f32,
+    /// The slicer mid (C4FM), in levels.
+    mid: f32,
+    /// Recent CQPSK receive filter outputs (TP3), for the lag.
+    filtered: VecDeque<Complex<f32>>,
+    /// Recent eye samples, in levels, and the index of the newest.
+    eye: VecDeque<f32>,
+    newest: u64,
+    pending: Option<PendingTrace>,
+}
+
+impl SignalProbe {
+    /// A probe of a `modulation` receiver.
+    pub(crate) fn new(modulation: Modulation) -> Self {
+        Self {
+            modulation,
+            data: ScopeData::default(),
+            data_symbols: 0,
+            mean_magnitude: None,
+            product: Complex::default(),
+            level: 0.0,
+            costas_phase: 0.0,
+            afc_offset_hz: 0.0,
+            agc_gain: 1.0,
+            timing_error: 0.0,
+            timing_clipped: false,
+            decision_delay: 0.0,
+            mid: 0.0,
+            filtered: VecDeque::with_capacity(SAMPLES_PER_SYMBOL + 1),
+            eye: VecDeque::with_capacity(EYE_HISTORY + 1),
+            newest: 0,
+            pending: None,
+        }
+    }
+
+    /// Take what the probe gathered.
+    pub(crate) fn take(&mut self) -> ScopeData {
+        std::mem::take(&mut self.data)
+    }
+
+    /// Add one eye sample, in levels, and complete a pending trace.
+    fn push_eye(&mut self, value: f32) {
+        self.eye.push_back(value);
+        self.newest += 1;
+        if self.eye.len() > EYE_HISTORY {
+            self.eye.pop_front();
+        }
+        let Some(pending) = self.pending else {
+            return;
+        };
+        if self.newest < pending.centre + TRACE_HALF as u64 {
+            return;
+        }
+        self.pending = None;
+        let oldest = self.newest + 1 - self.eye.len() as u64;
+        let Some(first) = (pending.centre - TRACE_HALF as u64).checked_sub(oldest) else {
+            return;
+        };
+        let samples = self
+            .eye
+            .iter()
+            .skip(first as usize)
+            .take(EYE_SAMPLES_PER_TRACE as usize)
+            .map(|level| quantize(level * f32::from(EYE_UNITS_PER_LEVEL)))
+            .collect();
+        self.data.traces.push_back(EyeTrace {
+            offset: pending.offset,
+            samples,
+        });
+    }
+
+    /// Schedule a trace around the latest decision.
+    fn start_trace(&mut self) {
+        let rounded = self.decision_delay.round();
+        let Some(centre) = self.newest.checked_sub(rounded as u64) else {
+            return;
+        };
+        self.pending = Some(PendingTrace {
+            centre,
+            offset: quantize(100.0 * (rounded - self.decision_delay)),
+        });
+    }
+
+    /// The latest decision as a constellation point.
+    fn point(&mut self) -> [i8; 2] {
+        match self.modulation {
+            Modulation::C4fm => [quantize(self.level * f32::from(C4FM_LEVEL_UNIT)), 0],
+            Modulation::Cqpsk => {
+                let magnitude = f64::from(self.product.norm());
+                let mean = self.mean_magnitude.get_or_insert(magnitude);
+                *mean += MAGNITUDE_SMOOTHING * (magnitude - *mean);
+                let scale = if *mean > 0.0 { magnitude / *mean } else { 0.0 };
+                let angle = f64::from(self.level) * FRAC_PI_4;
+                let radius = scale * f64::from(CONSTELLATION_UNIT);
+                [
+                    quantize((radius * angle.cos()) as f32),
+                    quantize((radius * angle.sin()) as f32),
+                ]
+            }
+        }
+    }
+
+    /// Add the latest symbol's loops to the sums.
+    fn add_loops(&mut self) {
+        if self.modulation != Modulation::Cqpsk {
+            return;
+        }
+        let loops = &mut self.data.loops;
+        loops
+            .agc_gain_db
+            .add(20.0 * f64::from(self.agc_gain).log10());
+        loops.afc_offset_hz.add(self.afc_offset_hz);
+        loops
+            .residual_hz
+            .add(rotation_offset_hz(f64::from(self.costas_phase)));
+        loops.timing_detector.add(f64::from(self.timing_error));
+        loops.timing_clipped += u64::from(self.timing_clipped);
+        loops.magnitude.add(f64::from(self.product.norm()));
+    }
+}
+
+/// `value` rounded into an i8.
+fn quantize(value: f32) -> i8 {
+    // Clamped to the i8 range, so the cast is exact.
+    value.round().clamp(f32::from(i8::MIN), f32::from(i8::MAX)) as i8
+}
+
+/// `radians` wrapped to (−π, π].
+fn wrap(radians: f64) -> f64 {
+    let wrapped = radians.rem_euclid(TAU);
+    if wrapped > std::f64::consts::PI {
+        wrapped - TAU
+    } else {
+        wrapped
+    }
+}
+
+impl Probe for SignalProbe {
+    fn agc(&mut self, _output: Complex<f32>, agc: &Agc) {
+        self.agc_gain = agc.gain();
+    }
+
+    fn rx_filter(&mut self, output: Complex<f32>) {
+        self.filtered.push_back(output);
+        if self.filtered.len() <= SAMPLES_PER_SYMBOL {
+            return;
+        }
+        let lagged = self.filtered.pop_front().unwrap_or_default();
+        let phase = f64::from((output * lagged.conj()).arg()) - f64::from(self.costas_phase);
+        self.push_eye((wrap(phase) / FRAC_PI_4) as f32);
+    }
+
+    fn gardner(&mut self, gardner: &GardnerTed, _if_delay: f32) {
+        // TP3 samples are the timing loop's input, so its own delay
+        // places the decision among them.
+        self.decision_delay = gardner.on_time_delay();
+        self.timing_error = gardner.last_error();
+        self.timing_clipped =
+            gardner.error_clip() > 0.0 && gardner.last_error().abs() >= gardner.error_clip();
+    }
+
+    fn carrier(&mut self, product: Complex<f32>, costas: &CostasLoop, afc_offset_hz: f64) {
+        self.product = product;
+        self.costas_phase = costas.phase();
+        self.afc_offset_hz = afc_offset_hz;
+    }
+
+    fn c4fm(&mut self, baseband: f32) {
+        self.push_eye(baseband - self.mid);
+    }
+
+    fn c4fm_timing(&mut self, if_delay: f32) {
+        self.decision_delay = if_delay;
+    }
+
+    fn slicer(&mut self, level: f32, _dibit: Dibit) {
+        self.level = level;
+    }
+
+    fn sync(&mut self, sync: &SyncTap) {
+        if self.modulation != Modulation::C4fm {
+            return;
+        }
+        let (upper, mid, lower) = sync.thresholds;
+        self.mid = mid;
+        let loops = &mut self.data.loops;
+        let hertz_per_level = f64::from(HERTZ_PER_LEVEL);
+        loops.c4fm_offset_hz.add(f64::from(mid) * hertz_per_level);
+        loops
+            .c4fm_deviation_hz
+            .add(C4FM_OUTER_PER_SPREAD * f64::from(upper - lower) * hertz_per_level);
+    }
+
+    fn data_symbol(&mut self) {
+        self.data_symbols += 1;
+        self.add_loops();
+        if self.data_symbols.is_multiple_of(POINT_STRIDE) {
+            let point = self.point();
+            self.data.points.push_back(point);
+        } else if self.modulation == Modulation::Cqpsk {
+            // Keep the running mean current between points.
+            self.point();
+        }
+        if self.data_symbols.is_multiple_of(TRACE_STRIDE) && self.pending.is_none() {
+            self.start_trace();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::tests::{
+        c4fm_if_pipeline, clean_c4fm_frames, cqpsk_pipeline, synthetic_frames,
+    };
+
+    /// Ideal CQPSK points at the unit: (±45.25, ±45.25).
+    fn ideal_distance(point: [i8; 2]) -> f64 {
+        let unit = f64::from(CONSTELLATION_UNIT) * FRAC_PI_4.cos();
+        let (i, q) = (f64::from(point[0]), f64::from(point[1]));
+        (i.abs() - unit).hypot(q.abs() - unit)
+    }
+
+    #[test]
+    fn noise_free_cqpsk_points_and_eye_sit_on_their_levels() {
+        let mut pipeline = cqpsk_pipeline(None);
+        let mut probe = SignalProbe::new(Modulation::Cqpsk);
+        for sample in synthetic_frames() {
+            pipeline.process_sample_probed(sample, &mut probe);
+        }
+        let data_symbols = pipeline.take_symbol_quality().symbols();
+        let data = probe.take();
+        assert!(data_symbols > 500, "{data_symbols}");
+        assert_eq!(probe.data_symbols, data_symbols);
+        assert_eq!(data.points.len() as u64, data_symbols / POINT_STRIDE);
+        let traces = data_symbols / TRACE_STRIDE;
+        assert!(
+            data.traces.len() as u64 + 1 >= traces,
+            "{} of {traces}",
+            data.traces.len()
+        );
+        // Noise-free, the points still spread by the intersymbol
+        // interference the receive filter leaves in |product| (about 4
+        // units rms of 64), and the first points by the magnitude mean
+        // still settling.
+        let distances: Vec<f64> = data.points.iter().map(|&p| ideal_distance(p)).collect();
+        let rms = (distances.iter().map(|d| d * d).sum::<f64>() / distances.len() as f64).sqrt();
+        assert!(rms < 5.0, "{rms}");
+        let worst = distances.iter().copied().fold(0.0, f64::max);
+        assert!(worst < 10.0, "{worst}");
+        for trace in &data.traces {
+            assert_eq!(trace.samples.len(), usize::from(EYE_SAMPLES_PER_TRACE));
+            let centre = f32::from(trace.samples[TRACE_HALF]) / f32::from(EYE_UNITS_PER_LEVEL);
+            let nearest = (2.0 * (centre / 2.0).floor() + 1.0).clamp(-3.0, 3.0);
+            assert!((centre - nearest).abs() < 0.2, "{centre}");
+        }
+    }
+
+    #[test]
+    fn afc_readout_is_the_pipelines_carrier_offset() {
+        let mut pipeline = cqpsk_pipeline(None);
+        pipeline.seed_carrier_offset(120.0);
+        let mut probe = SignalProbe::new(Modulation::Cqpsk);
+        // The readout is the mean, over the data symbols, of the offset
+        // the pipeline reports as each is decided (the AFC is still
+        // pulling the seeded offset in).
+        let mut offsets = Vec::new();
+        for sample in synthetic_frames() {
+            let before = probe.data_symbols;
+            pipeline.process_sample_probed(sample, &mut probe);
+            if probe.data_symbols > before {
+                offsets.push(pipeline.carrier_offset_hz().unwrap());
+            }
+        }
+        let readouts = probe.take().loops.readouts();
+        let mean = offsets.iter().sum::<f64>() / offsets.len() as f64;
+        let afc = readouts.afc_offset_hz.unwrap();
+        assert!((afc - mean).abs() < 0.1, "{afc} vs {mean}");
+        let carrier = readouts.carrier_hz.unwrap();
+        assert!(carrier.abs() < 15.0, "{carrier}");
+        assert!(readouts.timing_detector_rms_pct.unwrap() < 10.0);
+        assert!(readouts.symbol_level_db.unwrap().abs() < 3.0);
+        assert_eq!(readouts.c4fm_deviation_hz, None);
+    }
+
+    #[test]
+    fn c4fm_points_and_deviation() {
+        let mut pipeline = c4fm_if_pipeline();
+        let mut probe = SignalProbe::new(Modulation::C4fm);
+        for sample in clean_c4fm_frames(false) {
+            pipeline.process_sample_probed(sample, &mut probe);
+        }
+        let data = probe.take();
+        assert!(!data.points.is_empty());
+        for point in &data.points {
+            let level = f32::from(point[0]) / f32::from(C4FM_LEVEL_UNIT);
+            let nearest = (2.0 * (level / 2.0).floor() + 1.0).clamp(-3.0, 3.0);
+            assert!((level - nearest).abs() < 0.2, "{level}");
+            assert_eq!(point[1], 0);
+        }
+        let readouts = data.loops.readouts();
+        let deviation = readouts.c4fm_deviation_hz.unwrap();
+        assert!((deviation - 1_800.0).abs() < 90.0, "{deviation}");
+        assert!(readouts.c4fm_offset_hz.unwrap().abs() < 60.0);
+        assert_eq!(readouts.afc_offset_hz, None);
+    }
+
+    /// With the symbol instants halfway between IF samples, the C4FM eye
+    /// traces carry the timing lock's half-sample offset, and the eye at
+    /// the decision instant sits on its level.
+    #[test]
+    fn c4fm_eye_is_centred_on_the_decision_instant() {
+        let mut pipeline = c4fm_if_pipeline();
+        let mut probe = SignalProbe::new(Modulation::C4fm);
+        for sample in clean_c4fm_frames(true) {
+            pipeline.process_sample_probed(sample, &mut probe);
+        }
+        let traces = probe.take().traces;
+        assert!(traces.len() > 5, "{}", traces.len());
+        for trace in &traces {
+            assert!(
+                (40..=50).contains(&trace.offset.unsigned_abs()),
+                "{}",
+                trace.offset
+            );
+            let fraction = f32::from(trace.offset) / 100.0;
+            let neighbour = if fraction > 0.0 {
+                TRACE_HALF + 1
+            } else {
+                TRACE_HALF - 1
+            };
+            let at = |index: usize| f32::from(trace.samples[index]);
+            let centre = at(TRACE_HALF) + fraction.abs() * (at(neighbour) - at(TRACE_HALF));
+            let level = centre / f32::from(EYE_UNITS_PER_LEVEL);
+            let nearest = (2.0 * (level / 2.0).floor() + 1.0).clamp(-3.0, 3.0);
+            assert!((level - nearest).abs() < 0.3, "{level}");
+        }
+    }
+
+    #[test]
+    fn a_scope_keeps_the_newest() {
+        let scope = ChannelScope::default();
+        let mut probe = SignalProbe::new(Modulation::Cqpsk);
+        for index in 0..100 {
+            probe.data.points.push_back([index, 0]);
+        }
+        scope.append(&mut probe);
+        let data = scope.take();
+        assert_eq!(data.points.len(), MAX_POINTS);
+        assert_eq!(data.points.back(), Some(&[99, 0]));
+        assert!(probe.data.points.is_empty());
+        scope.set_inspected(true);
+        assert!(scope.is_inspected());
+    }
+}

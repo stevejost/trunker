@@ -84,10 +84,12 @@ impl SampleSource {
             SampleSource::Soapy(source) => Some(SdrStatsHandles {
                 chunk_count: source.chunk_count_handle(),
                 overflow_count: source.overflow_count_handle(),
+                adc_overload_count: None,
             }),
             SampleSource::Sdrplay(source) => Some(SdrStatsHandles {
                 chunk_count: source.chunk_count_handle(),
                 overflow_count: source.overflow_count_handle(),
+                adc_overload_count: Some(source.overload_count_handle()),
             }),
             _ => None,
         }
@@ -166,6 +168,9 @@ pub struct SdrStatsHandles {
     pub chunk_count: Arc<AtomicU64>,
     /// Number of overflow events detected.
     pub overflow_count: Arc<AtomicU64>,
+    /// ADC power overload events, where the source reports them (the
+    /// native SDRplay source).
+    pub adc_overload_count: Option<Arc<AtomicU64>>,
 }
 
 impl SdrStatsHandles {

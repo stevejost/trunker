@@ -10,7 +10,7 @@ use crate::dsp::afc::rotation_offset_hz;
 const DEGREES_PER_LEVEL: f64 = 45.0;
 
 /// Count, sum and sum of squares of a quantity.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Moments {
     count: u64,
     sum: f64,

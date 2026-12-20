@@ -65,6 +65,8 @@ pub enum Reply {
     Nothing,
     /// Send this message to the peer alone.
     Send(Message),
+    /// Send these messages to the peer alone, in order.
+    SendAll(Vec<Message>),
     /// The peer broke the protocol: close the connection.
     Close,
 }
@@ -228,6 +230,7 @@ fn poll_input<P: Protocol>(
                 match protocol.receive(message) {
                     Reply::Nothing => {}
                     Reply::Send(reply) => replies.push(reply),
+                    Reply::SendAll(all) => replies.extend(all),
                     Reply::Close => {
                         input = Input::Violation(CloseCode::Protocol, "protocol violation");
                         break;

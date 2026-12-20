@@ -17,6 +17,7 @@ use crate::p25::voice::crypto::CryptoControlFields;
 use crate::p25::voice::frame::VoiceFrame;
 use crate::p25::voice::header::VoiceHeaderFields;
 use crate::patch::PatchEvent;
+use crate::signal::SignalOutput;
 
 /// A decoded event from the P25 pipeline.
 ///
@@ -106,6 +107,11 @@ pub enum DecoderEvent {
 
     /// A decode error occurred (non-fatal).
     Error(P25Error),
+
+    /// A message of the signal feed (#203, `--signal-debug`), from the
+    /// trunked decoder while a client subscribes. Only the wire server
+    /// uses it.
+    Signal(Box<SignalOutput>),
 }
 
 /// A control channel's carrier offset, measured by its AFC (#162).

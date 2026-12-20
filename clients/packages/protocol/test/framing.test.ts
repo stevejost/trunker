@@ -15,6 +15,7 @@ import {
   WireError,
   decodeAudio,
   decodeFrame,
+  decodeSignalData,
   encodeCommand,
   encodeFrame,
   frameFromMessage,
@@ -59,9 +60,17 @@ function described(message: Message): unknown {
       const { call_id, sequence, data } = message.audio;
       return { call_id, sequence, data: Array.from(data) };
     }
+    case "signal_event":
+      return message.event;
+    case "signal_data": {
+      const { stream_ms, levels } = message.spectrum;
+      return { stream_ms, levels: Array.from(levels) };
+    }
     case "heartbeat":
     case "unknown":
     case "unknown_event":
+    case "unknown_signal_event":
+    case "unknown_signal_data":
       return null;
   }
 }
@@ -81,7 +90,16 @@ function header(length: number, kind = FRAME_KIND.event): Uint8Array {
 describe("golden fixtures", () => {
   it("cover every frame kind", () => {
     const kinds = new Set(index.frames.map((frame) => frame.kind));
-    assert.deepEqual([...kinds].sort(), ["audio", "command", "event", "heartbeat", "hello", "unknown"]);
+    assert.deepEqual([...kinds].sort(), [
+      "audio",
+      "command",
+      "event",
+      "heartbeat",
+      "hello",
+      "signal_data",
+      "signal_event",
+      "unknown",
+    ]);
   });
 
   for (const fixture of index.frames) {
@@ -116,7 +134,7 @@ describe("golden fixtures", () => {
 
   it("encodes every command exactly as the Rust side does", () => {
     const commands = index.frames.filter((fixture) => fixture.kind === "command");
-    assert.ok(commands.length >= 2);
+    assert.ok(commands.length >= 5);
     for (const fixture of commands) {
       const command = fixture.message as Command;
       assert.deepEqual(encodeCommand(command), fixtureBytes(fixture.file), fixture.file);
@@ -144,6 +162,16 @@ describe("commands", () => {
     const command: Command = { type: "subscribe", targets: [] };
     const message = decodeFrame(frameFromMessage(encodeCommand(command)));
     assert.deepEqual(message, { kind: "command", command });
+  });
+
+  it("signal_subscribe is encoded in serde's key order, without an absent inspect_hz", () => {
+    const encode = (command: Command): string =>
+      new TextDecoder().decode(frameFromMessage(encodeCommand(command)).payload);
+    assert.equal(
+      encode({ inspect_hz: 851_012_500, window: "30s", type: "signal_subscribe" }),
+      '{"type":"signal_subscribe","window":"30s","inspect_hz":851012500}',
+    );
+    assert.equal(encode({ type: "signal_subscribe", window: "1h" }), '{"type":"signal_subscribe","window":"1h"}');
   });
 });
 
@@ -213,6 +241,17 @@ describe("forward compatibility", () => {
     assert.ok(labels.length >= 8);
   });
 
+  it("sets newer signal event types and data subtypes aside for the caller to skip", () => {
+    const payload = new TextEncoder().encode('{"type":"knobs","list":[]}');
+    assert.deepEqual(decodeFrame({ kind: FRAME_KIND.signal_event, payload }), {
+      kind: "unknown_signal_event",
+      eventType: "knobs",
+    });
+    const data = new Uint8Array(10);
+    data[0] = 9;
+    assert.deepEqual(decodeSignalData(data), { kind: "unknown_signal_data", subtype: 9 });
+  });
+
   it("ignores unknown event fields", () => {
     const payload = new TextEncoder().encode(
       '{"type":"call_end","call_id":1,"reason":"timeout","frame_count":3,"timestamp_ms":0,"added_later":true}',
@@ -267,6 +306,12 @@ describe("errors", () => {
       assertWireError(() => decodeAudio(new Uint8Array(length)), "audio_too_short");
     }
     assert.equal(decodeAudio(new Uint8Array(12)).data.length, 0);
+  });
+
+  it("a short signal data payload is rejected", () => {
+    for (const length of [0, 1, 8]) {
+      assertWireError(() => decodeSignalData(new Uint8Array(length)), "signal_data_too_short");
+    }
   });
 
   it("a call id past 2^53 is rejected", () => {

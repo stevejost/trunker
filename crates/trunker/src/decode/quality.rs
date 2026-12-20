@@ -128,7 +128,7 @@ impl FillFrames {
     /// Add another run's frames. The sums saturate: a run that crosses
     /// LDUs has no length limit, and a short count only leaves frames
     /// counted as they were.
-    fn merge(&mut self, other: &Self) {
+    pub(crate) fn merge(&mut self, other: &Self) {
         self.repeated = self.repeated.saturating_add(other.repeated);
         self.muted = self.muted.saturating_add(other.muted);
         self.silence = self.silence.saturating_add(other.silence);
@@ -204,6 +204,12 @@ pub struct EventQuality {
     pub sync_losses: u16,
     /// Symbols demodulated since the previous report.
     pub symbols: SymbolQuality,
+    /// The carrier's offset from the channel's nominal frequency, in
+    /// hertz: the tap's LO correction plus what the AFC removes, once it
+    /// is settled (see
+    /// [`ChannelPipeline::carrier_offset_hz`](crate::pipeline::ChannelPipeline::carrier_offset_hz));
+    /// for the signal feed, never in any output.
+    pub carrier_offset_hz: Option<f64>,
 }
 
 /// Lost frames found but not yet reported.
@@ -471,6 +477,7 @@ impl VoiceQualityTap {
             ldus_missed: losses.ldus_missed,
             sync_losses: losses.sync_losses,
             symbols: SymbolQuality::default(),
+            carrier_offset_hz: None,
         })
     }
 
@@ -604,17 +611,32 @@ pub struct CallQuality {
 impl CallQuality {
     /// Add an event's measurements.
     pub fn add(&mut self, event: &EventQuality) {
+        self.add_counts(event);
+        self.apply_moves(&event.fill, &event.source_erasure);
+    }
+
+    /// Add an event's measurements, but not its moves of frames proven
+    /// to be fill or source erasures: a caller that splits a call into
+    /// spans keeps those apart and applies them with
+    /// [`apply_moves`](Self::apply_moves) once the spans are merged, so
+    /// a run that crosses spans moves the frames it counted.
+    pub(crate) fn add_counts(&mut self, event: &EventQuality) {
         if let Some(frame) = event.frame {
             *self.class_count(frame.class) += 1;
             self.corrected_bits += u64::from(frame.corrected_bits);
             self.encrypted_frames += u64::from(frame.encrypted);
         }
-        self.fill += self.take_counted(&event.fill);
-        self.source_erasure += self.take_counted(&event.source_erasure);
         self.lost += u64::from(event.lost_frames);
         self.ldus_missed += u64::from(event.ldus_missed);
         self.sync_losses += u64::from(event.sync_losses);
         self.symbols.merge(&event.symbols);
+    }
+
+    /// Move frames proven to be the end-of-transmission fill and source
+    /// erasures out of the classes they were counted in.
+    pub(crate) fn apply_moves(&mut self, fill: &FillFrames, source_erasure: &FillFrames) {
+        self.fill += self.take_counted(fill);
+        self.source_erasure += self.take_counted(source_erasure);
     }
 
     /// Add another call's sums.

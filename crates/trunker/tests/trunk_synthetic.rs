@@ -34,11 +34,14 @@ use trunker::investigate::{
 };
 use trunker::output::call_writer::AudioFormat;
 use trunker::p25::nid::NidIntegrityPolicy;
-use trunker::p25::types::Dibit;
+use trunker::p25::types::{Dibit, Frequency};
 use trunker::pipeline::Modulation;
 use trunker::sdr::cf32_reader::Cf32Reader;
+use trunker::sdr::passband::Passband;
 use trunker::sdr::sample_source::SampleSource;
+use trunker::signal::{SignalControl, SignalOutput, SignalSetup};
 use trunker::vocoder::{AudioBuffer, ImbeDecoder, ReceivedFrame, SAMPLES_PER_FRAME};
+use trunker_wire::{SignalEvent, SignalWindow};
 
 use synthetic::{
     ALGORITHM_CLEAR, DUID_LDU1, DUID_LDU2, FRAMES_PER_LDU, ImbeChunks, TSBK_DATA_BYTES,
@@ -366,17 +369,23 @@ fn voice_data(json: &str) -> Vec<String> {
 /// the events it reported and its JSON output.
 fn decode(signal: &[Complex<f32>]) -> (Decoded, String) {
     let mut decoded = Decoded::default();
-    let json = decode_into(signal, None, &mut decoded);
+    let json = decode_into(signal, Run::default(), &mut decoded);
     (decoded, json)
 }
 
-/// Decode `signal` into `sink`, keeping the channels in `investigate` if
-/// given; return the JSON output.
-fn decode_into(
-    signal: &[Complex<f32>],
+/// What a decode runs besides the decoder.
+#[derive(Default)]
+struct Run {
+    /// Keep the channels in this investigate buffer.
     investigate: Option<InvestigateHandle>,
-    sink: &mut dyn EventSink,
-) -> String {
+    /// Run this signal feed.
+    signal: Option<Arc<SignalControl>>,
+    /// Report quality (`--quality`).
+    quality: bool,
+}
+
+/// Decode `signal` into `sink` with `run`; return the JSON output.
+fn decode_into(signal: &[Complex<f32>], run: Run, sink: &mut dyn EventSink) -> String {
     let file = cf32_file(signal);
     let config = TrunkedDecoderConfig {
         sample_rate: SAMPLE_RATE,
@@ -393,14 +402,22 @@ fn decode_into(
         heartbeat_seconds: 0,
         control_channels: vec![CONTROL_HZ],
         realtime: false,
-        investigate,
+        investigate: run.investigate,
+        signal: run.signal,
     };
     let reader = Cf32Reader::open(file.path(), SAMPLE_RATE).expect("open the capture");
     let mut source = SampleSource::Cf32(reader);
     let running = Arc::new(AtomicBool::new(true));
     let mut json = Vec::new();
-    trunked::decode_trunked_to(&mut source, &config, false, &running, Some(sink), &mut json)
-        .expect("the decode finishes cleanly");
+    trunked::decode_trunked_to(
+        &mut source,
+        &config,
+        run.quality,
+        &running,
+        Some(sink),
+        &mut json,
+    )
+    .expect("the decode finishes cleanly");
     String::from_utf8(json).expect("UTF-8 JSON")
 }
 
@@ -520,7 +537,11 @@ fn a_saved_call_replays_to_the_frames_the_decoder_decoded() {
         investigate: investigation.handle(),
         answer: None,
     };
-    let json = decode_into(&signal, Some(investigation.handle()), &mut sink);
+    let run = Run {
+        investigate: Some(investigation.handle()),
+        ..Run::default()
+    };
+    let json = decode_into(&signal, run, &mut sink);
     investigation.finish();
 
     // The buffer changes nothing the decoder outputs.
@@ -571,4 +592,271 @@ fn a_saved_call_replays_to_the_frames_the_decoder_decoded() {
     let wav = std::fs::metadata(bundle_dir.join(format!("replay/{VOICE_HZ}.wav")))
         .expect("the replayed audio");
     assert_eq!(wav.len() as usize, 44 + FRAMES * SAMPLES_PER_FRAME * 2);
+}
+
+// ---------------------------------------------------------------------------
+// Signal feed (--signal-debug)
+// ---------------------------------------------------------------------------
+
+/// The events of a decode, with the signal feed's apart.
+#[derive(Default)]
+struct WithSignal {
+    decoded: Decoded,
+    outputs: Vec<SignalOutput>,
+}
+
+impl EventSink for WithSignal {
+    fn handle(&mut self, event: DecoderEvent) -> bool {
+        match event {
+            DecoderEvent::Signal(output) => {
+                self.outputs.push(*output);
+                true
+            }
+            other => self.decoded.handle(other),
+        }
+    }
+}
+
+/// The signal feed for the synthetic capture.
+fn signal_control() -> Arc<SignalControl> {
+    let setup = SignalSetup {
+        device: "file".into(),
+        sample_rate: SAMPLE_RATE,
+        center: Frequency::from_hz(CENTER_HZ),
+        passband: Passband::Flat,
+    };
+    Arc::new(SignalControl::new(setup).expect("a valid sample rate"))
+}
+
+/// Decode `signal` with the feed `control` running: the events, the
+/// feed's outputs and the JSON output.
+fn decode_with_signal(
+    signal: &[Complex<f32>],
+    control: &Arc<SignalControl>,
+    quality: bool,
+) -> (WithSignal, String) {
+    let mut sink = WithSignal::default();
+    let run = Run {
+        signal: Some(Arc::clone(control)),
+        quality,
+        ..Run::default()
+    };
+    let json = decode_into(signal, run, &mut sink);
+    (sink, json)
+}
+
+/// The feed's outputs as the JSON its clients get.
+fn serialized(outputs: &[SignalOutput]) -> String {
+    outputs
+        .iter()
+        .map(|output| {
+            let event = match output {
+                SignalOutput::Spectrum(row) => return format!("{:?}\n", row.to_payload()),
+                SignalOutput::Table(table) => SignalEvent::Table(table.clone()),
+                SignalOutput::Inspect { inspect, .. } => SignalEvent::Inspect(inspect.clone()),
+                SignalOutput::Log(entries) => SignalEvent::Log {
+                    entries: entries.clone(),
+                },
+            };
+            serde_json::to_string(&event).expect("JSON") + "\n"
+        })
+        .collect()
+}
+
+/// The signal feed reads the decode and never changes it: the decoder's
+/// output is byte-identical without the feed, with it and no subscriber,
+/// and with a subscriber inspecting the voice channel and another the
+/// control channel. The subscribed run gets spectrum rows, tables and
+/// inspect events, none carrying a unit ID.
+#[test]
+fn the_signal_feed_never_changes_the_decode() {
+    let signal = wideband_signal(&imbe_frames());
+    let (plain, plain_json) = decode(&signal);
+
+    let control = signal_control();
+    let (idle, idle_json) = decode_with_signal(&signal, &control, false);
+    assert_eq!(idle_json, plain_json, "JSON output with the feed on");
+    assert_eq!(idle.decoded.calls, plain.calls, "call events");
+    assert!(idle.outputs.is_empty(), "nothing without a subscriber");
+
+    let window = SignalWindow::ThirtySeconds;
+    let voice = control.subscribe(window, Some(VOICE_HZ)).subscription;
+    let cc = control.subscribe(window, Some(CONTROL_HZ)).subscription;
+    assert!(voice.is_some() && cc.is_some(), "both accepted");
+    let (watched, watched_json) = decode_with_signal(&signal, &control, false);
+    assert_eq!(watched_json, plain_json, "JSON output while inspected");
+    assert_eq!(watched.decoded.calls, plain.calls, "call events");
+    assert!(watched.decoded.pcm == plain.pcm, "call audio");
+    assert!(
+        watched.decoded.voice_frames == plain.voice_frames,
+        "voice frames"
+    );
+
+    let outputs = &watched.outputs;
+    let rows = outputs
+        .iter()
+        .filter(|output| matches!(output, SignalOutput::Spectrum(_)))
+        .count();
+    let seconds = signal.len() as f64 / f64::from(SAMPLE_RATE);
+    let expected = 5.0 * seconds;
+    assert!(
+        (rows as f64 - expected).abs() <= 1.0,
+        "{rows} rows in {seconds} s"
+    );
+    assert!(
+        outputs
+            .iter()
+            .any(|output| matches!(output, SignalOutput::Table(_))),
+        "a table"
+    );
+    for frequency in [VOICE_HZ, CONTROL_HZ] {
+        let points = outputs
+            .iter()
+            .filter_map(|output| match output {
+                SignalOutput::Inspect { inspect, .. } if inspect.frequency_hz == frequency => {
+                    Some(inspect.constellation.len())
+                }
+                _ => None,
+            })
+            .sum::<usize>();
+        assert!(points > 0, "constellation points of {frequency}");
+    }
+    let text = serialized(outputs);
+    assert!(
+        !text.contains(&SOURCE.to_string()),
+        "the synthetic unit ID never reaches the feed"
+    );
+}
+
+/// The control channel's power over `range` of its samples, dBFS in the
+/// mixed capture.
+fn control_power_dbfs(range: std::ops::Range<usize>) -> f64 {
+    let length = voice_channel(&imbe_frames()).len();
+    let baseband = cqpsk_modulate(
+        &control_channel(length),
+        SAMPLES_PER_SYMBOL,
+        EXCESS_BANDWIDTH,
+    );
+    let span = &baseband[range];
+    let power = span.iter().map(|x| f64::from(x.norm_sqr())).sum::<f64>() / span.len() as f64;
+    // `synthetic::mix` scales each of the two channels by 1/2.
+    10.0 * (power / 4.0).log10()
+}
+
+/// The table's spectral power of the control channel is its power over
+/// the stream second the table measured, and agrees with the power
+/// `--quality` measures on its symbols. The two spans differ: the first
+/// second starts with the idle warmup, whose fixed pattern has less power
+/// than the TSBKs the symbol power counts once synced. So each is checked
+/// against the signal's own power over its span, and they against each
+/// other within the difference of the spans.
+#[test]
+fn spectral_power_agrees_with_the_symbol_power() {
+    let signal = wideband_signal(&imbe_frames());
+    let control = signal_control();
+    let _subscription = control.subscribe(SignalWindow::ThirtySeconds, None);
+    let (watched, json) = decode_with_signal(&signal, &control, true);
+
+    let symbol_power = json
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON"))
+        .find(|value| value["type"] == "channel_quality" && value["role"] == "control")
+        .and_then(|value| value["power_dbfs"].as_f64())
+        .expect("the control channel's symbol power");
+    let tables: Vec<f64> = watched
+        .outputs
+        .iter()
+        .filter_map(|output| match output {
+            SignalOutput::Table(table) => table
+                .rows
+                .iter()
+                .find(|row| row.frequency_hz == CONTROL_HZ)
+                .and_then(|row| row.power_dbfs),
+            _ => None,
+        })
+        .collect();
+    let [spectral_power] = tables[..] else {
+        panic!("one table with the control channel's power: {tables:?}");
+    };
+    let first_second = control_power_dbfs(0..SAMPLE_RATE as usize);
+    let synced = control_power_dbfs(CONTROL_WARMUP_SYMBOLS * SAMPLES_PER_SYMBOL..signal.len());
+    assert!(
+        (spectral_power - first_second).abs() <= 0.2,
+        "spectral {spectral_power} dBFS, signal {first_second} dBFS"
+    );
+    assert!(
+        (symbol_power - synced).abs() <= 0.2,
+        "symbols {symbol_power} dBFS, signal {synced} dBFS"
+    );
+    assert!(
+        (spectral_power - symbol_power).abs() <= 0.5 + (first_second - synced).abs(),
+        "spectral {spectral_power} dBFS, symbols {symbol_power} dBFS"
+    );
+}
+
+/// The capture padded with silence to `seconds`, so a later table covers
+/// the whole call.
+fn padded(signal: &[Complex<f32>], seconds: f64) -> Vec<Complex<f32>> {
+    let mut padded = signal.to_vec();
+    padded.resize(
+        (seconds * f64::from(SAMPLE_RATE)) as usize,
+        Complex::default(),
+    );
+    padded
+}
+
+/// The table's voice frame figures are `--quality`'s: the last table,
+/// whose window covers the whole call, counts the voice channel's frames
+/// and impaired share as the `channel_quality` line does.
+#[test]
+fn the_table_counts_the_frames_quality_counts() {
+    let signal = padded(&wideband_signal(&imbe_frames()), 2.1);
+    let control = signal_control();
+    let _subscription = control.subscribe(SignalWindow::ThirtySeconds, None);
+    let (watched, json) = decode_with_signal(&signal, &control, true);
+
+    let quality = json
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON"))
+        .find(|value| value["type"] == "channel_quality" && value["role"] == "voice")
+        .expect("the voice channel's quality");
+    let row = watched
+        .outputs
+        .iter()
+        .rev()
+        .find_map(|output| match output {
+            SignalOutput::Table(table) => Some(table),
+            _ => None,
+        })
+        .and_then(|table| table.rows.iter().find(|row| row.frequency_hz == VOICE_HZ))
+        .expect("the voice channel's row");
+    assert_eq!(Some(row.frames), quality["frames_expected"].as_u64());
+    assert!(row.frames > 0);
+    let impaired = quality["impaired_pct"].as_f64().expect("impaired %");
+    let row_impaired = row.impaired_pct.expect("impaired % in the row");
+    assert!(
+        (row_impaired - impaired).abs() < 0.01,
+        "{row_impaired} vs {impaired}"
+    );
+}
+
+/// The spectrum rows and the tables depend only on the stream: two runs
+/// give the same. (Inspect events read voice threads at their own pace,
+/// and log entries carry wall-clock times, so those are not compared.)
+#[test]
+fn the_spectrum_and_tables_are_reproducible() {
+    let signal = wideband_signal(&imbe_frames());
+    let run = || {
+        let control = signal_control();
+        let _subscription = control.subscribe(SignalWindow::ThirtySeconds, None);
+        let (watched, _) = decode_with_signal(&signal, &control, false);
+        watched
+            .outputs
+            .into_iter()
+            .filter(|output| matches!(output, SignalOutput::Spectrum(_) | SignalOutput::Table(_)))
+            .collect::<Vec<_>>()
+    };
+    let first = run();
+    assert!(!first.is_empty());
+    assert_eq!(first, run());
 }

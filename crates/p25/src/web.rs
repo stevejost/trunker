@@ -63,7 +63,7 @@ use tungstenite::protocol::{Role, WebSocketConfig};
 use tungstenite::{Message, WebSocket};
 
 use crate::feed::{AudioBlock, CallBook};
-use crate::hub::{self, AudioFilter, CLIENT_QUEUE_FRAMES, Client, Hub};
+use crate::hub::{self, CLIENT_QUEUE_FRAMES, Client, Hub, Subscriptions};
 use crate::lock;
 use crate::serve::WireEndpoint;
 use crate::talkgroups::{Talkgroup, TalkgroupTable};
@@ -543,20 +543,21 @@ fn start_session(
     endpoint: http::Endpoint,
     connection: Connection,
 ) -> io::Result<()> {
-    let filter = Arc::new(Mutex::new(AudioFilter::All));
     match endpoint {
         http::Endpoint::WebV1 => {
             let session = WebV1Session {
                 investigate: connection.investigate,
             };
             let greeting = &connection.greeting[..];
-            start_client(upgraded, &connection.hub, greeting, filter, session)
+            let subscriptions = lock(&connection.hub).new_subscriptions();
+            start_client(upgraded, &connection.hub, greeting, subscriptions, session)
         }
         http::Endpoint::Wire => {
             let wire = connection.wire;
-            let session = wire::WireSession::new(Arc::clone(&filter), upgraded.peer);
+            let subscriptions = lock(&wire.hub).new_subscriptions();
+            let session = wire::WireSession::new(Arc::clone(&subscriptions), upgraded.peer);
             let greeting = std::slice::from_ref(&wire.hello);
-            start_client(upgraded, &wire.hub, greeting, filter, session)
+            start_client(upgraded, &wire.hub, greeting, subscriptions, session)
         }
     }
 }
@@ -571,7 +572,7 @@ struct Upgraded {
 
 /// Register an upgraded connection with `hub` and start its thread, which
 /// speaks `session`. The client starts with `greeting`, then the hub's
-/// replay, and gets the audio `filter` lets through.
+/// replay, and gets what `subscriptions` let through.
 ///
 /// The thread learns its client id once registration is done, so it can
 /// remove the client however soon its connection ends.
@@ -579,7 +580,7 @@ fn start_client<P>(
     upgraded: Upgraded,
     hub: &Arc<Mutex<Hub<P::Item>>>,
     greeting: &[P::Item],
-    filter: Arc<Mutex<AudioFilter>>,
+    subscriptions: Arc<Subscriptions>,
     mut session: P,
 ) -> io::Result<()>
 where
@@ -619,7 +620,7 @@ where
                 lock(&thread_hub).remove_client(id);
             }
         })?;
-    let client = Client::new(peer.to_string(), sender, filter, stream, writer);
+    let client = Client::new(peer.to_string(), sender, subscriptions, stream, writer);
     if let Some(id) = lock(hub).add_client(client, greeting) {
         // The thread may already have ended; then nobody needs the id.
         let _ = id_sender.send(id);
