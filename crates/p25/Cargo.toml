@@ -38,6 +38,11 @@ soapy = ["trunker/soapy"]
 # Native SDRplay source (--device sdrplay). Needs the SDRplay API 3.15;
 # on Windows, sdrplay_api.dll must sit next to p25.exe or be on PATH.
 sdrplay = ["trunker/sdrplay"]
+# Serve the React web client (clients/apps/scanner-web) under /app/ on
+# --web, embedded from its dist/ (build.rs). Off by default until it
+# replaces the vanilla page (#253), so Rust-only builds never need Node;
+# build the client first: pnpm -C clients --filter @trunker/scanner-web build
+web-ui = []
 
 [dev-dependencies]
 num-complex = "0.4"

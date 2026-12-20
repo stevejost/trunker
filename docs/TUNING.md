@@ -1146,7 +1146,8 @@ flagged, then compare its `frames.jsonl` with the bundle's.
 clients a live view of the receiver: a spectrum of the band, a per-channel
 table, one or more inspected channels' loops, constellation and eye, and a
 receiver log. It is an admin diagnostic, not a user feature: it is in no
-help text, and the web page does not use it yet. Without the flag nothing
+help text, and the vanilla web page does not use it; the React signal
+page does ("Signal page" below). Without the flag nothing
 is built, and a client that asks gets `refused` / `not_enabled`. With the
 flag and no subscriber the feed keeps only its clock and the receiver log;
 the spectrum, the per-second records and the probes run only while someone
@@ -1297,6 +1298,48 @@ The feed carries no unit IDs, no location and nothing from a call's
 content. A voice row and an `encrypted_call` log entry carry the
 talkgroup; an encrypted call is labelled with its algorithm ID and
 nothing more.
+
+### Signal page
+
+The React client (`clients/apps/scanner-web`) renders the feed and the
+shadow receiver: receiver strip, band spectrum and waterfall, channel
+table, the inspected channel's constellation, eye and loop trends, its
+voice frames, the receiver log and the tuning panel. `p25` serves it at
+`/app/` on `--web` when built with the `web-ui` feature (off by default;
+build the client first, see its README):
+
+```bash
+pnpm -C clients install --frozen-lockfile
+pnpm -C clients --filter @trunker/scanner-web build
+cargo build --release -p p25 --features web-ui
+p25 trunk --input rush.wav --web 127.0.0.1:8080 --signal-debug
+# open http://127.0.0.1:8080/app/
+```
+
+Without `--signal-debug` the page says the feed is not enabled. What the
+page adds to the engine's figures, all client side:
+
+- The waterfall keeps its own history (the engine sends none): 200 rows
+  per window, each the linear-power mean of the rows in its slice (150 ms
+  at 30 s, 1.5 s at 5 min, 18 s at 1 h), coloured from the noise floor (a
+  running 20th percentile of the columns) up 35 dB. A slice no row fell
+  in holds the row before; only a step of more than two row intervals
+  (400 ms) is drawn as a gap. Its history and the loop trends start when
+  the page subscribes (the trends span from their first readout, at
+  least 10 s); `coverage_s` in the strip says how much of the window the
+  engine measured.
+- The dashed amber line is the inspected channel's IQ image, 2c − d on
+  the nominal axis (signal feed §7), marked busy when a channel there has
+  a receiver or a detected carrier. The true alias is past the band edge
+  and never drawn.
+- The tuning panel shows the knobs of the inspected receiver's profile,
+  grouped by loop (the key's prefix); sliders follow each knob's scale and
+  send one `signal_tune` on release, or 0.4 s after the last arrow key. A
+  value sent shows until the reply, and is never sent twice while in
+  flight (each tune restarts the shadow and twin). Refusals are explained
+  in words.
+  Twin and shadow totals sit side by side, with the live receiver's loops
+  beside the shadow's (no twin loops are sent).
 
 ## Shadow receiver (#203)
 
