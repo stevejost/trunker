@@ -50,7 +50,7 @@ function Row(props: { row: ChannelRow; inspected: boolean; onInspect: (hz: numbe
   return (
     <tr className={`border-t border-row ${inspected ? "bg-row" : ""}`}>
       <td className="px-1.5 py-2 font-mono font-semibold">{frequency}</td>
-      <td className="max-w-0 px-1.5 py-2" title={role.text}>
+      <td className="max-w-0 min-w-38 px-1.5 py-2" title={role.text}>
         <span className="flex items-center gap-2 whitespace-nowrap">
           <span className={`shrink-0 rounded-[5px] px-[7px] py-0.5 text-[11px] font-bold tracking-wider ${TAG_STYLES[role.tone]}`}>{role.tag}</span>
           <span className={`truncate ${TEXT_STYLES[role.tone]}`}>{role.text}</span>
@@ -94,14 +94,14 @@ export function ChannelTable(props: { state: SignalState; onInspect: (hz: number
         <table className="w-full min-w-[720px] border-collapse">
           <thead>
             <tr className="text-left text-xs whitespace-nowrap text-zinc-400">
-              <th className="px-1.5 py-2 font-medium">
-                Channel <span className="text-zinc-400">MHz</span>
+              <th className="px-1.5 py-2 align-bottom font-medium">
+                Channel <span className="block text-[11px] text-zinc-400">MHz</span>
               </th>
-              <th className="w-full px-1.5 py-2 font-medium">Role</th>
+              <th className="w-full px-1.5 py-2 align-bottom font-medium">Role</th>
               {HEADINGS.map((heading) => (
-                <th key={heading.label} className="px-1.5 py-2 text-right font-medium" title={heading.title}>
+                <th key={heading.label} className="px-1.5 py-2 text-right align-bottom font-medium" title={heading.title}>
                   {heading.label}
-                  {heading.unit !== undefined && <span className="text-zinc-400"> {heading.unit}</span>}
+                  {heading.unit !== undefined && <span className="block text-[11px] text-zinc-400">{heading.unit}</span>}
                 </th>
               ))}
               <th className="px-1.5 py-2">
