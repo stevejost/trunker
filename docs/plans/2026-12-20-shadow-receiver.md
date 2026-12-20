@@ -1,151 +1,153 @@
 # Shadow Receiver Design: Developer Tuning for the Signal Debugger (#203, #274)
 
 Date: 2026-12-20
-Status: design, for the four gates. Scope: the shadow receiver, its knobs
-and wire messages, and #274's two readouts; not the React page or the
-gateway (#258). Background: the scanner clients design ("Signal debugger"),
-`2026-12-20-signal-feed.md` (#270), and the board `SignalDebugger.dc.html`
-("Developer tuning"; its knob names and values are illustrative).
+Status: design, revised after the RF and Graybeard reviews (§11). Scope:
+the shadow receiver, its knobs and wire messages, and #274's two
+readouts; not the React page or the gateway (#258). Background: the
+scanner clients design ("Signal debugger"), `2026-12-20-signal-feed.md`
+(#270), and the board `SignalDebugger.dc.html` ("Developer tuning"; its
+knob names and values are illustrative).
 
 ## 1. Decisions in brief
 
-One **shadow chain** for the inspected channel: a second `ChannelPipeline`
-on its own thread, fed bit-identical IF, built from the live profile's
-`ReceiverParams` plus session overrides, yielding readouts only. A
-**session** (owner, frequency, overrides) outlives its chains: the chain
-restarts **in lockstep** with each new live receiver there. Knobs are an
+A **session** (owner, frequency, overrides) runs a **reference twin** and a
+**shadow** beside the inspected channel's live receiver, **inline on the
+live receiver's own thread**, fed the very slice of IF the live receiver
+just consumed. The twin is built from the live profile's
+`ReceiverParams`; the shadow from the same plus the session's overrides.
+Both start on the same block with the same seed, so the comparison is
+shadow against twin, like for like, from wherever they start; when they
+start with the live receiver (lockstep), the twin *is* the live receiver,
+computation for computation. They yield readouts only. Knobs are an
 **allowlist over `params::registry`**, sent by the engine. Nothing reaches
 the live chain; all of it sits behind the hidden `--signal-debug`, is
 never persisted, and is documented in `docs/TUNING.md` only.
 
 ## 2. The shadow receiver
 
-### 2.1 Input
+### 2.1 Input: inline, the same samples
 
-- **Control channel:** a copy of the block's `if_samples` that
-  `process_cc_block` already extracted for the live CC pipeline. A block in
-  which the CC retuned is not sent (the old chain ends at its last whole
-  block; §2.3).
-- **Voice channel:** the feed's own `ChannelTap` at the live tap's offset
-  (nominal offset plus the `lo_correction_hz` the live receiver started
-  with). `ChannelTap::extract` is a pure function of the channelizer block
-  and the offset (phase from `last_block()`), so the samples equal the live
-  voice thread's batch bit for bit; a test proves it (§8, test 2). The
-  voice threads and `IqBatch` path are untouched.
-- Each block goes to the shadow thread as `ShadowBlock {first_sample,
-  stride, second, samples}`, where `second` is the feed clock's second the
-  block closes in, so both sides close seconds at the same block.
-- **Delivery** follows the decode's `IqDelivery`: `Lossless` (files) waits
-  on a full queue, so file measurements are deterministic; live uses
-  `try_send` on `SHADOW_QUEUE_BLOCKS` = 64 (about 0.3 s at 6 MS/s) and
-  reports drops (`dropped_blocks`): a slow shadow never stalls the SDR.
+- **Control channel:** `process_cc_block` hands the feed the
+  `if_samples[..consumed]` the live CC pipeline just ran (a retune in
+  mid block ends the slice there), with the block's first wideband sample
+  and stride. This is where the probe already runs (`take_cc_probe` /
+  `return_cc_probe`).
+- **Voice channel:** the voice thread runs the pair over each `IqBatch`
+  right after the live pipeline, next to its probe. A batch dropped under
+  live delivery is dropped for all three alike.
+- No thread, queue, second tap or copy. A slow shadow slows the thread
+  it runs on; the cost (§7) is small and measured.
 
 ### 2.2 Build
 
-- Params: `ReceiverParams::production()` (control) or `production_voice()`
-  (voice), then each override through `registry::set`, then
-  `registry::validate`. Pipeline: `ChannelPipeline::with_params_at_if` with
-  the live receiver's `PipelineConfig` (same modulation, NID policy and
-  sync timeout), seeded exactly as the live receiver was: `seed_lo_error`
-  with the live receiver's seed, and `set_voice_frequency` for voice.
-- **Outputs, and nothing else:** a `SignalProbe` (constellation, eye,
-  loops, lock), a `VoiceQualityTap` and `FrameStrip` (frame classes, sync
-  and lost frames), its `SymbolQuality` (MER), and TSBK and CRC counts
-  (CC). Every `ReceiverEvent` is dropped on the shadow thread after
-  counting: no call stream, audio, vocoder, CC follower, grants, JSON,
-  recorder or investigate. Link control (unit IDs) never leaves the
-  thread; encrypted frames are classed `encrypted`, never decoded.
-- The thread writes into an `Arc<ShadowScope>` (a `Mutex` of `ScopeData`
-  plus closed per-second compare records, §2.4) once per block; the decode
-  thread takes it at the 4 Hz inspect cadence, as with voice scopes.
+- Params: `ReceiverParams::production()` (control) or
+  `production_voice()` (voice); the shadow's then take each override
+  through `registry::set`. Pipeline: `ChannelPipeline::with_params_at_if`
+  with the live receiver's `PipelineConfig` (modulation, NID policy, sync
+  timeout); `set_voice_frequency` for voice.
+- **Seed.** In lockstep (the live pipeline has run no sample yet) both get
+  the live receiver's own seed, exactly (`ControlReceiver` and the voice
+  scope keep the `LoError` they started with). Mid-stream, once the live
+  AFC is settled, both get `seed_lo_error(LoError::from_offset(tap
+  correction + AFC, f))` then `seed_carrier_offset(AFC)`: the carrier
+  where live has it, the clock ppm kept. Before that, the original seed.
+  Seeding reads live; nothing flows back (§7).
+- **Outputs, and nothing else:** each chain has a `SignalProbe`
+  (constellation, eye, loops, lock), a `VoiceQualityTap` (voice), and
+  cumulative totals: `CallQuality` (frame classes, sync losses, symbols),
+  TSBKs and CRC failures (CC), and the time to its first accepted NID.
+  Voice symbol sums are taken at the chain's own quality events, as live
+  takes them. Every `ReceiverEvent` is dropped after counting: no call
+  stream, audio, vocoder, CC follower, grants, JSON, recorder or
+  investigate. Link control (unit IDs) never leaves the chain; encrypted
+  frames are classed `encrypted`, never decoded.
+- Voice: the thread writes the shadow's probe data and both totals into
+  its `ChannelScope` once per batch; the decode thread takes them at the
+  4 Hz inspect cadence, as it takes the live probe's.
 
 ### 2.3 Lifecycle
 
-`SignalControl` holds `shadow: Mutex<Option<ShadowSession>>` (owner key,
-frequency, profile, overrides, a session generation). The decode thread's
-`SignalFeed` reads it on a generation change and owns the `ShadowRunner`
-(thread, sender, tap, scope, the live receiver it shadows).
+`SignalControl` holds `shadow: Mutex<Option<Session>>` (owner key,
+frequency, overrides, generation). Every change bumps the feed's
+generation; the feed's `refresh` hands the session to the inspected scopes
+(`inspect_only`), and keeps it for the CC.
 
-| event | session | chain |
+| event | session | chains |
 |---|---|---|
-| first accepted `signal_tune` | created, owner = this subscription | built at the next block if a live receiver runs, else `no_receiver` |
-| later `signal_tune` | override replaced | rebuilt cold at the next block (new epoch) |
-| new live receiver on the frequency (voice spawn, CC tune) | kept | rebuilt at the receiver's first block: lockstep |
-| live receiver torn down (call ends, CC retunes away) | kept | dropped; state `no_receiver` |
+| first accepted `signal_tune` | created, owner = this subscription | built at the next block (CC) or batch (voice) if a live receiver runs, else `no_receiver` |
+| later `signal_tune` | override set or replaced | rebuilt cold at the next block (new epoch) |
+| new live receiver on the frequency (voice spawn, CC tune) | kept | built with it: lockstep |
+| live receiver torn down (call ends, CC retunes away) | kept | gone with it; state `no_receiver` |
 | `signal_tune_reset`; owner changes `inspect_hz`; owner unsubscribes or disconnects | ended | dropped |
-| the frequency's profile changes (a voice frequency becomes the CC) | ended | dropped |
+| owner changes only its window | kept | kept |
 
-- **Cap:** one session in the engine (`MAX_SHADOWS` = 1). Other subscribers
-  inspecting the same frequency see its readouts but cannot tune it.
-- **Profile:** control if the frequency is the followed CC or one of
-  `CcFollower::candidates`, otherwise voice. The feed publishes the CC and
-  candidates into `SignalControl` on change, so the connection thread can
-  check a tune without the decode thread.
-- **Live receiver identity:** `ReceiverView` gains the CC receiver's
-  `ReceiverStart {id: cc_tune, first_sample, tap_offset_hz, lo_seed}`;
-  `ChannelManager::receiver_start(frequency)` returns the same for a voice
-  receiver (id = spawn count). Both read only; `ControlReceiver` keeps its
-  seed. A voice chain starts at the block whose first IF sample is the
-  live receiver's first.
-- **Stopping:** a stop flag and a dropped sender; the thread discards its
-  queue, so the join waits at most one block.
+- **One session** in the engine (an `Option`). Other subscribers
+  inspecting the same frequency see its readouts but cannot tune it
+  (`shadow_busy`).
+- The session has no profile: overrides are absolute registry values over
+  whichever receiver runs on the frequency (control or voice).
 
-### 2.4 Warm-up and comparison
+### 2.4 Comparison: cumulative totals, shadow against twin
 
-Cloning the live state was rejected: the stages are not `Clone`, and a
-state built for other params is not that chain's state anyway. Instead:
-
-- **Lockstep** (the normal case for voice, whose receivers live one call):
-  live and shadow start cold on the same block with the same seed. With no
-  effective override they are the same computation, so every readout and
-  per-second record is identical, not just close.
-- **Mid-stream** (a knob set during a call, or on a long-running CC): the
-  chain starts cold beside a warm live one; its time to first frame sync
-  is reported (`acquired_ms`), and both sides are compared from the first
-  whole second after it.
-- **Per-second compare records**, both sides keyed by RF time: symbol
-  sums, frame classes (`CallQuality` plus the tap's `FillFrames`, moved
-  alike on both sides), sync losses, TSBKs, CRC failures. The shadow
-  closes them per `ShadowBlock.second`. Live: the CC's sums from
-  `control_second`; for voice, the shadowed frequency's events keyed by
-  their own wideband sample index (passed from the manager's reorder
-  buffer), not dispatch time. A second counts once both sides closed it;
-  totals reset with each epoch.
+- Totals count from the epoch (the block the chains were built on). The
+  `compare` carries `span_s` and one side per chain; clients derive rates.
+- With no effective override, shadow == twin always; in lockstep, twin ==
+  live (exactly: same samples, params, seed and code).
+- Mid-stream, both chains acquire alike from the same seed, so their
+  difference is the knobs', not the warm-up's. Each side reports
+  `acquired_ms`, the time from the epoch to its first accepted NID
+  (`ReceiverEvent::Nid`, integrity ok; not the first frame sync, which
+  can be rotated or false in the first 72 symbols).
+- CQPSK `mer_db` is calibrated for the default receive filter on the
+  measured pulse (`RX_EFFECTIVE_NOISE_BANDWIDTH_DB`,
+  `CQPSK_PHASE_ERROR_FLOOR_RAD`): the shadow side sends it `null` while
+  any `rx_filter.*` override is active; compare `phase_error_deg` then,
+  the sensitive figure above about 30 dB MER anyway.
 
 ## 3. Knobs
 
-`signal/knobs.rs` holds `SHADOW_KNOBS`: registry key, short label, unit,
-safe min, max, step, scale (`linear` or `log`), and the modulations it
-applies to. The registry supplies kind (real, integer, flag), get, set and
-validation; every safe range lies inside the registry's (tested). Keys are
-the registry's, so `p25 debug probe --set <key>=<value>` reproduces a
-session offline. Proposed ranges (the RF gate checks them):
+`signal/knobs.rs` holds `SHADOW_KNOBS`: registry key, safe min and max,
+scale (`linear` or `log`), modulation, whether it acts only while
+acquiring, and whether the control channel gets it. The registry supplies
+the doc (with the unit), kind (real, integer, flag), get, set and range;
+every safe range lies inside the registry's and holds the live values
+(tested). Keys are the registry's, so `p25 debug probe --set <key>=<value>`
+reproduces a session offline.
 
-| key | live control / voice | unit | safe range, scale |
+| key | live control / voice | safe range, scale | note |
 |---|---|---|---|
-| `costas.alpha` | 0.008 / 0.008 | rad per unit error | 0.001 to 0.05, log |
-| `costas.beta` | 0 / 0 | rad/symbol per unit error | 0 to 2e-4, linear |
-| `costas.error_clip` | 1.0 / 1.0 | nominal products (0 off) | 0 to 4, linear |
-| `costas.normalize_detector` | 0 / 0 | flag | 0 or 1 |
-| `gardner.gain_mu` | 0.012 / 0.003 | samples per unit error | 0.0005 to 0.05, log |
-| `gardner.gain_omega` | 2e-6 / 2e-6 | samples/symbol per unit error | 0 to 2e-5, linear |
-| `gardner.acquisition_gain_mu` | 0.1 / 0.1 | samples per unit error | 0.01 to 0.3, log |
-| `agc.alpha` | 0.005 / 0.001 | per IF sample | 1e-4 to 0.05, log |
-| `afc.tracking_gain` | 1/2400 / 1/2400 | share per symbol (0 off) | 0 to 0.004, linear |
-| `afc.costas_hold_symbols` | 360 / 360 | symbols (0 never) | 0 to 4800, step 36 |
-| `afc.coarse_blocks` | 5 / 5 | blocks (0 none) | 0 to 20, step 1 |
-| `rx_filter.passband_edge_hz` | 4000 / 4000 | Hz | 2500 to 5500, step 50 |
-| `rx_filter.stopband_edge_hz` | 6000 / 6000 | Hz | 4500 to 8000, step 50 |
-| `rx_filter.taps` | 51 / 51 | taps | 21 to 101, step 2 |
-| `rx_filter.rrc` | 0 / 0 | flag (1 = old RRC) | 0 or 1 |
-| `c4fm.initial_outer_deviation_hz` | 1800 / 1800 | Hz | 1200 to 2400, step 10 (C4FM only) |
+| `costas.alpha` | 0.008 / 0.008 | 0.001 to 0.05, log | |
+| `costas.error_clip` | 1 / 1 | 0.25 to 4, linear | |
+| `costas.normalize_detector` | 0 / 0 | 0 or 1 | also scales the loop gain by about 0.64 on SRRCS |
+| `gardner.gain_mu` | 0.012 / 0.003 | 0.0015 to 0.05, log | damping floor |
+| `gardner.gain_omega` | 2e-6 / 2e-6 | 0 to 1e-5, linear | damping floor |
+| `gardner.acquisition_gain_mu` | 0.1 / 0.1 | 0.01 to 0.3, log | acquisition only |
+| `agc.alpha` | 0.005 / 0.001 | 1e-4 to 0.02, log | |
+| `afc.tracking_gain` | 1/2400 / 1/2400 | 0 to 0.004, linear | |
+| `afc.costas_hold_symbols` | — / 360 | 0 to 4800, linear | voice only |
+| `rx_filter.passband_edge_hz` | 4000 / 4000 | 2500 to 5500, linear | spec filter only |
+| `rx_filter.stopband_edge_hz` | 6000 / 6000 | 4500 to 7000, linear | spec filter only |
+| `rx_filter.taps` | 51 / 51 | 21 to 101, linear, odd | |
+| `rx_filter.rrc` | 0 / 0 | 0 or 1 | |
+| `c4fm.initial_outer_deviation_hz` | 1800 / 1800 | 1200 to 2400, linear | C4FM only, acquisition only |
 
 All but the last are CQPSK only. Live values are read from the live
 profile's params (`rx_filter.rrc` follows the process switch), never
-hard-coded. Left out: `decimation.*` (the shared channelizer feeds the IF;
-channelized pipelines have no decimation), the bench-only sync timeouts,
-`agc.reference`, the Costas clamps, sync and framing thresholds and
-`voice.soft_decision` (decoder policy, not RF; one table row each later).
+hard-coded. Checks beyond the ranges, each refused as `out_of_range`, on
+the params the overrides make over both profiles:
+
+- `registry::validate`; `rx_filter.taps` odd;
+- stopband − passband ≥ 500 Hz (about the IF rate over the taps);
+- with `rx_filter.rrc` 1, no passband or stopband override (no-ops);
+- Gardner damping ζ = μ·S / (2·√(ω·S)) ≥ 0.3 when ω > 0, S the detector
+  slope 0.68 (live: 3.5 control, 0.87 voice).
+
+Left out: `decimation.*` (the shared channelizer feeds the IF), the
+bench-only sync timeouts, `agc.reference`, the Costas clamps,
+`costas.beta` (rings into the clamp at low alpha; the AFC already
+integrates; #108 measured no gain), `afc.coarse_blocks` (acts only on an
+unseeded chain with no sync, which a seeded shadow never is), sync and
+framing thresholds and `voice.soft_decision` (decoder policy; later).
 
 ## 4. Protocol
 
@@ -160,84 +162,93 @@ and a client treats an `info` without `knobs` as "no tuning".
 {"type":"signal_tune_reset"}
 ```
 
-**Replies.** An accepted tune or reset gets `{type: "shadow", frequency_hz,
-profile, overrides: [{param, value, live}], active}` (kind 6; `active`
-false after a reset). Refusals use `refused` with new reasons:
+**Replies.** An accepted tune or reset gets `{type: "shadow",
+frequency_hz, overrides: [{param, value}], active}` (kind 6; `active`
+false after a reset). Refusals use `refused`
+with new reasons:
 
 | reason | when |
 |---|---|
 | `not_enabled` | no `--signal-debug` (existing) |
 | `no_inspection` | no subscription, or one without `inspect_hz` |
-| `unknown_param` | not a knob of the inspected channel's profile and modulation |
-| `out_of_range` | outside the knob's safe range, NaN or infinite, a fraction for an integer or flag, or inconsistent with the other overrides (`registry::validate`) |
+| `unknown_param` | not a knob for the decode's modulation |
+| `out_of_range` | outside the knob's safe range, NaN or infinite, a fraction for an integer or flag, or failing a check of §3 |
 | `shadow_busy` | another subscription owns the session |
-| `too_fast` | under 250 ms since this session's last accepted tune (clients send on release, not while dragging) |
 
 **`info`** gains `knobs: {control: [Knob], voice: [Knob]}` for the decode's
-modulation, with `Knob {param, label, unit, kind, live, min, max, step,
-scale}`. Live values are fixed per profile for the life of the process, so
-`info` carries them once.
+modulation, `Knob {param, doc, kind, live, min, max, scale,
+acquisition}`. Live values are fixed per profile for the life of the
+process, so `info` carries them once.
 
 **`inspect`** gains two optional fields:
-- `sync: {state: "locked" | "searching", losses}` (#274, §6);
+- `sync: {state: "locked" | "searching", losses}` (#274, §6), while a
+  receiver runs;
 - `shadow` while a session is on the frequency: `state` (`acquiring`,
-  `receiving`, `no_receiver`), `overrides`, `epoch_ms`, `acquired_ms`,
-  `dropped_blocks`, the shadow's `readouts`, `constellation`, `eye` and
-  `sync` (same scales as live), and once a second its `frames` strip and
-  `compare: {span_s, live: CompareSide, shadow: CompareSide}`, a side being
-  `{symbols, mer_db, phase_error_deg, evm_pct, frames: FrameCounts,
-  impaired_pct, sync_losses, tsbks, crc_failures}` (TSBK and CRC fields
-  `null` for voice).
+  `receiving`, `no_receiver`), `overrides`, `epoch_ms`, the shadow's
+  `readouts`, `constellation`, `eye` and `sync` (same scales as live), and
+  `compare: {span_s, reference: CompareSide, shadow: CompareSide}`, a side
+  being `{acquired_ms, symbols, mer_db, phase_error_deg, frames:
+  FrameCounts | null, sync_losses, tsbks, crc_failures}` (frames `null`
+  on the CC, TSBK and CRC fields `null` on voice).
 
-**`table` rows** gain `tsbks` and `tsbk_per_s` (#274, §6). **`log`** gains
-kinds `shadow_tune` and `shadow_ended`, and optional entry fields `param`,
-`old_value`, `new_value` (a registry key and numbers: no free text).
+**`table` rows** gain `tsbks` and `tsbk_per_s` (#274, §6), on control
+rows only.
 
 Types in `crates/wire/src/signal.rs`, new fields `serde(default)`; TS by
 `TRUNKER_REGENERATE=1 cargo test -p trunker-wire --lib typescript`; golden
 fixtures for each new command, event, refusal and field.
-`tools/signal_client.py` gains `--tune key=value` and `--reset`.
+`tools/signal_client.py` gains `--tune [MS@]key=value` and `--reset MS`.
 
 ## 5. Logging
 
 Each accepted tune, in `SignalControl` on the connection thread:
 `tracing::info!(target: "trunker::signal", param, old, new, frequency_hz,
-profile, "shadow knob changed")`, `old` being the session's previous value
-(the live one at first). Session start and end log likewise, with the
-reason. The hub's line carries the peer, as for subscribes. The receiver
-log ring gets `shadow_tune` (`param`, `old_value`, `new_value`,
-`frequency_hz`) and `shadow_ended`, exempt from the 10 s limit (`too_fast`
-bounds them). No unit ID, talkgroup or call content in any of these.
+"shadow knob changed")`, `old` being the session's previous override or
+"live". Session start and end log likewise, with the reason. The hub's
+line carries the peer, as for subscribes. The receiver log ring holds
+receiver events only, so tunes are not in it: they are in
+`inspect.shadow.overrides` and the tracing log. No unit ID, talkgroup or
+call content in any of these.
 
 ## 6. #274: TSBK rate and lock state
 
 - **TSBK rate.** `ChannelSecond` gains `tsbks`: CRC-good TSBKs the CC
   pipeline decoded that second (`ReceiverEvent::Tsbk`, counted in
-  `process_cc_event` before follower filtering: a receiver figure). Rows of
-  the control channel carry `tsbks` (window sum) and `tsbk_per_s` (that
-  sum over the seconds it was locked, to 0.1); `null` on other rows.
+  `process_cc_event` before follower filtering: a receiver figure).
+  Control rows carry `tsbks` (window sum) and `tsbk_per_s`: the TSBKs of
+  the seconds the follower was locked on that frequency over those seconds
+  (the row's `locked`, not the symbol framing), to 0.1; absent on other
+  rows.
 - **Lock state** comes from the probe, with no pipeline change:
   `SignalProbe` counts IF samples (`if_sample`) and notes the last
-  `data_symbol`: `locked` if one came within `LOCK_HOLD_SAMPLES` = 2,400
-  (100 ms, well over a sync plus NID), else `searching` (also a voice
-  channel between transmissions).
-- **Losses** count from the live receiver's start: CC
-  `sync_timeout_resets` since its tune plus `cc_lost`; voice the sum of
-  `EventQuality.sync_losses` since the receiver started, the table's
-  definitions. The shadow's own come from its pipeline and tap.
+  `data_symbol` (which fires only in a data unit): `locked` if one came
+  within `LOCK_HOLD_SAMPLES` = 2,400 (100 ms; a CC's sync gaps are 5 ms, a
+  voice coast about 7 ms, a missed LDU 180 ms), else `searching` (also a
+  voice channel between transmissions). This is symbol framing, not the
+  follower's lock.
+- **Losses**, one definition for live, twin and shadow, counted from the
+  receiver's (or the inspection's) start: CC, transitions of the 100 ms
+  detector from locked to searching; voice, the `VoiceQualityTap`'s
+  `sync_losses` (transmissions that missed an LDU), since the detector
+  cannot tell a loss from the end of a transmission.
 
 ## 7. Safety, determinism, cost
 
 - **No mutable path to live objects.** `ReceiverView` stays all shared
-  references; the shadow owns its pipeline, tap and probe, and `tap` and
-  `extract` take `&Channelizer`. Nothing under `dsp/`, `p25/`, `vocoder/`,
-  `params/` or `pipeline.rs` changes.
+  references; the chains own their pipelines, taps and probes, and read
+  the live pipeline only to seed. The shadow's carrier estimate never
+  reaches `update_lo_error`, `heartbeat.record_carrier` or
+  `ChannelManager::set_lo_error` (tested: the LO ppm is unchanged with a
+  session open). Nothing under `dsp/`, `p25/`, `vocoder/`, `params/` or
+  `pipeline.rs` changes.
+- **No panic inline.** A chain runs on the live thread, so a panic would
+  take the live receiver with it: a test builds and runs a chain at every
+  knob's safe minimum and maximum, singly, on synthetic CQPSK and C4FM.
 - **Listeners.** Live params are compile-time; no command reaches them.
-  **Determinism.** In file mode the comparison is the same every run; the
+- **Determinism.** In file mode the totals are the same every run; the
   4 Hz readouts depend on thread timing, like the voice scopes'.
-- **Cost.** No session: one `Option` check per block, no thread, tap or
-  copy. A session: a copy or one tap extraction per block on the decode
-  thread, and one 24 kHz pipeline on the shadow thread.
+- **Cost.** No session: one `Option` check per block or batch. A session:
+  two 24 kHz pipelines on the thread of the receiver they shadow.
 
 ## 8. Tests and measurements (the implementer delivers)
 
@@ -245,55 +256,78 @@ Tests: end to end in `tests/trunk_synthetic.rs`; unit, wire and hub tests.
 
 1. **Output byte identity:** stdout and call events equal with no flag, a
    subscriber without a session, and sessions on the voice channel and on
-   the CC with knobs changed at 1 s and 2 s and reset at 3 s.
-2. **Same IF:** the feed's voice tap yields the live batch's samples bit for
-   bit; the CC copy equals the live block.
-3. **No overrides, lockstep:** tune a knob to its live value before the
-   voice call starts (and before the first CC block): every shadow
-   per-second record, `FrameCounts`, symbol sum, sync loss and TSBK count
-   equals the live side's exactly.
-4. **A knob changes only the shadow:** an extreme `gardner.gain_mu` (0.05)
-   raises the shadow's phase error and timing rms; the live sums equal
-   those of the run without a session.
-5. **Refusals:** each reason in §4, including a C4FM knob on CQPSK, a
-   `decimation.*` key, inconsistent filter edges, NaN, and `too_fast`.
-6. **Lifecycle and cap:** every row of §2.3 (voice teardown, lockstep
-   restart on the next call, CC retune, a window-only change keeping the
-   session, the owner's disconnect ending it while another inspects); a
-   second tuner gets `shadow_busy`, and succeeds after the owner's reset.
-7. **Logging:** one captured `trunker::signal` line per change (param,
-   old, new); ring entries; no synthetic unit ID in any message.
-8. **#274 on the synthetic capture:** `tsbks` and `tsbk_per_s` match the
-   TSBKs injected; `locked` in the call, `searching` from 100 ms after the
-   terminator; an injected dropout gives `losses` = 1, live and shadow.
-9. **Protocol:** round trips, fixtures, TS; old-shape `info` and `inspect`
-   parse; knob ranges lie inside the registry's and hold the live values.
+   the CC with knobs changed at stream seconds 0.5 and 1 and reset after.
+2. **No effective override:** `costas.alpha` tuned to its live value
+   (the same on both profiles) before the decode: shadow == twin exactly
+   on both channels; twin == live in lockstep (TSBKs, frame counts and
+   the voice row's figures).
+3. **A knob changes only the shadow:** an extreme `gardner.gain_mu` (0.05)
+   changes the shadow's totals; the decode is unchanged.
+4. **Refusals:** each reason in §4, including a C4FM knob on CQPSK, a
+   `decimation.*` key, inconsistent filter edges, a low damping, an even
+   tap count, NaN.
+5. **Lifecycle:** every row of §2.3 (voice teardown, lockstep restart on
+   the next call, CC retune, a window-only change keeping the session, the
+   owner's disconnect ending it while another inspects); a second tuner
+   gets `shadow_busy`, and succeeds after the owner's reset.
+6. **Logging:** one captured `trunker::signal` line per change (param,
+   old, new); no synthetic unit ID in any message.
+7. **#274 on the synthetic capture:** `tsbks` and `tsbk_per_s` match the
+   TSBKs decoded; `locked` in the call, `searching` from 100 ms after it.
+8. **Every knob at its extremes** builds and runs without a panic.
+9. **Protocol:** round trips, fixtures, TS; old-shape `info`, `inspect` and
+   rows parse; knob ranges lie inside the registry's and hold the live
+   values.
 
 Measurements for the PR (release, cached decodes per CLAUDE.md):
-- RUSH1M paced with `--serve --signal-debug`: stdout byte-identical
-  with a session on the CC and on 852.7375 MHz, knobs moved during the run;
-  then full RUSH's digest.
-- No overrides, mid-stream session on the RUSH1M CC over 30 settled
-  seconds: MER within 0.2 dB and TSBK totals within 1% of live; on a voice
-  call started after the session: exact equality. Report both.
-- `agc.alpha` on a weak voice channel (`score.py --weak`), live against
-  shadow, as the worked example in TUNING.md's new "Shadow receiver"
-  section; no default changes from it.
-- User CPU on RUSH1M, ABBA: subscriber without a session against a session
-  on the CC (target at most +5%).
+- RUSH1M with `--serve --signal-debug`: stdout byte-identical with a
+  session on the CC, knobs moved during the run.
+- No overrides, mid-stream on the RUSH1M CC: shadow == twin exactly.
+- User CPU on RUSH1M, ABBA: a subscriber inspecting the CC without a
+  session against one with a session (target at most +5%).
 
 ## 9. Deferred
 
-Several sessions, more knobs, presets, a shadow IF clip download, the
-React panel; admin-only tuning behind the gateway is #258.
+Several sessions, more knobs (sync thresholds, soft-decision voice),
+presets, figures derived from the knobs (loop bandwidths, damping, time
+constants), a shadow IF clip download, the React panel; admin-only tuning
+behind the gateway is #258. The `agc.alpha` worked example on a weak voice
+channel waits for the panel.
 
 ## 10. Questions for the maintainer
 
 1. **Sessions outlive calls.** A voice session keeps its knobs across calls
-   on its frequency, the chain restarting in lockstep with each new call;
-   the issue's "destroyed on channel teardown" is applied to the chain, not
-   the knobs. Acceptable?
+   on its frequency, the chains restarting in lockstep with each new call;
+   the issue's "destroyed on channel teardown" applies to the chains, not
+   the knobs. (RF and Graybeard: yes.)
 2. **Read-only viewers.** Other subscribers inspecting the shadowed channel
-   see its readouts but cannot tune. Acceptable, or owner only?
-3. **Knob set.** Loops and the receive filter only this round; sync and
-   framing thresholds and soft-decision voice later. Agreed?
+   see its readouts but cannot tune. (Both: yes.)
+3. **Knob set.** Loops and the receive filter only this round. (Both: yes,
+   with §3's removals.)
+
+## 11. Review record
+
+**RF (accepted):** the reference twin (shadow compared with a twin started
+on the same block and seed, not with warm live); mid-stream seeding from
+the live AFC; `acquired_ms` at the first accepted NID; voice symbol sums at
+the chain's own quality events; CQPSK `mer_db` null under `rx_filter.*`
+overrides; one loss definition for all chains (CC detector transitions,
+voice tap losses) and `tsbk_per_s` over follower-locked seconds;
+`afc.coarse_blocks` and `costas.beta` dropped, `afc.costas_hold_symbols`
+voice only, acquisition-only labels; every range of the review; odd taps,
+the 500 Hz transition, RRC with edges, and the damping floor refused; the
+no-feedback test. Drops on either side need no voiding: inline, a dropped
+batch is dropped for live, twin and shadow alike. **Deferred:** the
+derived loop figures (§9).
+
+**Graybeard (accepted):** inline on the live thread, no shadow thread,
+queue, second tap, `ShadowBlock`, `ReceiverStart` or block alignment;
+cumulative totals; no profile in the session; tunes out of the receiver
+log ring, no `too_fast`, no `MAX_SHADOWS`; trimmed wire fields
+(`dropped_blocks`, the shadow's frame strip, `evm_pct`, `impaired_pct`,
+`profile` and `live` in the reply); the thin knob table (the registry's
+`doc`, no label, unit or step); session storage and `tune` /
+`tune_reset` on the subscription; the extremes smoke test. **Kept against
+the review:** `phase_error_deg` in `CompareSide`, because `mer_db` is null
+under filter overrides (RF 4); the twin, which costs one more pipeline
+but replaces the live-sums baseline and makes every comparison exact.
