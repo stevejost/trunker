@@ -18,6 +18,7 @@ The binary is `p25`. Its commands:
 - `listen`: a wire client that plays calls.
 - `monitor`: a TUI.
 - `devices`: list SDRs.
+- `find`: scan a capture or live band for P25 control channels and print a `trunk` command for each site.
 - `debug`: developer diagnostics and the tuning bench.
 
 The first target system is Sacramento SRRCS: P25 Phase 1, CQPSK simulcast, NAC 0x5FC. Its CC rotates among 852.350, 853.1875, 853.450 and 853.875 MHz.
