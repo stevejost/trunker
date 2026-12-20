@@ -1,9 +1,9 @@
-// The shared header: logo, the system pill, the main navigation. Only the
+// The shared header: logo, the system pill (the engine's system name,
+// the control channel and its NAC), the main navigation. Only the
 // Signal screen exists so far; the scanner's screens (#253, #255) show as
 // "coming soon".
 
-import { controlRow } from "../signal/table.ts";
-import { fixed, mhz } from "../signal/format.ts";
+import { controlRow, controlSummary } from "../signal/table.ts";
 import type { SignalState } from "../signal/store.ts";
 
 const NAVIGATION = ["Scanner", "Library", "History"] as const;
@@ -35,16 +35,13 @@ export function Header(props: { state: SignalState }) {
       </div>
       <div className="flex items-center gap-2 rounded-full border border-line bg-panel px-3 py-[5px]">
         <span className={`h-2 w-2 rounded-full ${status.dot} ${status.pulse ? "live-dot" : ""}`} aria-hidden="true" />
-        <span className="font-semibold">{state.system?.toUpperCase() ?? "trunker"}</span>
+        {/* The engine's --system name, from info; servers before #280 send none. */}
+        <span className="font-semibold">{state.info?.system ? state.info.system.toUpperCase() : "trunker"}</span>
         {/* Only the state is announced, not the figures that change every table. */}
         <span className="text-zinc-400" role="status" aria-live="polite">
           {status.word}
         </span>
-        {control !== null && (
-          <span className="font-mono text-xs text-zinc-400">
-            · CC {mhz(control.frequency_hz)} · {fixed(control.tsbk_per_s, 1)} msg/s
-          </span>
-        )}
+        {control !== null && <span className="font-mono text-xs text-zinc-400">· {controlSummary(control)}</span>}
       </div>
       <nav aria-label="Main" className="flex gap-0.5">
         {NAVIGATION.map((name) => (

@@ -117,6 +117,7 @@ const rows: ChannelRow[] = [
     crc_failures: 2,
     tsbks: 12_150,
     tsbk_per_s: 40.5,
+    nac: 0x5fc,
   },
   {
     frequency_hz: 851_012_500,
@@ -195,6 +196,7 @@ const signalEvents: Record<string, SignalEvent> = {
   "signal_info.bin": {
     type: "info",
     window: "5m",
+    system: "srrcs",
     device: "file",
     sample_rate_hz: 6_000_000,
     center_hz: 851_000_000,

@@ -529,6 +529,7 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             cc_frequency: self.cc.frequency,
             cc_tune: self.cc_tunes,
             cc_locked: self.cc_follower.is_locked(),
+            cc_nac: self.cc_follower.nac(),
             cc_pipeline: &self.cc.pipeline,
             cc_offset_hz: self.cc.offset_hz(),
             candidates: self.cc_follower.candidates(),

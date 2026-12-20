@@ -96,4 +96,10 @@ tsbks?: number,
  * TSBKs per second over the seconds the follower was locked on the
  * channel; control channel rows only, once it was locked.
  */
-tsbk_per_s?: number, };
+tsbk_per_s?: number, 
+/**
+ * The network access code (the NID's NAC, TIA-102.BAAA-B §7.5) of the
+ * control channel the follower locked on, 12 bits; the control
+ * channel row only, once the follower has locked.
+ */
+nac?: number, };

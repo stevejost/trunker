@@ -33,6 +33,14 @@
 //!   protocol: a server closes the connection on one. The length prefix is
 //!   redundant on a WebSocket, but keeping it means one encoder, one
 //!   decoder and one set of test fixtures for both transports.
+//! - **Signal-only WebSocket** (`--web`, path `/wire/signal`, #280): the
+//!   same protocol for the signal debugger, with no events and no audio.
+//!   A connection there gets the hello, heartbeats and, once it
+//!   subscribes, the signal feed (kinds 6 and 7); never kind 2 or 3, not
+//!   even the replay of open calls a connection starts with, so it never
+//!   sees a unit ID. `subscribe` and `subscribe_all` are ignored there.
+//!   The choice is made by the path because it must be made before the
+//!   server registers the connection, which is when that replay is sent.
 //!
 //! On either transport the server sends a heartbeat after
 //! [`HEARTBEAT_INTERVAL_MS`] with no other frame, so a client that hears

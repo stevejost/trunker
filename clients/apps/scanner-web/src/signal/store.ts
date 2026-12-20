@@ -1,11 +1,12 @@
 // The signal screen's state: wire messages in, a view snapshot out. No
 // React and no DOM, so the tests drive it with golden frames.
 //
-// Following TUNING.md ("Subscribing"): after each `hello` the page asks
-// for no audio (`subscribe` with no targets) and subscribes to the signal
-// feed; it ignores feed messages until `info`, keeps only the tables of its
-// window and the inspect events of its frequency, and may see a log entry
-// again after a reconnect. React re-renders from `snapshot` (about 5 times
+// Following TUNING.md ("Subscribing"): the page connects to the
+// signal-only endpoint, which sends no events and no audio (#280), and
+// after each `hello` subscribes to the signal feed; it ignores feed
+// messages until `info`, keeps only the tables of its window and the
+// inspect events of its frequency, and may see a log entry again after a
+// reconnect. React re-renders from `snapshot` (about 5 times
 // a second); the spectrum rows, 5 a second, go only to the canvases
 // (`subscribeData`), never through React.
 
@@ -52,8 +53,6 @@ export type Notice = { tone: "info" | "warning"; text: string };
 export type SignalState = {
   connection: ConnectionStatus;
   feed: FeedState;
-  /** The system name from the call events, once one is seen. */
-  system: string | null;
   window: SignalWindow;
   /** The channel this page inspects, in Hz. */
   inspectHz: number | null;
@@ -79,7 +78,6 @@ export type SignalState = {
 const INITIAL: SignalState = {
   connection: { state: "stopped" },
   feed: "offline",
-  system: null,
   window: "5m",
   inspectHz: null,
   paused: false,
@@ -143,10 +141,7 @@ export class SignalStore {
   onMessage(message: Message): void {
     switch (message.kind) {
       case "hello":
-        this.#subscribeAll();
-        return;
-      case "event":
-        if ("system" in message.event && message.event.system !== this.#live.system) this.#update({ system: message.event.system });
+        this.#onHello();
         return;
       case "signal_event":
         this.#onSignalEvent(message.event);
@@ -157,8 +152,8 @@ export class SignalStore {
         this.#notifyData();
         return;
       default:
-        // Audio (none asked for), heartbeats, commands and kinds newer
-        // than this page are not the signal screen's.
+        // Heartbeats, and events and audio, which the signal-only
+        // endpoint never sends, are not the signal screen's.
         return;
     }
   }
@@ -243,12 +238,11 @@ export class SignalStore {
     if (this.#unanswered === 0) this.#update({ pendingTunes: NO_PENDING_TUNES });
   }
 
-  #subscribeAll(): void {
+  #onHello(): void {
     // A fresh connection: the engine knows nothing of this page. The last
     // `info` stays until the next, so the screen keeps its layout.
     this.#forgetTunes();
     this.#update({ feed: "subscribing", table: null, inspect: null, frames: null, session: null, pendingTunes: NO_PENDING_TUNES });
-    this.#send({ type: "subscribe", targets: [] });
     this.#subscribeSignal();
   }
 

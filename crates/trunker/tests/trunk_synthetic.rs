@@ -649,6 +649,7 @@ impl EventSink for WithSignal {
 /// The signal feed for the synthetic capture.
 fn signal_control() -> Arc<SignalControl> {
     let setup = SignalSetup {
+        system: "srrcs".into(),
         device: "file".into(),
         sample_rate: SAMPLE_RATE,
         center: Frequency::from_hz(CENTER_HZ),

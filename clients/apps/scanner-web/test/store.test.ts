@@ -35,13 +35,10 @@ function liveHarness() {
 }
 
 describe("SignalStore", () => {
-  it("asks for no audio and subscribes to the feed after each hello", () => {
+  it("subscribes to the feed after each hello, and to nothing else", () => {
     const { store, sent } = harness();
     store.onMessage(message("hello"));
-    assert.deepEqual(sent, [
-      { type: "subscribe", targets: [] },
-      { type: "signal_subscribe", window: "5m", inspect_hz: FIXTURE_INSPECT_HZ },
-    ]);
+    assert.deepEqual(sent, [{ type: "signal_subscribe", window: "5m", inspect_hz: FIXTURE_INSPECT_HZ }]);
     assert.equal(store.getSnapshot().feed, "subscribing");
     store.onMessage(message("signal_info"));
     assert.equal(store.getSnapshot().feed, "live");
@@ -234,9 +231,11 @@ describe("SignalStore", () => {
     assert.equal(store.getSnapshot().log.length, 4);
   });
 
-  it("takes the system name from call events", () => {
+  it("takes the system name from info, and ignores events", () => {
     const { store } = liveHarness();
+    assert.equal(store.getSnapshot().info?.system, "srrcs");
+    const before = store.getSnapshot();
     store.onMessage(message("event_call_start"));
-    assert.equal(store.getSnapshot().system, "demo");
+    assert.equal(store.getSnapshot(), before, "an event changes nothing");
   });
 });

@@ -23,7 +23,7 @@ import {
 } from "../src/signal/knobs.ts";
 import { LOG_LIMIT, logChannel, logText, logTone, mergeLog } from "../src/signal/log.ts";
 import { READOUTS, readoutText } from "../src/signal/readouts.ts";
-import { controlRow, filterRows, roleView } from "../src/signal/table.ts";
+import { controlRow, controlSummary, filterRows, nacText, roleView } from "../src/signal/table.ts";
 import { signalEvent } from "./fixtures.ts";
 
 const knob = (overrides: Partial<Knob>): Knob => ({
@@ -80,6 +80,14 @@ describe("table", () => {
     assert.deepEqual(roleView({ ...idle!, role: "voice" }), { tag: "ENC", tone: "encrypted", text: "Talkgroup 300 · encrypted (algorithm 0x84), silent" });
     assert.equal(controlRow(table)?.tsbk_per_s, 40.5);
     assert.equal(controlRow(null), null);
+  });
+
+  it("sums up the control channel for the header, the NAC once locked (#280)", () => {
+    const control = controlRow(signalEvent("signal_table", "table"))!;
+    assert.equal(controlSummary(control), "CC 850.9875 · NAC 5FC · 40.5 msg/s");
+    const { nac: _nac, tsbk_per_s: _rate, ...unlocked } = control;
+    assert.equal(controlSummary(unlocked), `CC 850.9875 · ${EM_DASH} msg/s`);
+    assert.equal(nacText(0x29), "029");
   });
 });
 
