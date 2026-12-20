@@ -1,11 +1,12 @@
 # Scanner Clients Design: Gateway, Thin Clients and the Fat Client
 
 Date: 2026-12-20
-Status: draft for maintainer review. UX design (screens, controls, interaction)
-is the maintainer's call: this doc proposes architecture and lists the UX
-questions; it does not settle them.
-Issues: #184 (mobile), #204 (auth and profiles), #177 (focus model),
-#203 (signal page), #189 (archive), #147 (receiver puck), #205 (container).
+Status: accepted (maintainer, 2026-12-20): the architecture and the desktop
+mockups are approved. UX design (screens, controls, interaction) stays the
+maintainer's call; the phone layout and the focus-model UI are still open.
+Epic: #264, with one issue per task (see Phases). Related: #177 (focus
+model), #203 (signal page), #189 (archive), #147 (receiver puck).
+Mockups: `docs/mockups/scanner-clients/`.
 
 ## Problem
 
@@ -232,8 +233,9 @@ Capacitor, from the same bundle. Native work (#184):
 - staying connected in the background;
 - push notifications (later).
 
-**iOS background audio is the biggest risk in this design.** Spike it before
-building the mobile app.
+**Background audio with the screen locked is the biggest risk in this
+design**, on iOS most of all. Spike it before building the mobile app:
+Android first (#247, the device on hand), then iOS (#248).
 
 ## Library, scan lists and re-import
 
@@ -253,6 +255,8 @@ profile. Each user imports RadioReference data themselves: nothing imported
 by one user is served to another. A library keeps the values of its own last
 import plus the user's overrides. Everything is keyed by talkgroup number,
 never by name.
+Until the gateway exists, the library is stored on the device (#255);
+it moves into the profile with #260.
 
 **RadioReference import (maintainer, 2026-12-20):** the web service takes the
 application's API key plus the user's own RadioReference credentials (#206).
@@ -340,24 +344,31 @@ them, not just the clients:
 
 ## Phases
 
-Each phase is a round with the usual gates.
+Each phase is a round with the usual gates. The epic (#264) tracks them;
+issues inside a phase can run in parallel unless one says it depends on
+another.
 
-0. **Design.** This doc, then clickable mockups of the key screens on
-   `tools/web_mock.mjs`, for the maintainer to react to. Settle the UX
-   questions below.
-1. **Spikes**, in parallel: iOS background audio in a minimal Capacitor app;
-   browser Opus decoding across the target browsers.
-2. **Protocol convergence.** Wire over WebSocket with Opus on `--web`;
-   talkgroups and Investigate move into wire; TS types generated.
-3. **React scanner app** reaching parity with today's page, served by
-   `--web` on the LAN. The vanilla page retires when parity and its tests
-   are carried over.
-4. **Gateway MVP.** Engine link, client fan-out, OIDC, roles, profiles,
-   limits, TLS proxy, container (#205). First public exposure.
-5. **Mobile** (Capacitor), through the gateway.
-6. **Desktop fat client** (Tauri).
-7. **Later:** push notifications, focus model hold-busting (#177), archive
-   (#189), signal page (#203).
+0. **Design.** This doc and the desktop mockups (`docs/mockups/scanner-clients/`).
+   Done; the phone layout is #256.
+1. **Spikes:** Android background audio (#247) first, then iOS (#248);
+   Opus decoding in browsers and WebViews (#249).
+2. **Foundations and protocol convergence:** the `clients/` workspace and CI
+   (#245); TS types generated from wire (#246); wire over WebSocket with Opus
+   on `--web` (#250); talkgroups, Investigate and reserved auth and profile
+   messages in wire (#251).
+3. **React scanner on the LAN:** `client-core` (#252); scanner-web at parity,
+   retiring the vanilla page and web protocol v1 (#253); the `web-ui` Cargo
+   feature (#254); the library UI with device storage (#255); the phone
+   layout, designed with the maintainer (#256).
+4. **Gateway MVP, first public exposure:** engine link and fan-out (#257);
+   auth and roles (#204); content rules (#258); TLS, limits and operations
+   (#259); profiles (#260); container (#205).
+5. **Library on the gateway, and mobile:** RadioReference import and reviewed
+   re-import (#206); heard-on-air registry for the inbox (#262); managed
+   profiles (#261); the Capacitor app (#184).
+6. **Desktop fat client** (Tauri, #263).
+7. **Later:** push notifications (#184 step 3), focus model hold-busting
+   (#177), archive (#189), signal page (#203).
 
 ## Open questions for the maintainer
 
@@ -377,6 +388,6 @@ IDs go to operators and admins only. See "Decisions so far".
    hold-busting policies; instant replay) appears in the UI.
 4. ~~Multiple systems~~: one system per gateway for now (maintainer,
    2026-12-20); a gateway fed by several SDRs on different systems is later.
-5. Desktop mockups (desktop first): the Design canvas "trunker scanner UI",
-   boards "Scanner · desktop v2" and "Library". The re-import review and
-   inbox screens are not drawn yet.
+5. ~~Desktop mockups~~: approved (maintainer, 2026-12-20). The boards
+   (scanner, library, import, inbox, people and access) are in
+   `docs/mockups/scanner-clients/`. The phone layout is next (#256).

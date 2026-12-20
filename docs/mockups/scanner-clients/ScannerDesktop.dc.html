@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>trunker scanner · desktop v2</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#09090B}
+a{color:#E4E4E7}a:hover{color:#FFFFFF}
+button{font-family:inherit;cursor:pointer}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #FAFAFA;outline-offset:2px}
+.mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+@keyframes pulse{from{opacity:1}50%{opacity:0.35}to{opacity:1}}
+.live{animation:pulse 1.6s ease-in-out infinite}
+@media (prefers-reduced-motion: reduce){.live{animation:none}}
+</style>
+</helmet>
+<div style="min-height:100vh;background:#09090B;color:#F4F4F5;font-family:Inter,system-ui,sans-serif;font-size:14px;line-height:1.45">
+
+<header style="display:flex;flex-wrap:wrap;align-items:center;gap:20px;padding:12px 24px;border-bottom:1px solid #27272A;background:#0C0C0F">
+  <div style="display:flex;align-items:center;gap:10px">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#F4F4F5" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="2"></circle><path d="M8.5 8.5a5 5 0 0 0 0 7"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M5.6 5.6a9 9 0 0 0 0 12.8"></path><path d="M18.4 5.6a9 9 0 0 1 0 12.8"></path></svg>
+    <span style="font-weight:700;font-size:18px;letter-spacing:-0.01em">trunker</span>
+  </div>
+  <div style="display:flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid #27272A;border-radius:999px;background:#18181B">
+    <span class="live" style="width:8px;height:8px;border-radius:50%;background:#4ADE80"></span>
+    <span style="font-weight:600">SRRCS</span>
+    <span style="color:#A1A1AA">Live</span>
+    <sc-if value="{{ isAdmin }}" hint-placeholder-val="{{ false }}">
+      <span class="mono" style="color:#A1A1AA;font-size:12px">· CC 853.450 · 38 msg/s · 6 of 23 channels busy</span>
+    </sc-if>
+  </div>
+  <nav aria-label="Main" style="display:flex;gap:2px">
+    <a href="ScannerDesktop.dc.html" aria-current="page" style="padding:8px 14px;border-radius:8px;background:#27272A;color:#FAFAFA;text-decoration:none;font-weight:600">Scanner</a>
+    <a href="Library.dc.html" style="padding:8px 14px;border-radius:8px;color:#A1A1AA;text-decoration:none;font-weight:500">Library</a>
+    <a href="#recent" style="padding:8px 14px;border-radius:8px;color:#A1A1AA;text-decoration:none;font-weight:500">History</a>
+    <sc-if value="{{ isAdmin }}" hint-placeholder-val="{{ false }}">
+      <a href="Signal.dc.html" style="padding:8px 14px;border-radius:8px;color:#A1A1AA;text-decoration:none;font-weight:500">Signal</a>
+    </sc-if>
+  </nav>
+  <div style="flex:1"></div>
+  <div style="display:flex;align-items:center;gap:10px">
+    <button onClick="{{ toggleAllMuted }}" aria-pressed="{{ allMutedText }}" aria-label="Mute all audio" style="width:40px;height:40px;display:grid;place-items:center;border-radius:10px;border:1px solid #27272A;background:#18181B;color:{{ allMutedColor }}">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="{{ speakerPath }}"></path></svg>
+    </button>
+    <label for="vol" style="color:#A1A1AA;font-size:12px">Volume</label>
+    <input id="vol" type="range" min="0" max="100" value="70" style="width:110px;accent-color:#FAFAFA">
+  </div>
+  <button aria-label="Account and settings" style="display:flex;align-items:center;gap:10px;padding:5px 12px 5px 5px;border:1px solid #27272A;border-radius:999px;background:#18181B;color:#F4F4F5">
+    <span style="width:30px;height:30px;border-radius:50%;background:#3F3F46;display:grid;place-items:center;font-weight:700;font-size:12px">AR</span>
+    <span style="text-align:left;line-height:1.2"><span style="display:block;font-weight:600">Alex R.</span><span style="display:block;color:#A1A1AA;font-size:12px">{{ roleLabel }}</span></span>
+  </button>
+</header>
+
+<sc-if value="{{ showEmergency }}" hint-placeholder-val="{{ true }}">
+<div role="alert" style="display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding:12px 24px;background:#450A0A;border-bottom:1px solid #991B1B">
+  <span style="padding:4px 10px;border-radius:6px;background:#DC2626;color:#FFFFFF;font-weight:700;font-size:12px;letter-spacing:0.08em">EMERGENCY</span>
+  <span style="color:#FEE2E2;font-weight:600">Metro Fire Dispatch</span>
+  <span style="color:#FECACA">{{ emergencyDetail }}</span>
+  <div style="flex:1"></div>
+  <button onClick="{{ listenEmergency }}" style="padding:9px 16px;border-radius:10px;border:0;background:#FFFFFF;color:#450A0A;font-weight:700">Listen from the start</button>
+  <button onClick="{{ ackEmergency }}" style="padding:9px 16px;border-radius:10px;border:1px solid #F87171;background:transparent;color:#FEE2E2;font-weight:600">Dismiss</button>
+</div>
+</sc-if>
+
+<div style="max-width:1440px;margin:0 auto;display:flex;flex-wrap:wrap;gap:20px;padding:20px 24px;align-items:flex-start;box-sizing:border-box">
+
+  <aside aria-label="What you listen to" style="flex:1 1 260px;max-width:300px;display:flex;flex-direction:column;gap:16px">
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px">
+        <h2 style="margin:0;font-size:15px;font-weight:600">Scan lists</h2>
+        <a href="Library.dc.html" style="font-size:12px;font-weight:500">Edit in Library</a>
+      </div>
+      <p style="margin:0 0 8px;color:#A1A1AA;font-size:12px">What you want to hear. Turn several on at once.</p>
+      <sc-for list="{{ lists }}" as="l" hint-placeholder-count="5">
+        <button onClick="{{ l.toggle }}" aria-pressed="{{ l.pressed }}" style="display:flex;width:100%;align-items:flex-start;gap:12px;padding:10px 8px;border:0;border-radius:10px;background:transparent;color:#F4F4F5;text-align:left">
+          <span aria-hidden="true" style="flex:none;margin-top:2px;width:34px;height:20px;border-radius:999px;position:relative;{{ l.trackStyle }}"><span style="position:absolute;top:2px;width:16px;height:16px;border-radius:50%;{{ l.knobStyle }}"></span></span>
+          <span style="flex:1;min-width:0"><span style="display:block;font-weight:600">{{ l.name }}</span><span style="display:block;color:#A1A1AA;font-size:12px">{{ l.rule }}</span></span>
+          <span class="mono" style="color:#A1A1AA;font-size:12px;margin-top:2px">{{ l.count }}</span>
+        </button>
+      </sc-for>
+    </section>
+
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <h2 style="margin:0;font-size:15px;font-weight:600">Priority</h2>
+        <button style="padding:6px 10px;border-radius:8px;border:1px solid #3F3F46;background:transparent;color:#F4F4F5;font-size:12px;font-weight:600">+ Add</button>
+      </div>
+      <p style="margin:0 0 6px;color:#A1A1AA;font-size:12px">Priority calls play first. P1 cuts into a hold.</p>
+      <sc-for list="{{ priority }}" as="p" hint-placeholder-count="3">
+        <div style="display:flex;align-items:center;gap:10px;padding:7px 0;border-top:1px solid #27272A">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="#FDE047" stroke="#FDE047" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><polygon points="12 3 14.8 8.8 21 9.6 16.5 14 17.6 20.2 12 17.3 6.4 20.2 7.5 14 3 9.6 9.2 8.8 12 3"></polygon></svg>
+          <span style="flex:1;min-width:0">{{ p.name }}</span>
+          <button onClick="{{ p.cycle }}" aria-label="{{ p.levelLabel }}" class="mono" style="padding:3px 8px;border-radius:6px;border:1px solid #3F3F46;background:#27272A;color:#FDE047;font-size:12px;font-weight:600">{{ p.level }}</button>
+          <button onClick="{{ p.remove }}" aria-label="{{ p.removeLabel }}" style="width:28px;height:28px;display:grid;place-items:center;border:0;border-radius:8px;background:transparent;color:#A1A1AA">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+          </button>
+        </div>
+      </sc-for>
+    </section>
+
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px">
+      <h2 style="margin:0 0 8px;font-size:15px;font-weight:600">Avoided for now</h2>
+      <sc-for list="{{ avoided }}" as="a" hint-placeholder-count="1">
+        <div style="display:flex;align-items:center;gap:10px;padding:7px 0;border-top:1px solid #27272A">
+          <span style="flex:1;min-width:0">{{ a.name }}</span>
+          <span class="mono" style="color:#A1A1AA;font-size:12px">{{ a.left }}</span>
+          <button onClick="{{ a.remove }}" aria-label="{{ a.removeLabel }}" style="width:28px;height:28px;display:grid;place-items:center;border:0;border-radius:8px;background:transparent;color:#A1A1AA">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+          </button>
+        </div>
+      </sc-for>
+      <sc-if value="{{ noAvoided }}" hint-placeholder-val="{{ false }}">
+        <p style="margin:0;color:#A1A1AA;font-size:12px">Nothing avoided.</p>
+      </sc-if>
+      <h3 style="margin:14px 0 4px;font-size:13px;font-weight:600">Never listen</h3>
+      <p style="margin:0 0 4px;color:#A1A1AA;font-size:12px">Left out of every scan list, Everything included.</p>
+      <sc-for list="{{ never }}" as="n" hint-placeholder-count="1">
+        <div style="display:flex;align-items:center;gap:10px;padding:7px 0;border-top:1px solid #27272A">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#A1A1AA" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"></line></svg>
+          <span style="flex:1;min-width:0;color:#D4D4D8">{{ n.name }}</span>
+          <button onClick="{{ n.remove }}" aria-label="{{ n.removeLabel }}" style="width:28px;height:28px;display:grid;place-items:center;border:0;border-radius:8px;background:transparent;color:#A1A1AA">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+          </button>
+        </div>
+      </sc-for>
+    </section>
+  </aside>
+
+  <main style="flex:999 1 560px;min-width:0;display:flex;flex-direction:column;gap:20px">
+    <section aria-label="Now playing" style="background:#18181B;border:1px solid #27272A;border-radius:20px;padding:24px 28px 22px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:14px">
+      <div style="display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:8px">
+        <span style="display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:999px;font-size:12px;font-weight:700;letter-spacing:0.06em;{{ modeStyle }}">
+          <sc-if value="{{ isHeld }}" hint-placeholder-val="{{ false }}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg></sc-if>
+          <sc-if value="{{ isScanning }}" hint-placeholder-val="{{ true }}"><span class="live" style="width:8px;height:8px;border-radius:50%;background:#4ADE80"></span></sc-if>
+          {{ modeText }}
+        </span>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:8px;margin-top:4px">
+        <span style="padding:3px 8px;border-radius:6px;font-size:11px;font-weight:700;letter-spacing:0.08em;{{ now.svcStyle }}">{{ now.svcLabel }}</span>
+        <span style="color:#D4D4D8;font-weight:500">{{ now.dept }} · {{ now.tag }}</span>
+        <sc-if value="{{ now.isPriority }}" hint-placeholder-val="{{ true }}">
+          <span class="mono" style="padding:3px 8px;border-radius:6px;background:#27272A;color:#FDE047;font-size:11px;font-weight:600">★ {{ now.prio }}</span>
+        </sc-if>
+        <sc-if value="{{ now.emergency }}" hint-placeholder-val="{{ false }}">
+          <span style="padding:3px 8px;border-radius:6px;background:#DC2626;color:#FFFFFF;font-size:11px;font-weight:700;letter-spacing:0.08em">EMERGENCY</span>
+        </sc-if>
+      </div>
+      <h1 style="margin:0;font-size:44px;line-height:1.1;font-weight:700;letter-spacing:-0.025em">{{ now.tg }}</h1>
+      <div class="mono" style="color:#A1A1AA">{{ now.meta }}</div>
+
+      <div style="display:flex;align-items:flex-end;gap:4px;height:40px;margin:4px 0" aria-hidden="true">
+        <sc-for list="{{ meter }}" as="m" hint-placeholder-count="24">
+          <span style="width:6px;border-radius:3px;height:{{ m.h }};background:{{ m.c }}"></span>
+        </sc-for>
+      </div>
+      <div style="color:#A1A1AA;font-size:13px">{{ now.why }}</div>
+
+      <div style="display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:14px;margin-top:6px">
+        <button onClick="{{ replay }}" style="display:flex;align-items:center;gap:8px;height:52px;padding:0 20px;border-radius:999px;border:1px solid #3F3F46;background:#27272A;color:#F4F4F5;font-weight:600;font-size:15px">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"></path><polyline points="3 3 3 9 9 9"></polyline></svg>
+          Replay 10 s
+        </button>
+        <button onClick="{{ skip }}" style="display:flex;align-items:center;gap:10px;height:64px;padding:0 34px;border-radius:999px;border:0;background:#FAFAFA;color:#09090B;font-weight:700;font-size:17px">
+          Skip
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 4 15 12 5 20 5 4"></polygon><line x1="19" y1="5" x2="19" y2="19"></line></svg>
+        </button>
+        <button onClick="{{ holdTg }}" aria-pressed="{{ holdTgPressed }}" style="display:flex;align-items:center;gap:8px;height:52px;padding:0 20px;border-radius:999px;font-weight:600;font-size:15px;{{ holdTgStyle }}">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
+          {{ holdTgLabel }}
+        </button>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:8px">
+        <span style="color:#A1A1AA;font-size:12px;margin-right:2px">Hold wider:</span>
+        <button onClick="{{ holdDept }}" aria-pressed="{{ holdDeptPressed }}" style="padding:8px 14px;border-radius:999px;font-weight:600;font-size:13px;{{ holdDeptStyle }}">Department · {{ now.dept }}</button>
+        <button onClick="{{ holdList }}" aria-pressed="{{ holdListPressed }}" style="padding:8px 14px;border-radius:999px;font-weight:600;font-size:13px;{{ holdListStyle }}">Scan list · {{ now.listName }}</button>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:8px;padding-top:14px;margin-top:4px;border-top:1px solid #27272A;width:100%">
+        <button onClick="{{ togglePriority }}" aria-pressed="{{ prioPressed }}" style="display:flex;align-items:center;gap:8px;padding:9px 14px;border-radius:10px;border:1px solid #3F3F46;background:#18181B;color:#F4F4F5;font-weight:600">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="{{ starFill }}" stroke="#FDE047" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><polygon points="12 3 14.8 8.8 21 9.6 16.5 14 17.6 20.2 12 17.3 6.4 20.2 7.5 14 3 9.6 9.2 8.8 12 3"></polygon></svg>
+          {{ prioLabel }}
+        </button>
+        <button onClick="{{ toggleMuteTg }}" aria-pressed="{{ mutePressed }}" style="display:flex;align-items:center;gap:8px;padding:9px 14px;border-radius:10px;border:1px solid #3F3F46;background:#18181B;color:#F4F4F5;font-weight:600">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>
+          {{ muteLabel }}
+        </button>
+        <div style="position:relative">
+          <button onClick="{{ toggleAvoid }}" aria-expanded="{{ avoidOpenText }}" aria-haspopup="menu" style="display:flex;align-items:center;gap:8px;padding:9px 14px;border-radius:10px;border:1px solid #3F3F46;background:#18181B;color:#F4F4F5;font-weight:600">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"></line></svg>
+            Avoid talkgroup
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+          </button>
+          <sc-if value="{{ avoidOpen }}" hint-placeholder-val="{{ false }}">
+            <div role="menu" style="position:absolute;left:50%;transform:translateX(-50%);top:46px;z-index:5;width:250px;background:#27272A;border:1px solid #3F3F46;border-radius:14px;padding:6px;box-shadow:0 16px 40px rgba(0,0,0,0.5);text-align:left">
+              <div style="padding:8px 10px 6px;color:#A1A1AA;font-size:12px">Avoid {{ now.tg }}</div>
+              <sc-for list="{{ avoidOptions }}" as="o" hint-placeholder-count="4">
+                <button role="menuitem" onClick="{{ o.pick }}" style="display:block;width:100%;text-align:left;padding:10px;border:0;border-radius:8px;background:transparent;color:#F4F4F5">{{ o.label }}</button>
+              </sc-for>
+              <div style="height:1px;background:#3F3F46;margin:4px 6px"></div>
+              <button role="menuitem" onClick="{{ neverNow }}" style="display:block;width:100%;text-align:left;padding:10px;border:0;border-radius:8px;background:transparent;color:#FCA5A5;font-weight:600">Never listen to this talkgroup</button>
+            </div>
+          </sc-if>
+        </div>
+      </div>
+
+      <sc-if value="{{ showToast }}" hint-placeholder-val="{{ false }}">
+        <div role="status" style="width:100%;box-sizing:border-box;padding:10px 14px;border-radius:10px;background:#27272A;color:#F4F4F5;font-size:13px">{{ toast }}</div>
+      </sc-if>
+    </section>
+
+    <section id="recent" style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px 18px">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px">
+        <h2 style="margin:0;font-size:15px;font-weight:600">Recent calls</h2>
+        <span style="color:#A1A1AA;font-size:12px">Kept 24 hours · replay any call from its start</span>
+      </div>
+      <sc-for list="{{ recent }}" as="r" hint-placeholder-count="5">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:10px 0;border-top:1px solid #27272A">
+          <span class="mono" style="color:#A1A1AA;width:66px">{{ r.at }}</span>
+          <span style="padding:2px 7px;border-radius:6px;font-size:10px;font-weight:700;letter-spacing:0.08em;{{ r.svcStyle }}">{{ r.svcLabel }}</span>
+          <span style="font-weight:600;flex:1 1 160px;min-width:0">{{ r.tg }} <span style="color:#A1A1AA;font-weight:400">· {{ r.dept }}</span></span>
+          <span class="mono" style="color:#A1A1AA;font-size:12px">{{ r.unitText }}</span>
+          <span class="mono" style="width:44px;text-align:right">{{ r.dur }}</span>
+          <button onClick="{{ r.play }}" aria-label="{{ r.playLabel }}" style="display:flex;align-items:center;gap:6px;padding:6px 12px;border-radius:8px;border:1px solid #3F3F46;background:#27272A;color:#F4F4F5;font-weight:600;font-size:13px">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
+            Play
+          </button>
+        </div>
+      </sc-for>
+    </section>
+  </main>
+
+  <aside aria-label="Active now" style="flex:1 1 300px;max-width:380px;display:flex;flex-direction:column;gap:16px">
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px">
+        <h2 style="margin:0;font-size:15px;font-weight:600">Active now</h2>
+        <span style="color:#A1A1AA;font-size:12px">{{ activeCount }}</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px">
+        <sc-for list="{{ calls }}" as="c" hint-placeholder-count="7">
+          <div style="display:flex;gap:10px;align-items:flex-start;padding:10px;border-radius:12px;{{ c.rowStyle }}">
+            <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:3px">
+              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px">
+                <span style="padding:2px 6px;border-radius:5px;font-size:10px;font-weight:700;letter-spacing:0.08em;{{ c.svcStyle }}">{{ c.svcLabel }}</span>
+                <span style="font-weight:600">{{ c.tg }}</span>
+                <sc-if value="{{ c.emergency }}" hint-placeholder-val="{{ false }}"><span style="padding:2px 6px;border-radius:5px;background:#DC2626;color:#FFFFFF;font-size:10px;font-weight:700;letter-spacing:0.06em">EMERGENCY</span></sc-if>
+                <sc-if value="{{ c.isPriority }}" hint-placeholder-val="{{ false }}"><span class="mono" style="color:#FDE047;font-size:11px;font-weight:600">★ {{ c.prio }}</span></sc-if>
+              </div>
+              <div style="color:#A1A1AA;font-size:12px">{{ c.sub }}</div>
+              <sc-if value="{{ c.hasPatch }}" hint-placeholder-val="{{ false }}">
+                <div style="display:flex;align-items:center;gap:6px;color:#D4D4D8;font-size:12px">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"></path><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"></path></svg>
+                  {{ c.patch }}
+                </div>
+              </sc-if>
+              <div style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:{{ c.statusColor }}">
+                <span style="width:7px;height:7px;border-radius:50%;background:{{ c.statusColor }}"></span>{{ c.status }}
+              </div>
+            </div>
+            <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px">
+              <span class="mono" style="color:#D4D4D8;font-size:12px">{{ c.time }}</span>
+              <sc-if value="{{ c.canListen }}" hint-placeholder-val="{{ true }}">
+                <button onClick="{{ c.listen }}" aria-label="{{ c.listenLabel }}" style="padding:5px 10px;border-radius:8px;border:1px solid #3F3F46;background:#27272A;color:#F4F4F5;font-size:12px;font-weight:600">Listen</button>
+              </sc-if>
+            </div>
+          </div>
+        </sc-for>
+      </div>
+    </section>
+  </aside>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"role":{"editor":"enum","options":["listener","operator","admin"],"default":"listener","section":"Viewed as"},"$preview":{"width":1440,"height":1300}}'>
+class Component extends DCLogic {
+  constructor(p) {
+    super(p);
+    this.state = {
+      nowId: 'c2', reason: 'priority', hold: null, acked: false, avoidOpen: false, toast: '', allMuted: false,
+      lists: { disp: true, fire: true, law: true, ems: false, all: false },
+      mutedTg: {},
+      priority: [
+        { num: 4101, name: 'Sheriff Dispatch', level: 'P1' },
+        { num: 4205, name: 'Metro Fire Dispatch', level: 'P1' },
+        { num: 4312, name: 'Police Ops 2', level: 'P2' },
+      ],
+      avoided: [{ num: 4520, name: 'Public Works Ops', left: '47 min left' }],
+      never: [{ num: 4950, name: 'Parking Enforcement' }],
+    };
+  }
+
+  listDefs() {
+    return [
+      { key: 'disp', name: 'Dispatch', rule: 'Law, Fire and EMS Dispatch · every department', count: '12' },
+      { key: 'fire', name: 'Metro + City Fire', rule: 'Metro Fire, City Fire · Dispatch and Tac', count: '9' },
+      { key: 'law', name: 'Law tac', rule: 'Sheriff, City Police · Law Tac', count: '14' },
+      { key: 'ems', name: 'EMS', rule: 'County EMS · every type', count: '6' },
+      { key: 'all', name: 'Everything', rule: 'Every call, including talkgroups not in your library', count: 'all' },
+    ];
+  }
+
+  callData() {
+    return [
+      { id: 'c1', num: 4205, tg: 'Metro Fire Dispatch', dept: 'Metro Fire', tag: 'Fire Dispatch', svc: 'fire', unit: '1077', ch: '851.3250', time: '0:03', lists: ['disp', 'fire'], emergency: true },
+      { id: 'c2', num: 4101, tg: 'Sheriff Dispatch', dept: 'Sheriff', tag: 'Law Dispatch', svc: 'law', unit: '1042', ch: '852.4625', time: '0:07', lists: ['disp'] },
+      { id: 'c3', num: 4140, tg: 'Sheriff Ops 1', dept: 'Sheriff', tag: 'Law Tac', svc: 'law', unit: '1088', ch: '853.6125', time: '0:12', lists: ['law'], patch: 'Patched with Metro Fire Tac 3' },
+      { id: 'c4', num: 4388, tg: 'Investigations', dept: 'Sheriff', tag: 'Law Tac', svc: 'law', unit: '', ch: '852.2500', time: '0:21', lists: ['law'], encrypted: true },
+      { id: 'c5', num: 4312, tg: 'Police Ops 2', dept: 'City Police', tag: 'Law Tac', svc: 'law', unit: '1110', ch: '851.8250', time: '0:04', lists: ['law'] },
+      { id: 'c6', num: 4610, tg: 'EMS Med 4', dept: 'County EMS', tag: 'EMS Tac', svc: 'ems', unit: '1150', ch: '852.0125', time: '0:09', lists: ['ems'] },
+      { id: 'c7', num: 4977, tg: 'Talkgroup 4977', dept: 'Not in your library', tag: 'Unknown', svc: 'unknown', unit: '1203', ch: '851.6500', time: '0:02', lists: [] },
+    ];
+  }
+
+  svc(key) {
+    const s = {
+      law: ['LAW', 'background:#172554;color:#93C5FD'],
+      fire: ['FIRE', 'background:#431407;color:#FDBA74'],
+      ems: ['EMS', 'background:#042F2E;color:#5EEAD4'],
+      other: ['OTHER', 'background:#27272A;color:#D4D4D8'],
+      unknown: ['UNKNOWN', 'background:#27272A;color:#D4D4D8'],
+    }[key];
+    return { svcLabel: s[0], svcStyle: s[1] };
+  }
+
+  say(toast, extra) { this.setState({ toast, avoidOpen: false, ...(extra || {}) }); }
+
+  callStatus(c, now, st, prioOf, showUnits) {
+    const avoided = st.avoided.some((a) => a.num === c.num);
+    const never = st.never.some((n) => n.num === c.num);
+    const inLists = st.lists.all || c.lists.some((k) => st.lists[k]);
+    const held = !st.hold || (st.hold === 'tg' && c.num === now.num) || (st.hold === 'dept' && c.dept === now.dept)
+      || (st.hold === 'list' && c.lists.includes(now.lists[0]));
+    if (c.encrypted) return ['Encrypted · no audio', '#A78BFA', false];
+    if (c.id === now.id) return [st.allMuted ? 'Playing · muted' : 'Playing', '#4ADE80', false];
+    if (never) return ['Never listen', '#A1A1AA', true];
+    if (avoided) return ['Avoided', '#A1A1AA', true];
+    if (st.mutedTg[c.num]) return ['Talkgroup muted', '#A1A1AA', true];
+    if (!inLists) return ['Not in your scan lists', '#A1A1AA', true];
+    if (!held && !(c.emergency || prioOf(c.num) === 'P1')) return ['Outside your hold', '#A1A1AA', true];
+    return ['Waiting', '#D4D4D8', false];
+  }
+
+  renderVals() {
+    const st = this.state;
+    const role = this.props.role ?? 'listener';
+    const showUnits = role !== 'listener';
+    const isAdmin = role === 'admin';
+    const defs = this.listDefs();
+    const data = this.callData();
+    const prioOf = (num) => { const p = st.priority.find((x) => x.num === num); return p ? p.level : ''; };
+    const nowRaw = data.find((c) => c.id === st.nowId) || data[1];
+    const listName = (defs.find((d) => d.key === nowRaw.lists[0]) || { name: 'Everything' }).name;
+    const onLists = defs.filter((d) => st.lists[d.key] && nowRaw.lists.includes(d.key)).map((d) => d.name);
+    const why = {
+      priority: 'Playing first: ' + (prioOf(nowRaw.num) || 'priority') + ' talkgroup',
+      picked: 'You picked this call',
+      emergency: 'Emergency · playing from its start, catching up at 1.25×',
+      replay: 'Replaying from the start',
+    }[st.reason] + (onLists.length ? ' · on ' + onLists.join(', ') : '');
+    const now = { ...nowRaw, ...this.svc(nowRaw.svc), listName,
+      prio: prioOf(nowRaw.num), isPriority: !!prioOf(nowRaw.num),
+      meta: 'TG ' + nowRaw.num + (showUnits && nowRaw.unit ? ' · unit ' + nowRaw.unit : '') + ' · ' + nowRaw.ch + ' MHz · ' + nowRaw.time,
+      why };
+
+    const order = { Playing: 0, 'Playing · muted': 0, Waiting: 2 };
+    const calls = data.map((c) => {
+      const [status, statusColor, dim] = this.callStatus(c, now, st, prioOf, showUnits);
+      const subParts = [c.dept, c.tag];
+      if (showUnits && c.unit) subParts.push('unit ' + c.unit);
+      return { ...c, ...this.svc(c.svc), status, statusColor,
+        prio: prioOf(c.num), isPriority: !!prioOf(c.num), hasPatch: !!c.patch,
+        sub: subParts.join(' · '),
+        rank: c.emergency ? -1 : (order[status] ?? 3),
+        rowStyle: c.id === now.id ? 'background:#1F2A22;border:1px solid #166534' : (dim ? 'background:#141417;border:1px solid #1F1F23;opacity:0.75' : 'background:#1F1F23;border:1px solid #27272A'),
+        canListen: !c.encrypted && c.id !== now.id,
+        listenLabel: 'Listen to ' + c.tg,
+        listen: () => this.say('Listening to ' + c.tg + '. Skip returns you to scanning.', { nowId: c.id, reason: 'picked' }),
+      };
+    }).sort((a, b) => a.rank - b.rank);
+
+    const lists = defs.map((d) => {
+      const on = !!st.lists[d.key];
+      return { ...d, pressed: on ? 'true' : 'false',
+        trackStyle: on ? 'background:#FAFAFA' : 'background:#3F3F46',
+        knobStyle: on ? 'left:16px;background:#09090B' : 'left:2px;background:#A1A1AA',
+        toggle: () => this.setState({ lists: { ...st.lists, [d.key]: !on } }) };
+    });
+
+    const priority = st.priority.map((p) => ({ ...p,
+      levelLabel: p.name + ' is ' + p.level + '. Change level',
+      removeLabel: 'Remove ' + p.name + ' from priority',
+      cycle: () => this.setState({ priority: st.priority.map((x) => x.num === p.num ? { ...x, level: x.level === 'P1' ? 'P2' : x.level === 'P2' ? 'P3' : 'P1' } : x) }),
+      remove: () => this.setState({ priority: st.priority.filter((x) => x.num !== p.num) }) }));
+    const avoided = st.avoided.map((a) => ({ ...a, removeLabel: 'Stop avoiding ' + a.name,
+      remove: () => this.setState({ avoided: st.avoided.filter((x) => x.num !== a.num) }) }));
+    const never = st.never.map((n) => ({ ...n, removeLabel: 'Listen to ' + n.name + ' again',
+      remove: () => this.setState({ never: st.never.filter((x) => x.num !== n.num) }) }));
+
+    const avoidOptions = [['For 15 minutes', '15 min left'], ['For 1 hour', '60 min left'], ['For 4 hours', '4 h left'], ['Until tomorrow morning', 'until 6:00']]
+      .map(([label, left]) => ({ label, pick: () => this.say(now.tg + ' avoided ' + label.toLowerCase() + '.',
+        { avoided: [{ num: now.num, name: now.tg, left }, ...st.avoided.filter((a) => a.num !== now.num)], nowId: 'c3', reason: 'picked', hold: null }) }));
+
+    const meter = [8, 14, 22, 30, 36, 40, 34, 26, 32, 38, 40, 30, 22, 28, 34, 26, 18, 12, 20, 14, 10, 8, 6, 4]
+      .map((h, i) => ({ h: (st.allMuted || st.mutedTg[now.num] ? 4 : h) + 'px', c: i > 18 ? '#3F3F46' : '#4ADE80' }));
+
+    const recent = [
+      { at: '17:42:10', tg: 'Police Ops 2', dept: 'City Police', svc: 'law', unit: '1110', dur: '0:09' },
+      { at: '17:41:55', tg: 'Sheriff Dispatch', dept: 'Sheriff', svc: 'law', unit: '1042', dur: '0:14' },
+      { at: '17:41:31', tg: 'Metro Fire Tac 3', dept: 'Metro Fire', svc: 'fire', unit: '1081', dur: '0:06' },
+      { at: '17:41:02', tg: 'County EMS Dispatch', dept: 'County EMS', svc: 'ems', unit: '1150', dur: '0:21' },
+      { at: '17:40:47', tg: 'Sheriff Ops 1', dept: 'Sheriff', svc: 'law', unit: '1088', dur: '0:05' },
+    ].map((r) => ({ ...r, ...this.svc(r.svc), unitText: showUnits ? 'unit ' + r.unit : '',
+      playLabel: 'Play ' + r.tg + ' call from ' + r.at,
+      play: () => this.say('Playing the ' + r.at + ' call on ' + r.tg + ' from its start.') }));
+
+    const holdLabels = { tg: 'talkgroup', dept: 'department · ' + now.dept, list: 'scan list · ' + listName };
+    const activeLists = defs.filter((d) => st.lists[d.key]).length;
+    const sel = 'border:1px solid #FAFAFA;background:#FAFAFA;color:#09090B';
+    const unsel = 'border:1px solid #3F3F46;background:#27272A;color:#F4F4F5';
+    const setHold = (lvl) => () => this.say(st.hold === lvl ? 'Hold released · scanning.' : 'Holding on ' + holdLabels[lvl] + '. Emergencies and P1 still cut in.', { hold: st.hold === lvl ? null : lvl });
+    const isPrio = !!prioOf(now.num);
+
+    return {
+      isAdmin, roleLabel: { listener: 'Listener', operator: 'Operator', admin: 'Admin' }[role],
+      now, calls, lists, priority, avoided, never, avoidOptions, meter, recent,
+      noAvoided: avoided.length === 0,
+      activeCount: data.length + ' calls · ' + data.filter((c) => c.encrypted).length + ' encrypted',
+      showEmergency: !st.acked,
+      emergencyDetail: (showUnits ? 'unit 1077 · ' : '') + 'started 3 s ago · your hold continues unless you listen',
+      listenEmergency: () => this.setState({ nowId: 'c1', reason: 'emergency', acked: true, toast: '' }),
+      ackEmergency: () => this.setState({ acked: true }),
+      isHeld: !!st.hold, isScanning: !st.hold,
+      modeText: st.hold ? 'HOLD · ' + holdLabels[st.hold].toUpperCase() : 'SCANNING · ' + activeLists + ' LISTS',
+      modeStyle: st.hold ? 'background:#FAFAFA;color:#09090B' : 'background:#052E16;color:#86EFAC',
+      holdTg: setHold('tg'), holdDept: setHold('dept'), holdList: setHold('list'),
+      holdTgPressed: st.hold === 'tg' ? 'true' : 'false', holdDeptPressed: st.hold === 'dept' ? 'true' : 'false', holdListPressed: st.hold === 'list' ? 'true' : 'false',
+      holdTgStyle: st.hold === 'tg' ? sel : unsel, holdDeptStyle: st.hold === 'dept' ? sel : unsel, holdListStyle: st.hold === 'list' ? sel : unsel,
+      holdTgLabel: st.hold === 'tg' ? 'Held · release' : 'Hold',
+      replay: () => this.say('Replaying the last 10 s of ' + now.tg + '.', { reason: 'replay' }),
+      skip: () => this.say('Skipped ' + now.tg + ' for 5 s · back to scanning.', { nowId: 'c5', reason: 'priority', hold: null }),
+      togglePriority: () => this.setState({ priority: isPrio ? st.priority.filter((p) => p.num !== now.num) : [...st.priority, { num: now.num, name: now.tg, level: 'P2' }] }),
+      prioPressed: isPrio ? 'true' : 'false', starFill: isPrio ? '#FDE047' : 'none',
+      prioLabel: isPrio ? 'Priority ' + prioOf(now.num) : 'Make priority',
+      toggleMuteTg: () => this.setState({ mutedTg: { ...st.mutedTg, [now.num]: !st.mutedTg[now.num] } }),
+      mutePressed: st.mutedTg[now.num] ? 'true' : 'false',
+      muteLabel: st.mutedTg[now.num] ? 'Talkgroup muted' : 'Mute talkgroup',
+      avoidOpen: !!st.avoidOpen, avoidOpenText: st.avoidOpen ? 'true' : 'false',
+      toggleAvoid: () => this.setState({ avoidOpen: !st.avoidOpen }),
+      neverNow: () => this.say(now.tg + ' will never play. Undo under Never listen.',
+        { never: [...st.never, { num: now.num, name: now.tg }], nowId: 'c3', reason: 'picked', hold: null }),
+      showToast: !!st.toast, toast: st.toast,
+      toggleAllMuted: () => this.setState({ allMuted: !st.allMuted }),
+      allMutedText: st.allMuted ? 'true' : 'false', allMutedColor: st.allMuted ? '#FCA5A5' : '#F4F4F5',
+      speakerPath: st.allMuted ? 'M23 9l-6 6M17 9l6 6' : 'M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14',
+    };
+  }
+}
+</script>
+</body>
+</html>
