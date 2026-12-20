@@ -867,7 +867,13 @@ fn run() -> Result<()> {
             let investigate = investigation.as_ref().map(Investigation::handle);
             let signal = signal_debug
                 .then(|| {
-                    signal_control(&sample_source, sample_rate, center_freq, modulation.into())
+                    signal_control(
+                        &system,
+                        &sample_source,
+                        sample_rate,
+                        center_freq,
+                        modulation.into(),
+                    )
                 })
                 .transpose()?;
             // --web serves the wire protocol at /wire, so it needs the
@@ -1504,9 +1510,11 @@ fn check_record_iq(record_iq: Option<&str>, file_input: bool) -> Result<()> {
     Ok(())
 }
 
-/// The signal feed (`--signal-debug`) for `source`, tuned to `center_hz`
-/// at `sample_rate` samples per second, for a `modulation` decode.
+/// The signal feed (`--signal-debug`) of system `system` for `source`,
+/// tuned to `center_hz` at `sample_rate` samples per second, for a
+/// `modulation` decode.
 fn signal_control(
+    system: &str,
     source: &SampleSource,
     sample_rate: u32,
     center_hz: u64,
@@ -1521,6 +1529,7 @@ fn signal_control(
         },
     );
     let setup = SignalSetup {
+        system: system.to_owned(),
         device,
         sample_rate,
         center: Frequency::from_hz(center_hz),

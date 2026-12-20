@@ -243,6 +243,7 @@ const STREAM_MS: u64 = 61_250;
 fn signal_info() -> SignalEvent {
     SignalEvent::Info(SignalInfo {
         window: SignalWindow::FiveMinutes,
+        system: "srrcs".into(),
         device: "file".into(),
         sample_rate_hz: 6_000_000,
         center_hz: 851_000_000,
@@ -313,6 +314,7 @@ fn signal_table() -> SignalEvent {
         crc_failures: 2,
         tsbks: Some(12_150),
         tsbk_per_s: Some(40.5),
+        nac: Some(0x5FC),
     };
     let voice = ChannelRow {
         frequency_hz: 851_012_500,
@@ -334,6 +336,7 @@ fn signal_table() -> SignalEvent {
         crc_failures: 0,
         tsbks: None,
         tsbk_per_s: None,
+        nac: None,
     };
     let encrypted = ChannelRow {
         frequency_hz: 851_037_500,
@@ -355,6 +358,7 @@ fn signal_table() -> SignalEvent {
         crc_failures: 0,
         tsbks: None,
         tsbk_per_s: None,
+        nac: None,
     };
     SignalEvent::Table(SignalTable {
         stream_ms: STREAM_MS,

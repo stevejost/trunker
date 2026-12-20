@@ -34,6 +34,11 @@ pub const PROTOCOL_NAME: &str = "trunker";
 /// `signal_unsubscribe` commands, which a server sends nothing for until
 /// a client asks. An old server logs them as malformed and keeps the
 /// connection; a new one ignores any command it does not know.
+///
+/// Still 1 after the signal-only endpoint (#280): `/wire/signal` speaks
+/// this protocol unchanged and only leaves frames out (no events, no
+/// audio), as a server on a quiet system would; and `info`'s `system` and the control row's `nac`
+/// are optional fields, which old clients ignore and new ones default.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// How long a server lets a connection go without a frame before it sends
@@ -220,7 +225,8 @@ impl<'de> Deserialize<'de> for CallEndReason {
 }
 
 /// A server-to-client event. Sent to every client regardless of
-/// subscriptions, so user interfaces can show all activity.
+/// subscriptions, so user interfaces can show all activity; never on a
+/// signal-only connection (`/wire/signal`, #280).
 ///
 /// An event type added by a later protocol revision deserializes as
 /// [`Event::Unknown`], which clients ignore.

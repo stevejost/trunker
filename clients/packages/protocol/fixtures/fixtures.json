@@ -277,7 +277,7 @@
       "file": "signal_info.bin",
       "kind": "signal_event",
       "kind_byte": 6,
-      "length": 916,
+      "length": 933,
       "message": {
         "center_hz": 851000000,
         "device": "file",
@@ -327,6 +327,7 @@
           "min_dbfs_hz": -150.0,
           "step_db": 0.5
         },
+        "system": "srrcs",
         "type": "info",
         "window": "5m"
       }
@@ -345,7 +346,7 @@
       "file": "signal_table.bin",
       "kind": "signal_event",
       "kind_byte": 6,
-      "length": 1186,
+      "length": 1197,
       "message": {
         "coverage_s": 61,
         "receiver": {
@@ -370,6 +371,7 @@
             "frequency_hz": 850987500,
             "impaired_pct": null,
             "mer_db": 21.3,
+            "nac": 1532,
             "offset_hz": 0.3,
             "on_s": 300,
             "phase_error_deg": 3.4,

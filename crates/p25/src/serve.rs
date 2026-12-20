@@ -1234,6 +1234,7 @@ mod tests {
         use trunker_wire::{SignalData, SpectrumRow};
 
         let feed = SignalControl::new(SignalSetup {
+            system: "srrcs".into(),
             device: "file".into(),
             sample_rate: 96_000,
             center: Frequency::from_hz(851_000_000),

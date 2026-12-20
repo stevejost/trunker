@@ -40,6 +40,11 @@ fn start_servers(tcp: bool) -> (WireSink, super::WebSink, SocketAddr) {
     } else {
         crate::serve::feed(SYSTEM.into(), None).unwrap()
     };
+    start_web(wire)
+}
+
+/// A web server whose `/wire` serves `wire`.
+fn start_web(wire: WireSink) -> (WireSink, super::WebSink, SocketAddr) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let table = TalkgroupTable::default();
@@ -49,7 +54,14 @@ fn start_servers(tcp: bool) -> (WireSink, super::WebSink, SocketAddr) {
 
 /// Open `/wire` and read the hello, after which the client is registered.
 fn connect(address: SocketAddr) -> Client {
-    let mut client = connect_raw(address);
+    connect_to(address, "/wire")
+}
+
+/// Open `path` and read the hello, after which the client is registered.
+fn connect_to(address: SocketAddr, path: &str) -> Client {
+    let stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    let (mut client, _) = tungstenite::client(format!("ws://{address}{path}"), stream).unwrap();
     let hello: Hello = next_frame(&mut client).json(FrameKind::Hello).unwrap();
     assert_eq!(
         hello,
@@ -481,5 +493,98 @@ fn the_largest_wire_frame_fits_a_message_and_a_larger_one_is_too_big() {
     assert_eq!(close.code, CloseCode::Size);
     wait_for_clients(&endpoint, 0);
     wire.shutdown();
+    web.shutdown();
+}
+
+/// `/wire/signal` (#280): the hello, then the signal feed it subscribes
+/// to and nothing else. A call open when it connects is not replayed, and
+/// the events, audio, patches and alerts after are not sent, whatever it
+/// asks; a `/wire` client beside it gets them all.
+#[test]
+fn a_signal_only_wire_client_gets_the_feed_and_no_events_or_audio() {
+    use trunker::signal::{SignalControl, SignalOutput, SignalSetup};
+    use trunker_wire::{SignalData, SignalEvent, SignalWindow, SpectrumRow};
+
+    let feed = SignalControl::new(SignalSetup {
+        system: SYSTEM.into(),
+        device: "file".into(),
+        sample_rate: 96_000,
+        center: Frequency::from_hz(FREQUENCY_HZ),
+        passband: trunker::sdr::passband::Passband::Flat,
+        modulation: trunker::pipeline::Modulation::Cqpsk,
+    })
+    .unwrap();
+    let wire = crate::serve::feed(SYSTEM.into(), Some(Arc::new(feed))).unwrap();
+    let (mut wire, web, address) = start_web(wire);
+    let endpoint = wire.endpoint();
+    wire.handle_call(&start(1, 100));
+    let mut signal = connect_to(address, "/wire/signal");
+    let mut plain = connect(address);
+    expect_call_start(&mut plain, 1);
+    wait_for_clients(&endpoint, 2);
+
+    send_command(&mut signal, &Command::SubscribeAll);
+    send_command(
+        &mut signal,
+        &Command::SignalSubscribe {
+            window: SignalWindow::ThirtySeconds,
+            inspect_hz: None,
+        },
+    );
+    let signal_event = |client: &mut Client| -> SignalEvent {
+        next_frame(client).json(FrameKind::SignalEvent).unwrap()
+    };
+    let SignalEvent::Info(info) = signal_event(&mut signal) else {
+        panic!("expected info");
+    };
+    assert_eq!(info.system, SYSTEM);
+    assert!(matches!(signal_event(&mut signal), SignalEvent::Log { .. }));
+
+    wire.handle_patch(&patch(true));
+    wire.handle_clear_the_air(&clear_the_air(true));
+    wire.handle_call(&start(2, 200));
+    for sequence in 0..3 {
+        wire.handle_call(&audio(1, sequence));
+    }
+    wire.handle_call(&end(1));
+    wire.handle_call(&end(2));
+    let rows: Vec<SpectrumRow> = (0..2)
+        .map(|index| SpectrumRow {
+            stream_ms: 200 * index,
+            levels: vec![7, 8, 9],
+        })
+        .collect();
+    for row in &rows {
+        wire.handle_signal(&SignalOutput::Spectrum(row.clone()));
+    }
+
+    for row in rows {
+        let frame = next_frame(&mut signal);
+        assert_eq!(frame.kind, FrameKind::SignalData, "nothing before the feed");
+        assert_eq!(
+            SignalData::from_payload(&frame.payload).unwrap(),
+            SignalData::Spectrum(row)
+        );
+    }
+    let kinds: Vec<FrameKind> = (0..8).map(|_| next_frame(&mut plain).kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            FrameKind::Event, // patch_started
+            FrameKind::Event, // clear_the_air_started
+            FrameKind::Event, // call_start 2
+            FrameKind::Audio,
+            FrameKind::Audio,
+            FrameKind::Audio, // the last block, before its end
+            FrameKind::Event, // call_end 1
+            FrameKind::Event, // call_end 2
+        ],
+        "the /wire client gets everything"
+    );
+    wire.shutdown();
+    let Message::Close(Some(close)) = next_message(&mut signal) else {
+        panic!("expected a close frame: nothing else was queued");
+    };
+    assert_eq!(close.code, CloseCode::Away);
     web.shutdown();
 }

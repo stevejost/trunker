@@ -14,6 +14,7 @@ import {
   CLOSE_SERVER_SILENT,
   CONNECT_TIMEOUT_MS,
   DEFAULT_BACKOFF,
+  SIGNAL_WIRE_PATH,
   SILENCE_TIMEOUT_MS,
   WireConnection,
   backoffDelay,
@@ -126,6 +127,10 @@ describe("wireUrl", () => {
   it("is the page's own host, wss under https", () => {
     assert.equal(wireUrl({ protocol: "http:", host: "scanner.lan:8080" }), "ws://scanner.lan:8080/wire");
     assert.equal(wireUrl({ protocol: "https:", host: "example.org" }), "wss://example.org/wire");
+  });
+
+  it("names the signal-only endpoint", () => {
+    assert.equal(wireUrl({ protocol: "http:", host: "scanner.lan:8080" }, SIGNAL_WIRE_PATH), "ws://scanner.lan:8080/wire/signal");
   });
 });
 

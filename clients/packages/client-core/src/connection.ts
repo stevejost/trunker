@@ -81,7 +81,7 @@ export type Timers = {
 
 /** What a connection needs. */
 export type ConnectionOptions = {
-  /** The `ws:` or `wss:` URL of `/wire`. */
+  /** The `ws:` or `wss:` URL of `/wire` or `/wire/signal`. */
   url: string;
   /** Every decoded message, `hello` first on each connection. */
   onMessage: (message: Message) => void;
@@ -104,9 +104,18 @@ function openWebSocket(url: string): SocketLike {
   return new WebSocket(url) as unknown as SocketLike;
 }
 
-/** The `/wire` URL of the page's own origin: same host, `wss:` under HTTPS. */
-export function wireUrl(location: { protocol: string; host: string }): string {
-  return `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/wire`;
+/** The trunker-wire endpoint: every event, and audio by subscription. */
+export const WIRE_PATH = "/wire";
+
+/**
+ * The signal-only endpoint (#280): the hello, heartbeats and the signal
+ * feed once subscribed; never an event or audio, so never a unit ID.
+ */
+export const SIGNAL_WIRE_PATH = "/wire/signal";
+
+/** The URL of `path` (by default `/wire`) on the page's own origin: same host, `wss:` under HTTPS. */
+export function wireUrl(location: { protocol: string; host: string }, path: string = WIRE_PATH): string {
+  return `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${path}`;
 }
 
 /** One logical connection to `/wire`, reopened until stopped. */

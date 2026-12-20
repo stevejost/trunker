@@ -13,6 +13,12 @@ export type SignalInfo = {
  */
 window: SignalWindow, 
 /**
+ * The operator-assigned system name (`--system`), as in call events:
+ * a signal-only connection gets no call events to learn it from.
+ * Empty from servers before #280.
+ */
+system: string, 
+/**
  * The radio's driver and model, or `"file"`. Never a path or a serial
  * number.
  */

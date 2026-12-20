@@ -4,7 +4,7 @@
 
 import type { ChannelRow, SignalTable } from "@trunker/protocol";
 
-import { fixed } from "./format.ts";
+import { fixed, mhz } from "./format.ts";
 
 /** The table's filters, as on the board. */
 export type ChannelFilter = "all" | "busy" | "impaired";
@@ -62,6 +62,20 @@ export function roleView(row: ChannelRow): { tag: string; tone: RoleTone; text: 
 /** The control channel's row, if the table has one. */
 export function controlRow(table: SignalTable | null): ChannelRow | null {
   return table?.rows.find((row) => row.role === "control") ?? null;
+}
+
+/** A NAC as the board writes it: three hex digits, "5FC". */
+export function nacText(nac: number): string {
+  return nac.toString(16).toUpperCase().padStart(3, "0");
+}
+
+/**
+ * The header pill's figures from the control channel's row: "CC 853.4500
+ * · NAC 5FC · 38.0 msg/s". The NAC shows once the follower has locked.
+ */
+export function controlSummary(row: ChannelRow): string {
+  const nac = row.nac === undefined ? null : `NAC ${nacText(row.nac)}`;
+  return join([`CC ${mhz(row.frequency_hz)}`, nac, `${fixed(row.tsbk_per_s, 1)} msg/s`]);
 }
 
 function hex(value: number): string {

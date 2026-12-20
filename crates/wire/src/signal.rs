@@ -155,6 +155,11 @@ pub enum SignalEvent {
 pub struct SignalInfo {
     /// The window the subscription asked for.
     pub window: SignalWindow,
+    /// The operator-assigned system name (`--system`), as in call events:
+    /// a signal-only connection gets no call events to learn it from.
+    /// Empty from servers before #280.
+    #[serde(default)]
+    pub system: String,
     /// The radio's driver and model, or `"file"`. Never a path or a serial
     /// number.
     pub device: String,
@@ -413,6 +418,12 @@ pub struct ChannelRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub tsbk_per_s: Option<f64>,
+    /// The network access code (the NID's NAC, TIA-102.BAAA-B §7.5) of the
+    /// control channel the follower locked on, 12 bits; the control
+    /// channel row only, once the follower has locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub nac: Option<u16>,
 }
 
 /// Whether an inspected frequency has a receiver.
@@ -887,7 +898,7 @@ mod tests {
         let SignalEvent::Info(info) = info else {
             panic!("{info:?}");
         };
-        assert_eq!(info.knobs, None);
+        assert_eq!((info.knobs, info.system.as_str()), (None, ""));
         let inspect: SignalInspect = serde_json::from_value(serde_json::json!({
             "stream_ms": 0, "frequency_hz": 851012500, "state": "receiving",
             "profile": "voice", "modulation": "cqpsk", "readouts": {},
@@ -903,7 +914,7 @@ mod tests {
             "corrected_bits_per_min": null, "crc_failures": 0
         }))
         .unwrap();
-        assert_eq!((row.tsbks, row.tsbk_per_s), (None, None));
+        assert_eq!((row.tsbks, row.tsbk_per_s, row.nac), (None, None, None));
     }
 
     #[test]

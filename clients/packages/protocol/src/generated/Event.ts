@@ -10,7 +10,8 @@ import type { UnitId } from "./UnitId.ts";
 
 /**
  * A server-to-client event. Sent to every client regardless of
- * subscriptions, so user interfaces can show all activity.
+ * subscriptions, so user interfaces can show all activity; never on a
+ * signal-only connection (`/wire/signal`, #280).
  *
  * An event type added by a later protocol revision deserializes as
  * [`Event::Unknown`], which clients ignore.

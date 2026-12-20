@@ -3,8 +3,9 @@
 //! Requests are parsed with `httparse` (already built for tungstenite's
 //! handshake). `GET /` and the page's four assets are answered from files
 //! compiled into the binary, and with the `web-ui` feature the React app's
-//! build under `/app/` (see `build.rs`); `GET /ws` (web protocol v1) or `GET /wire`
-//! (trunker-wire) with a valid WebSocket upgrade is answered with
+//! build under `/app/` (see `build.rs`); `GET /ws` (web protocol v1), `GET /wire`
+//! (trunker-wire) or `GET /wire/signal` (trunker-wire without events or
+//! audio) with a valid WebSocket upgrade is answered with
 //! `101 Switching Protocols`; anything else is `404`. Every response closes
 //! the connection, except the upgrade.
 
@@ -28,6 +29,10 @@ const WEBSOCKET_PATH: &str = "/ws";
 
 /// The WebSocket endpoint of trunker-wire.
 const WIRE_PATH: &str = "/wire";
+
+/// The WebSocket endpoint of trunker-wire without events or audio, for
+/// the signal debugger (#280).
+const SIGNAL_WIRE_PATH: &str = "/wire/signal";
 
 /// The only WebSocket version there is (RFC 6455 §4.1).
 const WEBSOCKET_VERSION: &str = "13";
@@ -196,6 +201,8 @@ pub enum Endpoint {
     WebV1,
     /// trunker-wire, one frame per binary message (`/wire`).
     Wire,
+    /// trunker-wire without events or audio (`/wire/signal`).
+    SignalWire,
 }
 
 /// What to answer a request with.
@@ -270,6 +277,7 @@ pub fn route(request: &Request) -> Route {
     match request.path.as_str() {
         WEBSOCKET_PATH => return upgrade_route(request, Endpoint::WebV1),
         WIRE_PATH => return upgrade_route(request, Endpoint::Wire),
+        SIGNAL_WIRE_PATH => return upgrade_route(request, Endpoint::SignalWire),
         _ => {}
     }
     let path = if request.path == WEB_UI_ROOT {
@@ -532,18 +540,26 @@ mod tests {
     }
 
     #[test]
-    fn wire_path_upgrades_to_the_wire_protocol_under_the_same_origin_rule() {
-        assert_eq!(
-            route(&request(&upgrade_request_to("/wire", ""))),
-            Route::Upgrade {
-                endpoint: Endpoint::Wire,
-                accept_key: SAMPLE_ACCEPT.into()
-            }
-        );
-        let cross = upgrade_request_to("/wire", "Origin: http://evil.example\r\n");
-        assert_eq!(route(&request(&cross)), Route::Reject(Status::Forbidden));
-        let plain = "GET /wire HTTP/1.1\r\nHost: scanner.lan\r\n\r\n";
-        assert_eq!(route(&request(plain)), Route::Reject(Status::BadRequest));
+    fn wire_paths_upgrade_to_the_wire_protocol_under_the_same_origin_rule() {
+        for (path, endpoint) in [
+            ("/wire", Endpoint::Wire),
+            ("/wire/signal", Endpoint::SignalWire),
+        ] {
+            assert_eq!(
+                route(&request(&upgrade_request_to(path, ""))),
+                Route::Upgrade {
+                    endpoint,
+                    accept_key: SAMPLE_ACCEPT.into()
+                },
+                "{path}"
+            );
+            let cross = upgrade_request_to(path, "Origin: http://evil.example\r\n");
+            assert_eq!(route(&request(&cross)), Route::Reject(Status::Forbidden));
+            let plain = format!("GET {path} HTTP/1.1\r\nHost: scanner.lan\r\n\r\n");
+            assert_eq!(route(&request(&plain)), Route::Reject(Status::BadRequest));
+        }
+        let other = upgrade_request_to("/wire/other", "");
+        assert_eq!(route(&request(&other)), Route::Reject(Status::NotFound));
     }
 
     #[test]

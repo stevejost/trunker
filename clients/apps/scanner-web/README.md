@@ -7,11 +7,12 @@ the shared header. Design:
 `docs/mockups/scanner-clients/SignalDebugger.dc.html`. The signal screen
 is documented in `docs/TUNING.md` ("Signal page") only.
 
-The page talks trunker-wire over a WebSocket at `/wire` on its own origin
-(`@trunker/client-core`'s connection, `@trunker/protocol`'s codec). It asks
-for no audio (`subscribe` with no targets) and subscribes to the signal
-feed; a server without the feed answers `refused` / `not_enabled`, and the
-page says so.
+The page talks trunker-wire over a WebSocket at `/wire/signal` on its own
+origin (`@trunker/client-core`'s connection, `@trunker/protocol`'s codec):
+the signal-only endpoint, which sends no events and no audio, so the
+socket never carries a unit ID (#280). It subscribes to the signal feed; a
+server without the feed answers `refused` / `not_enabled`, and the page
+says so.
 
 ## Build
 
@@ -32,7 +33,8 @@ above.
 
 Run a decode with the web server on (for the signal screen, as
 `docs/TUNING.md` "Signal page" says), then the Vite dev server, which
-proxies `/wire` to it (`TRUNKER_WEB`, default `127.0.0.1:8080`):
+proxies `/wire` and `/wire/signal` to it (`TRUNKER_WEB`, default
+`127.0.0.1:8080`):
 
 ```bash
 p25 trunk --input <file> --center-freq <Hz> --frequency <CC Hz> --web 127.0.0.1:8080

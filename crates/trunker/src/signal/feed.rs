@@ -28,7 +28,7 @@ use crate::dsp::channelizer::Channelizer;
 use crate::dsp::quality::SymbolQuality;
 use crate::investigate::InvestigateHandle;
 use crate::p25::receiver::ReceiverEvent;
-use crate::p25::types::{Frequency, TalkgroupId};
+use crate::p25::types::{Frequency, Nac, TalkgroupId};
 use crate::p25::voice::crypto::CryptoAlgorithm;
 use crate::pipeline::{ChannelPipeline, Modulation};
 use crate::sdr::sample_source::SdrStatsHandles;
@@ -61,6 +61,8 @@ pub(crate) struct ReceiverView<'a> {
     pub cc_tune: u64,
     /// Whether the control channel is locked.
     pub cc_locked: bool,
+    /// The NAC of the site the follower follows, once it has locked.
+    pub cc_nac: Option<Nac>,
     /// The control channel receiver's pipeline.
     pub cc_pipeline: &'a ChannelPipeline,
     /// The control channel carrier's offset from its nominal frequency
@@ -675,7 +677,14 @@ impl SignalFeed {
                     ChannelRole::AlternateControl
                 };
                 let lo_offset_hz = lo_error.map_or(0.0, |lo| lo.offset_hz(frequency));
-                sums.row(frequency, role, self.modulation, lo_offset_hz)
+                let row = sums.row(frequency, role, self.modulation, lo_offset_hz);
+                ChannelRow {
+                    nac: view
+                        .cc_nac
+                        .filter(|_| role == ChannelRole::Control)
+                        .map(Nac::value),
+                    ..row
+                }
             })
             .collect()
     }
@@ -890,6 +899,8 @@ mod tests {
     const IDLE_VOICE: Frequency = Frequency::from_hz(CENTER + 25_000);
     /// Beyond the usable band at [`RATE`].
     const FAR: Frequency = Frequency::from_hz(CENTER + 60_000);
+    /// The followed site's NAC.
+    const NAC: u16 = 0x293;
 
     /// What the decoder shows the feed: the channel manager and the
     /// control channel receiver.
@@ -907,6 +918,7 @@ mod tests {
                 cc_frequency: CONTROL,
                 cc_tune: self.cc_tune,
                 cc_locked: true,
+                cc_nac: Some(Nac::new(NAC)),
                 cc_pipeline: &self.cc_pipeline,
                 cc_offset_hz: self.cc_offset_hz,
                 candidates: &[CONTROL, ALTERNATE, FAR],
@@ -929,6 +941,7 @@ mod tests {
         fn new() -> Self {
             let control = Arc::new(
                 SignalControl::new(SignalSetup {
+                    system: "srrcs".into(),
                     device: "file".into(),
                     sample_rate: RATE,
                     center: Frequency::from_hz(CENTER),
@@ -1095,7 +1108,8 @@ mod tests {
     /// The control channel keeps the CRC failures and sync losses noted
     /// during its second; the alternates in band get their role; records
     /// of channels that are none of these are dropped. In the table, a
-    /// voice channel heard but no longer running is idle.
+    /// voice channel heard but no longer running is idle, and the control
+    /// channel row alone carries the followed NAC, once there is one.
     #[test]
     fn channels_get_their_roles() {
         let harness = Harness::new();
@@ -1152,19 +1166,27 @@ mod tests {
                 channels,
             },
         );
-        let rows = harness.feed.rows(&view, &history.window(0, 30));
-        let roles: Vec<(u64, ChannelRole)> = rows
+        let window = history.window(0, 30);
+        let rows = harness.feed.rows(&view, &window);
+        let roles: Vec<(u64, ChannelRole, Option<u16>)> = rows
             .iter()
-            .map(|row| (row.frequency_hz, row.role))
+            .map(|row| (row.frequency_hz, row.role, row.nac))
             .collect();
         assert_eq!(
             roles,
             [
-                (CONTROL.hz(), ChannelRole::Control),
-                (ALTERNATE.hz(), ChannelRole::AlternateControl),
-                (IDLE_VOICE.hz(), ChannelRole::VoiceIdle),
-            ]
+                (CONTROL.hz(), ChannelRole::Control, Some(NAC)),
+                (ALTERNATE.hz(), ChannelRole::AlternateControl, None),
+                (IDLE_VOICE.hz(), ChannelRole::VoiceIdle, None),
+            ],
+            "the followed NAC on the control row alone (#280)"
         );
+        let unlocked = ReceiverView {
+            cc_nac: None,
+            ..view
+        };
+        let rows = harness.feed.rows(&unlocked, &window);
+        assert!(rows.iter().all(|row| row.nac.is_none()), "never locked");
     }
 
     /// Subscribers on two windows inspecting one voice channel: an

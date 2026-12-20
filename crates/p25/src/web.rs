@@ -36,6 +36,8 @@
 //! frame per binary message, byte for byte what `--serve` sends on TCP,
 //! from the same wire feed, so Opus is encoded once for both. Web protocol
 //! v1 and its page stay until the React scanner replaces them (#253).
+//! `/wire/signal` is the same feed without events or audio (#280), for
+//! the signal debugger page, whose socket then never carries a unit ID.
 
 mod client;
 mod http;
@@ -537,7 +539,8 @@ fn handle_connection(
 }
 
 /// Start an upgraded connection's client in the hub of its protocol.
-/// Every client starts out receiving every call's audio.
+/// Every client starts out receiving every call's audio, except a
+/// signal-only one, which never gets events or audio (#280).
 fn start_session(
     upgraded: Upgraded,
     endpoint: http::Endpoint,
@@ -552,9 +555,13 @@ fn start_session(
             let subscriptions = lock(&connection.hub).new_subscriptions();
             start_client(upgraded, &connection.hub, greeting, subscriptions, session)
         }
-        http::Endpoint::Wire => {
+        http::Endpoint::Wire | http::Endpoint::SignalWire => {
             let wire = connection.wire;
-            let subscriptions = lock(&wire.hub).new_subscriptions();
+            let subscriptions = if endpoint == http::Endpoint::Wire {
+                lock(&wire.hub).new_subscriptions()
+            } else {
+                lock(&wire.hub).new_signal_only_subscriptions()
+            };
             let session = wire::WireSession::new(Arc::clone(&subscriptions), upgraded.peer);
             let greeting = std::slice::from_ref(&wire.hello);
             start_client(upgraded, &wire.hub, greeting, subscriptions, session)

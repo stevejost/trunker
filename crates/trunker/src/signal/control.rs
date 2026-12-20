@@ -31,6 +31,8 @@ const LOG_CAPACITY: usize = 256;
 /// What the signal feed is set up for.
 #[derive(Debug, Clone)]
 pub struct SignalSetup {
+    /// The operator-assigned system name (`--system`).
+    pub system: String,
     /// The radio's driver and model, or `"file"`; never a path or serial.
     pub device: String,
     /// Wideband sample rate, hertz.
@@ -271,6 +273,7 @@ impl SignalControl {
     fn info(&self, choice: Choice) -> SignalInfo {
         SignalInfo {
             window: choice.window,
+            system: self.setup.system.clone(),
             device: self.setup.device.clone(),
             sample_rate_hz: self.setup.sample_rate,
             center_hz: self.setup.center.hz(),
@@ -432,6 +435,7 @@ mod tests {
     fn control() -> Arc<SignalControl> {
         Arc::new(
             SignalControl::new(SignalSetup {
+                system: "srrcs".into(),
                 device: "file".into(),
                 sample_rate: 96_000,
                 center: Frequency::from_hz(CENTER),
@@ -582,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn info_offers_the_knobs_of_the_modulation() {
+    fn info_offers_the_knobs_of_the_modulation_and_names_the_system() {
         let control = control();
         let subscription = control.subscribe(SignalWindow::ThirtySeconds, None);
         let SignalEvent::Info(info) = &subscription.replies[0] else {
@@ -593,6 +597,7 @@ mod tests {
             Some(knobs::knob_set(Modulation::Cqpsk)),
             "every subscriber learns the knobs"
         );
+        assert_eq!(info.system, "srrcs", "#280");
     }
 
     #[test]

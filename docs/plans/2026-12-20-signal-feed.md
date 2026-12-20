@@ -486,6 +486,62 @@ Where the code departs from the text above:
   of it. Max RSS 13.0 MB off, 13.6 MB subscribed for 60 s. The hour-long
   ring at RUSH load and a live run were not measured.
 
+## Signal-only endpoint and system identity (#280)
+
+The signal page's socket carried call events: about 67 `call_start` and
+`call_update` frames with `source` (unit IDs) in 45 s, never rendered but
+visible in DevTools, and a problem behind the gateway (#258).
+
+**Decision: a WebSocket path, `/wire/signal`.** It speaks trunker-wire
+unchanged, but its connection is registered signal-only: the hello,
+heartbeats, and the signal feed once it sends `signal_subscribe`; never a
+kind 2 event (calls, patches, alerts) or kind 3 audio. `subscribe` and
+`subscribe_all` are ignored there, so the guarantee holds whatever the
+client sends. In the hub this is one flag on the connection's
+`Subscriptions`: the replay of open patches, alerts and calls at
+registration and `broadcast` skip it, and its audio filter starts empty
+and stays so.
+
+Why not a command, such as a subscribe option or a `signal_subscribe`
+that implies "no calls"? A command arrives after the server registered
+the connection, and registration is when the open calls are replayed:
+every `call_start` in progress, `source` included, would already be on
+the socket. Holding the replay back until a client's first command would
+change every existing client's start. The choice has to come with the
+connection, and on a WebSocket that is the path. `/wire/signal` rather
+than a query string: the router matches paths, and the dev server's
+`/wire` proxy already covers it.
+
+Existing clients are untouched: `/wire`, TCP `--serve` (`p25 listen`,
+`tools/signal_client.py`) and the vanilla page's `/ws` behave byte for
+byte as before (the hub tests and the WebSocket/TCP identity test). TCP
+has no signal-only form; it is LAN only, and the gateway will filter
+kinds per user anyway.
+
+**`PROTOCOL_VERSION` stays 1.** The endpoint adds no frame, kind or
+command, only leaves frames out, as a quiet system would. `info.system`
+and the control row's `nac` are optional fields: old clients ignore them,
+and new ones default them (`""`, absent) for old servers.
+
+**System name in `info`, NAC on the control row.** The page took the
+system name from call events, which it no longer gets, so `info` carries
+the `--system` name. The NAC is not known when the feed starts, only once
+the control channel follower locks (`CcFollower::nac`, the first lock's
+NAC, which every later lock must carry). `info` is sent once per
+subscribe, so a page opened before the lock would never learn it; the
+table comes every second, and the header already reads the control row
+for the channel and the TSBK rate. So the control row carries `nac`, and
+the header reads "CC 853.4500 · NAC 5FC · 39.9 msg/s" from it. This
+departs from the issue's "NAC in `info`" for that reason.
+
+Measured on a paced RUSH1M `--web --signal-debug --system srrcs` run, the
+page's store and connection driven from Node: its socket got 1 hello, 297
+`signal_event` (3 `info`, 2 `log`, 59 `table`, 233 `inspect`) and 297
+`signal_data` frames, and no event, no audio and no frame containing
+`source`. A `/wire` socket beside it got 191 events (89 `call_start`, 89
+`call_end`, 7 `call_update`, 6 patch), 96 of them carrying `source`, and
+16,037 audio packets. stdout was byte-identical to the RUSH1M baseline.
+
 ## Constellation radius (#278)
 
 The point was `|p|/mean|p| · 64` at the decision's phase, with `p =

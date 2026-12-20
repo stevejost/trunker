@@ -50,6 +50,7 @@ fn each_change_is_logged_once() {
 
     let control = Arc::new(
         SignalControl::new(SignalSetup {
+            system: "srrcs".into(),
             device: "file".into(),
             sample_rate: 96_000,
             center: Frequency::from_hz(CENTER),

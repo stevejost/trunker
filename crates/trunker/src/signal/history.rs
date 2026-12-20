@@ -309,6 +309,7 @@ impl WindowSums {
             crc_failures: self.crc_failures,
             tsbks: control.then_some(self.tsbks),
             tsbk_per_s: round(tsbk_per_s, 10.0),
+            nac: None,
         }
     }
 

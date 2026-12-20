@@ -220,6 +220,13 @@ impl CcFollower {
         matches!(self.state, State::Locked { .. })
     }
 
+    /// The NAC of the site followed: the one the first lock was on, kept
+    /// for the rest of the run (a later lock must carry it); `None` until
+    /// then.
+    pub fn nac(&self) -> Option<Nac> {
+        self.identity.map(|identity| identity.nac)
+    }
+
     /// Wideband samples counted by [`tick`](Self::tick) so far: the
     /// stream's sample clock.
     pub fn samples_seen(&self) -> u64 {
@@ -707,10 +714,12 @@ mod tests {
     fn first_tsbk_locks_with_the_site_unknown() {
         let mut script = Script::new(&[CC_852_350]);
         script.tick(3);
+        assert_eq!(script.follower.nac(), None, "no site yet");
 
         assert!(script.tsbk(SRRCS_NAC, &grant()), "the locking TSBK is used");
 
         assert!(script.follower.is_locked());
+        assert_eq!(script.follower.nac(), Some(Nac::new(SRRCS_NAC)));
         assert_eq!(script.take(), [acquired(CC_852_350, None)]);
         assert!(script.tsbk(SRRCS_NAC, &grant()));
         assert!(script.take().is_empty(), "acquired only once");

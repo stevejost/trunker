@@ -1173,15 +1173,24 @@ with two commands (kind 4):
 ```
 
 `window` (`30s`, `5m`, `1h`) sets the span of the table and of the
-inspected channel's frame counts. The reply is `info` (device, sample
-rate, centre, the spectrum axis), then `log` with the backlog of the
-receiver log. A new subscribe on a connection that already has one changes
+inspected channel's frame counts. The reply is `info` (the `--system`
+name, device, sample rate, centre, the spectrum axis), then `log` with
+the backlog of the receiver log. A new subscribe on a connection that already has one changes
 it in place: the reply is `info` alone, the backlog already sent. A
 disconnect unsubscribes. At most 4 connections subscribe (`refused` /
 `busy`), so at most 4 channels are inspected. An `inspect_hz` outside the
 usable band gets `out_of_band` and the rest of the feed still comes; any
 other value is accepted, and one off the channel raster reads
 `no_receiver`.
+
+A client that wants the feed alone opens `/wire/signal` on `--web`
+instead of `/wire` (#280): the same protocol, but the connection gets the
+hello, heartbeats and the signal feed, and never an event or audio, not
+even the replay of the calls open when it connects; `subscribe` and
+`subscribe_all` are ignored there. So its socket never carries a unit ID.
+The choice is the path's because the replay goes out as the connection
+registers, before any command could arrive. TCP has no such endpoint:
+`--serve` clients, `tools/signal_client.py` included, get every event.
 
 Clients ignore feed messages until `info`, keep only the tables of their
 window and the inspect events of their frequency, and may see a backlog
@@ -1249,7 +1258,9 @@ the `--quality` reference.
     was tapped. The LO correction is measured on the control channel, so
     that row reads about 0, and GPS-locked simulcast carriers should too.
     The inspect loops keep the raw AFC offset, relative to the receiver's
-    tap. *CRC failures*: control channel TSBKs.
+    tap. *CRC failures*: control channel TSBKs. *NAC*: the control
+    channel row only, the NAC of the site the follower locked on, once it
+    has.
   - Receiver strip: SDR overflows and ADC overloads (SDRplay only) and
     dropped IQ batches over the window, the LO correction in ppm, the
     investigate buffer, the voice channels running.
@@ -1325,8 +1336,14 @@ p25 trunk --input rush.wav --web 127.0.0.1:8080 --signal-debug
 # open http://127.0.0.1:8080/app/
 ```
 
-Without `--signal-debug` the page says the feed is not enabled. What the
-page adds to the engine's figures, all client side:
+The page opens `/wire/signal`, so its socket carries no events, no
+audio and no unit IDs: on a paced RUSH1M run it got 1 hello, 297
+`signal_event` and 297 `signal_data` frames, where a `/wire` socket beside
+it got 191 events (96 carrying a source) and 16,037 audio packets. The
+header shows the `--system` name from `info` and the control channel, its
+NAC and its TSBK rate from the table. Without `--signal-debug` the page
+says the feed is not enabled. What the page adds to the engine's figures,
+all client side:
 
 - The waterfall keeps its own history (the engine sends none): 200 rows
   per window, each the linear-power mean of the rows in its slice (150 ms
