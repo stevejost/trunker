@@ -181,16 +181,13 @@ pub enum SidecarError {
     #[error("read error: {0}")]
     Read(std::io::Error),
 
-    /// The sidecar is not valid JSON.
-    #[error("not valid JSON: {0}")]
+    /// The sidecar is not valid JSON, or lacks a field a decode needs.
+    #[error("cannot be parsed: {0}")]
     Json(#[from] serde_json::Error),
 
-    /// A trunker sidecar without a usable centre frequency.
-    #[error("center_frequency_hz is {found}; expected a positive whole number of hertz")]
-    BadCenterFrequency {
-        /// The field's JSON text, or "nothing" when it is missing.
-        found: String,
-    },
+    /// A trunker sidecar with a centre frequency of 0.
+    #[error("center_frequency_hz is 0; expected a positive whole number of hertz")]
+    ZeroCenterFrequency,
 }
 
 /// Errors starting or finishing an IQ recording (`--record-iq`).
@@ -219,10 +216,6 @@ pub enum RecordError {
     /// The writer thread panicked; the file may be unfinished.
     #[error("the IQ recording writer thread panicked; the file may be unfinished")]
     WriterPanicked,
-
-    /// Only a live radio can be recorded.
-    #[error("--record-iq records a live radio, and this input is a file")]
-    NotLive,
 }
 
 /// Errors in the header of a WAV IQ file.

@@ -12,7 +12,9 @@ keyed on
 - the exact argument list,
 - the input file's resolved path, size and modification time,
 - the SHA-256 of every other argument that names a file (a --params,
-  --clip, --plan or --clip-set file: editing it is a new decode), and
+  --clip, --plan or --clip-set file: editing it is a new decode), and of
+  the input's `--record-iq` sidecar (INPUT.json), which the decode reads,
+  and
 - RUST_LOG and any TRUNKER_* environment variables that are set.
 
 A hit prints the entry's directory and returns at once. A miss runs the
@@ -47,6 +49,9 @@ KEY_LENGTH = 24
 HASH_CHUNK_BYTES = 1 << 20
 # Flags that name the input file.
 INPUT_FLAGS = ("--input", "-i")
+# Appended to the input's name for its `--record-iq` sidecar, which gives
+# the decode its centre frequency and passband.
+SIDECAR_SUFFIX = ".json"
 # Flags that name files the decode writes: such decodes are not cached.
 OUTPUT_FLAGS = ("--tap-dir", "--audio-file", "--output-dir", "--output", "-o")
 # Environment variables that change what a decode prints.
@@ -114,12 +119,16 @@ def refuse_outputs(args):
 
 
 def argument_files(args):
-    """SHA-256 of every argument file other than the input, by resolved path."""
+    """SHA-256 of every argument file other than the input, and of the
+    input's sidecar if it has one, by resolved path."""
     files = {}
     for flag, value in flag_values(args):
         path = Path(value)
         if flag not in INPUT_FLAGS and path.is_file():
             files[str(path.resolve())] = file_sha256(path)
+    sidecar = Path(input_path(args) + SIDECAR_SUFFIX)
+    if sidecar.is_file():
+        files[str(sidecar.resolve())] = file_sha256(sidecar)
     return files
 
 

@@ -87,6 +87,18 @@ class DecodeCacheTest(unittest.TestCase):
         after = decode.cache_key("b", args, decode.input_identity(args), files)
         self.assertNotEqual(before, after)
 
+    def test_key_changes_when_the_inputs_sidecar_is_edited(self):
+        sidecar = self.directory / "capture.iq.json"
+        self.assertEqual(decode.argument_files(self.args), {})
+        sidecar.write_text('{"center_frequency_hz": 852453125}')
+        files = decode.argument_files(self.args)
+        self.assertEqual(list(files), [str(sidecar.resolve())])
+        identity = decode.input_identity(self.args)
+        before = decode.cache_key("b", self.args, identity, files)
+        sidecar.write_text('{"center_frequency_hz": 852350000}')
+        after = decode.cache_key("b", self.args, identity, decode.argument_files(self.args))
+        self.assertNotEqual(before, after)
+
     def test_key_without_files_or_environment_is_the_old_key(self):
         identity = decode.input_identity(self.args)
         self.assertEqual(

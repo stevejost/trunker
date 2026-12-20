@@ -21,7 +21,6 @@ use std::path::Path;
 use num_complex::Complex;
 
 use super::error::{SdrError, WavError};
-use super::iq_sidecar::{read_center_frequency, read_passband, sidecar_path};
 use super::passband::Passband;
 
 /// RIFF magic: a WAV file under 4 GiB.
@@ -152,20 +151,17 @@ pub fn center_frequency_from_filename(path: &Path) -> Option<u64> {
     digits.parse::<u64>().ok().filter(|&hz| hz > 0)
 }
 
-/// The centre frequency in hertz of the IQ file at `path`: from its
-/// `--record-iq` sidecar (`<path>.json`, #144), else from a `_<digits>HZ`
-/// file name ([`center_frequency_from_filename`]), else `None`.
+/// The centre frequency in hertz of the IQ file at `path`: `sidecar_hz`
+/// from its `--record-iq` sidecar (#144), else a `_<digits>HZ` file name
+/// ([`center_frequency_from_filename`]), else `None`.
 ///
 /// When both are present they must agree, or this fails with
-/// [`SdrError::CenterFrequencyConflict`]. A sidecar that exists but
-/// cannot be read fails with [`SdrError::Sidecar`].
-pub fn capture_center_frequency(path: &Path) -> Result<Option<u64>, SdrError> {
-    let from_name = center_frequency_from_filename(path);
-    let from_sidecar = read_center_frequency(path).map_err(|source| SdrError::Sidecar {
-        path: sidecar_path(path),
-        source,
-    })?;
-    match (from_name, from_sidecar) {
+/// [`SdrError::CenterFrequencyConflict`].
+pub fn capture_center_frequency(
+    path: &Path,
+    sidecar_hz: Option<u64>,
+) -> Result<Option<u64>, SdrError> {
+    match (center_frequency_from_filename(path), sidecar_hz) {
         (Some(file_name_hz), Some(sidecar_hz)) if file_name_hz != sidecar_hz => {
             Err(SdrError::CenterFrequencyConflict {
                 path: path.to_path_buf(),
@@ -358,8 +354,9 @@ pub struct WavIqReader {
     raw: Vec<u8>,
     buffer: Vec<Complex<f32>>,
     position: usize,
-    /// The analog passband from a `--record-iq` sidecar, if any.
-    recorded_passband: Option<Passband>,
+    /// The analog passband in front of the samples, when the caller
+    /// knows it (from a `--record-iq` sidecar).
+    passband: Option<Passband>,
 }
 
 impl WavIqReader {
@@ -387,14 +384,21 @@ impl WavIqReader {
             raw: vec![0u8; BUFFER_SAMPLES * BYTES_PER_SAMPLE],
             buffer: Vec::with_capacity(BUFFER_SAMPLES),
             position: 0,
-            recorded_passband: read_passband(path),
+            passband: None,
         })
     }
 
-    /// The analog passband the live decode used, from the file's
-    /// `--record-iq` sidecar; `None` without one (e.g. SDRconnect files).
-    pub fn recorded_passband(&self) -> Option<Passband> {
-        self.recorded_passband
+    /// The analog passband in front of the samples, if set with
+    /// [`Self::set_passband`]; `None` for a file that does not say (an
+    /// SDRconnect capture).
+    pub fn passband(&self) -> Option<Passband> {
+        self.passband
+    }
+
+    /// Set the analog passband in front of the samples, as a
+    /// `--record-iq` sidecar records it.
+    pub fn set_passband(&mut self, passband: Passband) {
+        self.passband = Some(passband);
     }
 
     /// Return the sample rate from the WAV header, in hertz.
@@ -821,23 +825,22 @@ mod tests {
 
     #[test]
     fn capture_center_frequency_prefers_an_agreeing_sidecar() {
-        let dir = tempfile::tempdir().unwrap();
-        let write_sidecar = |path: &Path, hz: u64| {
-            let json = format!(r#"{{"format":"trunker-iq-recording","center_frequency_hz":{hz}}}"#);
-            std::fs::write(sidecar_path(path), json).unwrap();
-        };
-        let plain = dir.path().join("live.wav");
-        assert_eq!(capture_center_frequency(&plain).unwrap(), None);
-        write_sidecar(&plain, 852_453_125);
-        assert_eq!(capture_center_frequency(&plain).unwrap(), Some(852_453_125));
-
-        let named = dir.path().join("live_852453125HZ.wav");
-        assert_eq!(capture_center_frequency(&named).unwrap(), Some(852_453_125));
-        write_sidecar(&named, 852_453_125);
-        assert_eq!(capture_center_frequency(&named).unwrap(), Some(852_453_125));
-
-        write_sidecar(&named, 852_350_000);
-        let err = capture_center_frequency(&named).unwrap_err();
+        let plain = Path::new("/x/live.wav");
+        assert_eq!(capture_center_frequency(plain, None).unwrap(), None);
+        assert_eq!(
+            capture_center_frequency(plain, Some(852_453_125)).unwrap(),
+            Some(852_453_125)
+        );
+        let named = Path::new("/x/live_852453125HZ.wav");
+        assert_eq!(
+            capture_center_frequency(named, None).unwrap(),
+            Some(852_453_125)
+        );
+        assert_eq!(
+            capture_center_frequency(named, Some(852_453_125)).unwrap(),
+            Some(852_453_125)
+        );
+        let err = capture_center_frequency(named, Some(852_350_000)).unwrap_err();
         assert!(
             matches!(err, SdrError::CenterFrequencyConflict { .. }),
             "{err}"
@@ -845,13 +848,6 @@ mod tests {
         let msg = err.to_string();
         assert!(
             msg.contains("852453125") && msg.contains("852350000"),
-            "{msg}"
-        );
-
-        std::fs::write(sidecar_path(&plain), "{").unwrap();
-        let msg = capture_center_frequency(&plain).unwrap_err().to_string();
-        assert!(
-            msg.contains("live.wav.json") && msg.contains("JSON"),
             "{msg}"
         );
     }

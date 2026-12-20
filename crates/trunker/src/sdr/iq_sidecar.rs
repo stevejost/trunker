@@ -2,18 +2,20 @@
 //!
 //! A recording `capture.wav` gets `capture.wav.json` next to it: what the
 //! radio was set to, when the recording ran, and how many samples were
-//! written, dropped and clipped. The sidecar is written when recording
-//! starts (`complete: false`) and again when it ends, so a recording cut
-//! short by a crash still names its centre frequency.
+//! written, dropped (and where) and clipped. The sidecar is created when
+//! recording starts (`complete: false`), never replacing a file, and
+//! rewritten when it ends, so a recording cut short by a crash still
+//! names its centre frequency.
 //!
 //! It never holds a device serial number.
 
-use std::io::ErrorKind;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::error::SidecarError;
+use super::error::{SdrError, SidecarError};
 use super::passband::Passband;
 
 /// The sidecar's `format` value, which marks a JSON file as one of ours.
@@ -55,6 +57,12 @@ pub struct RadioDescription {
     /// The analog filter in front of the samples, as the live decode
     /// took it; a decode of the recording takes the same.
     pub passband: Passband,
+    /// Centre frequency in hertz as the driver reports it back, which a
+    /// PLL may round; `None` when the driver is not asked (`sdrplay_api`).
+    pub device_center_frequency_hz: Option<f64>,
+    /// Sample rate as the driver reports it back, which some drivers
+    /// substitute; `None` when the driver is not asked (`sdrplay_api`).
+    pub device_sample_rate_hz: Option<f64>,
 }
 
 /// Gain and AGC settings of a live radio, per driver.
@@ -90,6 +98,15 @@ pub struct BuildInfo {
     pub git_sha: Option<String>,
 }
 
+/// Samples missing from a recording because the writer fell behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingGap {
+    /// The file's sample (counted from 0) that the gap comes just before.
+    pub file_sample_offset: u64,
+    /// Complex samples missing there.
+    pub samples: u64,
+}
+
 /// The sidecar file's contents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IqSidecar {
@@ -104,7 +121,9 @@ pub struct IqSidecar {
     pub start_time_utc: String,
     /// When recording ended (UTC), or `None` while it runs.
     pub end_time_utc: Option<String>,
-    /// Whether the recording ended and its header was finalised.
+    /// Whether the recording ended and its header was finalised. It says
+    /// nothing about losses: see `write_error`, the dropped counts and
+    /// `gaps`.
     pub complete: bool,
     /// Complex samples in the file.
     pub samples_written: u64,
@@ -112,11 +131,18 @@ pub struct IqSidecar {
     pub dropped_batches: u64,
     /// Complex samples in the dropped batches.
     pub dropped_samples: u64,
+    /// Where the dropped samples are missing: the first
+    /// [`super::iq_recorder::MAX_LISTED_GAPS`] places.
+    pub gaps: Vec<RecordingGap>,
     /// Complex samples with a component clipped to the 16-bit range.
     pub clipped_samples: u64,
     /// Overflow events the radio reported (samples lost before trunker
-    /// received them), when the source counts them.
+    /// received them, so missing from the decode too), when the source
+    /// counts them.
     pub source_overflow_events: Option<u64>,
+    /// ADC power overload events the radio reported, when it reports
+    /// them (the native SDRplay source).
+    pub adc_overload_events: Option<u64>,
     /// The write error that stopped the recording early, if any.
     pub write_error: Option<String>,
     /// The trunker build that recorded it.
@@ -137,27 +163,61 @@ impl IqSidecar {
             samples_written: 0,
             dropped_batches: 0,
             dropped_samples: 0,
+            gaps: Vec::new(),
             clipped_samples: 0,
             source_overflow_events: None,
+            adc_overload_events: None,
             write_error: None,
             build,
         }
     }
 
-    /// Write the sidecar to `path` as pretty JSON.
+    /// Create the sidecar at `path` as pretty JSON, failing with
+    /// [`ErrorKind::AlreadyExists`] if a file is there. A file it cannot
+    /// finish writing is removed.
+    pub fn create(&self, path: &Path) -> std::io::Result<()> {
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        self.write_to(file).inspect_err(|_| {
+            // Best effort: the write error matters more.
+            let _ = std::fs::remove_file(path);
+        })
+    }
+
+    /// Replace the sidecar at `path` with this one, as pretty JSON.
     pub fn write(&self, path: &Path) -> std::io::Result<()> {
+        self.write_to(File::create(path)?)
+    }
+
+    /// Write the sidecar into `file`.
+    fn write_to(&self, mut file: File) -> std::io::Result<()> {
         let mut text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         text.push('\n');
-        std::fs::write(path, text)
+        file.write_all(text.as_bytes())
     }
 }
 
-/// The sidecar of the recording at `recording` as JSON, or `None` when
-/// there is no sidecar or the JSON file there is not a trunker sidecar
-/// (no `format` of [`SIDECAR_FORMAT`]).
-fn read_sidecar(recording: &Path) -> Result<Option<serde_json::Value>, SidecarError> {
+/// What a decode of a recording takes from its sidecar.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct RecordingHead {
+    /// Tuned centre frequency, in hertz; never 0.
+    pub center_frequency_hz: u64,
+    /// The analog passband the live decode used.
+    pub passband: Passband,
+}
+
+/// Read the sidecar of the recording at `recording`: `None` when there
+/// is none, or when the JSON file there is not a trunker sidecar (no
+/// `format` of [`SIDECAR_FORMAT`]; logged).
+///
+/// A trunker sidecar that cannot be read, or lacks a usable centre
+/// frequency or passband, fails with [`SdrError::Sidecar`].
+pub fn read_recording_head(recording: &Path) -> Result<Option<RecordingHead>, SdrError> {
     let path = sidecar_path(recording);
-    let text = match std::fs::read_to_string(&path) {
+    parse_head(&path).map_err(|source| SdrError::Sidecar { path, source })
+}
+
+fn parse_head(path: &Path) -> Result<Option<RecordingHead>, SidecarError> {
+    let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(SidecarError::Read(error)),
@@ -166,35 +226,15 @@ fn read_sidecar(recording: &Path) -> Result<Option<serde_json::Value>, SidecarEr
     if value.get("format").and_then(serde_json::Value::as_str) != Some(SIDECAR_FORMAT) {
         tracing::info!(
             path = %path.display(),
-            "ignoring {}: not a trunker IQ sidecar",
-            path.display()
+            "ignoring a JSON file that is not a trunker IQ sidecar"
         );
         return Ok(None);
     }
-    Ok(Some(value))
-}
-
-/// The analog passband recorded in the sidecar of the recording at
-/// `recording`, or `None` when there is no readable one.
-/// [`read_center_frequency`] reports a broken sidecar; this only skips it.
-pub fn read_passband(recording: &Path) -> Option<Passband> {
-    let value = read_sidecar(recording).ok()??;
-    serde_json::from_value(value.get("passband")?.clone()).ok()
-}
-
-/// The centre frequency in hertz from the sidecar of the recording at
-/// `recording`, or `None` when there is no trunker sidecar there.
-pub fn read_center_frequency(recording: &Path) -> Result<Option<u64>, SidecarError> {
-    let Some(value) = read_sidecar(recording)? else {
-        return Ok(None);
-    };
-    let field = value.get("center_frequency_hz");
-    match field.and_then(serde_json::Value::as_u64) {
-        Some(hz) if hz > 0 => Ok(Some(hz)),
-        _ => Err(SidecarError::BadCenterFrequency {
-            found: field.map_or_else(|| "nothing".into(), ToString::to_string),
-        }),
+    let head: RecordingHead = serde_json::from_value(value)?;
+    if head.center_frequency_hz == 0 {
+        return Err(SidecarError::ZeroCenterFrequency);
     }
+    Ok(Some(head))
 }
 
 #[cfg(test)]
@@ -218,6 +258,8 @@ mod tests {
             passband: Passband::Analog {
                 bandwidth_hz: 5_000_000,
             },
+            device_center_frequency_hz: None,
+            device_sample_rate_hz: None,
         }
     }
 
@@ -256,47 +298,82 @@ mod tests {
     }
 
     #[test]
-    fn center_frequency_is_read_from_the_sidecar() {
+    fn create_never_replaces_a_file_and_write_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.wav.json");
+        let sidecar = IqSidecar::started(radio(), build(), "2026-12-19T10:00:00Z".into());
+        sidecar.create(&path).unwrap();
+        let err = sidecar.create(&path).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        let mut finished = sidecar.clone();
+        finished.complete = true;
+        finished.gaps.push(RecordingGap {
+            file_sample_offset: 65_536,
+            samples: 131_072,
+        });
+        finished.write(&path).unwrap();
+        let back: IqSidecar =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back, finished);
+    }
+
+    #[test]
+    fn the_head_is_read_from_the_sidecar() {
         let dir = tempfile::tempdir().unwrap();
         let recording = dir.path().join("capture.wav");
-        assert_eq!(read_center_frequency(&recording).unwrap(), None);
+        assert_eq!(read_recording_head(&recording).unwrap(), None);
         let sidecar = IqSidecar::started(radio(), build(), "2026-12-19T10:00:00Z".into());
-        sidecar.write(&sidecar_path(&recording)).unwrap();
+        sidecar.create(&sidecar_path(&recording)).unwrap();
         assert_eq!(
-            read_center_frequency(&recording).unwrap(),
-            Some(852_453_125)
-        );
-        assert_eq!(
-            read_passband(&recording),
-            Some(Passband::Analog {
-                bandwidth_hz: 5_000_000
+            read_recording_head(&recording).unwrap(),
+            Some(RecordingHead {
+                center_frequency_hz: 852_453_125,
+                passband: Passband::Analog {
+                    bandwidth_hz: 5_000_000
+                },
             })
         );
+    }
+
+    /// The error reading a sidecar holding `json`.
+    fn head_error(json: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let recording = dir.path().join("capture.wav");
+        std::fs::write(sidecar_path(&recording), json).unwrap();
+        let err = read_recording_head(&recording).unwrap_err();
+        assert!(matches!(err, SdrError::Sidecar { .. }), "{err}");
+        let message = err.to_string();
+        assert!(message.contains("capture.wav.json"), "{message}");
+        message
     }
 
     #[test]
     fn foreign_json_is_ignored_and_a_broken_sidecar_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let recording = dir.path().join("capture.wav");
-        let path = sidecar_path(&recording);
-        std::fs::write(&path, r#"{"tool":"other","center_frequency_hz":1}"#).unwrap();
-        assert_eq!(read_center_frequency(&recording).unwrap(), None);
-        assert_eq!(read_passband(&recording), None);
-
-        std::fs::write(&path, r#"{"format":"trunker-iq-recording"}"#).unwrap();
-        let err = read_center_frequency(&recording).unwrap_err();
-        assert!(err.to_string().contains("nothing"), "{err}");
-
         std::fs::write(
-            &path,
-            r#"{"format":"trunker-iq-recording","center_frequency_hz":0}"#,
+            sidecar_path(&recording),
+            r#"{"tool":"other","center_frequency_hz":"1"}"#,
         )
         .unwrap();
-        assert!(read_center_frequency(&recording).is_err());
+        assert_eq!(read_recording_head(&recording).unwrap(), None);
 
-        std::fs::write(&path, "{ not json").unwrap();
-        let err = read_center_frequency(&recording).unwrap_err();
-        assert!(matches!(err, SidecarError::Json(_)), "{err}");
-        assert_eq!(read_passband(&recording), None);
+        let flat = r#""passband":{"kind":"flat"}"#;
+        let message = head_error(&format!(r#"{{"format":"trunker-iq-recording",{flat}}}"#));
+        assert!(message.contains("center_frequency_hz"), "{message}");
+        let message = head_error(&format!(
+            r#"{{"format":"trunker-iq-recording","center_frequency_hz":0,{flat}}}"#
+        ));
+        assert!(message.contains("is 0"), "{message}");
+        let message =
+            head_error(r#"{"format":"trunker-iq-recording","center_frequency_hz":852453125}"#);
+        assert!(message.contains("passband"), "{message}");
+        let message = head_error(
+            r#"{"format":"trunker-iq-recording","center_frequency_hz":852453125,
+                "passband":{"kind":"comb"}}"#,
+        );
+        assert!(message.contains("comb"), "{message}");
+        let message = head_error("{ not json");
+        assert!(message.contains("cannot be parsed"), "{message}");
     }
 }

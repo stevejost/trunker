@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use num_complex::Complex;
 
 use super::cf32_reader::Cf32Reader;
-use super::error::{RecordError, SdrError};
-use super::iq_recorder::IqTap;
+use super::error::SdrError;
+use super::iq_recorder::{IqTap, SourceCounts};
 use super::iq_sidecar::RadioDescription;
 use super::passband::Passband;
 use super::sdrplay_config::TunerBandwidth;
@@ -56,7 +56,8 @@ impl SampleSource {
     /// filter of a live radio. A file records its filter only in a
     /// `--record-iq` sidecar (#144):
     ///
-    /// - a WAV with a sidecar gets the passband the live decode used;
+    /// - a WAV with a sidecar gets the passband the live decode used, once
+    ///   the caller has read it and set it ([`WavIqReader::set_passband`]);
     /// - a WAV without one is an SDRconnect capture, so from an SDRplay,
     ///   and gets the tuner filter the native source picks for its rate
     ///   (5 MHz at 6 MS/s, as measured on RUSH1M; 1.536 MHz at 2.4 to
@@ -67,7 +68,7 @@ impl SampleSource {
         match self {
             SampleSource::Cf32(_) | SampleSource::U8(_) => Passband::Flat,
             SampleSource::Wav(reader) => reader
-                .recorded_passband()
+                .passband()
                 .unwrap_or_else(|| TunerBandwidth::default_for(reader.sample_rate()).passband()),
             SampleSource::Soapy(source) => source.passband(),
             SampleSource::Sdrplay(source) => source.passband(),
@@ -106,15 +107,34 @@ impl SampleSource {
     /// `tap` (`--record-iq`, #144): after the driver and the settling
     /// discard, before the DC blocker and channelizer.
     ///
-    /// Only a live radio can be recorded; for a file this fails with
-    /// [`RecordError::NotLive`] and drops `tap`.
-    pub fn record_to(&mut self, tap: IqTap) -> Result<(), RecordError> {
+    /// Only a live radio is recorded: a file source, which has no
+    /// [`Self::radio_description`], drops `tap`.
+    pub fn record_to(&mut self, tap: IqTap) {
         match self {
             SampleSource::Soapy(source) => source.record_to(tap),
             SampleSource::Sdrplay(source) => source.record_to(tap),
-            _ => return Err(RecordError::NotLive),
+            _ => {}
         }
-        Ok(())
+    }
+
+    /// What a live radio has counted so far, for an IQ recording's
+    /// sidecar: overflow events, and ADC overloads where the source
+    /// reports them (the native SDRplay source). Empty for a file.
+    pub fn radio_counts(&self) -> SourceCounts {
+        match self {
+            SampleSource::Soapy(source) => SourceCounts {
+                overflow_events: Some(source.overflow_count_handle().load(Ordering::Relaxed)),
+                adc_overload_events: None,
+            },
+            SampleSource::Sdrplay(source) => {
+                let shared = source.shared();
+                SourceCounts {
+                    overflow_events: Some(shared.overflow_events.load(Ordering::Relaxed)),
+                    adc_overload_events: Some(shared.overload_count.load(Ordering::Relaxed)),
+                }
+            }
+            _ => SourceCounts::default(),
+        }
     }
 
     /// Stop recording and return the tap given to [`Self::record_to`].
@@ -196,6 +216,7 @@ mod tests {
         assert!(source.sdr_stats_handles().is_none());
         assert!(source.device_error().is_none());
         assert!(source.radio_description().is_none());
+        assert_eq!(source.radio_counts(), SourceCounts::default());
         assert_eq!(source.passband(), Passband::Flat);
         assert_eq!(source.count(), 2);
     }
@@ -227,37 +248,6 @@ mod tests {
     }
 
     #[test]
-    fn a_file_source_cannot_be_recorded() {
-        use crate::sdr::iq_recorder::IqRecorder;
-        use crate::sdr::iq_sidecar::{BuildInfo, GainSettings, RadioDescription};
-
-        let (_file, mut source) = wav_source(48_000);
-        let dir = tempfile::tempdir().unwrap();
-        let radio = RadioDescription {
-            center_frequency_hz: 1,
-            sample_rate_hz: 48_000,
-            driver: "test".into(),
-            model: None,
-            antenna: None,
-            ppm: None,
-            gain: GainSettings::Soapy {
-                gain_db: None,
-                settings: Vec::new(),
-            },
-            passband: Passband::Flat,
-        };
-        let build = BuildInfo {
-            trunker_version: "test".into(),
-            git_sha: None,
-        };
-        let (recorder, tap) = IqRecorder::start(&dir.path().join("x.wav"), radio, build).unwrap();
-        let err = source.record_to(tap).unwrap_err();
-        assert!(matches!(err, RecordError::NotLive), "{err}");
-        assert!(source.take_recorder().is_none());
-        assert_eq!(recorder.finish(None, None).unwrap().samples_written, 0);
-    }
-
-    #[test]
     fn wav_source_is_a_file_source() {
         let (_file, source) = wav_source(48_000);
         assert!(!source.is_live());
@@ -267,23 +257,14 @@ mod tests {
     }
 
     #[test]
-    fn a_recorded_wav_has_the_passband_of_its_sidecar() {
-        use crate::sdr::iq_sidecar::sidecar_path;
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0")
-            .unwrap();
-        file.write_all(&2_400_000u32.to_le_bytes()).unwrap();
-        file.write_all(&9_600_000u32.to_le_bytes()).unwrap();
-        file.write_all(b"\x04\0\x10\0data\0\0\0\0").unwrap();
-        let sidecar = sidecar_path(file.path());
-        std::fs::write(
-            &sidecar,
-            r#"{"format":"trunker-iq-recording","passband":{"kind":"flat"}}"#,
-        )
-        .unwrap();
-        let source = SampleSource::Wav(WavIqReader::open(file.path()).unwrap());
-        std::fs::remove_file(&sidecar).unwrap();
-        assert_eq!(source.passband(), Passband::Flat, "an RTL-SDR recording");
+    fn a_wav_takes_the_passband_its_sidecar_gives() {
+        // An RTL-SDR recording at 2.4 MS/s, where the SDRplay default
+        // would be the 1.536 MHz filter.
+        let (_file, mut source) = wav_source(2_400_000);
+        if let SampleSource::Wav(reader) = &mut source {
+            reader.set_passband(Passband::Flat);
+        }
+        assert_eq!(source.passband(), Passband::Flat);
     }
 
     #[test]

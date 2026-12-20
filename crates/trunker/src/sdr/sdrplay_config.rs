@@ -318,6 +318,8 @@ impl SdrplayConfig {
                 bandwidth_khz: self.bandwidth.khz(),
             },
             passband: self.bandwidth.passband(),
+            device_center_frequency_hz: None,
+            device_sample_rate_hz: None,
         }
     }
 }

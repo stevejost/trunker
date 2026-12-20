@@ -18,9 +18,10 @@ use trunker::p25::nid::NidIntegrityPolicy;
 use trunker::p25::types::Frequency;
 use trunker::pipeline;
 use trunker::sdr::cf32_reader::Cf32Reader;
+use trunker::sdr::error::SdrError;
 use trunker::sdr::iq_recorder::IqRecorder;
-use trunker::sdr::iq_sidecar::BuildInfo;
-use trunker::sdr::passband;
+use trunker::sdr::iq_sidecar::{self, BuildInfo};
+use trunker::sdr::passband::{self, Passband};
 use trunker::sdr::sample_source::SampleSource;
 use trunker::sdr::sdrplay_config::{self, DeviceRoute, SdrplayArgs, SdrplayOptions};
 use trunker::sdr::sdrplay_source::{self, SdrplaySource};
@@ -242,7 +243,8 @@ enum Command {
         /// Center frequency of the IQ capture in Hz; for live SDR, the
         /// frequency to tune. When provided with --frequency, an NCO
         /// shifts the signal to baseband. For file input it defaults to
-        /// a `_<digits>HZ` suffix of the file name, if there is one.
+        /// the file's --record-iq sidecar (PATH.json), else a
+        /// `_<digits>HZ` suffix of the file name, if there is one.
         #[arg(long)]
         center_freq: Option<u64>,
 
@@ -272,8 +274,9 @@ enum Command {
         /// Record the radio's IQ, exactly as the decoder receives it, to
         /// a 16-bit stereo WAV file at PATH (RF64 past 4 GiB), with its
         /// settings and drop counts in PATH.json. Live --device input
-        /// only; an existing file is never overwritten. `--input PATH`
-        /// decodes the recording later.
+        /// only; an existing PATH or PATH.json is never overwritten.
+        /// `--input PATH` decodes the recording later with the same
+        /// --frequency and --modulation; the centre comes from PATH.json.
         #[arg(long, value_name = "PATH")]
         record_iq: Option<String>,
 
@@ -342,9 +345,9 @@ enum Command {
         frequency: Vec<u64>,
 
         /// Center frequency of the capture in Hz; for live SDR, the
-        /// frequency to tune. For file input it defaults to a
-        /// `_<digits>HZ` suffix of the file name, such as SDRconnect's
-        /// `..._852453125HZ.wav`.
+        /// frequency to tune. For file input it defaults to the file's
+        /// --record-iq sidecar (PATH.json), else a `_<digits>HZ` suffix
+        /// of the file name, such as SDRconnect's `..._852453125HZ.wav`.
         #[arg(short = 'f', long)]
         center_freq: Option<u64>,
 
@@ -390,8 +393,9 @@ enum Command {
         /// Record the radio's IQ, exactly as the decoder receives it, to
         /// a 16-bit stereo WAV file at PATH (RF64 past 4 GiB), with its
         /// settings and drop counts in PATH.json. Live --device input
-        /// only; an existing file is never overwritten. `--input PATH`
-        /// decodes the recording later.
+        /// only; an existing PATH or PATH.json is never overwritten.
+        /// `--input PATH` decodes the recording later with the same
+        /// --frequency and --modulation; the centre comes from PATH.json.
         #[arg(long, value_name = "PATH")]
         record_iq: Option<String>,
 
@@ -629,9 +633,9 @@ fn run() -> Result<()> {
                 sdrplay: &sdrplay,
                 buffer_ms,
             };
+            let capture = resolve_capture(center_freq, source.input.as_deref())?;
             // No centre frequency means the signal is at the centre.
-            let center_freq =
-                resolve_center_freq(center_freq, source.input.as_deref())?.unwrap_or(0);
+            let center_freq = capture.center_freq.unwrap_or(0);
             // A file's centre is what it was tuned to; a live radio is
             // tuned here.
             let tune_frequency = if source.input.is_some() {
@@ -648,6 +652,7 @@ fn run() -> Result<()> {
                 frequency,
                 running.clone(),
             )?;
+            apply_recorded_passband(&mut sample_source, capture.passband);
             let recording = start_recording(record_iq.as_deref(), &mut sample_source)?;
 
             // --audio-file implies --decode-audio.
@@ -740,13 +745,14 @@ fn run() -> Result<()> {
                 sdrplay: &sdrplay,
                 buffer_ms,
             };
-            let center_freq = resolve_center_freq(center_freq, source.input.as_deref())?
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "--center-freq is required: give it in Hz, or name the IQ file \
-                         with a _<digits>HZ suffix (e.g. capture_852453125HZ.wav)"
-                    )
-                })?;
+            let capture = resolve_capture(center_freq, source.input.as_deref())?;
+            let center_freq = capture.center_freq.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--center-freq is required: give it in Hz, or keep the IQ file's \
+                     --record-iq sidecar (PATH.json) next to it, or name the file with a \
+                     _<digits>HZ suffix (e.g. capture_852453125HZ.wav)"
+                )
+            })?;
             let (mut sample_source, sample_rate) = open_sample_source(
                 source,
                 format,
@@ -756,6 +762,7 @@ fn run() -> Result<()> {
                 frequency.first().copied().unwrap_or(center_freq),
                 running.clone(),
             )?;
+            apply_recorded_passband(&mut sample_source, capture.passband);
 
             // --output-dir, --serve and --web imply --decode-audio.
             let serving = serve.is_some() || web.is_some();
@@ -1191,23 +1198,39 @@ fn resolve_sample_rate(flag: Option<u32>, header: Option<u32>) -> Result<u32> {
     }
 }
 
+/// What an `--input` file says about its capture, read once.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CaptureFacts {
+    /// Centre frequency in Hz: `--center-freq`, else the file's.
+    center_freq: Option<u64>,
+    /// The analog passband its `--record-iq` sidecar records, if any.
+    passband: Option<Passband>,
+}
+
 /// The capture's centre frequency in Hz: `--center-freq`, else the
-/// `--input` file's own ([`wav_reader::capture_center_frequency`]: its
-/// `--record-iq` sidecar or a `_<digits>HZ` file name), else `None`.
+/// `--input` file's own (its `--record-iq` sidecar, else a `_<digits>HZ`
+/// file name), else `None`; and the sidecar's passband.
 ///
 /// When the flag and the file differ, the flag wins with a warning. The
 /// file's sidecar and name disagreeing, or a broken sidecar, is an error
 /// without the flag and a warning with it.
-fn resolve_center_freq(flag: Option<u64>, input: Option<&str>) -> Result<Option<u64>> {
-    let from_file = match input.map(|path| wav_reader::capture_center_frequency(Path::new(path))) {
-        None => None,
-        Some(Ok(hz)) => hz,
-        Some(Err(error)) if flag.is_some() => {
-            tracing::warn!(%error, "using --center-freq");
-            None
-        }
-        Some(Err(error)) => return Err(error.into()),
+fn resolve_capture(flag: Option<u64>, input: Option<&str>) -> Result<CaptureFacts> {
+    let Some(path) = input.map(Path::new) else {
+        return Ok(CaptureFacts {
+            center_freq: flag,
+            passband: None,
+        });
     };
+    let head = iq_sidecar::read_recording_head(path).or_else(|error| {
+        unless_flag(
+            flag,
+            error,
+            "using --center-freq and the default passband for the file",
+        )
+    })?;
+    let sidecar_hz = head.map(|head| head.center_frequency_hz);
+    let from_file = wav_reader::capture_center_frequency(path, sidecar_hz)
+        .or_else(|error| unless_flag(flag, error, "using --center-freq"))?;
     match (flag, from_file) {
         (Some(flag), Some(file)) if flag != file => tracing::warn!(
             center_freq = flag,
@@ -1220,12 +1243,37 @@ fn resolve_center_freq(flag: Option<u64>, input: Option<&str>) -> Result<Option<
         ),
         _ => {}
     }
-    Ok(flag.or(from_file))
+    Ok(CaptureFacts {
+        center_freq: flag.or(from_file),
+        passband: head.map(|head| head.passband),
+    })
+}
+
+/// `error`, unless `--center-freq` was given (`flag`): then a warning
+/// that says what is used instead (`instead`), and `None`.
+fn unless_flag<T>(
+    flag: Option<u64>,
+    error: SdrError,
+    instead: &str,
+) -> Result<Option<T>, SdrError> {
+    if flag.is_none() {
+        return Err(error);
+    }
+    tracing::warn!(%error, "{instead}");
+    Ok(None)
+}
+
+/// Give a WAV recording the analog passband its `--record-iq` sidecar
+/// records, in place of the SDRplay default for its rate.
+fn apply_recorded_passband(source: &mut SampleSource, passband: Option<Passband>) {
+    if let (SampleSource::Wav(reader), Some(passband)) = (source, passband) {
+        reader.set_passband(passband);
+    }
 }
 
 /// Check `--record-iq` before the radio opens: it needs live input
-/// (with `--input` the file already is a recording), and its file must
-/// not exist yet.
+/// (with `--input` the file already is a recording), and neither its file
+/// nor its sidecar may exist yet.
 fn check_record_iq(record_iq: Option<&str>, file_input: bool) -> Result<()> {
     let Some(path) = record_iq else {
         return Ok(());
@@ -1236,8 +1284,14 @@ fn check_record_iq(record_iq: Option<&str>, file_input: bool) -> Result<()> {
              to record, the file already is the recording"
         );
     }
-    if Path::new(path).exists() {
-        bail!("--record-iq {path} already exists; choose a new file name");
+    let sidecar = iq_sidecar::sidecar_path(Path::new(path));
+    for existing in [Path::new(path), sidecar.as_path()] {
+        if existing.exists() {
+            bail!(
+                "--record-iq: {} already exists; choose a new file name",
+                existing.display()
+            );
+        }
     }
     Ok(())
 }
@@ -1257,7 +1311,7 @@ fn start_recording(path: Option<&str>, source: &mut SampleSource) -> Result<Opti
         git_sha: option_env!("TRUNKER_GIT_SHA").map(Into::into),
     };
     let (recorder, tap) = IqRecorder::start(Path::new(path), radio, build)?;
-    source.record_to(tap)?;
+    source.record_to(tap);
     Ok(Some(recorder))
 }
 
@@ -1268,10 +1322,7 @@ fn finish_recording(recorder: Option<IqRecorder>, source: &mut SampleSource) {
     let Some(recorder) = recorder else {
         return;
     };
-    let source_overflow_events = source
-        .sdr_stats_handles()
-        .map(|handles| handles.snapshot().1);
-    if let Err(error) = recorder.finish(source.take_recorder(), source_overflow_events) {
+    if let Err(error) = recorder.finish(source.take_recorder(), source.radio_counts()) {
         tracing::error!(%error, "IQ recording did not finish cleanly");
     }
 }
@@ -1754,7 +1805,7 @@ mod tests {
 
     #[test]
     fn cli_trunk_center_freq_is_optional_for_parsing() {
-        // The file name may carry it; resolve_center_freq decides.
+        // The file name or sidecar may carry it; resolve_capture decides.
         let cli = Cli::try_parse_from(["p25", "trunk", "--input", "x_852453125HZ.wav"]).unwrap();
         let Command::Trunk { center_freq, .. } = cli.command else {
             panic!("expected trunk");
@@ -1767,7 +1818,7 @@ mod tests {
     #[test]
     fn center_freq_flag_beats_file_name() {
         let wav = Some("/x/SDRconnect_IQ_20261217_101353_852453125HZ.wav");
-        let resolve = |flag| resolve_center_freq(flag, wav).unwrap();
+        let resolve = |flag| resolve_capture(flag, wav).unwrap().center_freq;
         assert_eq!(resolve(None), Some(852_453_125));
         assert_eq!(resolve(Some(852_453_125)), Some(852_453_125));
         assert_eq!(resolve(Some(852_350_000)), Some(852_350_000));
@@ -1776,37 +1827,43 @@ mod tests {
     #[test]
     fn center_freq_missing_everywhere_is_none() {
         let raw = Some("samples/iq/srrcs_wideband_852350000_2400k_cf32.iq");
-        assert_eq!(resolve_center_freq(None, raw).unwrap(), None);
-        assert_eq!(resolve_center_freq(None, None).unwrap(), None);
+        let resolve = |flag, input| resolve_capture(flag, input).unwrap();
+        let none = CaptureFacts {
+            center_freq: None,
+            passband: None,
+        };
+        assert_eq!(resolve(None, raw), none);
+        assert_eq!(resolve(None, None), none);
         assert_eq!(
-            resolve_center_freq(Some(852_350_000), raw).unwrap(),
+            resolve(Some(852_350_000), raw).center_freq,
             Some(852_350_000)
         );
     }
 
     // -- --record-iq --
 
-    /// A finished `--record-iq` recording of `samples` from a radio at
-    /// `center_hz`, written at `path`, as the live path makes it.
+    /// Sample rate of the test recordings, in hertz.
+    const RECORDING_RATE: u32 = 2_400_000;
+
+    /// A finished `--record-iq` recording of `samples` from an RTL-SDR
+    /// at `center_hz`, written at `path`, as the live path makes it.
     fn record(path: &Path, center_hz: u64, samples: &[Complex<f32>]) {
+        use trunker::sdr::iq_recorder::SourceCounts;
         use trunker::sdr::iq_sidecar::{GainSettings, RadioDescription};
-        use trunker::sdr::passband::Passband;
         let radio = RadioDescription {
             center_frequency_hz: center_hz,
-            sample_rate_hz: 6_000_000,
-            driver: "sdrplay_api".into(),
-            model: Some("RSPdx-R2".into()),
-            antenna: Some("A".into()),
-            ppm: Some(0.0),
-            gain: GainSettings::Sdrplay {
-                lna_state: 5,
-                if_gain_reduction_db: 40,
-                agc: false,
-                bandwidth_khz: 5000,
+            sample_rate_hz: RECORDING_RATE,
+            driver: "soapysdr/rtlsdr".into(),
+            model: None,
+            antenna: None,
+            ppm: None,
+            gain: GainSettings::Soapy {
+                gain_db: Some(40.0),
+                settings: Vec::new(),
             },
-            passband: Passband::Analog {
-                bandwidth_hz: 5_000_000,
-            },
+            passband: Passband::Flat,
+            device_center_frequency_hz: Some(center_hz as f64),
+            device_sample_rate_hz: Some(f64::from(RECORDING_RATE)),
         };
         let build = BuildInfo {
             trunker_version: "test".into(),
@@ -1814,23 +1871,51 @@ mod tests {
         };
         let (recorder, mut tap) = IqRecorder::start(path, radio, build).unwrap();
         tap.record(samples);
-        recorder.finish(Some(tap), Some(0)).unwrap();
+        recorder.finish(Some(tap), SourceCounts::default()).unwrap();
     }
 
+    /// A recording needs no --center-freq, and keeps its passband; the
+    /// control channel still comes from --frequency, as live.
     #[test]
-    fn a_recording_decodes_with_no_extra_flags() {
+    fn a_recording_needs_no_center_freq_and_keeps_its_passband() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("live.wav");
         let samples: Vec<_> = (0..1000)
             .map(|n| Complex::new(n as f32 / 32768.0, -(n as f32) / 32768.0))
             .collect();
         record(&path, 852_453_125, &samples);
-        let input = path.to_str();
-        assert_eq!(resolve_center_freq(None, input).unwrap(), Some(852_453_125));
-        let (source, sample_rate) = open_file_source(&path, None, None).unwrap();
-        assert_eq!(sample_rate, 6_000_000);
-        assert!(matches!(source, SampleSource::Wav(_)));
+        let capture = resolve_capture(None, path.to_str()).unwrap();
+        assert_eq!(
+            capture,
+            CaptureFacts {
+                center_freq: Some(852_453_125),
+                passband: Some(Passband::Flat),
+            }
+        );
+        let (mut source, sample_rate) = open_file_source(&path, None, None).unwrap();
+        assert_eq!(sample_rate, RECORDING_RATE);
+        assert_ne!(source.passband(), Passband::Flat, "the SDRplay default");
+        apply_recorded_passband(&mut source, capture.passband);
+        assert_eq!(source.passband(), Passband::Flat, "the recording's own");
         assert_eq!(source.collect::<Vec<_>>(), samples);
+    }
+
+    #[test]
+    fn a_broken_sidecar_is_an_error_unless_center_freq_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.wav");
+        record(&path, 852_453_125, &[]);
+        std::fs::write(iq_sidecar::sidecar_path(&path), "{").unwrap();
+        let input = path.to_str();
+        let err = resolve_capture(None, input).unwrap_err().to_string();
+        assert!(err.contains("live.wav.json"), "{err}");
+        assert_eq!(
+            resolve_capture(Some(852_000_000), input).unwrap(),
+            CaptureFacts {
+                center_freq: Some(852_000_000),
+                passband: None,
+            }
+        );
     }
 
     #[test]
@@ -1839,15 +1924,18 @@ mod tests {
         let path = dir.path().join("live_852350000HZ.wav");
         record(&path, 852_453_125, &[]);
         let input = path.to_str();
-        let err = resolve_center_freq(None, input).unwrap_err().to_string();
+        let err = resolve_capture(None, input).unwrap_err().to_string();
         assert!(
             err.contains("852350000") && err.contains("852453125"),
             "{err}"
         );
-        // --center-freq settles it.
+        // --center-freq settles it; the sidecar's passband still holds.
         assert_eq!(
-            resolve_center_freq(Some(852_453_125), input).unwrap(),
-            Some(852_453_125)
+            resolve_capture(Some(852_453_125), input).unwrap(),
+            CaptureFacts {
+                center_freq: Some(852_453_125),
+                passband: Some(Passband::Flat),
+            }
         );
     }
 
@@ -1864,6 +1952,11 @@ mod tests {
         std::fs::write(&old, b"").unwrap();
         let err = check_record_iq(old.to_str(), false).unwrap_err();
         assert!(err.to_string().contains("already exists"), "{err}");
+        // A sidecar left behind by a recording that was moved away.
+        let moved = dir.path().join("moved.wav");
+        std::fs::write(iq_sidecar::sidecar_path(&moved), b"{}").unwrap();
+        let err = check_record_iq(moved.to_str(), false).unwrap_err();
+        assert!(err.to_string().contains("moved.wav.json"), "{err}");
     }
 
     #[test]

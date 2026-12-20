@@ -5,10 +5,10 @@
 //! and channelizer. The tap converts the samples to 16-bit pairs, packs
 //! them into batches, and passes each full batch to a writer thread
 //! through a bounded queue. It never blocks: when the queue is full the
-//! batch is dropped and counted, with a warning at most every
-//! [`DROP_WARNING_INTERVAL`]. The writer thread appends the batches to a
-//! WAV file ([`IqWavWriter`]); a write error (a full disk) stops the
-//! recording with a warning, never the decode.
+//! batch is dropped, counted and placed (a [`RecordingGap`]), with a
+//! warning at most every [`WARNING_INTERVAL`]. The writer thread appends
+//! the batches to a WAV file ([`IqWavWriter`]); a write error (a full
+//! disk) stops the recording with a warning, never the decode.
 //!
 //! [`IqRecorder::finish`] sends the last partial batch, waits for the
 //! writer, finalises the header and writes the sidecar
@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 use num_complex::Complex;
 
 use super::error::RecordError;
-use super::iq_sidecar::{BuildInfo, IqSidecar, RadioDescription, sidecar_path};
+use super::iq_sidecar::{BuildInfo, IqSidecar, RadioDescription, RecordingGap, sidecar_path};
 use super::wav_reader::{BYTES_PER_SAMPLE, I16_FULL_SCALE};
 use super::wav_writer::{IqWavWriter, RIFF_MAX_BYTES};
 use crate::output::time::format_utc_timestamp;
@@ -39,8 +39,13 @@ pub const QUEUE_SECONDS: u64 = 2;
 /// Fewest batches in the queue, whatever the sample rate.
 const MIN_QUEUE_BATCHES: usize = 2;
 
-/// Shortest time between two warnings about dropped batches.
-pub const DROP_WARNING_INTERVAL: Duration = Duration::from_secs(10);
+/// Shortest time between two warnings of one kind (dropped batches, or
+/// clipped samples).
+pub const WARNING_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Most gaps the sidecar lists by place; past this they are only
+/// counted (`dropped_batches`, `dropped_samples`).
+pub const MAX_LISTED_GAPS: usize = 1024;
 
 /// Sizes of a recorder's batches and queue, and its RF64 switch point;
 /// tests make them small.
@@ -74,16 +79,36 @@ impl RecorderLimits {
 ///
 /// A value that came from 16 bits converts back exactly. A NaN becomes 0.
 fn quantize(value: f32) -> (i16, bool) {
-    let scaled = value * I16_FULL_SCALE;
-    // `as` truncates toward zero and saturates; NaN gives 0.
-    let rounded = (scaled + 0.5f32.copysign(scaled)) as i32;
+    // `as` saturates, and turns NaN into 0.
+    let rounded = (value * I16_FULL_SCALE).round() as i32;
     let clamped = rounded.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
     // In range after the clamp, so the cast is exact.
     (clamped as i16, clamped != rounded)
 }
 
+/// Lets a repeated warning through at most once per [`WARNING_INTERVAL`].
+#[derive(Debug, Default)]
+struct WarningLimiter {
+    /// When the last warning went through.
+    last: Option<Instant>,
+}
+
+impl WarningLimiter {
+    /// Whether to warn at `now`; if so, `now` starts a new interval.
+    fn allow(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|at| now.duration_since(at) < WARNING_INTERVAL)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
 /// Counts the tap keeps, reported when it closes.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TapCounts {
     /// Batches dropped because the queue was full.
     pub dropped_batches: u64,
@@ -91,6 +116,28 @@ pub struct TapCounts {
     pub dropped_samples: u64,
     /// Complex samples with a component clipped to the 16-bit range.
     pub clipped_samples: u64,
+    /// Where the dropped samples are missing from the file: the first
+    /// [`MAX_LISTED_GAPS`], back-to-back drops merged into one.
+    pub gaps: Vec<RecordingGap>,
+}
+
+impl TapCounts {
+    /// Count a dropped batch of `samples`, missing from the file just
+    /// before its sample `file_sample_offset`.
+    fn note_drop(&mut self, file_sample_offset: u64, samples: u64) {
+        self.dropped_batches += 1;
+        self.dropped_samples += samples;
+        if let Some(last) = self.gaps.last_mut()
+            && last.file_sample_offset == file_sample_offset
+        {
+            last.samples += samples;
+        } else if self.gaps.len() < MAX_LISTED_GAPS {
+            self.gaps.push(RecordingGap {
+                file_sample_offset,
+                samples,
+            });
+        }
+    }
 }
 
 /// The decode-thread end of a recording: takes the samples the decoder
@@ -103,12 +150,29 @@ pub struct IqTap {
     batch: Vec<u8>,
     /// Bytes in a full batch.
     batch_bytes: usize,
+    /// Complex samples in the batches queued so far: where in the file
+    /// the next batch starts.
+    samples_queued: u64,
     counts: TapCounts,
-    /// When the last drop warning was logged.
-    last_drop_warning: Option<Instant>,
+    drop_warnings: WarningLimiter,
+    clip_warnings: WarningLimiter,
 }
 
 impl IqTap {
+    /// A tap feeding `sender` in batches of `batch_samples`.
+    fn new(sender: SyncSender<Vec<u8>>, batch_samples: usize) -> Self {
+        let batch_bytes = batch_samples.max(1) * BYTES_PER_SAMPLE;
+        Self {
+            sender: Some(sender),
+            batch: Vec::with_capacity(batch_bytes),
+            batch_bytes,
+            samples_queued: 0,
+            counts: TapCounts::default(),
+            drop_warnings: WarningLimiter::default(),
+            clip_warnings: WarningLimiter::default(),
+        }
+    }
+
     /// Record `samples`, the scale the decoder sees (16-bit value over
     /// 32768). Never blocks; a batch the queue cannot take is dropped.
     pub fn record(&mut self, samples: &[Complex<f32>]) {
@@ -142,6 +206,13 @@ impl IqTap {
             clipped += u64::from(i_clipped || q_clipped);
         }
         self.counts.clipped_samples += clipped;
+        if clipped > 0 && self.clip_warnings.allow(Instant::now()) {
+            tracing::warn!(
+                clipped_samples = self.counts.clipped_samples,
+                "IQ recording: samples beyond 16-bit full scale were clipped, so the recording \
+                 differs from what the decoder got (the total goes in the sidecar)"
+            );
+        }
     }
 
     /// Queue the batch for the writer, or drop it if the queue is full.
@@ -150,10 +221,11 @@ impl IqTap {
             return;
         };
         let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(self.batch_bytes));
+        let samples = (batch.len() / BYTES_PER_SAMPLE) as u64;
         match sender.try_send(batch) {
-            Ok(()) => {}
+            Ok(()) => self.samples_queued += samples,
             Err(TrySendError::Full(mut batch)) => {
-                self.note_drop(batch.len() / BYTES_PER_SAMPLE);
+                self.note_drop(samples);
                 batch.clear();
                 self.batch = batch;
             }
@@ -162,23 +234,18 @@ impl IqTap {
         }
     }
 
-    /// Count a dropped batch of `samples`, and warn if the last warning
-    /// was long enough ago.
-    fn note_drop(&mut self, samples: usize) {
-        self.counts.dropped_batches += 1;
-        self.counts.dropped_samples += samples as u64;
-        if self
-            .last_drop_warning
-            .is_some_and(|at| at.elapsed() < DROP_WARNING_INTERVAL)
-        {
+    /// Count and place a dropped batch of `samples`, and warn if the
+    /// last warning was long enough ago.
+    fn note_drop(&mut self, samples: u64) {
+        self.counts.note_drop(self.samples_queued, samples);
+        if !self.drop_warnings.allow(Instant::now()) {
             return;
         }
-        self.last_drop_warning = Some(Instant::now());
         tracing::warn!(
             dropped_batches = self.counts.dropped_batches,
             dropped_samples = self.counts.dropped_samples,
             "IQ recording: the disk is not keeping up, samples dropped from the recording \
-             (the decode is unaffected; totals go in the sidecar)"
+             (the decode is unaffected; totals and places go in the sidecar)"
         );
     }
 
@@ -239,27 +306,59 @@ fn write_batches<W: Write + Seek>(
     }
 }
 
-/// Start a writer thread on `out` (header written before it starts),
-/// and the tap that feeds it.
+/// Start a writer thread on `wav` (its header already written), and the
+/// tap that feeds it.
 fn spawn_writer<W: Write + Seek + Send + 'static>(
-    out: W,
-    sample_rate_hz: u32,
+    wav: IqWavWriter<W>,
     limits: RecorderLimits,
 ) -> io::Result<(JoinHandle<WriterReport<W>>, IqTap)> {
-    let wav = IqWavWriter::with_rf64_threshold(out, sample_rate_hz, limits.rf64_threshold_bytes)?;
     let (sender, receiver) = mpsc::sync_channel(limits.queue_batches);
     let handle = thread::Builder::new()
         .name("iq-recorder".into())
         .spawn(move || write_batches(wav, receiver))?;
-    let batch_bytes = limits.batch_samples.max(1) * BYTES_PER_SAMPLE;
-    let tap = IqTap {
-        sender: Some(sender),
-        batch: Vec::with_capacity(batch_bytes),
-        batch_bytes,
-        counts: TapCounts::default(),
-        last_drop_warning: None,
-    };
-    Ok((handle, tap))
+    Ok((handle, IqTap::new(sender, limits.batch_samples)))
+}
+
+/// The error for a file that cannot be created at `path`:
+/// [`RecordError::Exists`] when one is already there.
+fn create_error(path: &Path, source: io::Error) -> RecordError {
+    if source.kind() == ErrorKind::AlreadyExists {
+        RecordError::Exists {
+            path: path.to_path_buf(),
+        }
+    } else {
+        RecordError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+}
+
+/// Create the WAV file at `path` (never replacing one), write its header
+/// and start the writer thread. A file this creates is removed again if
+/// a later step fails.
+fn start_wav(
+    path: &Path,
+    sample_rate_hz: u32,
+    limits: RecorderLimits,
+) -> Result<(JoinHandle<WriterReport<File>>, IqTap), RecordError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|source| create_error(path, source))?;
+    let started =
+        IqWavWriter::with_rf64_threshold(file, sample_rate_hz, limits.rf64_threshold_bytes)
+            .map_err(|source| RecordError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
+            .and_then(|wav| spawn_writer(wav, limits).map_err(RecordError::Spawn));
+    if started.is_err() {
+        // Best effort: the error being returned matters more.
+        let _ = std::fs::remove_file(path);
+    }
+    started
 }
 
 /// A running recording: the writer thread, the file and its sidecar.
@@ -270,37 +369,41 @@ pub struct IqRecorder {
     writer: JoinHandle<WriterReport<File>>,
 }
 
+/// What the radio itself counted while it ran: losses and overloads
+/// before trunker received the samples, which the decode saw too.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SourceCounts {
+    /// Overflow events (samples lost before trunker received them), when
+    /// the source counts them.
+    pub overflow_events: Option<u64>,
+    /// ADC power overload events, when the source reports them (the
+    /// native SDRplay source).
+    pub adc_overload_events: Option<u64>,
+}
+
 impl IqRecorder {
-    /// Create the WAV file at `path` (never overwriting one) and its
-    /// sidecar, and start the writer thread. Give the returned tap to
-    /// the source ([`super::sample_source::SampleSource::record_to`]).
+    /// Create the recording's sidecar and WAV file at `path`, never
+    /// replacing either, and start the writer thread. Give the returned
+    /// tap to the source ([`super::sample_source::SampleSource::record_to`]).
+    ///
+    /// The sidecar is created first, so that a failure leaves no WAV
+    /// behind; a failure after it removes it again.
     pub fn start(
         path: &Path,
         radio: RadioDescription,
         build: BuildInfo,
     ) -> Result<(Self, IqTap), RecordError> {
-        let io_error = |path: &Path| {
-            let path = path.to_path_buf();
-            move |source| RecordError::Io { path, source }
-        };
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|source| match source.kind() {
-                ErrorKind::AlreadyExists => RecordError::Exists {
-                    path: path.to_path_buf(),
-                },
-                _ => io_error(path)(source),
-            })?;
         let limits = RecorderLimits::for_sample_rate(radio.sample_rate_hz);
         let sample_rate_hz = radio.sample_rate_hz;
         let sidecar = IqSidecar::started(radio, build, format_utc_timestamp(SystemTime::now()));
         let sidecar_file = sidecar_path(path);
         sidecar
-            .write(&sidecar_file)
-            .map_err(io_error(&sidecar_file))?;
-        let (writer, tap) = spawn_writer(file, sample_rate_hz, limits).map_err(io_error(path))?;
+            .create(&sidecar_file)
+            .map_err(|source| create_error(&sidecar_file, source))?;
+        let (writer, tap) = start_wav(path, sample_rate_hz, limits).inspect_err(|_| {
+            // Best effort: the error being returned matters more.
+            let _ = std::fs::remove_file(&sidecar_file);
+        })?;
         tracing::info!(
             path = %path.display(),
             sidecar = %sidecar_file.display(),
@@ -316,14 +419,14 @@ impl IqRecorder {
     }
 
     /// End the recording: close `tap` (sending its last samples), wait
-    /// for the writer, and write the final sidecar. `source_overflow_events`
-    /// is the radio's own count of lost samples, if it keeps one.
+    /// for the writer, and rewrite the sidecar with the totals and
+    /// `source`, the radio's own counts.
     ///
     /// Returns the final sidecar.
     pub fn finish(
         self,
         tap: Option<IqTap>,
-        source_overflow_events: Option<u64>,
+        source: SourceCounts,
     ) -> Result<IqSidecar, RecordError> {
         let counts = tap.map(IqTap::close).unwrap_or_default();
         let report = self
@@ -336,8 +439,10 @@ impl IqRecorder {
         sidecar.samples_written = report.samples_written;
         sidecar.dropped_batches = counts.dropped_batches;
         sidecar.dropped_samples = counts.dropped_samples;
+        sidecar.gaps = counts.gaps;
         sidecar.clipped_samples = counts.clipped_samples;
-        sidecar.source_overflow_events = source_overflow_events;
+        sidecar.source_overflow_events = source.overflow_events;
+        sidecar.adc_overload_events = source.adc_overload_events;
         sidecar.write_error = report.error;
         let sidecar_file = sidecar_path(&self.path);
         sidecar
@@ -362,6 +467,7 @@ fn log_summary(path: &Path, sidecar: &IqSidecar) {
         dropped_samples = sidecar.dropped_samples,
         clipped_samples = sidecar.clipped_samples,
         source_overflow_events = sidecar.source_overflow_events,
+        adc_overload_events = sidecar.adc_overload_events,
         complete = sidecar.complete,
         "IQ recording finished"
     );
@@ -400,6 +506,15 @@ mod tests {
             .collect()
     }
 
+    /// A writer thread on `out`, header written, and its tap.
+    fn start_writer<W: Write + Seek + Send + 'static>(
+        out: W,
+        limits: RecorderLimits,
+    ) -> (JoinHandle<WriterReport<W>>, IqTap) {
+        let wav = IqWavWriter::with_rf64_threshold(out, RATE, limits.rf64_threshold_bytes).unwrap();
+        spawn_writer(wav, limits).unwrap()
+    }
+
     fn read_wav(bytes: &[u8]) -> Vec<Complex<f32>> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.wav");
@@ -420,6 +535,56 @@ mod tests {
         assert_eq!(quantize(0.4 / 32768.0), (0, false));
         assert_eq!(quantize(0.6 / 32768.0), (1, false));
         assert_eq!(quantize(-0.6 / 32768.0), (-1, false));
+        // The largest f32 under half a step, where adding 0.5 in f32
+        // would round up to 1.0.
+        let just_under_half = f32::from_bits(0.5f32.to_bits() - 1);
+        assert_eq!(quantize(just_under_half / 32768.0), (0, false));
+        assert_eq!(quantize(-just_under_half / 32768.0), (0, false));
+        assert_eq!(
+            quantize(0.5 / 32768.0),
+            (1, false),
+            "half rounds away from zero"
+        );
+    }
+
+    #[test]
+    fn warnings_are_limited_to_one_per_interval() {
+        let mut limiter = WarningLimiter::default();
+        let start = Instant::now();
+        assert!(limiter.allow(start), "the first warning goes through");
+        assert!(!limiter.allow(start + WARNING_INTERVAL / 2));
+        assert!(!limiter.allow(start + WARNING_INTERVAL - Duration::from_millis(1)));
+        assert!(limiter.allow(start + WARNING_INTERVAL));
+        assert!(!limiter.allow(start + WARNING_INTERVAL + Duration::from_secs(1)));
+        assert!(limiter.allow(start + 3 * WARNING_INTERVAL));
+    }
+
+    #[test]
+    fn back_to_back_drops_make_one_gap_and_the_list_is_bounded() {
+        let mut counts = TapCounts::default();
+        counts.note_drop(100, 8);
+        counts.note_drop(100, 8);
+        counts.note_drop(116, 8);
+        assert_eq!(counts.dropped_batches, 3);
+        assert_eq!(counts.dropped_samples, 24);
+        assert_eq!(
+            counts.gaps,
+            [
+                RecordingGap {
+                    file_sample_offset: 100,
+                    samples: 16
+                },
+                RecordingGap {
+                    file_sample_offset: 116,
+                    samples: 8
+                },
+            ]
+        );
+        for offset in 0..2 * MAX_LISTED_GAPS as u64 {
+            counts.note_drop(1000 + offset, 1);
+        }
+        assert_eq!(counts.gaps.len(), MAX_LISTED_GAPS);
+        assert_eq!(counts.dropped_samples, 24 + 2 * MAX_LISTED_GAPS as u64);
     }
 
     #[test]
@@ -433,7 +598,7 @@ mod tests {
 
     #[test]
     fn tap_and_writer_round_trip_with_a_partial_last_batch() {
-        let (writer, mut tap) = spawn_writer(Cursor::new(Vec::new()), RATE, limits(5, 4)).unwrap();
+        let (writer, mut tap) = start_writer(Cursor::new(Vec::new()), limits(5, 4));
         let sent = samples(-7, 23);
         // Uneven chunks, as a radio delivers them.
         for chunk in sent.chunks(6) {
@@ -449,7 +614,7 @@ mod tests {
 
     #[test]
     fn clipped_samples_are_counted_once_per_sample() {
-        let (writer, mut tap) = spawn_writer(Cursor::new(Vec::new()), RATE, limits(4, 4)).unwrap();
+        let (writer, mut tap) = start_writer(Cursor::new(Vec::new()), limits(4, 4));
         tap.record(&[
             Complex::new(1.0, 0.0),
             Complex::new(1.5, -1.5),
@@ -499,7 +664,7 @@ mod tests {
             gate: gate.clone(),
             entered,
         };
-        let (writer, mut tap) = spawn_writer(out, RATE, limits(BATCH, 1)).unwrap();
+        let (writer, mut tap) = start_writer(out, limits(BATCH, 1));
         while entered_rx.try_recv().is_ok() {} // the header's writes
         let held = gate.lock().unwrap();
 
@@ -509,9 +674,17 @@ mod tests {
         // Batch 2 fills the one-batch queue; batches 3 to 5 are dropped.
         tap.record(&samples(100, BATCH));
         tap.record(&samples(200, 3 * BATCH));
-        let counts = tap.counts;
+        let counts = tap.counts.clone();
         assert_eq!(counts.dropped_batches, 3);
         assert_eq!(counts.dropped_samples, 3 * BATCH as u64);
+        // Missing from the file after batches 1 and 2.
+        assert_eq!(
+            counts.gaps,
+            [RecordingGap {
+                file_sample_offset: 2 * BATCH as u64,
+                samples: 3 * BATCH as u64
+            }]
+        );
 
         drop(held);
         // The partial batch 6 is sent at close.
@@ -557,7 +730,7 @@ mod tests {
             inner: Cursor::new(Vec::new()),
             allowed: 80 + 4 * 4,
         };
-        let (writer, mut tap) = spawn_writer(out, RATE, limits(4, 1)).unwrap();
+        let (writer, mut tap) = start_writer(out, limits(4, 1));
         tap.record(&samples(0, 4));
         tap.record(&samples(10, 4)); // fails on the writer thread
         // Keep recording until the tap sees the writer has gone.
@@ -583,7 +756,7 @@ mod tests {
             rf64_threshold_bytes: 72 + 40,
             ..limits(4, 8)
         };
-        let (writer, mut tap) = spawn_writer(Cursor::new(Vec::new()), RATE, small).unwrap();
+        let (writer, mut tap) = start_writer(Cursor::new(Vec::new()), small);
         let sent = samples(1, 30);
         tap.record(&sent);
         tap.close();
@@ -605,6 +778,8 @@ mod tests {
                 settings: vec!["rfgain_sel=24".into()],
             },
             passband: crate::sdr::passband::Passband::Flat,
+            device_center_frequency_hz: Some(852_453_125.0),
+            device_sample_rate_hz: Some(f64::from(sample_rate_hz)),
         }
     }
 
@@ -630,7 +805,11 @@ mod tests {
         let sent = samples(5, 1000);
         tap.record(&sent);
         tap.record(&[Complex::new(2.0, 0.0)]);
-        let finished = recorder.finish(Some(tap), Some(3)).unwrap();
+        let source = SourceCounts {
+            overflow_events: Some(3),
+            adc_overload_events: Some(2),
+        };
+        let finished = recorder.finish(Some(tap), source).unwrap();
 
         let on_disk: IqSidecar =
             serde_json::from_str(&std::fs::read_to_string(sidecar_path(&path)).unwrap()).unwrap();
@@ -640,6 +819,8 @@ mod tests {
         assert_eq!(finished.clipped_samples, 1);
         assert_eq!((finished.dropped_batches, finished.dropped_samples), (0, 0));
         assert_eq!(finished.source_overflow_events, Some(3));
+        assert_eq!(finished.adc_overload_events, Some(2));
+        assert!(finished.gaps.is_empty());
         assert_eq!(finished.write_error, None);
         assert_eq!(finished.build, build());
         assert_eq!(finished.start_time_utc, started.start_time_utc);
@@ -694,7 +875,7 @@ mod tests {
             }
         }
         let tap_cpu = cpu_seconds(libc::CLOCK_THREAD_CPUTIME_ID) - thread_start;
-        let sidecar = recorder.finish(Some(tap), None).unwrap();
+        let sidecar = recorder.finish(Some(tap), SourceCounts::default()).unwrap();
         let total_cpu = cpu_seconds(libc::CLOCK_PROCESS_CPUTIME_ID) - process_start;
         let seconds = wall.elapsed().as_secs_f64();
         println!(
@@ -721,6 +902,34 @@ mod tests {
         assert!(matches!(err, RecordError::Exists { .. }), "{err}");
         assert!(err.to_string().contains("exists.wav"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+        assert!(!sidecar_path(&path).exists(), "its new sidecar is removed");
+    }
+
+    #[test]
+    fn recorder_never_overwrites_a_sidecar() {
+        // The WAV was moved away, and its sidecar left behind.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moved.wav");
+        let sidecar = sidecar_path(&path);
+        std::fs::write(&sidecar, b"the old recording's sidecar").unwrap();
+        let err = IqRecorder::start(&path, radio(RATE), build()).unwrap_err();
+        assert!(matches!(err, RecordError::Exists { .. }), "{err}");
+        assert!(err.to_string().contains("moved.wav.json"), "{err}");
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            b"the old recording's sidecar"
+        );
+        assert!(!path.exists(), "no WAV is created");
+    }
+
+    #[test]
+    fn a_failed_start_leaves_no_file_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-dir").join("rec.wav");
+        let err = IqRecorder::start(&path, radio(RATE), build()).unwrap_err();
+        assert!(matches!(err, RecordError::Io { .. }), "{err}");
+        assert!(err.to_string().contains("rec.wav.json"), "{err}");
+        assert!(!path.exists());
         assert!(!sidecar_path(&path).exists());
     }
 }

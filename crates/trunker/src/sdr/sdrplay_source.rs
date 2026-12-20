@@ -485,10 +485,8 @@ pub struct SdrplaySource {
     stream: Box<StreamingDevice>,
     samples: SampleConsumer,
     shared: Arc<SharedState>,
-    /// The tuner filter's passband.
-    passband: Passband,
-    /// What the radio is set to, for a recording's sidecar. Boxed to keep
-    /// `SampleSource` small.
+    /// What the radio is set to, the tuner filter's passband included.
+    /// Boxed to keep `SampleSource` small.
     radio: Box<RadioDescription>,
 }
 
@@ -537,7 +535,6 @@ impl SdrplaySource {
             stream,
             samples,
             shared,
-            passband: config.bandwidth.passband(),
             radio,
         })
     }
@@ -564,7 +561,7 @@ impl SdrplaySource {
 
     /// The tuner filter's passband.
     pub fn passband(&self) -> Passband {
-        self.passband
+        self.radio.passband
     }
 
     /// What the radio is set to (no serial number).

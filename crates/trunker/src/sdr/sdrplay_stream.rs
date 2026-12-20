@@ -443,7 +443,7 @@ mod tests {
     /// the settling discard, bit for bit, across several refills.
     #[test]
     fn recording_reads_back_as_exactly_what_the_decoder_got() {
-        use crate::sdr::iq_recorder::IqRecorder;
+        use crate::sdr::iq_recorder::{IqRecorder, SourceCounts};
         use crate::sdr::iq_sidecar::{BuildInfo, GainSettings, RadioDescription};
         use crate::sdr::wav_reader::WavIqReader;
 
@@ -476,6 +476,8 @@ mod tests {
             passband: crate::sdr::passband::Passband::Analog {
                 bandwidth_hz: 5_000_000,
             },
+            device_center_frequency_hz: None,
+            device_sample_rate_hz: None,
         };
         let build = BuildInfo {
             trunker_version: "test".into(),
@@ -485,7 +487,9 @@ mod tests {
         let mut source = consumer_for(consumer, &shared, false, SETTLE);
         source.record_to(tap);
         let decoded: Vec<_> = source.by_ref().collect();
-        let sidecar = recorder.finish(source.take_recorder(), None).unwrap();
+        let sidecar = recorder
+            .finish(source.take_recorder(), SourceCounts::default())
+            .unwrap();
 
         assert_eq!(decoded.len(), TOTAL - SETTLE);
         assert_eq!(sidecar.samples_written, decoded.len() as u64);

@@ -37,6 +37,8 @@ const DS64_BODY_BYTES: u32 = 28;
 const DS64_BODY_OFFSET: usize = 20;
 /// Offset of the `fmt ` chunk header.
 const FMT_OFFSET: usize = 48;
+/// Bytes of the `fmt ` chunk, its 8-byte header included.
+const FMT_CHUNK_BYTES: usize = 8 + FMT_MIN_BYTES as usize;
 /// Offset of the `data` chunk header.
 const DATA_OFFSET: usize = 72;
 /// The RIFF size counts every byte after its own 8-byte header.
@@ -65,13 +67,9 @@ pub struct IqWavWriter<W: Write + Seek> {
 
 impl<W: Write + Seek> IqWavWriter<W> {
     /// Start a WAV file at `sample_rate_hz` (complex samples per second)
-    /// on `out`, writing its header; RF64 past [`RIFF_MAX_BYTES`].
-    pub fn new(out: W, sample_rate_hz: u32) -> io::Result<Self> {
-        Self::with_rf64_threshold(out, sample_rate_hz, RIFF_MAX_BYTES)
-    }
-
-    /// [`IqWavWriter::new`], switching to RF64 once the RIFF size would
-    /// pass `rf64_threshold_bytes` (tests use a small one).
+    /// on `out`, writing its header. It switches to RF64 once the RIFF
+    /// size would pass `rf64_threshold_bytes`: [`RIFF_MAX_BYTES`], or a
+    /// small value in tests.
     pub fn with_rf64_threshold(
         out: W,
         sample_rate_hz: u32,
@@ -127,16 +125,9 @@ impl<W: Write + Seek> IqWavWriter<W> {
         self.data_bytes
     }
 
-    /// Whether the file has switched to RF64.
-    pub fn is_rf64(&self) -> bool {
-        self.rf64
-    }
-
     /// Write the final sizes into the header, flush, and return the output.
     pub fn finish(mut self) -> io::Result<W> {
-        self.out.seek(SeekFrom::Start(0))?;
-        self.out
-            .write_all(&header(self.sample_rate_hz, self.data_bytes, self.rf64))?;
+        self.rewrite_header()?;
         self.out.flush()?;
         Ok(self.out)
     }
@@ -186,16 +177,16 @@ fn header(sample_rate_hz: u32, data_bytes: u64, rf64: bool) -> [u8; HEADER_BYTES
         body[16..24].copy_from_slice(&frames.to_le_bytes());
         // Bytes 24..28, the table length, stay 0.
     }
-    out[FMT_OFFSET..FMT_OFFSET + 24].copy_from_slice(&fmt_chunk(sample_rate_hz));
+    out[FMT_OFFSET..FMT_OFFSET + FMT_CHUNK_BYTES].copy_from_slice(&fmt_chunk(sample_rate_hz));
     out[DATA_OFFSET..DATA_OFFSET + 4].copy_from_slice(CHUNK_DATA);
     out[DATA_OFFSET + 4..DATA_OFFSET + 8].copy_from_slice(&data32.to_le_bytes());
     out
 }
 
 /// The `fmt ` chunk, header included, for 16-bit stereo PCM.
-fn fmt_chunk(sample_rate_hz: u32) -> [u8; 24] {
+fn fmt_chunk(sample_rate_hz: u32) -> [u8; FMT_CHUNK_BYTES] {
     let byte_rate = sample_rate_hz.saturating_mul(u32::from(IQ_BLOCK_ALIGN));
-    let mut out = [0u8; 24];
+    let mut out = [0u8; FMT_CHUNK_BYTES];
     out[0..4].copy_from_slice(CHUNK_FMT);
     out[4..8].copy_from_slice(&FMT_MIN_BYTES.to_le_bytes());
     out[8..10].copy_from_slice(&FORMAT_TAG_PCM.to_le_bytes());
@@ -216,6 +207,10 @@ mod tests {
 
     /// Sample rate of the test files, in hertz.
     const RATE: u32 = 6_000_000;
+
+    fn new_writer<W: Write + Seek>(out: W, sample_rate_hz: u32) -> IqWavWriter<W> {
+        IqWavWriter::with_rf64_threshold(out, sample_rate_hz, RIFF_MAX_BYTES).unwrap()
+    }
 
     fn iq_bytes(samples: &[(i16, i16)]) -> Vec<u8> {
         samples
@@ -251,7 +246,7 @@ mod tests {
     #[test]
     fn riff_header_is_finalised_and_reads_back() {
         let samples = [(1, -1), (i16::MAX, i16::MIN), (300, -300)];
-        let mut writer = IqWavWriter::new(Cursor::new(Vec::new()), RATE).unwrap();
+        let mut writer = new_writer(Cursor::new(Vec::new()), RATE);
         writer.write_iq(&iq_bytes(&samples)).unwrap();
         assert_eq!(writer.data_bytes(), 12);
         let bytes = writer.finish().unwrap().into_inner();
@@ -276,9 +271,9 @@ mod tests {
             IqWavWriter::with_rf64_threshold(Cursor::new(Vec::new()), RATE, threshold).unwrap();
         let samples = [(1, 2), (3, 4), (5, 6), (7, 8)];
         writer.write_iq(&iq_bytes(&samples[..2])).unwrap();
-        assert!(!writer.is_rf64(), "exactly at the threshold stays RIFF");
+        assert!(!writer.rf64, "exactly at the threshold stays RIFF");
         writer.write_iq(&iq_bytes(&samples[2..])).unwrap();
-        assert!(writer.is_rf64());
+        assert!(writer.rf64);
         let bytes = writer.finish().unwrap().into_inner();
         assert_eq!(&bytes[0..4], b"RF64");
         assert_eq!(u32_at(&bytes, 4), 0xFFFF_FFFF);
@@ -295,7 +290,7 @@ mod tests {
     #[test]
     fn unfinished_file_reads_to_its_end_before_the_first_rewrite() {
         let samples = [(10, 20), (30, 40)];
-        let mut writer = IqWavWriter::new(Cursor::new(Vec::new()), RATE).unwrap();
+        let mut writer = new_writer(Cursor::new(Vec::new()), RATE);
         writer.write_iq(&iq_bytes(&samples)).unwrap();
         // A crash: the writer is dropped without finish.
         let bytes = writer.out.into_inner();
@@ -307,7 +302,7 @@ mod tests {
     #[test]
     fn header_is_rewritten_every_second_of_samples() {
         // 2 samples per second: the header follows every 8 bytes.
-        let mut writer = IqWavWriter::new(Cursor::new(Vec::new()), 2).unwrap();
+        let mut writer = new_writer(Cursor::new(Vec::new()), 2);
         writer.write_iq(&iq_bytes(&[(1, 1), (2, 2)])).unwrap();
         writer.write_iq(&iq_bytes(&[(3, 3)])).unwrap();
         // A crash after the second write: the header has the first second.
@@ -319,8 +314,26 @@ mod tests {
     }
 
     #[test]
+    fn an_unfinished_rf64_file_reads_to_its_last_rewrite() {
+        // 2 samples per second, and RF64 from the third sample on.
+        let mut writer =
+            IqWavWriter::with_rf64_threshold(Cursor::new(Vec::new()), 2, riff_size(8)).unwrap();
+        writer.write_iq(&iq_bytes(&[(1, 1), (2, 2)])).unwrap();
+        writer.write_iq(&iq_bytes(&[(3, 3), (4, 4)])).unwrap();
+        writer.write_iq(&iq_bytes(&[(5, 5)])).unwrap();
+        // A crash: the last rewrite holds four samples.
+        let bytes = writer.out.into_inner();
+        assert_eq!(&bytes[0..4], b"RF64");
+        assert_eq!(u64_at(&bytes, 28), 16, "ds64 dataSize at the last rewrite");
+        assert_eq!(
+            read_back(&bytes).1,
+            expected(&[(1, 1), (2, 2), (3, 3), (4, 4)])
+        );
+    }
+
+    #[test]
     fn partial_samples_are_rejected() {
-        let mut writer = IqWavWriter::new(Cursor::new(Vec::new()), RATE).unwrap();
+        let mut writer = new_writer(Cursor::new(Vec::new()), RATE);
         let err = writer.write_iq(&[0; 6]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("6 bytes"), "{err}");
@@ -360,7 +373,7 @@ mod tests {
             inner: Cursor::new(Vec::new()),
             allowed: HEADER_BYTES + 8,
         };
-        let mut writer = IqWavWriter::new(disk, RATE).unwrap();
+        let mut writer = new_writer(disk, RATE);
         writer.write_iq(&iq_bytes(&[(1, 1), (2, 2)])).unwrap();
         let err = writer.write_iq(&iq_bytes(&[(3, 3)])).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);

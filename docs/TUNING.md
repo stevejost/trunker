@@ -38,9 +38,10 @@ entry holds:
 The key is a hash over the SHA-256 of the binary, the exact argument list,
 the input file's resolved path, size and modification time, the SHA-256
 of every other argument that names a file (`--params`, `--clip`, `--plan`,
-`--clip-set`: edit one and it is a new decode), and `RUST_LOG` and any
-`TRUNKER_*` variables that are set. Hashing the binary rather than naming
-a commit keys an uncommitted build correctly. Change any argument (even
+`--clip-set`: edit one and it is a new decode) and of the input's
+`--record-iq` sidecar (`INPUT.json`, which sets the centre and passband),
+and `RUST_LOG` and any `TRUNKER_*` variables that are set. Hashing the
+binary rather than naming a commit keys an uncommitted build correctly. Change any argument (even
 its order) and it is a new entry.
 
 On a hit the script returns at once. On a miss it runs the decode in the

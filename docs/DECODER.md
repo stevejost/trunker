@@ -157,7 +157,7 @@ IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
 | SDRplay native (live, `--features sdrplay`) | CS16 from `sdrplay_api` 3.15 | `/ 32768` per component, through a lock-free ring buffer |
 | SoapySDR (live) | CF32 via driver auto-convert | Direct: `Complex<f32>` pairs |
 | CF32 file | 8 bytes/sample (f32 I, f32 Q) | Direct read as `Complex<f32>` |
-| WAV file (SDRconnect or `--record-iq`, RIFF / RF64 / BW64) | 16-bit stereo PCM, left = I | `/ 32768` per component; sample rate from the header, centre frequency from a `--record-iq` sidecar or a `_<digits>HZ` filename |
+| WAV file (SDRconnect or `--record-iq`, RIFF / RF64 / BW64) | 16-bit stereo PCM, left = I | `/ 32768` per component; sample rate from the header, centre frequency and passband from a `--record-iq` sidecar, else the centre from a `_<digits>HZ` filename |
 | U8 file (RTL-SDR native) | 2 bytes/sample (u8 I, u8 Q) | `(byte - 127.5) / 128` per component (SoapyRTLSDR's step) |
 
 SDRplay RSPdx native format is CS16; RTL-SDR native is CS8. SoapySDR auto-converts both to CF32. Hardware settings (`rfgain_sel`, `biasT_ctrl`, etc.) must be applied **after** `stream.activate()`.
@@ -177,50 +177,72 @@ recording and the decode see the same samples. A decode stopped by
 Ctrl-C may have read up to one chunk (8192 samples for SDRplay, one MTU
 for SoapySDR) into the recording that it did not process.
 
-- **Scale.** Each component is `round(x × 32768)`, clamped to 16 bits,
-  the inverse of the WAV reader's `/ 32768`. The SDRplay's native CS16,
-  and SoapySDRPlay's CF32 (also `/ 32768`), come back bit for bit. A
-  float source off the 16-bit grid (an RTL-SDR's CF32) comes back within
-  half a step. A sample with a component that rounds outside the 16-bit
-  range is clipped to it and counted (`clipped_samples`).
+- **Scale.** Each component is `round(x × 32768)` (half away from zero),
+  clamped to 16 bits: the inverse of the WAV reader's `/ 32768`. The
+  native SDRplay source's CS16 comes back bit for bit. SoapySDRPlay's
+  CF32 should too, if the driver scales by `/ 32768`; that is not yet
+  checked on hardware. A float source off the 16-bit grid (an RTL-SDR's
+  CF32) comes back within half a step. A component beyond full scale is
+  clipped, counted (`clipped_samples`) and warned about at most every
+  10 s, since the recording then differs from what the decoder got.
 - **Never blocking.** The tap fills 65,536-sample batches (256 KiB) and
   `try_send`s each to a writer thread through a queue of 2 s of batches
-  (184 at 6 MS/s, 46 MiB). A full queue drops the whole batch; it is
-  counted (`dropped_batches`, `dropped_samples`) and warned about at most
-  every 10 s. A write error (a full disk) ends the recording with a
-  warning; the decode goes on. The radio's own losses before trunker
-  received the samples (SoapySDR overflows, SDRplay dropped packets and
-  sample-number gaps) are `source_overflow_events`.
+  (184 at 6 MS/s, 46 MiB). A full queue drops the whole batch: it is
+  counted (`dropped_batches`, `dropped_samples`), placed in `gaps`, and
+  warned about at most every 10 s. Nothing is written in its place, so a
+  replay sees a time discontinuity there that the live decode did not; no
+  zeros are filled in, which would upset the AGC and the DC blocker. A
+  write error (a full disk) ends the recording with a warning; the decode
+  goes on.
+- **Losses before trunker.** `source_overflow_events` counts the radio's
+  own losses (SoapySDR overflows, SDRplay dropped packets and
+  sample-number gaps) and `adc_overload_events` the SDRplay's ADC power
+  overloads (`null` for SoapySDR). The live decode had the same samples,
+  so these never make a replay differ from it. Their places are not
+  recorded: that would need a marker from the SDRplay callback thread.
 - **File.** A 16-bit stereo PCM WAV, I left, Q right, at the radio's rate.
   The 80-byte header is RIFF with a 28-byte `JUNK` chunk where RF64 puts
   `ds64`; when the RIFF size would pass 4 GiB (about 179 s at 6 MS/s) it
   is rewritten in place as RF64 (EBU Tech 3306). Samples start at byte 80
-  either way, as in an SDRconnect RF64 file.
+  either way, as in an SDRconnect RF64 file. No tool but trunker has
+  opened one yet.
 - **Finalising.** At the end of the decode (normal end, Ctrl-C or SIGTERM,
   or a device error) the last partial batch is written, the header gets
   the final sizes and the sidecar is rewritten. While recording, the
   header is rewritten once per second of samples, so a file left by a
-  crash or power cut reads up to its last rewrite; before the first one
-  its data size is 0, which the WAV reader reads as "to the end of the
-  file". The file is not `fsync`ed.
-- **Sidecar** `PATH.json`, written at the start (`"complete": false`) and
-  at the end: `format` (`trunker-iq-recording`), `version`,
-  `center_frequency_hz`, `sample_rate_hz`, `driver` (`sdrplay_api` or
-  `soapysdr/<driver>`), `model`, `antenna`, `ppm`, `gain` (SDRplay: LNA
-  state, IF gain reduction, AGC, filter bandwidth; SoapySDR: gain or AGC
-  and `--setting` values), `start_time_utc`, `end_time_utc`, `complete`,
-  `samples_written`, `dropped_batches`, `dropped_samples`,
-  `clipped_samples`, `source_overflow_events`, `write_error`,
-  `trunker_version`, `git_sha`. Never a serial number.
+  crash or power cut reads up to its last rewrite. Before the first one
+  its data size is 0, which trunker's reader reads as "to the end of the
+  file" and other tools likely read as empty. The file is not `fsync`ed.
+- **Sidecar** `PATH.json`, created at the start (`"complete": false`; an
+  existing file is never replaced) and rewritten at the end: `format`
+  (`trunker-iq-recording`), `version`, `center_frequency_hz`,
+  `sample_rate_hz`, `driver` (`sdrplay_api` or `soapysdr/<driver>`),
+  `model`, `antenna`, `ppm`, `gain` (SDRplay: LNA state, IF gain
+  reduction, AGC, filter bandwidth; SoapySDR: gain or AGC and `--setting`
+  values), `passband` (the analog filter the live decode assumed),
+  `device_center_frequency_hz` and `device_sample_rate_hz` (what a
+  SoapySDR driver reports back, which a PLL may round; `null` for
+  `sdrplay_api`), `start_time_utc`, `end_time_utc`, `complete`,
+  `samples_written`, `dropped_batches`, `dropped_samples`, `gaps` (each
+  `file_sample_offset`, the file sample the gap comes just before, and
+  `samples` missing; back-to-back drops merged, the first 1024 listed),
+  `clipped_samples`, `source_overflow_events`, `adc_overload_events`,
+  `write_error`, `trunker_version`, `git_sha`. Never a serial number.
+  `complete` means only that the header was finalised: check
+  `write_error`, the dropped counts and `gaps` for losses.
 - **Reading back.** For any `--input`, the centre frequency comes from
   `--center-freq`, else the file's sidecar, else a `_<digits>HZ` file
   name. A sidecar and a file name that disagree are an error, and so is a
   trunker sidecar that cannot be read; `--center-freq` overrides both
-  with a warning. A `.json` file without `"format":
-  "trunker-iq-recording"` is ignored.
-- **Cost** (`recorder_cpu_cost_at_6_msps`, an ignored test; 10 s of
-  6 MS/s paced at real time): the tap about 1.5% of a core on the decode
-  thread, the writer about 0.8%, 24 MB/s of disk.
+  with a warning (and a broken sidecar's passband is then not used). A
+  WAV with a sidecar takes the sidecar's `passband` in place of the
+  SDRplay default for its rate, so a replay keeps the live decode's
+  usable band (an RTL-SDR recording stays `flat`). A `.json` file without
+  `"format": "trunker-iq-recording"` is ignored. The sidecar does not
+  hold the control channels or the modulation: give the live run's
+  `--frequency` and (for `p25 cc`) `--modulation` again.
+- **Cost:** run `recorder_cpu_cost_at_6_msps` (an ignored test) for
+  current numbers.
 
 No source removes its DC: the channelizer does, for all of them (next
 section). So the U8 midpoint is the byte range's, 127.5, and not tuned to

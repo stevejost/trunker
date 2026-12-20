@@ -53,13 +53,12 @@ pub struct SoapySource {
     /// Device error captured when the reader thread reports a fatal failure.
     /// `None` means the stream ended normally (signal or EOF).
     device_error: Option<SdrError>,
-    /// The device's analog passband, as configured.
-    passband: Passband,
-    /// What the radio is set to, for a recording's sidecar. Boxed to keep
-    /// `SampleSource` small.
+    /// What the radio is set to, its analog passband included. Boxed to
+    /// keep `SampleSource` small.
     radio: Box<RadioDescription>,
-    /// Records every chunk handed to the decoder (`--record-iq`).
-    recorder: Option<IqTap>,
+    /// Records every chunk handed to the decoder (`--record-iq`). Boxed
+    /// to keep `SampleSource` small.
+    recorder: Option<Box<IqTap>>,
 }
 
 impl std::fmt::Debug for SoapySource {
@@ -162,6 +161,8 @@ impl SoapySource {
                 settings: settings.iter().map(|(k, v)| format!("{k}={v}")).collect(),
             },
             passband,
+            device_center_frequency_hz: device.frequency(Direction::Rx, RX_CHANNEL).ok(),
+            device_sample_rate_hz: device.sample_rate(Direction::Rx, RX_CHANNEL).ok(),
         });
 
         // Compute channel capacity from buffer_ms.
@@ -227,7 +228,6 @@ impl SoapySource {
             chunk_count,
             overflow_count,
             device_error: None,
-            passband,
             radio,
             recorder: None,
         })
@@ -236,7 +236,7 @@ impl SoapySource {
     /// The device's analog passband: the bandwidth it reports, or
     /// [`Passband::Flat`] for an RTL-SDR (see [`Passband::for_soapy`]).
     pub fn passband(&self) -> Passband {
-        self.passband
+        self.radio.passband
     }
 
     /// Total chunks successfully read from hardware since stream start.
@@ -275,12 +275,12 @@ impl SoapySource {
 
     /// Record every sample handed to the decoder from now on.
     pub fn record_to(&mut self, tap: IqTap) {
-        self.recorder = Some(tap);
+        self.recorder = Some(Box::new(tap));
     }
 
     /// Stop recording and return the tap, if one was set.
     pub fn take_recorder(&mut self) -> Option<IqTap> {
-        self.recorder.take()
+        self.recorder.take().map(|tap| *tap)
     }
 }
 
@@ -760,7 +760,6 @@ mod tests {
             chunk_count: Arc::new(AtomicU64::new(0)),
             overflow_count: Arc::new(AtomicU64::new(0)),
             device_error: None,
-            passband: Passband::Flat,
             radio: Box::new(RadioDescription {
                 center_frequency_hz: 852_453_125,
                 sample_rate_hz: 2_400_000,
@@ -773,6 +772,8 @@ mod tests {
                     settings: Vec::new(),
                 },
                 passband: Passband::Flat,
+                device_center_frequency_hz: None,
+                device_sample_rate_hz: None,
             }),
             recorder: None,
         }
@@ -782,7 +783,7 @@ mod tests {
     /// record within half a step of what the decoder got; +1.0 clips.
     #[test]
     fn recording_is_within_one_step_of_float_samples() {
-        use crate::sdr::iq_recorder::IqRecorder;
+        use crate::sdr::iq_recorder::{IqRecorder, SourceCounts};
         use crate::sdr::iq_sidecar::BuildInfo;
         use crate::sdr::wav_reader::WavIqReader;
 
@@ -807,7 +808,9 @@ mod tests {
         sender.send(Ok(vec![Complex::new(1.0, 0.0)])).unwrap();
         drop(sender);
         let decoded: Vec<_> = source.by_ref().collect();
-        let sidecar = recorder.finish(source.take_recorder(), None).unwrap();
+        let sidecar = recorder
+            .finish(source.take_recorder(), SourceCounts::default())
+            .unwrap();
 
         assert_eq!(sidecar.samples_written, 257);
         assert_eq!(sidecar.clipped_samples, 1);
