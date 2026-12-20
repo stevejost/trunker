@@ -1,0 +1,393 @@
+# Scanner Clients Design: Gateway, Thin Clients and the Fat Client
+
+Date: 2026-12-20
+Status: accepted (maintainer, 2026-12-20): the architecture and the desktop
+mockups are approved. UX design (screens, controls, interaction) stays the
+maintainer's call; the phone layout and the focus-model UI are still open.
+Epic: #264, with one issue per task (see Phases). Related: #177 (focus
+model), #203 (signal page), #189 (archive), #147 (receiver puck).
+Mockups: `docs/mockups/scanner-clients/`.
+
+## Problem
+
+Today a listener has two ways to hear trunker:
+
+- `p25 trunk --web`: a vanilla JS desk scanner page (about 1,900 lines, no
+  build step, `node --test` suite) with scan lists, hold, hold department,
+  priority, avoid with expiry, Continue, replay 10 s, emergency acknowledge
+  and Investigate. Its selection logic (`crates/p25/web/scanner.js`) runs in
+  the browser and its settings live in `localStorage`. It speaks *web
+  protocol v1*: the wire events as JSON text, plus raw 8 kHz PCM for every
+  call to every client (128 kbit/s per active call).
+- `p25 trunk --serve` plus `p25 listen`: the trunker-wire protocol (framed
+  JSON events plus Opus audio) over TCP.
+
+Both servers have no authentication and are LAN only. Neither works for a
+phone away from home, for more than one user, or for settings that follow a
+user across devices. The page is also growing feature by feature, so it is
+becoming the client design by accident. This doc sets the long-term shape
+before it grows further.
+
+## Decisions so far (maintainer, 2026-12-20)
+
+1. **Public access.** Thin clients reach trunker over the internet, behind
+   OIDC authentication and TLS, with no VPN. A server without both auth and
+   TLS stays LAN only (CLAUDE.md, "Network exposure").
+2. **One React codebase.** The scanner UI is React + Tailwind, built as a
+   static single-page app with Vite. It is not a Next.js app: Capacitor and
+   Tauri load a static bundle, and Next.js's static export drops cookies,
+   Server Actions, middleware and request-time route handlers, which is
+   where a Next.js app's auth would live. Next.js stays optional for a
+   public site later.
+3. **Mobile is Capacitor** (iOS and Android), wrapping the same bundle.
+4. **Desktop is the fat client**: one install that runs the engine against
+   a local SDR, or connects to a gateway as a thin client.
+5. **Terminology:** *thin client* and *fat client*, defined below.
+6. **The gateway is mainly a hosted public service.** The maintainer runs
+   one public instance for others first; self-hosting is supported but
+   secondary. The MVP needs account handling, abuse limits, multi-system
+   support and operations (monitoring, backups of profiles, updates).
+7. **Unit IDs are for operators and admins only.** Listeners never receive
+   them (see "Content rules").
+8. **Clients live in this repository**, so a protocol change lands in one PR.
+9. **WebSocket, not WebRTC.** The 2026-02-22 managed feeder plan (a
+   `trunker-web` API with LiveKit audio for the legacy `p25-server`) is
+   superseded and removed. Calls are discrete, buffered and replayable, and
+   Opus over a WebSocket fits that without a media server.
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| **Engine** | `p25 trunk`: SDR or IQ in, calls, events and audio out. Unchanged by this design. |
+| **Gateway** | The new mid-point server. It faces the internet, checks auth, keeps profiles and fans calls out to clients. Named *gateway* because `crates/p25/src/hub.rs` already names the engine's client registry. |
+| **Thin client** | Any client that receives calls from a server: web, mobile, and desktop in remote mode. It never touches RF. |
+| **Fat client** | The desktop app running the engine in-process against a local SDR. |
+
+## Architecture
+
+```
+            LAN (no auth)                         Internet (OIDC + TLS)
+ ┌────────┐  outbound   ┌──────────┐  WSS  ┌───────────────────────────────┐
+ │ engine │ ──────────▶ │          │ ◀──── │ web (browser, Vite SPA)       │
+ │ p25    │  wire/WSS   │ gateway  │ ◀──── │ mobile (Capacitor)            │
+ └────────┘             │          │ ◀──── │ desktop, remote mode (Tauri)  │
+ ┌────────┐             │ profiles │       └───────────────────────────────┘
+ │ engine │ ──────────▶ │ fan-out  │
+ │ (puck) │             │ archive* │
+ └────────┘             └──────────┘
+                                             desktop, local mode (fat):
+                                             Tauri + engine in-process + SDR
+```
+`*` later (#189).
+
+- **Engines connect out to the gateway.** A home receiver or a Pi puck (#147)
+  needs no port forwarding and no public address. Each engine authenticates
+  to the gateway with its own credential, not a user token.
+- **Only the gateway faces the internet.** `--serve` and `--web` stay as they
+  are, LAN only, for people who run trunker at home with no gateway.
+- **Clients never talk to an engine directly** in the public setup. In the
+  LAN-only setup, `--web` serves the same React bundle the gateway does.
+
+## Gateway
+
+A new Rust crate in this workspace (`crates/gateway`), so it shares
+`trunker-wire` with the engine and the protocol cannot drift.
+
+Responsibilities, in build order:
+
+1. **Engine link.** Accept engines over WSS, authenticated by a per-engine
+   credential. Keep each system's open calls and patches for late joiners,
+   as `feed.rs`'s `CallBook` does today.
+2. **Client fan-out.** Accept thin clients over WSS. Send audio only for what
+   each client subscribes to (`Command::Subscribe` already exists), so a
+   phone on cellular gets only the calls it plays. Bounded per-client
+   queues: a slow client never slows the engine link.
+3. **Auth (#204).** Clerk is the provider for development and the hosted
+   gateway (maintainer, 2026-12-20), used only as a standard OIDC provider:
+   every client is a public client with PKCE required, and the gateway
+   verifies Clerk's JWT access tokens offline against the JWKS (signature,
+   expiry, issuer, `typ` = `at+jwt`, audience). Any other OIDC provider works
+   by configuration; a local mode stays for self-hosters. Token refresh over
+   the open socket; drop the connection when the token expires.
+4. **Roles held and enforced by the gateway**, keyed by the token's subject,
+   not read from token claims; the first admin is named in configuration.
+   Listener: calls and audio. Operator: shared settings. Admin: signal page
+   (#203), any raw IQ. An admin-only message is never sent to a listener's
+   socket.
+5. **Profiles.** Stored on the gateway: scan lists, priorities, avoids with
+   expiry, Continue time, per-talkgroup volume, focus settings (#177). A
+   profile is the provider's subject ID, a display name and settings; no
+   email or real name.
+6. **Limits.** Per-user connection count, message rate and bandwidth limits,
+   in place before the gateway is first exposed.
+7. **Later:** push notifications through APNs/FCM (#184 step 3), the call
+   archive (#189), the signal page feed (#203).
+
+**TLS** terminates at a reverse proxy (Caddy or similar) in front of the
+gateway, which handles certificates. The gateway itself speaks plain WS on
+localhost. The container image (#205) ships both.
+
+**Storage:** SQLite to start (profiles, engine credentials). Calls and audio
+stay in memory until the archive exists.
+
+**Hosted first.** Because the first deployment is one public instance for
+other people, the MVP also needs: sign-up through the OIDC provider (no
+passwords held by the gateway), a way to suspend an account, health and
+load metrics, and a backup of the profile database. Self-hosters run the
+same container with their own provider or the local mode.
+
+## Protocol
+
+One client protocol: **trunker-wire over WebSocket, one binary message per
+frame**, Opus audio. Web protocol v1 (raw PCM to every client) retires once
+the React app plays Opus.
+
+Additions the protocol needs (each a new frame kind or `Command`/`Event`
+variant, so older peers skip it):
+
+- **Auth:** an `authenticate { token }` command, first after `Hello` and again
+  on refresh; an `auth_failed` / `auth_expired` event before close.
+- **Systems:** a gateway serves several systems, so `Hello` lists them.
+  Calls already name theirs (`CallStart.system`, an operator-assigned name
+  such as `srrcs`); the gateway must keep those names unique across engines.
+- **Talkgroup table:** web protocol v1's `talkgroups` message moves into wire.
+- **Investigate (#236):** the request and reply move into wire.
+- **Profile sync:** get and put of the user's profile.
+- **Engine link:** the same framing, with an engine-credential handshake;
+  engines send events and audio, the gateway sends nothing but heartbeats
+  and, later, commands such as retune (#25).
+
+**TypeScript types are generated from the Rust types** in `trunker-wire`
+(candidates to evaluate: ts-rs, or JSON Schema via schemars), checked in CI,
+so a protocol change is one PR that updates both sides.
+
+**Browser Opus decoding** needs a spike: WebCodecs `AudioDecoder` where the
+browser supports Opus in it, else a WASM decoder. The spike must cover
+desktop Chromium, Safari on macOS and iOS, and Android WebView.
+
+## Clients
+
+### Repository layout
+
+The clients live in this repository, in a pnpm workspace with Turborepo,
+next to the Cargo workspace:
+
+```
+clients/
+  apps/
+    scanner-web/   Vite SPA: the scanner. Served by the gateway and by --web
+    mobile/        Capacitor shell around scanner-web's build
+    desktop/       Tauri shell: same build; engine in-process (fat) or remote (thin)
+  packages/
+    protocol/      TS types generated from trunker-wire
+    client-core/   connection, reconnect, scanner/focus logic, audio scheduling; no React
+    ui/            React + Tailwind components
+    auth/          OIDC + PKCE, with web, Capacitor and Tauri redirect adapters
+    platform/      interface: audio output, storage, notifications, secure token storage
+```
+
+Only `apps/mobile`, `apps/desktop` and the adapters in `platform/` and
+`auth/` know which wrapper they run in. Because the UI is plain web, a
+wrapper can be swapped (for example Tauri mobile instead of Capacitor)
+without touching the rest.
+
+### Where scanner logic runs
+
+- **On the device:** the moment-to-moment choice of what plays (scan, hold,
+  priority, Continue, replay). It needs low latency and differs per device.
+  `scanner.js` is already pure logic with no DOM; it ports to TypeScript in
+  `client-core` with its tests.
+- **On the gateway:** the profile data that drives it, and anything that must
+  work while the app is closed: deciding which emergency or priority events
+  deserve a push notification.
+
+### Auth in each client
+
+Every client is a public OIDC client using the authorization-code flow with
+PKCE:
+
+- web: redirect to the provider and back;
+- mobile: the system browser, returning through a deep link;
+- desktop (remote mode): the system browser, returning through a deep link or
+  a loopback redirect.
+
+The access token goes to the gateway in `authenticate`. Mobile and desktop
+keep the refresh token in the platform's secure storage.
+
+### Desktop fat client
+
+Tauri, because its backend is Rust: the engine runs in-process (or as a `p25`
+sidecar), with SDR access through the existing `soapy`/`sdrplay` features.
+In local mode the UI talks to the in-process engine over the same protocol,
+so the React app does not know which mode it is in. The Windows build keeps
+its file-and-SDRplay-only constraint.
+
+### Mobile
+
+Capacitor, from the same bundle. Native work (#184):
+
+- background audio with the screen locked: the iOS `audio` background mode,
+  an Android foreground service with a media notification;
+- lock-screen and media controls;
+- staying connected in the background;
+- push notifications (later).
+
+**Background audio with the screen locked is the biggest risk in this
+design**, on iOS most of all. Spike it before building the mobile app:
+Android first (#247, the device on hand), then iOS (#248).
+
+## Library, scan lists and re-import
+
+Terms, as the desktop mockups use them:
+
+- **Department**: who talks. Starts from a RadioReference category; the user
+  can rename, split, merge, reorder and move talkgroups between departments.
+- **Type**: what kind of traffic (Law Dispatch, Fire Tac), from
+  RadioReference's Tag column.
+- **Scan list**: what the user wants to hear: departments × types, minus
+  talkgroups unticked by hand. *Everything* is a special list: every call,
+  including talkgroups not in the library.
+- **Never listen**: per talkgroup, left out of every list, Everything included.
+
+**Ownership (maintainer, 2026-12-20):** one library per user, stored in their
+profile. Each user imports RadioReference data themselves: nothing imported
+by one user is served to another. A library keeps the values of its own last
+import plus the user's overrides. Everything is keyed by talkgroup number,
+never by name.
+Until the gateway exists, the library is stored on the device (#255);
+it moves into the profile with #260.
+
+**RadioReference import (maintainer, 2026-12-20):** the web service takes the
+application's API key plus the user's own RadioReference credentials (#206).
+
+- The API key is the gateway operator's secret, in gateway configuration:
+  never in this repository (it is public, so self-hosters bring their own
+  key) and never sent to a client.
+- The user's credentials are entered for each import, used for that request
+  and discarded. They are never stored or logged. Scheduled re-imports would
+  need stored, encrypted credentials; not planned.
+- A RadioReference CSV upload (the export `--talkgroups` reads) stays as the
+  path without a premium account, through the same review.
+
+**Splitting a department** adds the new department to every scan list that
+used the original, so nothing the user listens to goes quiet (maintainer
+approved).
+
+**Re-import is a reviewed diff (option B, maintainer, 2026-12-20).** A new
+import is compared with the same user's previous import and their overrides:
+
+| RadioReference changed the field | The user overrode it | Shown as |
+|---|---|---|
+| no | either | nothing |
+| yes | no | a change, ticked |
+| yes | yes | a conflict, side by side, unticked |
+
+- A new talkgroup goes to the department its category maps to, or to the
+  **inbox** when the user has split that category.
+- A removed talkgroup is labelled "No longer in RadioReference", never
+  deleted for the user.
+- A declined change is remembered by its value, so it returns only if
+  RadioReference changes the field again.
+- The RadioReference CSV carries category names, not ids: a category rename
+  looks like every member moving. The review groups that as one rename.
+- The inbox also holds talkgroups **heard on air but not in the library**.
+  The gateway records first and last heard once; each user's inbox shows the
+  ones they have not placed.
+
+The diff is one pure function (previous import, new import, overrides) → changes,
+covered by table-driven tests. It needs the gateway's storage, so it lands
+with or after the gateway MVP.
+
+**Managing for someone else.** A user can grant another user edit rights on
+their profile ("manage my profile"), and revoke them. The manager switches to "Managing: <name>" and edits
+that library, its scan lists and priorities, and does its reviews. The
+manager sees with their own role; the profile's owner keeps theirs. Changes
+are labelled with who made them. A live link (following another library) is
+deferred.
+
+**Imports and copies across profiles (maintainer, 2026-12-20):**
+
+- An import into a managed profile may use the manager's RadioReference
+  credentials. Credentials are never stored, so an import succeeds exactly
+  when the account behind them has premium access and the web service
+  returns data.
+- "Copy my setup to" copies a user's library, scan lists, priorities and
+  avoids to a profile they manage. The copy is independent afterwards.
+
+## Content rules the gateway enforces
+
+Going public raises the stakes of the existing rules, so the gateway enforces
+them, not just the clients:
+
+- Encrypted calls carry no audio, from the engine onward. Labelled, silent.
+- No location data in any message, log or profile.
+- No unit-ID-to-person table: profiles hold talkgroup names and settings,
+  never unit aliases.
+- **Unit IDs only to operators and admins.** For a listener's socket the
+  gateway sends `call_start` with `source` cleared and drops any
+  `call_update` whose only change is `source`. Clients never hide unit IDs
+  themselves: a listener's client never receives them.
+- Admin and debug data (signal page, raw IQ) only to the admin role.
+
+## Toolchain impact
+
+- CLAUDE.md's gates gain `pnpm install`, `pnpm build` and `pnpm test` (Turbo
+  runs them for every package).
+- `--web` embeds the built `scanner-web` bundle. Proposed: a default-on
+  `web-ui` Cargo feature that embeds `clients/apps/scanner-web/dist` and
+  fails the build with a clear message if it is missing, so a Rust-only
+  build can turn the feature off. To decide: build it in CI, or check in
+  the `dist/`.
+- `tools/web_mock.mjs` stays the no-radio development server: it serves
+  synthetic calls over the new protocol.
+
+## Phases
+
+Each phase is a round with the usual gates. The epic (#264) tracks them;
+issues inside a phase can run in parallel unless one says it depends on
+another.
+
+0. **Design.** This doc and the desktop mockups (`docs/mockups/scanner-clients/`).
+   Done; the phone layout is #256.
+1. **Spikes:** Android background audio (#247) first, then iOS (#248);
+   Opus decoding in browsers and WebViews (#249).
+2. **Foundations and protocol convergence:** the `clients/` workspace and CI
+   (#245); TS types generated from wire (#246); wire over WebSocket with Opus
+   on `--web` (#250); talkgroups, Investigate and reserved auth and profile
+   messages in wire (#251).
+3. **React scanner on the LAN:** `client-core` (#252); scanner-web at parity,
+   retiring the vanilla page and web protocol v1 (#253); the `web-ui` Cargo
+   feature (#254); the library UI with device storage (#255); the phone
+   layout, designed with the maintainer (#256).
+4. **Gateway MVP, first public exposure:** engine link and fan-out (#257);
+   auth and roles (#204); content rules (#258); TLS, limits and operations
+   (#259); profiles (#260); container (#205).
+5. **Library on the gateway, and mobile:** RadioReference import and reviewed
+   re-import (#206); heard-on-air registry for the inbox (#262); managed
+   profiles (#261); the Capacitor app (#184).
+6. **Desktop fat client** (Tauri, #263).
+7. **Later:** push notifications (#184 step 3), focus model hold-busting
+   (#177), archive (#189), signal page (#203).
+
+## Open questions for the maintainer
+
+Answered 2026-12-20: the February plan is superseded; the gateway is both
+hosted and self-hosted, hosted first; clients live in this repository; unit
+IDs go to operators and admins only. See "Decisions so far".
+
+**UX (to design together, with mockups)**
+
+1. Which scene leads: the desk (stereo hold, many panels) or the phone in a
+   pocket (lock screen, one hand)? It sets the layout every other screen
+   follows.
+2. Screen map: Scanner (now playing, active, recent); Talkgroups and
+   departments; History and replay; Settings and profile; Signal (admin).
+   Anything missing or not wanted?
+3. How the #177 focus model (hold at system, department or talkgroup;
+   hold-busting policies; instant replay) appears in the UI.
+4. ~~Multiple systems~~: one system per gateway for now (maintainer,
+   2026-12-20); a gateway fed by several SDRs on different systems is later.
+5. ~~Desktop mockups~~: approved (maintainer, 2026-12-20). The boards
+   (scanner, library, import, inbox, people and access) are in
+   `docs/mockups/scanner-clients/`. The phone layout is next (#256).

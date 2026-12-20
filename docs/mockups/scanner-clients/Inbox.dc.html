@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>trunker · library inbox</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#09090B}
+a{color:#E4E4E7}a:hover{color:#FFFFFF}
+button,select,input{font-family:inherit}
+button{cursor:pointer}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #FAFAFA;outline-offset:2px}
+.mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+</style>
+</helmet>
+<div style="min-height:100vh;background:#09090B;color:#F4F4F5;font-family:Inter,system-ui,sans-serif;font-size:14px;line-height:1.45">
+
+<header style="display:flex;flex-wrap:wrap;align-items:center;gap:20px;padding:12px 24px;border-bottom:1px solid #27272A;background:#0C0C0F">
+  <div style="display:flex;align-items:center;gap:10px">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#F4F4F5" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="2"></circle><path d="M8.5 8.5a5 5 0 0 0 0 7"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M5.6 5.6a9 9 0 0 0 0 12.8"></path><path d="M18.4 5.6a9 9 0 0 1 0 12.8"></path></svg>
+    <span style="font-weight:700;font-size:18px;letter-spacing:-0.01em">trunker</span>
+  </div>
+  <div style="display:flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid #27272A;border-radius:999px;background:#18181B">
+    <span style="width:8px;height:8px;border-radius:50%;background:#4ADE80"></span>
+    <span style="font-weight:600">SRRCS</span>
+    <span style="color:#A1A1AA">Live</span>
+  </div>
+  <nav aria-label="Main" style="display:flex;gap:2px">
+    <a href="ScannerDesktop.dc.html" style="padding:8px 14px;border-radius:8px;color:#A1A1AA;text-decoration:none;font-weight:500">Scanner</a>
+    <a href="Library.dc.html" aria-current="page" style="padding:8px 14px;border-radius:8px;background:#27272A;color:#FAFAFA;text-decoration:none;font-weight:600">Library <span class="mono" style="margin-left:4px;padding:1px 6px;border-radius:999px;background:#FAFAFA;color:#09090B;font-size:11px">{{ count }}</span></a>
+    <a href="ScannerDesktop.dc.html#recent" style="padding:8px 14px;border-radius:8px;color:#A1A1AA;text-decoration:none;font-weight:500">History</a>
+  </nav>
+  <div style="flex:1"></div>
+  <a href="Profiles.dc.html" style="display:flex;align-items:center;gap:10px;padding:5px 12px 5px 5px;border:1px solid #27272A;border-radius:999px;background:#18181B;color:#F4F4F5;text-decoration:none">
+    <span style="width:30px;height:30px;border-radius:50%;background:#3F3F46;display:grid;place-items:center;font-weight:700;font-size:12px">AR</span>
+    <span style="line-height:1.2"><span style="display:block;font-weight:600">Alex R.</span><span style="display:block;color:#A1A1AA;font-size:12px">Operator</span></span>
+  </a>
+</header>
+
+<div style="max-width:1440px;margin:0 auto;display:flex;flex-wrap:wrap;gap:20px;padding:24px;align-items:flex-start;box-sizing:border-box">
+  <main style="flex:999 1 640px;min-width:0;display:flex;flex-direction:column;gap:16px">
+    <div>
+      <a href="Library.dc.html" style="color:#A1A1AA;font-size:13px;text-decoration:none">← Library</a>
+      <h1 style="margin:6px 0 0;font-size:28px;font-weight:700;letter-spacing:-0.02em">Inbox</h1>
+      <p style="margin:4px 0 0;color:#A1A1AA">Talkgroups waiting for a department. Until you place them they only play on the Everything list.</p>
+    </div>
+
+    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
+      <sc-for list="{{ filters }}" as="f" hint-placeholder-count="3">
+        <button onClick="{{ f.pick }}" aria-pressed="{{ f.pressed }}" style="padding:7px 12px;border-radius:999px;font-weight:600;font-size:13px;{{ f.style }}">{{ f.label }}</button>
+      </sc-for>
+    </div>
+
+    <sc-if value="{{ showToast }}" hint-placeholder-val="{{ false }}">
+      <div role="status" style="padding:12px 16px;border-radius:12px;background:#27272A;border:1px solid #3F3F46">{{ toast }}</div>
+    </sc-if>
+
+    <sc-for list="{{ items }}" as="i" hint-placeholder-count="5">
+      <article style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px 18px;display:flex;flex-direction:column;gap:12px">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px">
+          <span class="mono" style="font-size:16px;font-weight:600">{{ i.num }}</span>
+          <span style="padding:3px 8px;border-radius:6px;font-size:11px;font-weight:700;letter-spacing:0.06em;{{ i.sourceStyle }}">{{ i.source }}</span>
+          <sc-if value="{{ i.encrypted }}" hint-placeholder-val="{{ false }}">
+            <span style="display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:6px;background:#2E1065;color:#C4B5FD;font-size:11px;font-weight:700;letter-spacing:0.06em">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>ENCRYPTED</span>
+          </sc-if>
+          <span style="color:#A1A1AA;font-size:13px">{{ i.detail }}</span>
+          <div style="flex:1"></div>
+          <sc-if value="{{ i.canPlay }}" hint-placeholder-val="{{ true }}">
+            <button onClick="{{ i.play }}" style="display:flex;align-items:center;gap:6px;padding:6px 12px;border-radius:8px;border:1px solid #3F3F46;background:#27272A;color:#F4F4F5;font-weight:600;font-size:13px">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>Play last call</button>
+          </sc-if>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px">
+          <div>
+            <label for="{{ i.nameId }}" style="display:block;color:#A1A1AA;font-size:12px;margin-bottom:4px">Name</label>
+            <input id="{{ i.nameId }}" value="{{ i.name }}" onChange="{{ i.setName }}" placeholder="{{ i.placeholder }}" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid #3F3F46;background:#09090B;color:#F4F4F5">
+          </div>
+          <div>
+            <label for="{{ i.deptId }}" style="display:block;color:#A1A1AA;font-size:12px;margin-bottom:4px">Department</label>
+            <select id="{{ i.deptId }}" value="{{ i.dept }}" onChange="{{ i.setDept }}" style="width:100%;padding:8px;border-radius:8px;border:1px solid #3F3F46;background:#09090B;color:#F4F4F5">
+              <sc-for list="{{ i.deptOptions }}" as="o" hint-placeholder-count="7">
+                <option value="{{ o.key }}">{{ o.name }}</option>
+              </sc-for>
+            </select>
+          </div>
+          <div>
+            <label for="{{ i.tagId }}" style="display:block;color:#A1A1AA;font-size:12px;margin-bottom:4px">Type</label>
+            <select id="{{ i.tagId }}" value="{{ i.tag }}" onChange="{{ i.setTag }}" style="width:100%;padding:8px;border-radius:8px;border:1px solid #3F3F46;background:#09090B;color:#F4F4F5">
+              <sc-for list="{{ tagOptions }}" as="o" hint-placeholder-count="8">
+                <option value="{{ o.key }}">{{ o.name }}</option>
+              </sc-for>
+            </select>
+          </div>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px">
+          <span style="flex:1 1 300px;color:#A1A1AA;font-size:13px">{{ i.effect }}</span>
+          <button onClick="{{ i.never }}" style="padding:8px 14px;border-radius:10px;border:1px solid #3F3F46;background:transparent;color:#D4D4D8;font-weight:600">Never listen</button>
+          <button onClick="{{ i.place }}" disabled="{{ i.cannotPlace }}" style="padding:8px 16px;border-radius:10px;border:0;background:#FAFAFA;color:#09090B;font-weight:700;{{ i.placeStyle }}">Place</button>
+        </div>
+      </article>
+    </sc-for>
+
+    <sc-if value="{{ empty }}" hint-placeholder-val="{{ false }}">
+      <div style="padding:40px;border-radius:16px;border:1px dashed #3F3F46;text-align:center;color:#A1A1AA">Inbox empty. New talkgroups show up here after an import, or when the Everything list hears one you don't know.</div>
+    </sc-if>
+  </main>
+
+  <aside style="flex:1 1 280px;max-width:340px;display:flex;flex-direction:column;gap:16px">
+    <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px">
+      <h2 style="margin:0 0 8px;font-size:15px;font-weight:600">Where these come from</h2>
+      <p style="margin:0 0 8px;color:#D4D4D8;font-size:13px"><b>From import</b>: new in RadioReference, in a category you split, so trunker can't guess which side it belongs to.</p>
+      <p style="margin:0 0 8px;color:#D4D4D8;font-size:13px"><b>Heard on air</b>: the system used a talkgroup that isn't in your library. Play its last call to work out who it is.</p>
+      <p style="margin:0;color:#A1A1AA;font-size:13px">Placing one puts it in every scan list whose departments and types match.</p>
+    </section>
+  </aside>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1300}}'>
+class Component extends DCLogic {
+  constructor(p) {
+    super(p);
+    this.state = {
+      filter: 'all', toast: '',
+      gone: {},
+      edits: {
+        4255: { name: 'City Fire Tac 5', dept: '', tag: 'ft' },
+        4815: { name: 'Transit Ops 2', dept: 'new:Transit', tag: 'pw' },
+        4702: { name: '', dept: '', tag: '' },
+        4977: { name: '', dept: '', tag: '' },
+        4983: { name: '', dept: '', tag: '' },
+      },
+    };
+  }
+
+  items() {
+    return [
+      { num: 4255, from: 'import', detail: 'RadioReference category Fire, which you split into Metro Fire and City Fire' },
+      { num: 4815, from: 'import', detail: 'RadioReference category Transit, which has no department yet' },
+      { num: 4702, from: 'air', detail: 'first heard 18 Dec · last heard 5 min ago · 41 calls' },
+      { num: 4977, from: 'air', detail: 'first heard today 06:12 · last heard 17:41 · 14 calls' },
+      { num: 4983, from: 'air', detail: 'first heard today 11:03 · 3 calls', encrypted: true },
+    ];
+  }
+
+  depts() {
+    return [['sheriff', 'Sheriff'], ['police', 'City Police'], ['metro', 'Metro Fire'], ['city', 'City Fire'], ['ems', 'County EMS'], ['works', 'Public Works'], ['interop', 'Interop']];
+  }
+
+  tags() {
+    return { ld: 'Law Dispatch', lt: 'Law Tac', fd: 'Fire Dispatch', ft: 'Fire Tac', ed: 'EMS Dispatch', et: 'EMS Tac', pw: 'Public Works', io: 'Interop' };
+  }
+
+  // Scan lists (from the Library board's defaults) a department and type would join.
+  listsFor(dept, tag) {
+    const lists = [
+      ['Dispatch', ['sheriff', 'police', 'metro', 'city', 'ems'], ['ld', 'fd', 'ed']],
+      ['Metro + City Fire', ['metro', 'city'], ['fd', 'ft']],
+      ['Law tac', ['sheriff', 'police'], ['lt']],
+      ['EMS', ['ems'], ['ed', 'et']],
+    ];
+    return lists.filter(([, d, t]) => d.includes(dept) && t.includes(tag)).map(([n]) => n);
+  }
+
+  renderVals() {
+    const st = this.state;
+    const T = this.tags();
+    const deptName = (k) => (k.startsWith('new:') ? k.slice(4) + ' (new department)' : (this.depts().find(([key]) => key === k) || ['', ''])[1]);
+    const live = this.items().filter((i) => !st.gone[i.num]);
+    const shown = live.filter((i) => st.filter === 'all' || i.from === st.filter);
+    const edit = (num, change) => this.setState({ edits: { ...st.edits, [num]: { ...st.edits[num], ...change } } });
+    const remove = (num, toast) => this.setState({ gone: { ...st.gone, [num]: true }, toast });
+    const items = shown.map((i) => {
+      const e = st.edits[i.num];
+      const ready = !!e.dept && !!e.tag;
+      const label = e.name || 'Talkgroup ' + i.num;
+      const lists = ready && !e.dept.startsWith('new:') ? this.listsFor(e.dept, e.tag) : [];
+      const deptOptions = [{ key: '', name: 'Choose…' }, ...this.depts().map(([key, name]) => ({ key, name }))];
+      if (e.dept.startsWith('new:')) deptOptions.push({ key: e.dept, name: deptName(e.dept) });
+      return { ...i, ...e, encrypted: !!i.encrypted,
+        source: i.from === 'import' ? 'FROM IMPORT' : 'HEARD ON AIR',
+        sourceStyle: i.from === 'import' ? 'background:#27272A;color:#E4E4E7' : 'background:#052E16;color:#86EFAC',
+        canPlay: i.from === 'air' && !i.encrypted,
+        placeholder: 'Name it, e.g. what you hear on its last call',
+        nameId: 'n' + i.num, deptId: 'd' + i.num, tagId: 't' + i.num, deptOptions,
+        setName: (ev) => edit(i.num, { name: ev.target.value }),
+        setDept: (ev) => edit(i.num, { dept: ev.target.value }),
+        setTag: (ev) => edit(i.num, { tag: ev.target.value }),
+        effect: !ready ? 'Pick a department and a type to place it.'
+          : (e.dept.startsWith('new:') ? 'Creates the department ' + e.dept.slice(4) + '. No scan list uses it yet.'
+            : (lists.length ? 'Will play on: ' + lists.join(', ') + '.' : 'No scan list matches ' + deptName(e.dept) + ' + ' + T[e.tag] + ' yet; it plays on Everything.')),
+        cannotPlace: !ready, placeStyle: ready ? '' : 'opacity:0.4;cursor:not-allowed',
+        place: () => { if (ready) remove(i.num, 'Placed ' + label + ' in ' + deptName(e.dept) + '.'); },
+        never: () => remove(i.num, label + ' will never play. Undo it in Library, Never listen.'),
+        play: () => this.setState({ toast: 'Playing the last call on ' + label + ' (17:41, 0:08).' }),
+      };
+    });
+    const nImport = live.filter((i) => i.from === 'import').length;
+    const nAir = live.filter((i) => i.from === 'air').length;
+    const filters = [['all', 'All · ' + live.length], ['import', 'From import · ' + nImport], ['air', 'Heard on air · ' + nAir]]
+      .map(([k, label]) => ({ label, pressed: st.filter === k ? 'true' : 'false',
+        style: st.filter === k ? 'border:1px solid #FAFAFA;background:#FAFAFA;color:#09090B' : 'border:1px solid #3F3F46;background:#18181B;color:#D4D4D8',
+        pick: () => this.setState({ filter: k }) }));
+    return {
+      items, filters, count: String(live.length), empty: items.length === 0,
+      tagOptions: [{ key: '', name: 'Choose…' }, ...Object.keys(T).map((k) => ({ key: k, name: T[k] }))],
+      showToast: !!st.toast, toast: st.toast,
+    };
+  }
+}
+</script>
+</body>
+</html>
