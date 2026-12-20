@@ -11,9 +11,11 @@
 //!    (#236). With it off the page disables its Investigate feature;
 //! 2. a `talkgroups` text message with the `--talkgroups` table (empty
 //!    without one);
-//! 3. a `patch_started` for every active supergroup patch (#174) and a
-//!    `call_start` for every call in progress, then live events: the
-//!    trunker-wire [`Event`](trunker_wire::Event) JSON as text messages;
+//! 3. a `patch_started` for every active supergroup patch (#174), a
+//!    `clear_the_air_started` for every active clear-the-air alert (#176)
+//!    and a `call_start` for every call in progress, then live events:
+//!    the trunker-wire [`Event`](trunker_wire::Event) JSON as text
+//!    messages;
 //! 4. audio as binary messages, one per 20 ms block of one call: call id
 //!    (u64 LE), sequence (u32 LE), then 160 i16 LE samples, levelled like
 //!    the wire stream: one block behind, so a call's last block comes
@@ -43,6 +45,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result};
 use crossbeam_channel::bounded;
 use serde::{Deserialize, Serialize};
+use trunker::call_processor::ClearTheAirEvent;
 use trunker::call_stream::{CallAudio, CallEvent};
 use trunker::investigate::{InvestigateHandle, SaveRefusal};
 use trunker::patch::PatchEvent;
@@ -275,6 +278,16 @@ impl WebSink {
         let replay = replay.as_ref().and_then(event_message);
         if let Some(message) = event_message(&event) {
             lock(&self.hub).patch_changed(supergroup, replay, message);
+        }
+    }
+
+    /// Publish one clear-the-air change, and keep the alert for late
+    /// joiners while it is active.
+    pub fn handle_clear_the_air(&mut self, event: &ClearTheAirEvent) {
+        let (talkgroup, event, replay) = self.book.clear_the_air(event, SystemTime::now());
+        let replay = replay.as_ref().and_then(event_message);
+        if let Some(message) = event_message(&event) {
+            lock(&self.hub).clear_the_air_changed(talkgroup, replay, message);
         }
     }
 

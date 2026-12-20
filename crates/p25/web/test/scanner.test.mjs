@@ -926,6 +926,16 @@ test('patch: patch events are ignored; Recent keeps the call\'s talkgroups', () 
   assert.deepEqual(s.recent[0].talkgroups, MEMBERS);
 });
 
+test('clear-the-air events are ignored; the beep calls play as calls', () => {
+  const s = scanner();
+  const event = { type: 'clear_the_air_started', system: 'Synthetic', talkgroup: 4101, beeps: 1, timestamp_ms: T0 };
+  assert.equal(s.handleEvent(event, T0), false);
+  assert.equal(s.handleEvent({ ...event, type: 'clear_the_air_ended', beeps: 3 }, T0), false);
+  assert.equal(s.calls.size, 0);
+  assert.ok(start(s, 1, 4101, T0));
+  assert.equal(s.currentId, 1);
+});
+
 test('investigate: the hello turns the feature on only when the server says so', () => {
   const s = scanner();
   assert.equal(s.investigateAvailable(), false, 'off before any hello');

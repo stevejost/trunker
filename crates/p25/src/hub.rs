@@ -1,7 +1,7 @@
 //! Client registry shared by `p25 trunk --serve` and `--web`.
 //!
 //! The [`Hub`] owns every connected client's outgoing queue and the sets of
-//! calls and supergroup patches in progress. The decode thread pushes
+//! calls, supergroup patches and clear-the-air alerts in progress. The decode thread pushes
 //! pre-encoded frames into it; per-client writer threads drain the queues
 //! onto the sockets. Nothing in here blocks the decode thread: a client
 //! whose queue is full is dropped.
@@ -196,6 +196,10 @@ pub struct Hub<F = SharedFrame> {
     /// Supergroup to its patch's encoded `patch_started` frame, replayed
     /// to late joiners before the calls.
     open_patches: BTreeMap<u32, F>,
+    /// Talkgroup to its clear-the-air alert's encoded
+    /// `clear_the_air_started` frame, replayed to late joiners after the
+    /// patches and before the calls.
+    open_alerts: BTreeMap<u32, F>,
     /// Set by [`Hub::close`]; a closed hub registers no new clients.
     closed: bool,
 }
@@ -207,6 +211,7 @@ impl<F> Default for Hub<F> {
             next_client_id: 0,
             open_calls: BTreeMap::new(),
             open_patches: BTreeMap::new(),
+            open_alerts: BTreeMap::new(),
             closed: false,
         }
     }
@@ -238,7 +243,11 @@ impl<F: Clone> Hub<F> {
             shut_down(&client.socket);
             return None;
         }
-        let replay = self.open_patches.values().chain(self.open_calls.values());
+        let replay = self
+            .open_patches
+            .values()
+            .chain(self.open_alerts.values())
+            .chain(self.open_calls.values());
         for frame in greeting.iter().chain(replay) {
             if let Err(error) = client.sender.try_send(frame.clone()) {
                 client.disconnect(&error);
@@ -289,10 +298,15 @@ impl<F: Clone> Hub<F> {
     /// `replay` (the patch's `patch_started` with its current members) to
     /// clients that join later, or nothing once the patch has ended.
     pub fn patch_changed(&mut self, supergroup: u32, replay: Option<F>, frame: F) {
-        match replay {
-            Some(replay) => self.open_patches.insert(supergroup, replay),
-            None => self.open_patches.remove(&supergroup),
-        };
+        set_replay(&mut self.open_patches, supergroup, replay);
+        self.broadcast(&frame);
+    }
+
+    /// Send a clear-the-air change of `talkgroup` to every client, and
+    /// replay `replay` (the alert's `clear_the_air_started`) to clients
+    /// that join later, or nothing once the alert has ended.
+    pub fn clear_the_air_changed(&mut self, talkgroup: u32, replay: Option<F>, frame: F) {
+        set_replay(&mut self.open_alerts, talkgroup, replay);
         self.broadcast(&frame);
     }
 
@@ -315,6 +329,7 @@ impl<F: Clone> Hub<F> {
         self.closed = true;
         self.open_calls.clear();
         self.open_patches.clear();
+        self.open_alerts.clear();
         std::mem::take(&mut self.clients)
             .into_values()
             .map(Client::<F>::into_closing_writer)
@@ -566,6 +581,15 @@ fn apply_frame(frame: &Frame, filter: &Mutex<AudioFilter>, peer: SocketAddr) -> 
     true
 }
 
+/// Keep `replay` as `key`'s frame for late joiners, or forget `key` when
+/// there is none.
+fn set_replay<F>(replays: &mut BTreeMap<u32, F>, key: u32, replay: Option<F>) {
+    match replay {
+        Some(replay) => replays.insert(key, replay),
+        None => replays.remove(&key),
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -753,6 +777,22 @@ mod tests {
         hub.add_client(late, &[frame(1)]);
         // Hello, the patch with its current members, then the call.
         assert_eq!(received(&receiver), [1, 31, 10]);
+    }
+
+    #[test]
+    fn active_alerts_are_replayed_after_patches_before_calls() {
+        let mut hub = Hub::default();
+        hub.call_started(CallId(1), frame(10));
+        hub.clear_the_air_changed(4101, Some(frame(50)), frame(50));
+        hub.patch_changed(3571, Some(frame(30)), frame(30));
+        hub.clear_the_air_changed(5201, Some(frame(60)), frame(60));
+        hub.clear_the_air_changed(5201, None, frame(61)); // ended
+
+        let (late, receiver, _) = test_client(AudioFilter::Targets(vec![]));
+        hub.add_client(late, &[frame(1)]);
+        assert_eq!(received(&receiver), [1, 30, 50, 10]);
+        hub.clear_the_air_changed(4101, None, frame(51));
+        assert_eq!(received(&receiver), [51], "sent to every client");
     }
 
     #[test]

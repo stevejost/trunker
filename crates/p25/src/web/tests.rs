@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
+use trunker::call_processor::ClearTheAirChange;
 use trunker::call_stream::{CallAudio, CallEnd, CallStart, CallUpdate};
 use trunker::call_tracker::{CallId as EngineCallId, EndReason};
 use trunker::p25::types::{Frequency, SourceId, TalkgroupId};
@@ -251,6 +252,40 @@ fn patches_go_live_and_are_replayed_before_calls_to_late_joiners() {
     expect_greeting(&mut late);
     expect_patch_started(&mut late);
     assert_eq!(next_json(&mut late), call_start, "the patch comes first");
+    sink.shutdown();
+}
+
+#[test]
+fn clear_the_air_goes_live_and_is_replayed_to_late_joiners() {
+    let (mut sink, address) = start_server();
+    let mut live = connect(address);
+    expect_greeting(&mut live);
+    wait_for_clients(&sink, 1);
+
+    let change = |beeps| ClearTheAirChange {
+        talkgroup: TalkgroupId::new(4101),
+        beeps,
+        stream_time: Duration::from_secs(1),
+    };
+    sink.handle_clear_the_air(&ClearTheAirEvent::Started(change(1)));
+    let without_time = |mut message: Value| {
+        assert!(message["timestamp_ms"].is_u64(), "{message}");
+        message.as_object_mut().unwrap().remove("timestamp_ms");
+        message
+    };
+    let started = json!({"type": "clear_the_air_started", "system": SYSTEM,
+                         "talkgroup": 4101, "beeps": 1});
+    assert_eq!(without_time(next_json(&mut live)), started);
+
+    let mut late = connect(address);
+    expect_greeting(&mut late);
+    assert_eq!(without_time(next_json(&mut late)), started, "replayed");
+
+    sink.handle_clear_the_air(&ClearTheAirEvent::Ended(change(2)));
+    let ended = json!({"type": "clear_the_air_ended", "system": SYSTEM,
+                       "talkgroup": 4101, "beeps": 2});
+    assert_eq!(without_time(next_json(&mut live)), ended);
+    assert_eq!(without_time(next_json(&mut late)), ended);
     sink.shutdown();
 }
 

@@ -25,6 +25,9 @@ pub const PROTOCOL_NAME: &str = "trunker";
 /// `patched_talkgroups` and the `patch_started`, `patch_updated` and
 /// `patch_ended` events: old receivers ignore both, and new receivers
 /// default the field to empty for old senders.
+///
+/// Still 1 after the `clear_the_air_started` and `clear_the_air_ended`
+/// events (#176): they are new event types, which old receivers ignore.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Size of the call id at the start of an audio payload, in bytes.
@@ -85,6 +88,24 @@ pub struct Patch {
     /// Wall-clock time of the change in milliseconds since the Unix
     /// epoch. A `patch_started` replayed to a client that joins later
     /// keeps the time the patch started, with its current members.
+    pub timestamp_ms: u64,
+}
+
+/// A talkgroup's clear-the-air alert (#176): the dispatch console is
+/// sending its periodic alert tone to hold the talkgroup clear. The beeps
+/// themselves are ordinary calls on the talkgroup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearTheAir {
+    /// Operator-assigned system name.
+    pub system: String,
+    /// The talkgroup held clear.
+    pub talkgroup: u32,
+    /// Beeps heard in the alert: 1 in `clear_the_air_started`, all of
+    /// them in `clear_the_air_ended`.
+    pub beeps: u32,
+    /// Wall-clock time of the change in milliseconds since the Unix
+    /// epoch. A `clear_the_air_started` replayed to a client that joins
+    /// later keeps the time the alert started.
     pub timestamp_ms: u64,
 }
 
@@ -258,6 +279,12 @@ pub enum Event {
     /// A patch ended: it was not re-announced for a while, or the server
     /// is stopping.
     PatchEnded(Patch),
+    /// A talkgroup's clear-the-air alert started: its first beep was
+    /// heard. Replayed to clients that join while it is active.
+    ClearTheAirStarted(ClearTheAir),
+    /// A clear-the-air alert ended: the talkgroup went 15 s with no beep
+    /// and no call, or the server is stopping.
+    ClearTheAirEnded(ClearTheAir),
     /// An event type this version does not know; its fields are dropped.
     /// Servers never send it.
     #[serde(other)]
@@ -438,6 +465,29 @@ mod tests {
         assert_eq!(ended["type"], "patch_ended");
     }
 
+    fn clear_the_air() -> ClearTheAir {
+        ClearTheAir {
+            system: "srrcs".into(),
+            talkgroup: 4101,
+            beeps: 1,
+            timestamp_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn clear_the_air_event_json_shape_is_stable() {
+        let json = serde_json::to_value(Event::ClearTheAirStarted(clear_the_air())).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "clear_the_air_started", "system": "srrcs", "talkgroup": 4101,
+                "beeps": 1, "timestamp_ms": 1_700_000_000_000u64
+            })
+        );
+        let ended = serde_json::to_value(Event::ClearTheAirEnded(clear_the_air())).unwrap();
+        assert_eq!(ended["type"], "clear_the_air_ended");
+    }
+
     #[test]
     fn a_client_without_patches_ignores_patch_events() {
         // What a receiver that predates patches does with one: the type is
@@ -467,6 +517,8 @@ mod tests {
             Event::PatchStarted(patch()),
             Event::PatchUpdated(patch()),
             Event::PatchEnded(patch()),
+            Event::ClearTheAirStarted(clear_the_air()),
+            Event::ClearTheAirEnded(clear_the_air()),
         ] {
             let json = serde_json::to_vec(&event).unwrap();
             assert_eq!(serde_json::from_slice::<Event>(&json).unwrap(), event);
