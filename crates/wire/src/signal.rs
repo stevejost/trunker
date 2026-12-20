@@ -13,6 +13,13 @@
 //!   second the voice frame strip;
 //! - `log` entries as they happen.
 //!
+//! A subscriber inspecting a channel may also tune a **shadow receiver**
+//! there ([`Command::SignalTune`](crate::Command)): a second receive chain,
+//! fed the live receiver's samples, built with the knobs changed, beside a
+//! reference twin built without. Listeners keep the live receiver. The
+//! reply is `shadow` (or `refused`); the inspect events then carry the
+//! shadow's readouts and its comparison with the twin.
+//!
 //! A server sends nothing of this unless a client subscribes. Every number
 //! is rounded at the source (dB and hertz to 0.1, percentages to 0.01).
 //! No message carries a unit ID, and an encrypted call is only labelled.
@@ -89,6 +96,16 @@ pub enum SignalRefusal {
     /// The frequency to inspect lies outside the usable band; the band
     /// feed continues without inspection.
     OutOfBand,
+    /// A tune from a connection with no subscription, or one that
+    /// inspects no channel.
+    NoInspection,
+    /// A tune of a parameter that is no knob for the decode's modulation.
+    UnknownParam,
+    /// A tune outside the knob's range, not a number, a fraction for a
+    /// whole-number knob, or inconsistent with the other knobs.
+    OutOfRange,
+    /// A tune while another connection owns the shadow receiver.
+    ShadowBusy,
     /// A reason this version does not know. Servers never send it.
     #[serde(other)]
     #[cfg_attr(test, ts(skip))]
@@ -122,6 +139,8 @@ pub enum SignalEvent {
         /// Entries, oldest first.
         entries: Vec<LogEntry>,
     },
+    /// The reply to an accepted `signal_tune` or `signal_tune_reset`.
+    Shadow(ShadowSession),
     /// An event type this version does not know. Servers never send it.
     #[serde(other)]
     #[cfg_attr(test, ts(skip))]
@@ -147,6 +166,102 @@ pub struct SignalInfo {
     /// The inspected frequency, if the subscription inspects one.
     #[cfg_attr(test, ts(as = "Option<crate::typescript::Frequency>"))]
     pub inspect_hz: Option<u64>,
+    /// The shadow receiver's knobs, for the decode's modulation; absent
+    /// from servers that cannot tune.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub knobs: Option<KnobSet>,
+}
+
+/// The shadow receiver's knobs, per loop profile: the same knobs, but the
+/// live values differ, and some apply to one profile only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct KnobSet {
+    /// The knobs of a control channel's receiver.
+    pub control: Vec<Knob>,
+    /// The knobs of a voice channel's receiver.
+    pub voice: Vec<Knob>,
+}
+
+/// One knob of the shadow receiver.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct Knob {
+    /// The receiver parameter's key (`p25 debug params`), sent back in
+    /// `signal_tune`.
+    pub param: String,
+    /// What it does, with its unit.
+    pub doc: String,
+    /// The values it takes.
+    pub kind: KnobKind,
+    /// The live receiver's value.
+    pub live: f64,
+    /// Smallest value accepted.
+    pub min: f64,
+    /// Largest value accepted.
+    pub max: f64,
+    /// How a slider should map the range.
+    pub scale: KnobScale,
+    /// Whether it acts only while the receiver acquires (before its first
+    /// frame sync, or after a restart): judge it by `acquired_ms`, not by
+    /// steady-state figures.
+    pub acquisition: bool,
+}
+
+/// What values a knob takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum KnobKind {
+    /// Any number in range.
+    Real,
+    /// A whole number in range.
+    Integer,
+    /// 0 (off) or 1 (on).
+    Flag,
+    /// A kind this version does not know.
+    #[serde(other)]
+    #[cfg_attr(test, ts(skip))]
+    Unknown,
+}
+
+/// How a knob's range maps onto a slider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum KnobScale {
+    /// Evenly.
+    Linear,
+    /// Logarithmically (the minimum is above 0).
+    Log,
+    /// A scale this version does not know.
+    #[serde(other)]
+    #[cfg_attr(test, ts(skip))]
+    Unknown,
+}
+
+/// A knob set to a value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct KnobValue {
+    /// The knob's registry key.
+    pub param: String,
+    /// The value it is set to.
+    pub value: f64,
+}
+
+/// The shadow receiver session after a tune or a reset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ShadowSession {
+    /// The channel the shadow receiver runs on.
+    #[cfg_attr(test, ts(as = "crate::typescript::Frequency"))]
+    pub frequency_hz: u64,
+    /// The knobs set, in registry order; every other knob is live.
+    pub overrides: Vec<KnobValue>,
+    /// Whether the session is open: false after a reset.
+    pub active: bool,
 }
 
 /// The frequency and level axes of every spectrum row.
@@ -286,6 +401,16 @@ pub struct ChannelRow {
     pub corrected_bits_per_min: Option<f64>,
     /// Control channel CRC failures.
     pub crc_failures: u64,
+    /// TSBKs the control channel receiver decoded (CRC good) over the
+    /// window, before the follower's filtering; control channel rows only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub tsbks: Option<u64>,
+    /// TSBKs per second over the seconds the follower was locked on the
+    /// channel; control channel rows only, once it was locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub tsbk_per_s: Option<f64>,
 }
 
 /// Whether an inspected frequency has a receiver.
@@ -361,6 +486,123 @@ pub struct SignalInspect {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub frames: Option<FrameStrip>,
+    /// The receiver's symbol framing, while a receiver runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub sync: Option<SyncReadout>,
+    /// The shadow receiver, while a session is on the channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub shadow: Option<Box<ShadowInspect>>,
+}
+
+/// A receiver's symbol framing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SyncReadout {
+    /// Whether it decided a data symbol within the last 100 ms.
+    pub state: SyncState,
+    /// Losses since the receiver (or the inspection) started: on a
+    /// control channel, falls from locked to searching; on a voice
+    /// channel, transmissions that missed an LDU.
+    pub losses: u64,
+}
+
+/// Whether a receiver is inside data units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum SyncState {
+    /// A data symbol within the last 100 ms.
+    Locked,
+    /// None: no signal, sync lost, or a voice channel between
+    /// transmissions.
+    Searching,
+    /// A state this version does not know.
+    #[serde(other)]
+    #[cfg_attr(test, ts(skip))]
+    Unknown,
+}
+
+/// Where the shadow receiver is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ShadowState {
+    /// Built; no NID accepted yet.
+    Acquiring,
+    /// It has accepted a NID.
+    Receiving,
+    /// No live receiver runs on the channel, so neither does the shadow.
+    NoReceiver,
+    /// A state this version does not know.
+    #[serde(other)]
+    #[cfg_attr(test, ts(skip))]
+    Unknown,
+}
+
+/// The shadow receiver of the inspected channel over the last 250 ms,
+/// and its totals since it started.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ShadowInspect {
+    /// Where it is.
+    pub state: ShadowState,
+    /// The knobs set; every other knob is live.
+    pub overrides: Vec<KnobValue>,
+    /// Stream time the shadow and its reference twin started, in
+    /// milliseconds; `null` with no receiver.
+    pub epoch_ms: Option<u64>,
+    /// The shadow's loop readouts (as the live ones).
+    pub readouts: LoopReadouts,
+    /// The shadow's decision points (as the live ones).
+    pub constellation: Vec<[i8; 2]>,
+    /// The shadow's eye traces (as the live ones).
+    pub eye: Vec<EyeTrace>,
+    /// The shadow's symbol framing.
+    pub sync: Option<SyncReadout>,
+    /// Totals of the reference twin and the shadow since the epoch.
+    pub compare: Option<ShadowCompare>,
+}
+
+/// The shadow against its reference twin: two receivers started on the
+/// same sample with the same seed, the twin with the live knobs. With no
+/// knob changed they are equal; started with the live receiver, the twin
+/// equals it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ShadowCompare {
+    /// Seconds of signal since the epoch.
+    pub span_s: f64,
+    /// The twin, with the live knobs.
+    pub reference: CompareSide,
+    /// The shadow, with the session's knobs.
+    pub shadow: CompareSide,
+}
+
+/// One receiver's totals since the epoch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct CompareSide {
+    /// Milliseconds from the epoch to its first NID accepted; `null`
+    /// before.
+    pub acquired_ms: Option<u64>,
+    /// Data symbols decided.
+    pub symbols: u64,
+    /// Modulation error ratio, in dB, as the table's; `null` under 1,000
+    /// symbols, and on the shadow while a receive filter knob is set
+    /// (the CQPSK figure is calibrated for the default filter).
+    pub mer_db: Option<f64>,
+    /// RMS phase error of the CQPSK decisions, in degrees.
+    pub phase_error_deg: Option<f64>,
+    /// Voice frame classes; `null` on a control channel.
+    pub frames: Option<FrameCounts>,
+    /// Losses, as the inspect event's `sync.losses`.
+    pub sync_losses: u64,
+    /// TSBKs decoded (CRC good); `null` on a voice channel.
+    pub tsbks: Option<u64>,
+    /// TSBK CRC failures; `null` on a voice channel.
+    pub crc_failures: Option<u64>,
 }
 
 /// The inspected receiver's loops, averaged over the interval.
@@ -610,6 +852,56 @@ mod tests {
         assert_eq!(json, r#"{"type":"signal_subscribe","window":"30s"}"#);
         let unsubscribe = serde_json::to_string(&Command::SignalUnsubscribe).unwrap();
         assert_eq!(unsubscribe, r#"{"type":"signal_unsubscribe"}"#);
+    }
+
+    #[test]
+    fn tune_commands_round_trip() {
+        let tune = Command::SignalTune {
+            param: "gardner.gain_mu".into(),
+            value: 0.006,
+        };
+        let json = serde_json::to_string(&tune).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"signal_tune","param":"gardner.gain_mu","value":0.006}"#
+        );
+        assert_eq!(serde_json::from_str::<Command>(&json).unwrap(), tune);
+        let reset = serde_json::to_string(&Command::SignalTuneReset).unwrap();
+        assert_eq!(reset, r#"{"type":"signal_tune_reset"}"#);
+    }
+
+    /// An `info`, `inspect` and table row from a server before the shadow
+    /// receiver (#203) and #274 still parse, with nothing to tune and no
+    /// readouts of either.
+    #[test]
+    fn the_older_shapes_parse() {
+        let info: SignalEvent = serde_json::from_value(serde_json::json!({
+            "type": "info", "window": "30s", "device": "file", "sample_rate_hz": 96000,
+            "center_hz": 851000000, "inspect_hz": null,
+            "spectrum": {"first_hz": 0.0, "column_hz": 1.0, "columns": 1,
+                         "min_dbfs_hz": -150.0, "step_db": 0.5, "interval_ms": 200}
+        }))
+        .unwrap();
+        let SignalEvent::Info(info) = info else {
+            panic!("{info:?}");
+        };
+        assert_eq!(info.knobs, None);
+        let inspect: SignalInspect = serde_json::from_value(serde_json::json!({
+            "stream_ms": 0, "frequency_hz": 851012500, "state": "receiving",
+            "profile": "voice", "modulation": "cqpsk", "readouts": {},
+            "constellation": [], "eye": []
+        }))
+        .unwrap();
+        assert_eq!((inspect.sync, inspect.shadow), (None, None));
+        let row: ChannelRow = serde_json::from_value(serde_json::json!({
+            "frequency_hz": 851012500, "role": "control", "talkgroup": null,
+            "encrypted": false, "algorithm_id": null, "on_s": 1, "power_dbfs": null,
+            "snr_db": null, "mer_db": null, "phase_error_deg": null, "evm_pct": null,
+            "impaired_pct": null, "frames": 0, "sync_losses": 0, "offset_hz": null,
+            "corrected_bits_per_min": null, "crc_failures": 0
+        }))
+        .unwrap();
+        assert_eq!((row.tsbks, row.tsbk_per_s), (None, None));
     }
 
     #[test]

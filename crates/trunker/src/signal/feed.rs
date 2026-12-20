@@ -6,16 +6,20 @@
 //! per-second records and builds the feed's messages on the stream clock:
 //! a spectrum row every 200 ms, the inspected channels every 250 ms, and
 //! the tables every second. It never writes to the decoder's output and
-//! never takes from the pipelines' sums.
+//! never takes from the pipelines' sums. While a shadow receiver session
+//! is on the control channel, it runs the shadow pair beside the control
+//! channel's receiver (voice channels run theirs on their own threads).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use num_complex::Complex;
 use trunker_wire::{
     ChannelRole, ChannelRow, FrameCounts, FrameStrip as WireFrameStrip, InspectState,
-    InvestigateBuffer, LogEntry, LogKind, LoopProfile, ReceiverStrip, SignalInspect,
-    SignalModulation, SignalTable, SignalWindow, SpectrumRow,
+    InvestigateBuffer, KnobValue, LogEntry, LogKind, LoopProfile, ReceiverStrip, ShadowInspect,
+    ShadowState, SignalInspect, SignalModulation, SignalTable, SignalWindow, SpectrumRow,
+    SyncReadout,
 };
 
 use crate::call_stream::CallInput;
@@ -29,10 +33,11 @@ use crate::p25::voice::crypto::CryptoAlgorithm;
 use crate::pipeline::{ChannelPipeline, Modulation};
 use crate::sdr::sample_source::SdrStatsHandles;
 use crate::signal::SignalOutput;
-use crate::signal::control::SignalControl;
+use crate::signal::control::{ShadowSpec, SignalControl};
 use crate::signal::history::{ChannelSecond, History, ReceiverCounts, Role, Second, Window};
 use crate::signal::log::{ReceiverLog, entry};
 use crate::signal::probe::{ScopeData, SignalProbe, round};
+use crate::signal::shadow::{LiveReceiver, ShadowPair, ShadowReport};
 use crate::signal::spectrum::{BLOCK_STRIDE, BandSpectrum, ROW_INTERVAL_MS};
 use crate::signal::strip::FrameStrip;
 
@@ -69,6 +74,26 @@ pub(crate) struct ReceiverView<'a> {
     pub sdr: Option<&'a SdrStatsHandles>,
     /// The investigate buffer, when on.
     pub investigate: Option<&'a InvestigateHandle>,
+}
+
+/// The inspected control channel receiver's probe, and the shadow pair
+/// beside it while a session is on the channel.
+pub(crate) struct CcProbe {
+    /// The receiver's tune.
+    tune: u64,
+    /// The probe the receiver runs its samples through.
+    pub probe: SignalProbe,
+    shadow: Option<ShadowPair>,
+}
+
+/// What an inspected channel shows: its state, loops, what its probe
+/// gathered, its lock, and its shadow's report.
+struct Inspected {
+    state: InspectState,
+    profile: LoopProfile,
+    data: ScopeData,
+    sync: Option<SyncReadout>,
+    shadow: Option<ShadowReport>,
 }
 
 /// Cumulative counters as last read, so each second gets the change.
@@ -137,8 +162,13 @@ pub(crate) struct SignalFeed {
     clock: Clock,
     history: History,
     current: BTreeMap<Frequency, ChannelSecond>,
-    /// The inspected control channel's probe, and the receiver's tune.
-    cc_probe: Option<(u64, SignalProbe)>,
+    /// The inspected control channel's probe and shadow pair.
+    cc_probe: Option<CcProbe>,
+    /// The shadow receiver session, as of the last refresh.
+    shadow: Option<Arc<ShadowSpec>>,
+    /// Each inspected voice channel's sync losses since its receiver (or
+    /// the inspection) started.
+    voice_losses: BTreeMap<Frequency, u64>,
     strips: BTreeMap<Frequency, FrameStrip>,
     /// Frame counts per window and channel, from the latest second.
     frame_counts: BTreeMap<(SignalWindow, Frequency), FrameCounts>,
@@ -173,6 +203,8 @@ impl SignalFeed {
             history: History::default(),
             current: BTreeMap::new(),
             cc_probe: None,
+            shadow: None,
+            voice_losses: BTreeMap::new(),
             strips: BTreeMap::new(),
             frame_counts: BTreeMap::new(),
             frames_due: false,
@@ -237,8 +269,11 @@ impl SignalFeed {
             }
         }
         let inspected: Vec<Frequency> = self.inspected.keys().copied().collect();
-        self.control.inspect_only(&inspected);
+        self.shadow = self.control.shadow_spec();
+        self.control.inspect_only(&inspected, self.shadow.as_ref());
         self.strips
+            .retain(|frequency, _| inspected.contains(frequency));
+        self.voice_losses
             .retain(|frequency, _| inspected.contains(frequency));
         if !self.is_active() {
             self.spectrum.clear();
@@ -248,23 +283,60 @@ impl SignalFeed {
         }
     }
 
-    /// The probe the control channel receiver of `tune` at `frequency`
-    /// runs this block's samples through, if it is inspected; give it
-    /// back with [`return_cc_probe`](Self::return_cc_probe).
-    pub(crate) fn take_cc_probe(&mut self, frequency: Frequency, tune: u64) -> Option<SignalProbe> {
-        if !self.inspected.contains_key(&frequency) {
+    /// The probe the control channel receiver `live` of `tune` runs this
+    /// block's samples through, if it is inspected, with the shadow pair
+    /// of a session on it (a new one starts at wideband sample
+    /// `epoch_sample`, the block's first IF sample); give it back with
+    /// [`return_cc_probe`](Self::return_cc_probe).
+    pub(crate) fn take_cc_probe(
+        &mut self,
+        live: &LiveReceiver<'_>,
+        tune: u64,
+        epoch_sample: u64,
+    ) -> Option<CcProbe> {
+        // A subscriber's choice holds from this block on, so a session
+        // opened before the receiver started shadows it in lockstep.
+        self.refresh();
+        if !self.inspected.contains_key(&live.frequency) {
             self.cc_probe = None;
             return None;
         }
-        match self.cc_probe.take() {
-            Some((tuned, probe)) if tuned == tune => Some(probe),
-            _ => Some(SignalProbe::new(self.modulation)),
-        }
+        let mut probe = match self.cc_probe.take() {
+            Some(probe) if probe.tune == tune => probe,
+            _ => CcProbe {
+                tune,
+                probe: SignalProbe::new(self.modulation),
+                shadow: None,
+            },
+        };
+        let existing = probe.shadow.take();
+        probe.shadow =
+            ShadowPair::keep_or_build(existing, self.shadow.as_ref(), live, epoch_sample);
+        Some(probe)
     }
 
-    /// Give back the probe of the control channel receiver of `tune`.
-    pub(crate) fn return_cc_probe(&mut self, tune: u64, probe: SignalProbe) {
-        self.cc_probe = Some((tune, probe));
+    /// Give back the control channel's probe after its receiver ran
+    /// `samples`, the first at wideband sample `first`, `stride` apart:
+    /// the shadow pair runs them too.
+    pub(crate) fn return_cc_probe(
+        &mut self,
+        mut probe: CcProbe,
+        samples: &[Complex<f32>],
+        first: u64,
+        stride: u64,
+    ) {
+        if let Some(pair) = probe.shadow.as_mut() {
+            pair.run(samples, first, stride);
+        }
+        self.cc_probe = Some(probe);
+    }
+
+    /// Note a TSBK the control channel receiver at `frequency` decoded
+    /// (#274), before the follower filters it.
+    pub(crate) fn note_tsbk(&mut self, frequency: Frequency) {
+        if self.is_active() {
+            self.current.entry(frequency).or_default().tsbks += 1;
+        }
     }
 
     /// Note a control channel CRC failure.
@@ -319,6 +391,10 @@ impl SignalFeed {
                 record.add_voice(quality);
                 if let Some(strip) = self.strip(frequency) {
                     strip.observe(quality);
+                }
+                if self.inspected.contains_key(&frequency) {
+                    *self.voice_losses.entry(frequency).or_default() +=
+                        u64::from(quality.sync_losses);
                 }
             }
         }
@@ -499,9 +575,11 @@ impl SignalFeed {
         let record = channels.entry(view.cc_frequency).or_default();
         let crc_failures = record.crc_failures;
         let sync_losses = record.quality.sync_losses;
+        let tsbks = record.tsbks;
         *record = control;
         record.crc_failures += crc_failures;
         record.quality.sync_losses += sync_losses;
+        record.tsbks += tsbks;
         for &alternate in view.candidates {
             if alternate != view.cc_frequency && self.control.in_band(alternate) {
                 channels.entry(alternate).or_default().role = Some(Role::Alternate);
@@ -613,7 +691,13 @@ impl SignalFeed {
             .map(|(frequency, windows)| (*frequency, windows.clone()))
             .collect();
         for (frequency, windows) in inspected {
-            let (state, profile, data) = self.scope_data(view, frequency);
+            let Inspected {
+                state,
+                profile,
+                data,
+                sync,
+                shadow,
+            } = self.scope_data(view, frequency);
             let inspect = SignalInspect {
                 stream_ms,
                 frequency_hz: frequency.hz(),
@@ -627,13 +711,15 @@ impl SignalFeed {
                 constellation: data.points.into_iter().collect(),
                 eye: data.traces.into_iter().collect(),
                 frames: None,
+                sync,
+                shadow: self.shadow_inspect(frequency, state, shadow).map(Box::new),
             };
             if frames_due && profile == LoopProfile::Voice {
                 self.push_with_frames(frequency, &windows, &inspect);
             } else {
                 self.outputs.push(SignalOutput::Inspect {
                     window: None,
-                    inspect,
+                    inspect: Box::new(inspect),
                 });
             }
         }
@@ -664,36 +750,119 @@ impl SignalFeed {
             };
             self.outputs.push(SignalOutput::Inspect {
                 window: Some(window),
-                inspect: SignalInspect {
+                inspect: Box::new(SignalInspect {
                     frames: Some(frames),
                     ..inspect.clone()
-                },
+                }),
             });
         }
     }
 
     /// What the inspected channel at `frequency` gathered, and its state.
-    fn scope_data(
-        &mut self,
-        view: &ReceiverView<'_>,
-        frequency: Frequency,
-    ) -> (InspectState, LoopProfile, ScopeData) {
+    fn scope_data(&mut self, view: &ReceiverView<'_>, frequency: Frequency) -> Inspected {
         if frequency == view.cc_frequency {
-            let data = match &mut self.cc_probe {
-                Some((tune, probe)) if *tune == view.cc_tune => probe.take(),
-                _ => ScopeData::default(),
-            };
-            return (InspectState::Receiving, LoopProfile::Control, data);
+            let probe = self
+                .cc_probe
+                .as_mut()
+                .filter(|probe| probe.tune == view.cc_tune);
+            return Inspected::control(probe);
         }
         if view.manager.is_channel_active(frequency) {
-            let data = self.control.scope(frequency).take();
-            return (InspectState::Receiving, LoopProfile::Voice, data);
+            let scope = self.control.scope(frequency);
+            let data = scope.take();
+            let losses = self.voice_losses.get(&frequency).copied().unwrap_or(0);
+            let sync = data.sync.map(|sync| SyncReadout { losses, ..sync });
+            return Inspected {
+                state: InspectState::Receiving,
+                profile: LoopProfile::Voice,
+                data,
+                sync,
+                shadow: scope.take_shadow(),
+            };
         }
-        (
-            InspectState::NoReceiver,
-            LoopProfile::Voice,
-            ScopeData::default(),
-        )
+        self.voice_losses.remove(&frequency);
+        Inspected {
+            state: InspectState::NoReceiver,
+            profile: LoopProfile::Voice,
+            data: ScopeData::default(),
+            sync: None,
+            shadow: None,
+        }
+    }
+
+    /// The shadow receiver of the channel at `frequency` in `state`, from
+    /// its pair's `report`, if a session is on the channel.
+    fn shadow_inspect(
+        &self,
+        frequency: Frequency,
+        state: InspectState,
+        report: Option<ShadowReport>,
+    ) -> Option<ShadowInspect> {
+        let spec = self
+            .shadow
+            .as_ref()
+            .filter(|spec| spec.frequency == frequency)?;
+        let overrides = spec.overrides.iter().map(|set| set.wire()).collect();
+        let report = report.filter(|report| report.generation == spec.generation);
+        let Some(report) = report.filter(|_| state == InspectState::Receiving) else {
+            return Some(waiting_shadow(state, overrides));
+        };
+        let samples_per_ms = self.clock.samples_per_ms;
+        let compare = report.compare(self.modulation, samples_per_ms);
+        let state = if report.shadow.acquired_sample.is_some() {
+            ShadowState::Receiving
+        } else {
+            ShadowState::Acquiring
+        };
+        Some(ShadowInspect {
+            state,
+            overrides,
+            epoch_ms: Some(self.clock.stream_ms(report.epoch_sample)),
+            readouts: report.data.loops.readouts(),
+            constellation: report.data.points.into_iter().collect(),
+            eye: report.data.traces.into_iter().collect(),
+            sync: Some(report.sync),
+            compare: Some(compare),
+        })
+    }
+}
+
+/// A shadow receiver with nothing to report yet: its chains are being
+/// built beside the channel's receiver (`acquiring`), or the channel, in
+/// `state`, has none (`no_receiver`).
+fn waiting_shadow(state: InspectState, overrides: Vec<KnobValue>) -> ShadowInspect {
+    ShadowInspect {
+        state: match state {
+            InspectState::Receiving => ShadowState::Acquiring,
+            _ => ShadowState::NoReceiver,
+        },
+        overrides,
+        epoch_ms: None,
+        readouts: Default::default(),
+        constellation: Vec::new(),
+        eye: Vec::new(),
+        sync: None,
+        compare: None,
+    }
+}
+
+impl Inspected {
+    /// The control channel's, from its receiver's `probe`: what it
+    /// gathered, its lock, and its shadow pair's report.
+    fn control(probe: Option<&mut CcProbe>) -> Self {
+        let mut inspected = Self {
+            state: InspectState::Receiving,
+            profile: LoopProfile::Control,
+            data: ScopeData::default(),
+            sync: None,
+            shadow: None,
+        };
+        if let Some(probe) = probe {
+            inspected.data = probe.probe.take();
+            inspected.sync = Some(probe.probe.lock_state());
+            inspected.shadow = probe.shadow.as_mut().map(ShadowPair::report);
+        }
+        inspected
     }
 }
 
@@ -764,6 +933,7 @@ mod tests {
                     sample_rate: RATE,
                     center: Frequency::from_hz(CENTER),
                     passband: Passband::Flat,
+                    modulation: Modulation::Cqpsk,
                 })
                 .unwrap(),
             );
@@ -937,6 +1107,7 @@ mod tests {
         let noted = ChannelSecond {
             crc_failures: 2,
             quality: sync_losses(1),
+            tsbks: 40,
             ..ChannelSecond::default()
         };
         channels.insert(CONTROL, noted);
@@ -961,6 +1132,7 @@ mod tests {
         );
         assert_eq!(channels[&CONTROL].crc_failures, 2);
         assert_eq!(channels[&CONTROL].quality.sync_losses, 4);
+        assert_eq!(channels[&CONTROL].tsbks, 40, "#274");
 
         let mut voice = ChannelSecond::default();
         voice.add_voice(&EventQuality {

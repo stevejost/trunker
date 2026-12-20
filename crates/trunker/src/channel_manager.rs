@@ -61,7 +61,7 @@ use crate::pipeline::{
     ChannelPipeline, DecimationError, Modulation, PipelineConfig, VOICE_SYNC_TIMEOUT_SAMPLES,
 };
 use crate::sdr::passband::{Passband, UsableBand};
-use crate::signal::{ChannelScope, SignalControl, SignalProbe};
+use crate::signal::{ChannelScope, LiveReceiver, ShadowPair, SignalControl, SignalProbe};
 use crate::vocoder::{AudioBuffer, ImbeDecoder, SAMPLES_PER_FRAME};
 
 /// A voice channel event with call context.
@@ -135,11 +135,16 @@ struct VoiceChannel {
     lo_correction_hz: f64,
 }
 
-/// A voice channel's signal feed scope, and its probe while inspected.
+/// A voice channel's signal feed scope, its probe while inspected, and
+/// the shadow pair while a shadow receiver session is on the channel.
 struct VoiceScope {
     scope: Arc<ChannelScope>,
-    modulation: Modulation,
     probe: Option<SignalProbe>,
+    /// The configuration and LO error seed the channel's pipeline was
+    /// built with, for a shadow pair to start as it did.
+    pipeline_config: PipelineConfig,
+    lo_seed: Option<LoError>,
+    shadow: Option<ShadowPair>,
 }
 
 /// Handle to a voice channel thread.
@@ -463,10 +468,16 @@ impl VoiceChannel {
     ) {
         match self.take_probe() {
             Some(mut probe) => {
+                let mut shadow = self.take_shadow(batch.first_sample);
                 self.run_batch(batch, sender, &mut probe);
                 if let Some(scope) = self.scope.as_mut() {
                     scope.scope.append(&mut probe);
                     scope.probe = Some(probe);
+                    if let Some(pair) = shadow.as_mut() {
+                        pair.run(&batch.samples, batch.first_sample, batch.stride);
+                        scope.scope.report_shadow(pair.report());
+                    }
+                    scope.shadow = shadow;
                 }
             }
             None => self.run_batch(batch, sender, &mut NoProbe),
@@ -481,15 +492,41 @@ impl VoiceChannel {
         let scope = self.scope.as_mut()?;
         if !scope.scope.is_inspected() {
             scope.probe = None;
+            scope.shadow = None;
             return None;
         }
-        let modulation = scope.modulation;
+        let modulation = scope.pipeline_config.modulation;
         Some(
             scope
                 .probe
                 .take()
                 .unwrap_or_else(|| SignalProbe::new(modulation)),
         )
+    }
+
+    /// The shadow pair to run the batch starting at wideband sample
+    /// `first_sample` through after the live pipeline, while a session is
+    /// on the channel: kept, or started beside the live pipeline as it is
+    /// now (in lockstep before its first batch).
+    fn take_shadow(&mut self, first_sample: u64) -> Option<ShadowPair> {
+        let scope = self.scope.as_mut()?;
+        let spec = scope.scope.shadow_spec();
+        let live = LiveReceiver {
+            pipeline: &self.pipeline,
+            config: scope.pipeline_config,
+            profile: trunker_wire::LoopProfile::Voice,
+            frequency: self.frequency,
+            lo_seed: scope.lo_seed,
+            lo_correction_hz: self.lo_correction_hz,
+        };
+        ShadowPair::keep_or_build(scope.shadow.take(), spec.as_ref(), &live, first_sample)
+    }
+
+    /// The channel's receiver is done: its shadow report goes with it.
+    fn end_scope(&self) {
+        if let Some(scope) = &self.scope {
+            scope.scope.clear_shadow();
+        }
     }
 
     fn run_batch<P: Probe>(
@@ -651,6 +688,7 @@ fn voice_thread_main(
         });
     }
     // iq_receiver disconnected — sender was dropped, thread exits cleanly.
+    channel.end_scope();
     let _ = message_sender.send(VoiceThreadMessage::IdlePower {
         frequency: channel.frequency,
         idle_power: channel.pipeline.idle_power(),
@@ -1527,8 +1565,10 @@ impl ChannelManager {
             }),
             scope: self.signal.as_ref().map(|signal| VoiceScope {
                 scope: signal.scope(frequency),
-                modulation: self.pipeline_config.modulation,
                 probe: None,
+                pipeline_config: self.pipeline_config,
+                lo_seed: self.lo_error,
+                shadow: None,
             }),
             lo_correction_hz: self.lo_error.map_or(0.0, |lo| lo.offset_hz(frequency)),
         };

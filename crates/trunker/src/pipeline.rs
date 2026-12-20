@@ -778,9 +778,9 @@ impl ChannelPipeline {
         self.total_decimation
     }
 
-    /// The parameters the stages were built from, so tests can check which
-    /// role's tracking loops a pipeline got (#201).
-    #[cfg(test)]
+    /// The parameters the stages were built from: which role's tracking
+    /// loops a pipeline got (#201), and what a shadow receiver's twin
+    /// copies (#203).
     pub(crate) fn params(&self) -> &ReceiverParams {
         &self.params
     }

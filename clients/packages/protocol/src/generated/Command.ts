@@ -18,4 +18,12 @@ window: SignalWindow,
 /**
  * A channel to inspect, in hertz.
  */
-inspect_hz?: Frequency, } | { "type": "signal_unsubscribe" };
+inspect_hz?: Frequency, } | { "type": "signal_unsubscribe" } | { "type": "signal_tune", 
+/**
+ * The knob's registry key, from `info.knobs`.
+ */
+param: string, 
+/**
+ * Its new value, within the knob's range.
+ */
+value: number, } | { "type": "signal_tune_reset" };

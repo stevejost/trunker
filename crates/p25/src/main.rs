@@ -866,7 +866,9 @@ fn run() -> Result<()> {
             };
             let investigate = investigation.as_ref().map(Investigation::handle);
             let signal = signal_debug
-                .then(|| signal_control(&sample_source, sample_rate, center_freq))
+                .then(|| {
+                    signal_control(&sample_source, sample_rate, center_freq, modulation.into())
+                })
                 .transpose()?;
             // --web serves the wire protocol at /wire, so it needs the
             // wire feed even without --serve.
@@ -1503,11 +1505,12 @@ fn check_record_iq(record_iq: Option<&str>, file_input: bool) -> Result<()> {
 }
 
 /// The signal feed (`--signal-debug`) for `source`, tuned to `center_hz`
-/// at `sample_rate` samples per second.
+/// at `sample_rate` samples per second, for a `modulation` decode.
 fn signal_control(
     source: &SampleSource,
     sample_rate: u32,
     center_hz: u64,
+    modulation: pipeline::Modulation,
 ) -> Result<Arc<SignalControl>> {
     // The driver and model only: never a serial number or a path.
     let device = source.radio_description().map_or_else(
@@ -1522,6 +1525,7 @@ fn signal_control(
         sample_rate,
         center: Frequency::from_hz(center_hz),
         passband: source.passband(),
+        modulation,
     };
     let control = SignalControl::new(setup).context("cannot start the signal feed")?;
     tracing::info!("signal feed offered to wire clients (--signal-debug)");

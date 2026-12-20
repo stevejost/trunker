@@ -254,14 +254,70 @@
       }
     },
     {
+      "file": "command_signal_tune.bin",
+      "kind": "command",
+      "kind_byte": 4,
+      "length": 67,
+      "message": {
+        "param": "gardner.gain_mu",
+        "type": "signal_tune",
+        "value": 0.006
+      }
+    },
+    {
+      "file": "command_signal_tune_reset.bin",
+      "kind": "command",
+      "kind_byte": 4,
+      "length": 33,
+      "message": {
+        "type": "signal_tune_reset"
+      }
+    },
+    {
       "file": "signal_info.bin",
       "kind": "signal_event",
       "kind_byte": 6,
-      "length": 240,
+      "length": 916,
       "message": {
         "center_hz": 851000000,
         "device": "file",
         "inspect_hz": 851012500,
+        "knobs": {
+          "control": [
+            {
+              "acquisition": false,
+              "doc": "Timing loop proportional gain after the first sync, samples per unit of normalised error",
+              "kind": "real",
+              "live": 0.012,
+              "max": 0.05,
+              "min": 0.0015,
+              "param": "gardner.gain_mu",
+              "scale": "log"
+            }
+          ],
+          "voice": [
+            {
+              "acquisition": false,
+              "doc": "Timing loop proportional gain after the first sync, samples per unit of normalised error",
+              "kind": "real",
+              "live": 0.003,
+              "max": 0.05,
+              "min": 0.0015,
+              "param": "gardner.gain_mu",
+              "scale": "log"
+            },
+            {
+              "acquisition": false,
+              "doc": "Consecutive symbols outside a data unit before a confirmed Costas loop is held; 0 = never",
+              "kind": "integer",
+              "live": 360.0,
+              "max": 4800.0,
+              "min": 0.0,
+              "param": "afc.costas_hold_symbols",
+              "scale": "linear"
+            }
+          ]
+        },
         "sample_rate_hz": 6000000,
         "spectrum": {
           "column_hz": 2250.0,
@@ -289,7 +345,7 @@
       "file": "signal_table.bin",
       "kind": "signal_event",
       "kind_byte": 6,
-      "length": 1154,
+      "length": 1186,
       "message": {
         "coverage_s": 61,
         "receiver": {
@@ -321,7 +377,9 @@
             "role": "control",
             "snr_db": 24.5,
             "sync_losses": 1,
-            "talkgroup": null
+            "talkgroup": null,
+            "tsbk_per_s": 40.5,
+            "tsbks": 12150
           },
           {
             "algorithm_id": null,
@@ -371,7 +429,7 @@
       "file": "signal_inspect.bin",
       "kind": "signal_event",
       "kind_byte": 6,
-      "length": 475,
+      "length": 512,
       "message": {
         "constellation": [
           [
@@ -425,6 +483,10 @@
         },
         "state": "receiving",
         "stream_ms": 61250,
+        "sync": {
+          "losses": 1,
+          "state": "locked"
+        },
         "type": "inspect"
       }
     },
@@ -432,7 +494,7 @@
       "file": "signal_inspect_frames.bin",
       "kind": "signal_event",
       "kind_byte": 6,
-      "length": 715,
+      "length": 752,
       "message": {
         "constellation": [
           [
@@ -510,6 +572,101 @@
         },
         "state": "receiving",
         "stream_ms": 61250,
+        "sync": {
+          "losses": 1,
+          "state": "locked"
+        },
+        "type": "inspect"
+      }
+    },
+    {
+      "file": "signal_inspect_shadow.bin",
+      "kind": "signal_event",
+      "kind_byte": 6,
+      "length": 1127,
+      "message": {
+        "constellation": [
+          [
+            45,
+            46
+          ]
+        ],
+        "eye": [],
+        "frequency_hz": 850987500,
+        "modulation": "cqpsk",
+        "profile": "control",
+        "readouts": {
+          "afc_offset_hz": -2.1,
+          "agc_gain_db": 41.3,
+          "c4fm_deviation_hz": null,
+          "c4fm_offset_hz": null,
+          "carrier_hz": -1.3,
+          "carrier_residual_hz": 0.8,
+          "symbol_level_db": 1.9,
+          "timing_clipped_pct": 0.0,
+          "timing_detector_rms_pct": 4.12
+        },
+        "shadow": {
+          "compare": {
+            "reference": {
+              "acquired_ms": 212,
+              "crc_failures": 1,
+              "frames": null,
+              "mer_db": 27.1,
+              "phase_error_deg": 2.6,
+              "symbols": 24310,
+              "sync_losses": 0,
+              "tsbks": 212
+            },
+            "shadow": {
+              "acquired_ms": 212,
+              "crc_failures": 1,
+              "frames": null,
+              "mer_db": null,
+              "phase_error_deg": 3.1,
+              "symbols": 24310,
+              "sync_losses": 0,
+              "tsbks": 211
+            },
+            "span_s": 5.25
+          },
+          "constellation": [
+            [
+              44,
+              -45
+            ]
+          ],
+          "epoch_ms": 56000,
+          "eye": [],
+          "overrides": [
+            {
+              "param": "rx_filter.taps",
+              "value": 31.0
+            }
+          ],
+          "readouts": {
+            "afc_offset_hz": -2.1,
+            "agc_gain_db": 41.3,
+            "c4fm_deviation_hz": null,
+            "c4fm_offset_hz": null,
+            "carrier_hz": -1.3,
+            "carrier_residual_hz": 0.8,
+            "symbol_level_db": 1.9,
+            "timing_clipped_pct": 0.0,
+            "timing_detector_rms_pct": 4.12
+          },
+          "state": "receiving",
+          "sync": {
+            "losses": 0,
+            "state": "locked"
+          }
+        },
+        "state": "receiving",
+        "stream_ms": 61250,
+        "sync": {
+          "losses": 0,
+          "state": "locked"
+        },
         "type": "inspect"
       }
     },
@@ -549,6 +706,75 @@
           }
         ],
         "type": "log"
+      }
+    },
+    {
+      "file": "signal_shadow.bin",
+      "kind": "signal_event",
+      "kind_byte": 6,
+      "length": 115,
+      "message": {
+        "active": true,
+        "frequency_hz": 850987500,
+        "overrides": [
+          {
+            "param": "rx_filter.taps",
+            "value": 31.0
+          }
+        ],
+        "type": "shadow"
+      }
+    },
+    {
+      "file": "signal_shadow_reset.bin",
+      "kind": "signal_event",
+      "kind_byte": 6,
+      "length": 77,
+      "message": {
+        "active": false,
+        "frequency_hz": 850987500,
+        "overrides": [],
+        "type": "shadow"
+      }
+    },
+    {
+      "file": "signal_refused_no_inspection.bin",
+      "kind": "signal_event",
+      "kind_byte": 6,
+      "length": 48,
+      "message": {
+        "reason": "no_inspection",
+        "type": "refused"
+      }
+    },
+    {
+      "file": "signal_refused_unknown_param.bin",
+      "kind": "signal_event",
+      "kind_byte": 6,
+      "length": 48,
+      "message": {
+        "reason": "unknown_param",
+        "type": "refused"
+      }
+    },
+    {
+      "file": "signal_refused_out_of_range.bin",
+      "kind": "signal_event",
+      "kind_byte": 6,
+      "length": 47,
+      "message": {
+        "reason": "out_of_range",
+        "type": "refused"
+      }
+    },
+    {
+      "file": "signal_refused_shadow_busy.bin",
+      "kind": "signal_event",
+      "kind_byte": 6,
+      "length": 46,
+      "message": {
+        "reason": "shadow_busy",
+        "type": "refused"
       }
     },
     {

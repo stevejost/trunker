@@ -22,11 +22,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use trunker_wire::{
     AudioFormat, AudioPacket, CallEndReason, CallId, ChannelRole, ChannelRow, ClearTheAir, Command,
-    Event, EyeTrace, FrameCell, FrameCounts, FrameKind, FrameStrip, HEARTBEAT_INTERVAL_MS, Hello,
-    InspectState, InvestigateBuffer, LogEntry, LogKind, LoopProfile, LoopReadouts, PROTOCOL_NAME,
-    PROTOCOL_VERSION, Patch, ReceiverStrip, SignalData, SignalEvent, SignalInfo, SignalInspect,
-    SignalModulation, SignalRefusal, SignalTable, SignalWindow, SpectrumAxis, SpectrumRow, Target,
-    write_frame,
+    CompareSide, Event, EyeTrace, FrameCell, FrameCounts, FrameKind, FrameStrip,
+    HEARTBEAT_INTERVAL_MS, Hello, InspectState, InvestigateBuffer, Knob, KnobKind, KnobScale,
+    KnobSet, KnobValue, LogEntry, LogKind, LoopProfile, LoopReadouts, PROTOCOL_NAME,
+    PROTOCOL_VERSION, Patch, ReceiverStrip, ShadowCompare, ShadowInspect, ShadowSession,
+    ShadowState, SignalData, SignalEvent, SignalInfo, SignalInspect, SignalModulation,
+    SignalRefusal, SignalTable, SignalWindow, SpectrumAxis, SpectrumRow, SyncReadout, SyncState,
+    Target, write_frame,
 };
 
 /// Set to regenerate the fixtures instead of checking them.
@@ -219,6 +221,19 @@ fn commands() -> Vec<Fixture> {
             FrameKind::Command,
             &Command::SignalUnsubscribe,
         ),
+        json_fixture(
+            "command_signal_tune",
+            FrameKind::Command,
+            &Command::SignalTune {
+                param: "gardner.gain_mu".into(),
+                value: 0.006,
+            },
+        ),
+        json_fixture(
+            "command_signal_tune_reset",
+            FrameKind::Command,
+            &Command::SignalTuneReset,
+        ),
     ]
 }
 
@@ -240,7 +255,41 @@ fn signal_info() -> SignalEvent {
             interval_ms: 200,
         },
         inspect_hz: Some(851_012_500),
+        knobs: Some(KnobSet {
+            control: vec![gain_mu(0.012)],
+            voice: vec![
+                gain_mu(0.003),
+                Knob {
+                    param: "afc.costas_hold_symbols".into(),
+                    doc: "Consecutive symbols outside a data unit before a confirmed Costas \
+                          loop is held; 0 = never"
+                        .into(),
+                    kind: KnobKind::Integer,
+                    live: 360.0,
+                    min: 0.0,
+                    max: 4_800.0,
+                    scale: KnobScale::Linear,
+                    acquisition: false,
+                },
+            ],
+        }),
     })
+}
+
+/// The timing loop gain knob, live at `live`.
+fn gain_mu(live: f64) -> Knob {
+    Knob {
+        param: "gardner.gain_mu".into(),
+        doc: "Timing loop proportional gain after the first sync, samples per unit of \
+              normalised error"
+            .into(),
+        kind: KnobKind::Real,
+        live,
+        min: 0.0015,
+        max: 0.05,
+        scale: KnobScale::Log,
+        acquisition: false,
+    }
 }
 
 fn signal_table() -> SignalEvent {
@@ -262,6 +311,8 @@ fn signal_table() -> SignalEvent {
         offset_hz: Some(0.3),
         corrected_bits_per_min: None,
         crc_failures: 2,
+        tsbks: Some(12_150),
+        tsbk_per_s: Some(40.5),
     };
     let voice = ChannelRow {
         frequency_hz: 851_012_500,
@@ -281,6 +332,8 @@ fn signal_table() -> SignalEvent {
         offset_hz: Some(-1.5),
         corrected_bits_per_min: Some(312.4),
         crc_failures: 0,
+        tsbks: None,
+        tsbk_per_s: None,
     };
     let encrypted = ChannelRow {
         frequency_hz: 851_037_500,
@@ -300,6 +353,8 @@ fn signal_table() -> SignalEvent {
         offset_hz: None,
         corrected_bits_per_min: None,
         crc_failures: 0,
+        tsbks: None,
+        tsbk_per_s: None,
     };
     SignalEvent::Table(SignalTable {
         stream_ms: STREAM_MS,
@@ -320,6 +375,21 @@ fn signal_table() -> SignalEvent {
     })
 }
 
+/// The loops of the inspect fixtures.
+fn readouts() -> LoopReadouts {
+    LoopReadouts {
+        agc_gain_db: Some(41.3),
+        afc_offset_hz: Some(-2.1),
+        carrier_residual_hz: Some(0.8),
+        carrier_hz: Some(-1.3),
+        timing_detector_rms_pct: Some(4.12),
+        timing_clipped_pct: Some(0.0),
+        symbol_level_db: Some(1.9),
+        c4fm_offset_hz: None,
+        c4fm_deviation_hz: None,
+    }
+}
+
 fn signal_inspect(frames: bool) -> SignalEvent {
     let cells = [
         FrameCell::Clean,
@@ -338,17 +408,7 @@ fn signal_inspect(frames: bool) -> SignalEvent {
         state: InspectState::Receiving,
         profile: LoopProfile::Voice,
         modulation: SignalModulation::Cqpsk,
-        readouts: LoopReadouts {
-            agc_gain_db: Some(41.3),
-            afc_offset_hz: Some(-2.1),
-            carrier_residual_hz: Some(0.8),
-            carrier_hz: Some(-1.3),
-            timing_detector_rms_pct: Some(4.12),
-            timing_clipped_pct: Some(0.0),
-            symbol_level_db: Some(1.9),
-            c4fm_offset_hz: None,
-            c4fm_deviation_hz: None,
-        },
+        readouts: readouts(),
         constellation: vec![[45, 46], [-44, 45], [-46, -45], [45, -44]],
         eye: vec![EyeTrace {
             offset: -12,
@@ -368,6 +428,74 @@ fn signal_inspect(frames: bool) -> SignalEvent {
                 encrypted: 0,
             },
         }),
+        sync: Some(SyncReadout {
+            state: SyncState::Locked,
+            losses: 1,
+        }),
+        shadow: None,
+    })
+}
+
+/// The control channel inspected, with a shadow receiver session on it.
+fn signal_inspect_shadow() -> SignalEvent {
+    let side = |mer_db, phase_error_deg, tsbks| CompareSide {
+        acquired_ms: Some(212),
+        symbols: 24_310,
+        mer_db,
+        phase_error_deg: Some(phase_error_deg),
+        frames: None,
+        sync_losses: 0,
+        tsbks: Some(tsbks),
+        crc_failures: Some(1),
+    };
+    let locked = SyncReadout {
+        state: SyncState::Locked,
+        losses: 0,
+    };
+    SignalEvent::Inspect(SignalInspect {
+        stream_ms: STREAM_MS,
+        frequency_hz: 850_987_500,
+        state: InspectState::Receiving,
+        profile: LoopProfile::Control,
+        modulation: SignalModulation::Cqpsk,
+        readouts: readouts(),
+        constellation: vec![[45, 46]],
+        eye: Vec::new(),
+        frames: None,
+        sync: Some(locked),
+        shadow: Some(Box::new(ShadowInspect {
+            state: ShadowState::Receiving,
+            overrides: vec![KnobValue {
+                param: "rx_filter.taps".into(),
+                value: 31.0,
+            }],
+            epoch_ms: Some(56_000),
+            readouts: readouts(),
+            constellation: vec![[44, -45]],
+            eye: Vec::new(),
+            sync: Some(locked),
+            compare: Some(ShadowCompare {
+                span_s: 5.25,
+                reference: side(Some(27.1), 2.6, 212),
+                shadow: side(None, 3.1, 211),
+            }),
+        })),
+    })
+}
+
+/// The reply to a tune (`active`) or a reset.
+fn signal_shadow(active: bool) -> SignalEvent {
+    SignalEvent::Shadow(ShadowSession {
+        frequency_hz: 850_987_500,
+        overrides: if active {
+            vec![KnobValue {
+                param: "rx_filter.taps".into(),
+                value: 31.0,
+            }]
+        } else {
+            Vec::new()
+        },
+        active,
     })
 }
 
@@ -413,7 +541,34 @@ fn signal_events() -> Vec<Fixture> {
         event("signal_table", signal_table()),
         event("signal_inspect", signal_inspect(false)),
         event("signal_inspect_frames", signal_inspect(true)),
+        event("signal_inspect_shadow", signal_inspect_shadow()),
         event("signal_log", signal_log()),
+        event("signal_shadow", signal_shadow(true)),
+        event("signal_shadow_reset", signal_shadow(false)),
+        event(
+            "signal_refused_no_inspection",
+            SignalEvent::Refused {
+                reason: SignalRefusal::NoInspection,
+            },
+        ),
+        event(
+            "signal_refused_unknown_param",
+            SignalEvent::Refused {
+                reason: SignalRefusal::UnknownParam,
+            },
+        ),
+        event(
+            "signal_refused_out_of_range",
+            SignalEvent::Refused {
+                reason: SignalRefusal::OutOfRange,
+            },
+        ),
+        event(
+            "signal_refused_shadow_busy",
+            SignalEvent::Refused {
+                reason: SignalRefusal::ShadowBusy,
+            },
+        ),
     ]
 }
 

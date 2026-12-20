@@ -326,7 +326,7 @@ fn signal_frame(output: &SignalOutput) -> Option<SharedFrame> {
     let event = match output {
         SignalOutput::Spectrum(row) => return raw_frame(FrameKind::SignalData, &row.to_payload()),
         SignalOutput::Table(table) => SignalEvent::Table(table.clone()),
-        SignalOutput::Inspect { inspect, .. } => SignalEvent::Inspect(inspect.clone()),
+        SignalOutput::Inspect { inspect, .. } => SignalEvent::Inspect(inspect.as_ref().clone()),
         SignalOutput::Log(entries) => SignalEvent::Log {
             entries: entries.clone(),
         },
@@ -1238,6 +1238,7 @@ mod tests {
             sample_rate: 96_000,
             center: Frequency::from_hz(851_000_000),
             passband: Passband::Flat,
+            modulation: trunker::pipeline::Modulation::Cqpsk,
         })
         .unwrap();
         let feed = Arc::new(feed);

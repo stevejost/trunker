@@ -1,18 +1,23 @@
 //! Who subscribes to the signal feed (design §4): shared between the
 //! connections, which subscribe, and the decode thread, which reads the
-//! subscriptions when their generation changes.
+//! subscriptions when their generation changes. It also holds the shadow
+//! receiver session (shadow receiver design §2.3), which one subscription
+//! owns.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use trunker_wire::{LogEntry, SignalEvent, SignalInfo, SignalRefusal, SignalWindow, SpectrumAxis};
+use trunker_wire::{
+    LogEntry, ShadowSession, SignalEvent, SignalInfo, SignalRefusal, SignalWindow, SpectrumAxis,
+};
 
 use crate::dsp::channelizer::Channelizer;
 use crate::p25::types::Frequency;
 use crate::params::ReceiverParams;
-use crate::pipeline::DecimationError;
+use crate::pipeline::{DecimationError, Modulation};
 use crate::sdr::passband::{Passband, UsableBand};
+use crate::signal::knobs::{self, Override};
 use crate::signal::probe::ChannelScope;
 use crate::signal::spectrum::SpectrumLayout;
 
@@ -34,6 +39,8 @@ pub struct SignalSetup {
     pub center: Frequency,
     /// The source's analog passband.
     pub passband: Passband,
+    /// The decode's modulation, which sets the shadow receiver's knobs.
+    pub modulation: Modulation,
 }
 
 /// One subscriber's choice.
@@ -49,6 +56,26 @@ struct Subscribers {
     choices: BTreeMap<u64, Choice>,
 }
 
+/// A shadow receiver session: the knobs one subscription set on the
+/// channel it inspects. Each change makes a new one, with a new
+/// generation, and the shadow restarts.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ShadowSpec {
+    /// Tells sessions and their changes apart; from 1.
+    pub generation: u64,
+    /// The channel.
+    pub frequency: Frequency,
+    /// The knobs set, in registry order.
+    pub overrides: Vec<Override>,
+}
+
+/// The shadow receiver session and who owns it.
+#[derive(Debug, Default)]
+struct ShadowSlot {
+    session: Option<(u64, Arc<ShadowSpec>)>,
+    generations: u64,
+}
+
 /// The signal feed's shared state: built only with the hidden flag.
 #[derive(Debug)]
 pub struct SignalControl {
@@ -61,6 +88,7 @@ pub struct SignalControl {
     /// Each voice frequency's scope, made when its first thread starts.
     scopes: Mutex<BTreeMap<Frequency, Arc<ChannelScope>>>,
     log: Mutex<VecDeque<LogEntry>>,
+    shadow: Mutex<ShadowSlot>,
 }
 
 /// A connection's subscription; dropping it unsubscribes.
@@ -80,6 +108,9 @@ impl SignalSubscription {
     pub fn change(&mut self, window: SignalWindow, inspect_hz: Option<u64>) -> Vec<SignalEvent> {
         let mut replies = Vec::new();
         let choice = self.control.choice(window, inspect_hz, &mut replies);
+        if choice.inspect != self.choice.inspect {
+            self.control.end_shadow(self.key, "inspection changed");
+        }
         if let Some(held) = lock(&self.control.subscribers).choices.get_mut(&self.key) {
             *held = choice;
         }
@@ -98,12 +129,46 @@ impl SignalSubscription {
     pub fn inspect_hz(&self) -> Option<u64> {
         self.choice.inspect.map(Frequency::hz)
     }
+
+    /// Set the shadow receiver's knob `param` to `value` on the inspected
+    /// channel, opening the session if there is none. Returns the reply:
+    /// `shadow`, or `refused`.
+    pub fn tune(&self, param: &str, value: f64) -> SignalEvent {
+        let Some(frequency) = self.choice.inspect else {
+            return refused(SignalRefusal::NoInspection);
+        };
+        self.control
+            .tune(self.key, frequency, param, value)
+            .unwrap_or_else(refused)
+    }
+
+    /// End the shadow receiver session this subscription owns. Returns
+    /// the reply: `shadow` with `active` false, or `refused`.
+    pub fn tune_reset(&self) -> SignalEvent {
+        let Some(frequency) = self.choice.inspect else {
+            return refused(SignalRefusal::NoInspection);
+        };
+        if self.control.owner().is_some_and(|owner| owner != self.key) {
+            return refused(SignalRefusal::ShadowBusy);
+        }
+        self.control.end_shadow(self.key, "reset");
+        SignalEvent::Shadow(ShadowSession {
+            frequency_hz: frequency.hz(),
+            overrides: Vec::new(),
+            active: false,
+        })
+    }
 }
 
 impl Drop for SignalSubscription {
     fn drop(&mut self) {
+        self.control.end_shadow(self.key, "unsubscribed");
         self.control.remove(self.key);
     }
+}
+
+fn refused(reason: SignalRefusal) -> SignalEvent {
+    SignalEvent::Refused { reason }
 }
 
 /// What a subscribe came to: the subscription unless it was refused, and
@@ -141,6 +206,7 @@ impl SignalControl {
             subscribers: Mutex::new(Subscribers::default()),
             scopes: Mutex::new(BTreeMap::new()),
             log: Mutex::new(VecDeque::new()),
+            shadow: Mutex::new(ShadowSlot::default()),
         })
     }
 
@@ -210,7 +276,76 @@ impl SignalControl {
             center_hz: self.setup.center.hz(),
             spectrum: self.axis(),
             inspect_hz: choice.inspect.map(Frequency::hz),
+            knobs: Some(knobs::knob_set(self.setup.modulation)),
         }
+    }
+
+    /// The subscription that owns the shadow receiver session, if any.
+    fn owner(&self) -> Option<u64> {
+        lock(&self.shadow).session.as_ref().map(|(owner, _)| *owner)
+    }
+
+    /// Set `param` to `value` in the session of subscriber `key` on
+    /// `frequency`; the reply, or why not.
+    fn tune(
+        &self,
+        key: u64,
+        frequency: Frequency,
+        param: &str,
+        value: f64,
+    ) -> Result<SignalEvent, SignalRefusal> {
+        let mut slot = lock(&self.shadow);
+        let held = match &slot.session {
+            Some((owner, _)) if *owner != key => return Err(SignalRefusal::ShadowBusy),
+            Some((_, spec)) => spec.overrides.clone(),
+            None => Vec::new(),
+        };
+        let overrides = knobs::tune(self.setup.modulation, &held, param, value)?;
+        let old = held
+            .iter()
+            .find(|set| set.key == param)
+            .map_or_else(|| "live".to_owned(), |set| set.value.to_string());
+        if slot.session.is_none() {
+            tracing::info!(target: "trunker::signal", frequency_hz = frequency.hz(),
+                "shadow session started");
+        }
+        tracing::info!(target: "trunker::signal", param, old, new = value,
+            frequency_hz = frequency.hz(), "shadow knob changed");
+        slot.generations += 1;
+        let spec = ShadowSpec {
+            generation: slot.generations,
+            frequency,
+            overrides,
+        };
+        let reply = SignalEvent::Shadow(ShadowSession {
+            frequency_hz: frequency.hz(),
+            overrides: spec.overrides.iter().map(Override::wire).collect(),
+            active: true,
+        });
+        slot.session = Some((key, Arc::new(spec)));
+        drop(slot);
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        Ok(reply)
+    }
+
+    /// End the session if subscriber `key` owns it, for `reason`.
+    fn end_shadow(&self, key: u64, reason: &str) {
+        let mut slot = lock(&self.shadow);
+        let Some((_, spec)) = slot.session.take_if(|(owner, _)| *owner == key) else {
+            return;
+        };
+        drop(slot);
+        tracing::info!(target: "trunker::signal", frequency_hz = spec.frequency.hz(), reason,
+            "shadow session ended");
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The shadow receiver session, if any.
+    pub(crate) fn shadow_spec(&self) -> Option<Arc<ShadowSpec>> {
+        lock(&self.shadow)
+            .session
+            .as_ref()
+            .map(|(_, spec)| Arc::clone(spec))
     }
 
     /// Whether the channel at `frequency` lies in the usable band.
@@ -260,11 +395,11 @@ impl SignalControl {
     }
 
     /// Switch inspection on for the voice channels at `inspected` and
-    /// off for every other. An inspected channel with no thread yet gets
-    /// its scope now, so the thread that starts later inherits the flag;
-    /// the scope of a channel neither inspected nor held by a thread is
-    /// forgotten.
-    pub(crate) fn inspect_only(&self, inspected: &[Frequency]) {
+    /// off for every other, and give `shadow`'s channel its session. An
+    /// inspected channel with no thread yet gets its scope now, so the
+    /// thread that starts later inherits both; the scope of a channel
+    /// neither inspected nor held by a thread is forgotten.
+    pub(crate) fn inspect_only(&self, inspected: &[Frequency], shadow: Option<&Arc<ShadowSpec>>) {
         let mut scopes = lock(&self.scopes);
         for frequency in inspected {
             scopes.entry(*frequency).or_default();
@@ -272,6 +407,8 @@ impl SignalControl {
         scopes.retain(|frequency, scope| {
             let on = inspected.contains(frequency);
             scope.set_inspected(on);
+            let spec = shadow.filter(|spec| on && spec.frequency == *frequency);
+            scope.set_shadow_spec(spec.cloned());
             on || Arc::strong_count(scope) > 1
         });
     }
@@ -299,6 +436,7 @@ mod tests {
                 sample_rate: 96_000,
                 center: Frequency::from_hz(CENTER),
                 passband: Passband::Flat,
+                modulation: Modulation::Cqpsk,
             })
             .unwrap(),
         )
@@ -389,13 +527,13 @@ mod tests {
         let busy = Frequency::from_hz(CENTER + 6_250);
         let waiting = Frequency::from_hz(CENTER + 12_500);
         let busy_scope = control.scope(busy);
-        control.inspect_only(&[waiting]);
+        control.inspect_only(&[waiting], None);
         assert!(!busy_scope.is_inspected());
         assert!(
             control.scope(waiting).is_inspected(),
             "made with the flag on"
         );
-        control.inspect_only(&[]);
+        control.inspect_only(&[], None);
         let scopes = lock(&control.scopes);
         assert!(!scopes.contains_key(&waiting), "no thread: forgotten");
         assert!(scopes.contains_key(&busy), "held by its thread");
@@ -414,5 +552,138 @@ mod tests {
         assert_eq!(info.device, "file");
         assert_eq!(info.spectrum.column_hz, 187.5);
         assert_eq!(entries.len(), 1);
+    }
+    // --- The shadow receiver session (shadow receiver design §2.3) ---
+
+    const INSPECTED: u64 = CENTER + 12_500;
+
+    fn inspecting(control: &Arc<SignalControl>, inspect_hz: Option<u64>) -> SignalSubscription {
+        control
+            .subscribe(SignalWindow::ThirtySeconds, inspect_hz)
+            .subscription
+            .unwrap()
+    }
+
+    /// The overrides of a `shadow` reply, or its refusal.
+    fn outcome(reply: SignalEvent) -> Result<(Vec<(String, f64)>, bool), SignalRefusal> {
+        match reply {
+            SignalEvent::Shadow(session) => {
+                assert_eq!(session.frequency_hz, INSPECTED);
+                let overrides = session
+                    .overrides
+                    .into_iter()
+                    .map(|set| (set.param, set.value))
+                    .collect();
+                Ok((overrides, session.active))
+            }
+            SignalEvent::Refused { reason } => Err(reason),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn info_offers_the_knobs_of_the_modulation() {
+        let control = control();
+        let subscription = control.subscribe(SignalWindow::ThirtySeconds, None);
+        let SignalEvent::Info(info) = &subscription.replies[0] else {
+            panic!("{:?}", subscription.replies);
+        };
+        assert_eq!(
+            info.knobs,
+            Some(knobs::knob_set(Modulation::Cqpsk)),
+            "every subscriber learns the knobs"
+        );
+    }
+
+    #[test]
+    fn a_tune_opens_the_session_and_each_tune_starts_it_again() {
+        let control = control();
+        let owner = inspecting(&control, Some(INSPECTED));
+        assert_eq!(control.shadow_spec(), None);
+        let generation = control.generation();
+        let reply = owner.tune("costas.alpha", 0.02);
+        assert_eq!(
+            outcome(reply),
+            Ok((vec![("costas.alpha".into(), 0.02)], true))
+        );
+        assert!(control.generation() > generation, "the feed rereads it");
+        let first = control.shadow_spec().unwrap();
+        assert_eq!(first.frequency, Frequency::from_hz(INSPECTED));
+        owner.tune("agc.alpha", 0.002);
+        let second = control.shadow_spec().unwrap();
+        assert!(second.generation > first.generation, "a new epoch");
+        assert_eq!(second.overrides.len(), 2);
+        assert_eq!(
+            outcome(owner.tune("agc.alpha", 0.5)),
+            Err(SignalRefusal::OutOfRange)
+        );
+        assert_eq!(
+            control.shadow_spec(),
+            Some(second),
+            "a refusal changes nothing"
+        );
+    }
+
+    #[test]
+    fn tunes_are_refused_without_an_inspection_or_by_another_subscriber() {
+        let control = control();
+        let band = inspecting(&control, None);
+        assert_eq!(
+            outcome(band.tune("costas.alpha", 0.02)),
+            Err(SignalRefusal::NoInspection)
+        );
+        assert_eq!(outcome(band.tune_reset()), Err(SignalRefusal::NoInspection));
+        let owner = inspecting(&control, Some(INSPECTED));
+        let other = inspecting(&control, Some(INSPECTED));
+        assert!(outcome(owner.tune("costas.alpha", 0.02)).is_ok());
+        assert_eq!(
+            outcome(other.tune("costas.alpha", 0.03)),
+            Err(SignalRefusal::ShadowBusy)
+        );
+        assert_eq!(outcome(other.tune_reset()), Err(SignalRefusal::ShadowBusy));
+        assert_eq!(outcome(owner.tune_reset()), Ok((Vec::new(), false)));
+        assert_eq!(control.shadow_spec(), None);
+        assert!(
+            outcome(other.tune("costas.alpha", 0.03)).is_ok(),
+            "free after the owner's reset"
+        );
+    }
+
+    /// The session lasts while its owner inspects its channel: a change
+    /// of window keeps it, a change of channel, an unsubscribe or a
+    /// disconnect ends it, whoever else inspects the channel.
+    #[test]
+    fn the_session_ends_with_its_owners_inspection() {
+        let control = control();
+        let _viewer = inspecting(&control, Some(INSPECTED));
+        let mut owner = inspecting(&control, Some(INSPECTED));
+        owner.tune("costas.alpha", 0.02);
+        owner.change(SignalWindow::OneHour, Some(INSPECTED));
+        assert!(control.shadow_spec().is_some(), "a window change keeps it");
+        owner.change(SignalWindow::OneHour, Some(INSPECTED + 6_250));
+        assert_eq!(control.shadow_spec(), None, "another channel ends it");
+
+        let owner = inspecting(&control, Some(INSPECTED));
+        owner.tune("costas.alpha", 0.02);
+        let generation = control.generation();
+        drop(owner);
+        assert_eq!(control.shadow_spec(), None, "gone with its owner");
+        assert!(control.generation() > generation);
+    }
+
+    /// The session's channel's scope gets the session; others none.
+    #[test]
+    fn the_inspected_scope_carries_the_session() {
+        let control = control();
+        let owner = inspecting(&control, Some(INSPECTED));
+        owner.tune("costas.alpha", 0.02);
+        let spec = control.shadow_spec();
+        let other = Frequency::from_hz(INSPECTED + 6_250);
+        let inspected = Frequency::from_hz(INSPECTED);
+        control.inspect_only(&[inspected, other], spec.as_ref());
+        assert_eq!(control.scope(inspected).shadow_spec(), spec);
+        assert_eq!(control.scope(other).shadow_spec(), None);
+        control.inspect_only(&[inspected, other], None);
+        assert_eq!(control.scope(inspected).shadow_spec(), None);
     }
 }

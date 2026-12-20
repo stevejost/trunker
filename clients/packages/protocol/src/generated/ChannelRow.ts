@@ -86,4 +86,14 @@ corrected_bits_per_min: number | null,
 /**
  * Control channel CRC failures.
  */
-crc_failures: number, };
+crc_failures: number, 
+/**
+ * TSBKs the control channel receiver decoded (CRC good) over the
+ * window, before the follower's filtering; control channel rows only.
+ */
+tsbks?: number, 
+/**
+ * TSBKs per second over the seconds the follower was locked on the
+ * channel; control channel rows only, once it was locked.
+ */
+tsbk_per_s?: number, };

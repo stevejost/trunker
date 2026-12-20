@@ -5,7 +5,9 @@ import type { Frequency } from "./Frequency.ts";
 import type { InspectState } from "./InspectState.ts";
 import type { LoopProfile } from "./LoopProfile.ts";
 import type { LoopReadouts } from "./LoopReadouts.ts";
+import type { ShadowInspect } from "./ShadowInspect.ts";
 import type { SignalModulation } from "./SignalModulation.ts";
+import type { SyncReadout } from "./SyncReadout.ts";
 
 /**
  * The inspected channel over the last 250 ms.
@@ -48,4 +50,12 @@ eye: Array<EyeTrace>,
 /**
  * The voice frame strip, once a second on a voice channel.
  */
-frames?: FrameStrip, };
+frames?: FrameStrip, 
+/**
+ * The receiver's symbol framing, while a receiver runs.
+ */
+sync?: SyncReadout, 
+/**
+ * The shadow receiver, while a session is on the channel.
+ */
+shadow?: ShadowInspect, };

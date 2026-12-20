@@ -165,6 +165,16 @@ impl Subscriptions {
                 tracing::info!(%peer, "client left the signal feed");
                 *lock(&self.signal) = None;
             }
+            Command::SignalTune { param, value } => {
+                return vec![self.tune_shadow(
+                    "tune",
+                    |subscription| subscription.tune(&param, value),
+                    peer,
+                )];
+            }
+            Command::SignalTuneReset => {
+                return vec![self.tune_shadow("reset", SignalSubscription::tune_reset, peer)];
+            }
             Command::Unknown => {
                 tracing::debug!(%peer, "ignoring a command this version does not know")
             }
@@ -175,6 +185,28 @@ impl Subscriptions {
     fn set_audio(&self, filter: AudioFilter, peer: SocketAddr) {
         tracing::info!(%peer, ?filter, "client changed audio subscription");
         *lock(&self.audio) = filter;
+    }
+
+    /// Apply a shadow receiver command, `apply` (logged as `action`), to
+    /// the client's signal feed subscription; the reply.
+    fn tune_shadow(
+        &self,
+        action: &str,
+        apply: impl FnOnce(&SignalSubscription) -> SignalEvent,
+        peer: SocketAddr,
+    ) -> SignalEvent {
+        let reason = if self.feed.is_none() {
+            SignalRefusal::NotEnabled
+        } else if let Some(subscription) = lock(&self.signal).as_ref() {
+            let reply = apply(subscription);
+            tracing::info!(%peer, action, accepted = !matches!(reply, SignalEvent::Refused { .. }),
+                "client changed the shadow receiver");
+            return reply;
+        } else {
+            SignalRefusal::NoInspection
+        };
+        tracing::info!(%peer, action, ?reason, "shadow receiver change refused");
+        SignalEvent::Refused { reason }
     }
 
     /// Subscribe to the signal feed, or change the subscription held.
@@ -1472,6 +1504,7 @@ mod tests {
             sample_rate: 96_000,
             center: Frequency::from_hz(CENTER_HZ),
             passband: Passband::Flat,
+            modulation: trunker::pipeline::Modulation::Cqpsk,
         };
         Arc::new(SignalControl::new(setup).unwrap())
     }
@@ -1497,7 +1530,7 @@ mod tests {
     fn inspect(frequency_hz: u64, window: Option<SignalWindow>) -> SignalOutput {
         SignalOutput::Inspect {
             window,
-            inspect: SignalInspect {
+            inspect: Box::new(SignalInspect {
                 stream_ms: 0,
                 frequency_hz,
                 state: InspectState::Receiving,
@@ -1507,7 +1540,9 @@ mod tests {
                 constellation: Vec::new(),
                 eye: Vec::new(),
                 frames: None,
-            },
+                sync: None,
+                shadow: None,
+            }),
         }
     }
 
@@ -1704,6 +1739,76 @@ mod tests {
         assert!(
             !hub.apply(id, &audio, &subscriptions, test_peer()),
             "dropped"
+        );
+    }
+
+    fn signal_tune(param: &str, value: f64) -> Command {
+        Command::SignalTune {
+            param: param.into(),
+            value,
+        }
+    }
+
+    /// Tunes need the flag, then a subscription inspecting a channel; one
+    /// client owns the session until it resets, and the refusals say why.
+    #[test]
+    fn shadow_tunes_go_to_the_inspecting_subscription() {
+        let tune = || signal_tune("costas.alpha", 0.02);
+        let disabled = subscriptions(AudioFilter::All);
+        assert_eq!(
+            reply_types(&disabled.apply(tune(), test_peer())),
+            ["refused NotEnabled"]
+        );
+        assert_eq!(
+            reply_types(&disabled.apply(Command::SignalTuneReset, test_peer())),
+            ["refused NotEnabled"]
+        );
+
+        let feed = signal_feed();
+        let owner = Subscriptions::new(Some(Arc::clone(&feed)));
+        assert_eq!(
+            reply_types(&owner.apply(tune(), test_peer())),
+            ["refused NoInspection"],
+            "not subscribed"
+        );
+        owner.apply(
+            signal_subscribe(SignalWindow::ThirtySeconds, None),
+            test_peer(),
+        );
+        assert_eq!(
+            reply_types(&owner.apply(tune(), test_peer())),
+            ["refused NoInspection"],
+            "the band only"
+        );
+        let inspect = signal_subscribe(SignalWindow::ThirtySeconds, Some(INSPECTED_HZ));
+        owner.apply(inspect.clone(), test_peer());
+        assert_eq!(reply_types(&owner.apply(tune(), test_peer())), ["shadow"]);
+        assert_eq!(
+            reply_types(&owner.apply(signal_tune("costas.beta", 0.001), test_peer())),
+            ["refused UnknownParam"]
+        );
+        assert_eq!(
+            reply_types(&owner.apply(signal_tune("costas.alpha", 1.0), test_peer())),
+            ["refused OutOfRange"]
+        );
+
+        let other = Subscriptions::new(Some(Arc::clone(&feed)));
+        other.apply(inspect, test_peer());
+        assert_eq!(
+            reply_types(&other.apply(tune(), test_peer())),
+            ["refused ShadowBusy"]
+        );
+        let reset = owner.apply(Command::SignalTuneReset, test_peer());
+        assert!(matches!(
+            &reset[..],
+            [SignalEvent::Shadow(session)] if !session.active && session.overrides.is_empty()
+        ));
+        assert_eq!(reply_types(&other.apply(tune(), test_peer())), ["shadow"]);
+        other.apply(Command::SignalUnsubscribe, test_peer());
+        assert_eq!(
+            reply_types(&owner.apply(tune(), test_peer())),
+            ["shadow"],
+            "free once its owner left"
         );
     }
 

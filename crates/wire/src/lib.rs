@@ -56,9 +56,11 @@ pub use message::{
     HEARTBEAT_INTERVAL_MS, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, Patch, Target,
 };
 pub use signal::{
-    C4FM_LEVEL_UNIT, CONSTELLATION_UNIT, ChannelRole, ChannelRow, EYE_SAMPLES_PER_TRACE,
-    EYE_UNITS_PER_LEVEL, EyeTrace, FrameCell, FrameCounts, FrameStrip, InspectState,
-    InvestigateBuffer, LogEntry, LogKind, LoopProfile, LoopReadouts, ReceiverStrip,
-    SIGNAL_DATA_SPECTRUM, SignalData, SignalEvent, SignalInfo, SignalInspect, SignalModulation,
-    SignalRefusal, SignalTable, SignalWindow, SpectrumAxis, SpectrumRow,
+    C4FM_LEVEL_UNIT, CONSTELLATION_UNIT, ChannelRole, ChannelRow, CompareSide,
+    EYE_SAMPLES_PER_TRACE, EYE_UNITS_PER_LEVEL, EyeTrace, FrameCell, FrameCounts, FrameStrip,
+    InspectState, InvestigateBuffer, Knob, KnobKind, KnobScale, KnobSet, KnobValue, LogEntry,
+    LogKind, LoopProfile, LoopReadouts, ReceiverStrip, SIGNAL_DATA_SPECTRUM, ShadowCompare,
+    ShadowInspect, ShadowSession, ShadowState, SignalData, SignalEvent, SignalInfo, SignalInspect,
+    SignalModulation, SignalRefusal, SignalTable, SignalWindow, SpectrumAxis, SpectrumRow,
+    SyncReadout, SyncState,
 };

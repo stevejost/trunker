@@ -330,7 +330,7 @@ pub enum Event {
 }
 
 /// A client-to-server request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
@@ -356,6 +356,20 @@ pub enum Command {
     },
     /// Stop receiving the signal debugger feed.
     SignalUnsubscribe,
+    /// Set a knob of the shadow receiver of the inspected channel (#203):
+    /// the developer tuning of the signal debugger. The live receiver
+    /// never changes. The first accepted tune opens the session, owned by
+    /// this connection; the reply is `shadow`, or `refused`.
+    SignalTune {
+        /// The knob's registry key, from `info.knobs`.
+        param: String,
+        /// Its new value, within the knob's range.
+        value: f64,
+    },
+    /// End the shadow receiver session this connection owns: every knob
+    /// back to live, the shadow stopped. The reply is `shadow` with
+    /// `active` false.
+    SignalTuneReset,
     /// A command this version does not know; servers ignore it. Clients
     /// never send it.
     #[serde(other)]

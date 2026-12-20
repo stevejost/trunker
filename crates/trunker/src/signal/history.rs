@@ -25,7 +25,7 @@ pub(crate) const HISTORY_SECONDS: usize = 3_600;
 const VOICE_ON_FRAMES: u64 = 45;
 
 /// Fewest symbols for a modulation error figure.
-const MIN_MER_SYMBOLS: u64 = 1_000;
+pub(crate) const MIN_MER_SYMBOLS: u64 = 1_000;
 
 /// What a channel was in a second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +59,8 @@ pub(crate) struct ChannelSecond {
     pub offset_hz: Moments,
     /// Control channel CRC failures.
     pub crc_failures: u64,
+    /// TSBKs the control channel receiver decoded (#274).
+    pub tsbks: u64,
     /// The voice channel's latest talkgroup.
     pub talkgroup: Option<TalkgroupId>,
     /// Whether its latest frame was in an encrypted transmission.
@@ -182,6 +184,14 @@ pub(crate) struct WindowSums {
     source_erasure: FillFrames,
     offset_hz: Moments,
     crc_failures: u64,
+    /// TSBKs, and of them those of the seconds the control channel was
+    /// locked, and those seconds. A second counts as locked by its state
+    /// when it closes, so around an acquisition or a retune the rate
+    /// reads a little off (a partial second counts whole, or a second
+    /// that lost lock drops its TSBKs).
+    tsbks: u64,
+    locked_tsbks: u64,
+    locked_seconds: u32,
     /// Seconds on, and of those with a noise density, Σ power, ΣC, ΣN0
     /// and Σ N0·band (the noise in the power's band).
     on_seconds: u32,
@@ -205,6 +215,11 @@ impl WindowSums {
         self.source_erasure.merge(&record.source_erasure);
         self.offset_hz.merge(&record.offset_hz);
         self.crc_failures += record.crc_failures;
+        self.tsbks += record.tsbks;
+        if record.role == Some(Role::Control) && record.locked {
+            self.locked_tsbks += record.tsbks;
+            self.locked_seconds += 1;
+        }
         self.voice_seconds += u32::from(record.quality.expected_frames() > 0);
         if record.talkgroup.is_some() {
             self.talkgroup = record.talkgroup;
@@ -267,7 +282,10 @@ impl WindowSums {
             Modulation::C4fm => metrics.evm_db.map(|db| -db),
         };
         let voice = self.role == Some(Role::Voice);
+        let control = role == ChannelRole::Control;
         let minutes = f64::from(self.voice_seconds) / 60.0;
+        let tsbk_per_s = (control && self.locked_seconds > 0)
+            .then(|| self.locked_tsbks as f64 / f64::from(self.locked_seconds));
         ChannelRow {
             frequency_hz: frequency.hz(),
             role,
@@ -289,6 +307,8 @@ impl WindowSums {
                 10.0,
             ),
             crc_failures: self.crc_failures,
+            tsbks: control.then_some(self.tsbks),
+            tsbk_per_s: round(tsbk_per_s, 10.0),
         }
     }
 
@@ -382,6 +402,50 @@ mod tests {
         assert_eq!(row.talkgroup, Some(1001));
         // 220 bits over 3 seconds with voice.
         assert_eq!(row.corrected_bits_per_min, Some(4_400.0));
+    }
+
+    /// #274: a control row counts its TSBKs, and its rate over the
+    /// seconds the channel was locked only; a voice row has neither.
+    #[test]
+    fn control_rows_count_tsbks_per_locked_second() {
+        let mut history = History::default();
+        for (index, (locked, tsbks)) in [(true, 40), (true, 42), (false, 3)].into_iter().enumerate()
+        {
+            let record = ChannelSecond {
+                role: Some(Role::Control),
+                locked,
+                tsbks,
+                ..ChannelSecond::default()
+            };
+            history.push(index as u64, second(record));
+        }
+        let window = history.window(2, 30);
+        let row = window.channels[&VOICE].row(VOICE, ChannelRole::Control, Modulation::Cqpsk, 0.0);
+        assert_eq!(row.tsbks, Some(85));
+        assert_eq!(row.tsbk_per_s, Some(41.0));
+        let unlocked = ChannelSecond {
+            role: Some(Role::Control),
+            tsbks: 5,
+            ..ChannelSecond::default()
+        };
+        let mut history = History::default();
+        history.push(0, second(unlocked));
+        let row = history.window(0, 30).channels[&VOICE].row(
+            VOICE,
+            ChannelRole::Control,
+            Modulation::Cqpsk,
+            0.0,
+        );
+        assert_eq!((row.tsbks, row.tsbk_per_s), (Some(5), None));
+        let mut history = History::default();
+        history.push(0, second(voice_second(50, FrameClass::Clean)));
+        let row = history.window(0, 30).channels[&VOICE].row(
+            VOICE,
+            ChannelRole::Voice,
+            Modulation::Cqpsk,
+            0.0,
+        );
+        assert_eq!((row.tsbks, row.tsbk_per_s), (None, None));
     }
 
     #[test]
