@@ -250,8 +250,8 @@ mod tests {
             .map(|s| s.unsigned_abs())
             .max()
             .unwrap();
-        // The fixed gain puts the tone near 16000; the codec adds a little.
-        assert!((12_000..=20_000).contains(&peak), "decoded peak {peak}");
+        // The fixed gain puts the tone near 8000; the codec adds a little.
+        assert!((6_000..=10_000).contains(&peak), "decoded peak {peak}");
     }
 
     #[test]

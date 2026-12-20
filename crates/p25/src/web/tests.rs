@@ -195,7 +195,7 @@ fn feed_sends_hello_talkgroups_snapshot_then_live_events_and_audio() {
     );
     let (call_id, sequence, samples) = next_audio(&mut client);
     assert_eq!((call_id, sequence), (1, 0));
-    let levelled: Vec<i16> = (0..160).map(|i| i * 16).collect();
+    let levelled: Vec<i16> = (0..160).map(|i| i * 8).collect();
     assert_eq!(samples, levelled, "the fixed vocoder gain, as on the wire");
     assert_eq!(next_audio(&mut client).1, 1);
     assert_eq!(

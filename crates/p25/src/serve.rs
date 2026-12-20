@@ -883,9 +883,9 @@ mod tests {
             decoder.decode(&packet.data, &mut pcm, false).unwrap();
             peak = pcm.iter().map(|s| s.unsigned_abs()).fold(peak, u16::max);
         }
-        // Raw peak 1000; the fixed +24 dB gain puts it near 16000 (the
+        // Raw peak 1000; the fixed +18 dB gain puts it near 8000 (the
         // codec overshoots a little at this test tone's frame-edge jumps).
-        assert!(peak > 10_000, "decoded peak {peak}, raw level is ~1000");
+        assert!(peak > 5_000, "decoded peak {peak}, raw level is ~1000");
         sink.shutdown();
     }
 

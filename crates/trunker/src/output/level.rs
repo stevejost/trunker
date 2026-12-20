@@ -1,7 +1,8 @@
 //! Audio level for decoded voice: one fixed gain and a smooth peak limiter.
 //!
-//! The IMBE vocoder's raw output peaks near 1000, about -30 dBFS of i16
-//! full scale, which is far too quiet to listen to. Every place that turns
+//! The IMBE vocoder's raw speech peaks at about 1600 to 3200 per 20 ms
+//! frame (median, #239), about -26 to -20 dBFS of i16 full scale, which is
+//! far too quiet to listen to. Every place that turns
 //! vocoder output into 16-bit PCM (`p25 trunk --serve` and `--web`, call
 //! recordings, `p25 cc --audio-file`) uses a [`Leveler`] per audio stream,
 //! so they all play at the same level. A stream is one call on the servers
@@ -14,10 +15,17 @@
 //! net. A fixed gain with this limiter was chosen over an AGC: it never
 //! pumps on silence and keeps the relative loudness of talkers.
 
-/// Fixed linear gain applied to raw vocoder output (+24 dB).
+/// Fixed linear gain applied to raw vocoder output (+18 dB).
 ///
-/// Puts typical vocoder peaks (about 1000) near 16000, or -6 dBFS.
-pub const VOCODER_GAIN: f32 = 16.0;
+/// Puts typical speech peaks (1600 to 3200) at 12800 to 25600, -8 to -2
+/// dBFS, so the limiter acts on the loudest syllables only. The +24 dB used
+/// before #239 limited 75% of loud voiced frames by 4.3 dB on average, a
+/// syllable-rate compression heard most on men's voices (87% of frames at
+/// 100 to 150 Hz). At +18 dB 35% are limited, by 0.8 dB on average, and the
+/// active level is only 2 dB lower (-16.1 against -14.1 dBFS), measured on
+/// 31,193 speech frames of RUSH and RUSH1M. The maintainer chose it by ear
+/// over +24 dB and over +18 dB with dispersed voiced phase.
+pub const VOCODER_GAIN: f32 = 8.0;
 
 /// Highest absolute sample value the limiter lets through, in i16 units
 /// (-0.9 dBFS of i16 full scale).
@@ -243,9 +251,9 @@ mod tests {
     }
 
     #[test]
-    fn typical_vocoder_peak_lands_near_minus_6_dbfs() {
+    fn a_peak_under_the_limit_gets_the_fixed_gain() {
         let out = level_call(&[vec![1000.0, -1000.0]]);
-        assert_eq!(out, [[16_000, -16_000]]);
+        assert_eq!(out, [[8_000, -8_000]]);
     }
 
     #[test]
@@ -257,7 +265,7 @@ mod tests {
         assert!(leveler.flush(&mut out), "flush writes the held block");
         assert_eq!(
             out,
-            constant(1600.0)
+            constant(100.0 * VOCODER_GAIN)
                 .iter()
                 .map(|&s| s as i16)
                 .collect::<Vec<_>>()
@@ -330,12 +338,18 @@ mod tests {
     fn gain_ramps_down_before_a_loud_block() {
         let loud = 4.0 * QUIET_PEAK;
         let gains = gains(&[1000.0, loud, loud]);
-        let first_step = VOCODER_GAIN - (VOCODER_GAIN - 4.0) / BLOCK as f32;
+        // The loud block is 12 dB over the limit, so its gain is a quarter.
+        let limited = VOCODER_GAIN / 4.0;
+        let first_step = VOCODER_GAIN - (VOCODER_GAIN - limited) / BLOCK as f32;
         assert!((gains[0] - first_step).abs() < 1e-3, "{}", gains[0]);
         let quiet_end = gains[BLOCK - 1];
-        assert!((quiet_end - 4.0).abs() < 1e-3, "{quiet_end}");
+        assert!((quiet_end - limited).abs() < 1e-3, "{quiet_end}");
         // Already at the limit from the loud block's first sample.
-        assert!(gains[BLOCK..].iter().all(|&gain| (gain - 4.0).abs() < 1e-3));
+        assert!(
+            gains[BLOCK..]
+                .iter()
+                .all(|&gain| (gain - limited).abs() < 1e-3)
+        );
     }
 
     #[test]
@@ -345,10 +359,11 @@ mod tests {
         levels.extend([1000.0; 14]);
         let gains = gains(&levels);
         let block_end = |k: usize| gains[(k + 1) * BLOCK - 1];
-        assert!((block_end(0) - 4.0).abs() < 1e-3);
+        assert!((block_end(0) - VOCODER_GAIN / 4.0).abs() < 1e-3);
         // 6 dB (twice the gain) per 5 blocks, until the fixed gain.
-        assert!((block_end(5) - 8.0).abs() < 1e-2, "{}", block_end(5));
-        assert!((block_end(9) - 16.0 / RELEASE_PER_BLOCK).abs() < 1e-2);
+        let after_5 = block_end(5);
+        assert!((after_5 - VOCODER_GAIN / 2.0).abs() < 1e-2, "{after_5}");
+        assert!((block_end(9) - VOCODER_GAIN / RELEASE_PER_BLOCK).abs() < 1e-2);
         for k in 10..15 {
             assert_eq!(block_end(k), VOCODER_GAIN, "block {k}");
         }

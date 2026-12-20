@@ -522,7 +522,7 @@ mod tests {
             ),
             (CallId(7), "srrcs", &[4101][..], 0)
         );
-        assert_eq!(block.pcm, [1600; AUDIO_FRAME_SAMPLES], "fixed gain");
+        assert_eq!(block.pcm, [800; AUDIO_FRAME_SAMPLES], "fixed gain");
         assert_eq!(released(&mut book, 7, 2), Some((7, 1)));
         assert_eq!(ended_with(&mut book, 7), Some((7, 2)), "last block");
     }
