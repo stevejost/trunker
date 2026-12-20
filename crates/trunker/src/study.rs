@@ -2,6 +2,10 @@
 //! messages the decoder does not understand yet. They log stream times and
 //! short fingerprints, never message contents. Enable them with
 //! `RUST_LOG=trunker::study=info` (docs/TUNING.md).
+//!
+//! A study ends when its question is answered: a signal it confirms moves
+//! into the decoder proper, and the study's code and its filter entry in
+//! `p25`'s default log filter are removed.
 
 use std::time::Duration;
 
@@ -43,7 +47,8 @@ impl MotorolaBroadcastStudy {
 
     /// Take a control channel TSBK decoded at `now`. When it is a 0x0B
     /// broadcast whose payload differs from the last one, log the new
-    /// payload's fingerprint and return it.
+    /// payload's fingerprint and return it. The decoder needs only the
+    /// log; the return value is there for tests.
     pub fn on_tsbk(&mut self, tsbk: &Tsbk, now: Duration) -> Option<String> {
         let header = &tsbk.header;
         if header.manufacturer_id != MFID_MOTOROLA

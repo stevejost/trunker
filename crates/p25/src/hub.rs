@@ -1,10 +1,10 @@
 //! Client registry shared by `p25 trunk --serve` and `--web`.
 //!
 //! The [`Hub`] owns every connected client's outgoing queue and the sets of
-//! calls, supergroup patches and clear-the-air alerts in progress. The decode thread pushes
-//! pre-encoded frames into it; per-client writer threads drain the queues
-//! onto the sockets. Nothing in here blocks the decode thread: a client
-//! whose queue is full is dropped.
+//! calls, supergroup patches and clear-the-air alerts in progress. The
+//! decode thread pushes pre-encoded frames into it; per-client writer
+//! threads drain the queues onto the sockets. Nothing in here blocks the
+//! decode thread: a client whose queue is full is dropped.
 //!
 //! The hub is generic over the frame type `F`: complete wire frames
 //! ([`SharedFrame`]) for `--serve`, WebSocket messages for `--web`. Either

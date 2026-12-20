@@ -282,7 +282,7 @@ pub enum Event {
     /// A talkgroup's clear-the-air alert started: its first beep was
     /// heard. Replayed to clients that join while it is active.
     ClearTheAirStarted(ClearTheAir),
-    /// A clear-the-air alert ended: the talkgroup went 15 s with no beep
+    /// A clear-the-air alert ended: the talkgroup went 25 s with no beep
     /// and no call, or the server is stopping.
     ClearTheAirEnded(ClearTheAir),
     /// An event type this version does not know; its fields are dropped.

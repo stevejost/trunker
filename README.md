@@ -152,19 +152,21 @@ lines and the field:
 
 **Clear the air.** While a dispatcher holds a talkgroup clear for
 priority traffic, some consoles send a short alert tone on it every 10 s.
-Each beep is an ordinary call, and you hear it as one. With audio decoded,
-`p25 trunk` recognises the tone and prints a line when a talkgroup's alert
-starts (at its first beep) and when it ends (15 s with no beep and no call
-on the talkgroup, or when the decoder stops):
+Each beep is an ordinary call, and you hear it as one. When audio is
+decoded (`--decode-audio`, which `--serve`, `--web` and `--output-dir`
+imply), `p25 trunk` recognises the tone and prints a line when a
+talkgroup's alert starts (at its first beep) and when it ends (25 s with
+no beep and no call on the talkgroup, or when the decoder stops):
 
 ```jsonl
 {"type":"clear_the_air_started","talkgroup":3775,"beeps":1,"stream_seconds":12.54}
-{"type":"clear_the_air_ended","talkgroup":3775,"beeps":6,"stream_seconds":77.62}
+{"type":"clear_the_air_ended","talkgroup":3775,"beeps":6,"stream_seconds":87.62}
 ```
 
 `beeps` counts the beeps heard so far. The tone is recognised from the
-audio alone, since nothing in the grant marks it. To compare with older
-output, drop these lines:
+audio alone, since nothing in the grant marks it. trunker knows the tone
+measured on SRRCS; other consoles' tones may not be recognised. To
+compare with older output, drop these lines:
 `jq -c 'select(.type // "" | startswith("clear_the_air_") | not)'`.
 
 **Measuring voice quality.** Add `--quality` to see how each call sounded

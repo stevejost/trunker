@@ -1143,11 +1143,18 @@ flagged, then compare its `frames.jsonl` with the bundle's.
 ## Study logs (#176)
 
 Some messages are logged only to study them, at info under the tracing
-target `trunker::study`. They are off by default; turn them on with
-`RUST_LOG=info,trunker::study=info` (or `RUST_LOG=trunker::study=info`
-for those alone, and any `RUST_LOG` that enables info for the target).
-They go to stderr with the other logs. They carry
-stream times and short fingerprints, never message contents or unit IDs.
+target `trunker::study`. `p25`'s default log filter turns them off
+(`trunker::study=off`); any `RUST_LOG` replaces that default, so
+`RUST_LOG=info` shows them too. `RUST_LOG=info,trunker::study=info`
+turns them on, `RUST_LOG=trunker::study=info` shows them alone, and
+`RUST_LOG=info,trunker::study=off` hides them. They go to stderr with
+the other logs. They carry stream times and short fingerprints, never
+message contents or unit IDs.
+
+A study ends when its question is answered (here: does 0x0B track
+clear-the-air alerts?). A confirmed signal moves into the decoder
+proper; then, or if none is found, `study.rs` and its filter entry are
+removed.
 
 - `motorola 0x0B payload changed`: the Motorola ($90) opcode 0x0B
   broadcast normally repeats one fixed payload; in the one capture with a

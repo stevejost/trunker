@@ -1291,13 +1291,6 @@ impl ChannelManager {
         self.sample_count
     }
 
-    /// Time since the decode began, on the stream's sample clock: the
-    /// wideband samples processed over the sample rate.
-    pub fn stream_time(&self) -> Duration {
-        let sample_rate = f64::from(self.pipeline_config.sample_rate);
-        Duration::from_secs_f64(self.sample_count as f64 / sample_rate)
-    }
-
     /// Channels expired due to call timeout (had acquired carrier).
     pub fn expired_timeout(&self) -> u64 {
         self.expired_timeout

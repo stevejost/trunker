@@ -9,17 +9,20 @@
 //!   the usual priority: nothing in the protocol marks it;
 //! - its audio is one steady tone of [`TONE_HZ`] for about 470 ms, the
 //!   same IMBE codewords every time;
-//! - the console sends one every [`BEEP_INTERVAL`] while the talkgroup is
-//!   idle, skips beeps while it is busy and resumes on the same grid;
+//! - the console sends one every [`BEEP_INTERVAL_SECONDS`] s while the
+//!   talkgroup is idle, skips beeps while it is busy and resumes on the same grid;
 //! - speech never held that tone: voice gave no tonal run of 200 ms.
 //!
 //! So a call is a beep when its audio is short, almost all tone at
 //! [`TONE_HZ`], and long enough to rule out a chance match
 //! ([`is_beep`](CallTally::is_beep)). The first beep on a talkgroup starts
-//! an alert ([`ClearTheAirEvent::Started`]); it ends
-//! ([`ClearTheAirEvent::Ended`]) once the talkgroup has gone
+//! an alert ([`ClearTheAirEvent::Started`]), so a single beep counts as
+//! one; it ends ([`ClearTheAirEvent::Ended`]) once the talkgroup has gone
 //! [`END_QUIET`] with no beep and no call in progress, or when the decode
 //! stops.
+//!
+//! Only calls the decoder announces count: a beep or a call on a channel
+//! outside the capture's passband is neither heard nor seen as busy.
 //!
 //! The detector only labels: beep calls stay ordinary calls, their audio
 //! and events untouched. One profile serves every talkgroup; the
@@ -31,8 +34,8 @@ use std::time::Duration;
 
 use crate::call_stream::CallEvent;
 use crate::call_tracker::CallId;
-use crate::decode::study::STUDY_TARGET;
 use crate::p25::types::TalkgroupId;
+use crate::study::STUDY_TARGET;
 use crate::vocoder::SAMPLES_PER_FRAME;
 
 use super::{CallProcessor, ProcessorEvent};
@@ -42,13 +45,15 @@ const AUDIO_RATE_HZ: f32 = 8_000.0;
 
 /// The alert tone's pitch in hertz: the peak of the decoded SRRCS beep
 /// fixture's spectrum, 688.17 Hz, its harmonics over 60 dB down (#176).
-pub const TONE_HZ: f32 = 688.2;
+const TONE_HZ: f32 = 688.2;
 
-/// How far a beep's tone may sit from [`TONE_HZ`], in hertz.
+/// How far the spectrum's peak may sit from [`TONE_HZ`], in hertz.
 ///
 /// The SRRCS beep is bit-identical every time, so its pitch does not
 /// drift at all; 20 Hz (3%) allows for a console that rounds its pitch a
 /// little differently, while a tone a semitone away (41 Hz) is refused.
+/// The peak is found on the [`GRID_STEP_HZ`] grid, so in effect tones
+/// within about ±25 Hz pass (664 to 713 Hz).
 const TONE_TOLERANCE_HZ: f32 = 20.0;
 
 /// Half the band counted as the tone, in hertz: a block's tone energy is
@@ -62,11 +67,22 @@ const TONE_HALF_WIDTH_HZ: f32 = 40.0;
 /// lobe's shape closely.
 const GRID_STEP_HZ: f32 = 10.0;
 
+/// [`TONE_HALF_WIDTH_HZ`] in grid steps.
+const HALF_WIDTH_STEPS: usize = (TONE_HALF_WIDTH_HZ / GRID_STEP_HZ) as usize;
+
+/// [`TONE_TOLERANCE_HZ`] in grid steps.
+const TOLERANCE_STEPS: usize = (TONE_TOLERANCE_HZ / GRID_STEP_HZ) as usize;
+
+/// Frequencies on the grid: the tolerance either side of [`TONE_HZ`],
+/// widened by the half width so the band around a peak at the tolerance's
+/// edge is measured too.
+const GRID_POINTS: usize = 2 * (TOLERANCE_STEPS + HALF_WIDTH_STEPS) + 1;
+
 /// The least share of a block's energy that must be tone for the block to
 /// count as tone. A pure tone measures 0.825, as do the beep's steady
 /// blocks; its first block, which holds the onset, 0.63, and its last,
 /// which holds the decay, 0.79. A second tone of equal level, or noise of
-/// a third the tone's power, brings a block under it.
+/// half the tone's power, brings a block under it.
 const MIN_TONALITY: f32 = 0.6;
 
 /// The least RMS level, in raw vocoder units, of a block that counts as
@@ -74,13 +90,15 @@ const MIN_TONALITY: f32 = 0.6;
 /// vocoder's silence under 2; 50 is 24 dB below the beep.
 const MIN_BLOCK_RMS: f32 = 50.0;
 
-/// The fewest tone blocks a beep has: 18 blocks, 360 ms. The measured beep
-/// has 25 (470 ms); speech gave no tonal run of even 200 ms.
-const MIN_TONE_BLOCKS: u32 = 18;
+/// The fewest tone blocks a beep has: 14 blocks, 280 ms. The measured beep
+/// has 24 or 25 (470 ms), 9, 9 and 6 in its three LDUs, so a beep that
+/// lost one LDU still passes; speech gave no tonal run of even 200 ms.
+const MIN_TONE_BLOCKS: u32 = 14;
 
-/// The most audio blocks a beep call has: 60 blocks, 1.2 s. The measured
-/// beep call has 27 (0.54 s); a longer call is someone talking.
-const MAX_BEEP_BLOCKS: u32 = 60;
+/// The most audio blocks a beep call has: 36 blocks (four LDUs), 0.72 s.
+/// The measured beep call has 27 (0.54 s); a longer call is someone
+/// talking, or a page or alert tone of a second or more.
+const MAX_BEEP_BLOCKS: u32 = 36;
 
 /// The least share of a beep call's non-silent blocks that are tone, in
 /// percent. The measured beep's are all tone.
@@ -89,14 +107,13 @@ const MIN_TONE_SHARE_PERCENT: u32 = 80;
 /// Seconds between beeps while a talkgroup is held clear (#176).
 const BEEP_INTERVAL_SECONDS: u64 = 10;
 
-/// The console's beep interval (#176).
-pub const BEEP_INTERVAL: Duration = Duration::from_secs(BEEP_INTERVAL_SECONDS);
-
 /// How long a talkgroup must go with no beep and no call in progress for
-/// its alert to end: one and a half beep intervals, so one beep lost to a
-/// fade does not end the alert, but a stopped alert ends within 15 s.
-/// Time in a call does not count, since the console skips beeps then.
-pub const END_QUIET: Duration = Duration::from_secs(BEEP_INTERVAL_SECONDS * 3 / 2);
+/// its alert to end: two and a half beep intervals, 25 s. One lost beep
+/// (a fade, a lost LDU, or a channel outside the capture) leaves 20 s
+/// between the beeps heard, which must not end the alert; a stopped alert
+/// still ends within 25 s. Time in a call does not count, since the
+/// console skips beeps then.
+const END_QUIET: Duration = Duration::from_secs(BEEP_INTERVAL_SECONDS * 5 / 2);
 
 /// A change to a talkgroup's clear-the-air alert.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,36 +361,31 @@ struct ToneMeter {
     window: [f32; SAMPLES_PER_FRAME],
     /// The Goertzel coefficient 2·cos(ω) of each grid frequency,
     /// ascending.
-    coefficients: Vec<f32>,
+    coefficients: [f32; GRID_POINTS],
 }
 
 impl ToneMeter {
     fn new() -> Self {
-        let mut window = [0.0; SAMPLES_PER_FRAME];
         let length = SAMPLES_PER_FRAME as f32;
-        for (n, weight) in window.iter_mut().enumerate() {
-            *weight = 0.5 - 0.5 * (2.0 * PI * n as f32 / length).cos();
-        }
-        let lowest = TONE_HZ - TONE_TOLERANCE_HZ - TONE_HALF_WIDTH_HZ;
-        let count = grid_steps(2.0 * (TONE_TOLERANCE_HZ + TONE_HALF_WIDTH_HZ)) + 1;
-        let coefficients = (0..count)
-            .map(|step| {
-                let hz = lowest + step as f32 * GRID_STEP_HZ;
-                2.0 * (2.0 * PI * hz / AUDIO_RATE_HZ).cos()
-            })
-            .collect();
+        let window = std::array::from_fn(|n| 0.5 - 0.5 * (2.0 * PI * n as f32 / length).cos());
+        let lowest = TONE_HZ - GRID_STEP_HZ * (TOLERANCE_STEPS + HALF_WIDTH_STEPS) as f32;
+        let coefficients = std::array::from_fn(|step| {
+            let hz = lowest + step as f32 * GRID_STEP_HZ;
+            2.0 * (2.0 * PI * hz / AUDIO_RATE_HZ).cos()
+        });
         Self {
             window,
             coefficients,
         }
     }
 
-    /// Classify one block of 8 kHz audio.
+    /// Classify one block of 8 kHz audio. A block that is not one vocoder
+    /// frame long, which call audio always is, counts as silence.
     fn measure(&self, samples: &[f32]) -> Block {
-        if samples.is_empty() {
+        let Ok(samples) = <&[f32; SAMPLES_PER_FRAME]>::try_from(samples) else {
             return Block::Silent;
-        }
-        let power = samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32;
+        };
+        let power = samples.iter().map(|x| x * x).sum::<f32>() / SAMPLES_PER_FRAME as f32;
         if power < MIN_BLOCK_RMS * MIN_BLOCK_RMS {
             return Block::Silent;
         }
@@ -387,31 +399,30 @@ impl ToneMeter {
     /// The share of the windowed block's energy within
     /// ±[`TONE_HALF_WIDTH_HZ`] of the spectrum's peak, or 0 when the peak
     /// is not within ±[`TONE_TOLERANCE_HZ`] of [`TONE_HZ`].
-    fn tonality(&self, samples: &[f32]) -> f32 {
-        let windowed: Vec<f32> = samples
-            .iter()
-            .zip(self.window.iter().cycle())
-            .map(|(x, w)| x * w)
-            .collect();
+    ///
+    /// The share is of the whole block's energy, 0 to 4 kHz, not only the
+    /// voice band: stricter, and vocoder output carries no hum or DC to
+    /// make it unfair.
+    fn tonality(&self, samples: &[f32; SAMPLES_PER_FRAME]) -> f32 {
+        let windowed: [f32; SAMPLES_PER_FRAME] =
+            std::array::from_fn(|n| samples[n] * self.window[n]);
         let total: f32 = windowed.iter().map(|x| x * x).sum();
         if total <= 0.0 {
             return 0.0;
         }
-        let spectrum: Vec<f32> = self
+        let spectrum = self
             .coefficients
-            .iter()
-            .map(|&coefficient| goertzel_power(&windowed, coefficient))
-            .collect();
+            .map(|coefficient| goertzel_power(&windowed, coefficient));
         // The grid's first and last half widths are only there to measure
         // the band around a peak near the tolerance's edges.
-        let half_width = grid_steps(TONE_HALF_WIDTH_HZ);
-        let allowed = half_width..=half_width + grid_steps(2.0 * TONE_TOLERANCE_HZ);
-        let Some(peak) = peak_index(&spectrum).filter(|peak| allowed.contains(peak)) else {
+        let allowed = HALF_WIDTH_STEPS..=HALF_WIDTH_STEPS + 2 * TOLERANCE_STEPS;
+        let peak = peak_index(&spectrum);
+        if !allowed.contains(&peak) {
             return 0.0;
-        };
-        let band = &spectrum[peak - half_width..=peak + half_width];
+        }
+        let band = &spectrum[peak - HALF_WIDTH_STEPS..=peak + HALF_WIDTH_STEPS];
         // Trapezoid rule: the band's edges count half.
-        let edges = band.first().unwrap_or(&0.0) + band.last().unwrap_or(&0.0);
+        let edges = band[0] + band[2 * HALF_WIDTH_STEPS];
         let integral = band.iter().sum::<f32>() - 0.5 * edges;
         // Energy in a band of a real signal, from its DTFT: 2·Δf/fs·∫|X|².
         let scale = 2.0 * GRID_STEP_HZ / AUDIO_RATE_HZ;
@@ -419,24 +430,16 @@ impl ToneMeter {
     }
 }
 
-/// The index of the largest value; the first on a tie.
-fn peak_index(values: &[f32]) -> Option<usize> {
-    values
-        .iter()
-        .enumerate()
-        .fold(
-            None,
-            |best: Option<(usize, f32)>, (index, &value)| match best {
-                Some((_, top)) if top >= value => best,
-                _ => Some((index, value)),
-            },
-        )
-        .map(|(index, _)| index)
-}
-
-/// Whole grid steps in `hz`.
-fn grid_steps(hz: f32) -> usize {
-    (hz / GRID_STEP_HZ).round() as usize
+/// The index of the largest value; the first on a tie, and 0 when
+/// `values` is empty.
+fn peak_index(values: &[f32]) -> usize {
+    let mut peak = 0;
+    for (index, &value) in values.iter().enumerate() {
+        if value > values[peak] {
+            peak = index;
+        }
+    }
+    peak
 }
 
 /// |X(ω)|² of `samples` by the Goertzel recurrence, given 2·cos(ω).
@@ -450,16 +453,12 @@ fn goertzel_power(samples: &[f32], coefficient: f32) -> f32 {
     s1 * s1 + s2 * s2 - coefficient * s1 * s2
 }
 
+/// The measured beep, for tests here and in the decoder.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::call_stream::{CallAudio, CallEnd, CallStart, CallUpdate};
-    use crate::call_tracker::EndReason;
+pub(crate) mod fixture {
     use crate::output::playback;
-    use crate::p25::types::Frequency;
     use crate::p25::voice::frame::VoiceFrame;
-    use crate::vocoder::{AudioBuffer, ImbeDecoder};
-    use std::time::SystemTime;
+    use crate::vocoder::{AudioBuffer, ImbeDecoder, SAMPLES_PER_FRAME};
 
     /// The SRRCS clear-the-air beep's 27 IMBE codewords (#176), as
     /// `frames.jsonl` writes them: one onset frame, 23 tone frames, then
@@ -494,10 +493,6 @@ mod tests {
         "FC00000000000000000000",
     ];
 
-    /// Synthetic talkgroup and unit (tests never use real unit IDs).
-    const TALKGROUP: u16 = 4101;
-    const OTHER_TALKGROUP: u16 = 5201;
-
     /// An IMBE codeword in `frames.jsonl` hex as chunks u_0..u_7 (12, 12,
     /// 12, 12, 11, 11, 11 and 7 bits).
     fn chunks(hex: &str) -> [u32; 8] {
@@ -511,7 +506,7 @@ mod tests {
     }
 
     /// The beep's audio through the real vocoder, one block per frame.
-    fn beep_audio() -> Vec<Vec<f32>> {
+    pub(crate) fn beep_audio() -> Vec<Vec<f32>> {
         let mut decoder = ImbeDecoder::new();
         BEEP_IMBE
             .iter()
@@ -526,10 +521,24 @@ mod tests {
             })
             .collect()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixture::beep_audio;
+    use super::*;
+    use crate::call_stream::{CallAudio, CallEnd, CallStart, CallUpdate};
+    use crate::call_tracker::EndReason;
+    use crate::p25::types::Frequency;
+    use std::time::SystemTime;
+
+    /// Synthetic talkgroups.
+    const TALKGROUP: u16 = 4101;
+    const OTHER_TALKGROUP: u16 = 5201;
 
     /// `seconds` of a sum of tones, (hertz, amplitude), in 20 ms blocks.
     fn tones(parts: &[(f32, f32)], seconds: f32) -> Vec<Vec<f32>> {
-        let samples = (seconds * AUDIO_RATE_HZ) as usize;
+        let samples = (seconds * AUDIO_RATE_HZ).round() as usize;
         let signal: Vec<f32> = (0..samples)
             .map(|n| {
                 let t = n as f32 / AUDIO_RATE_HZ;
@@ -548,7 +557,7 @@ mod tests {
     /// Deterministic white-ish noise of RMS about `level`, in blocks.
     fn noise(level: f32, seconds: f32) -> Vec<Vec<f32>> {
         let mut state: u32 = 0x1234_5678;
-        let samples = (seconds * AUDIO_RATE_HZ) as usize;
+        let samples = (seconds * AUDIO_RATE_HZ).round() as usize;
         let signal: Vec<f32> = (0..samples)
             .map(|_| {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -647,6 +656,25 @@ mod tests {
     }
 
     #[test]
+    fn the_fixture_peaks_at_the_tone_pitch() {
+        // The steady blocks, Hann-windowed as one, scanned every 0.1 Hz.
+        let steady: Vec<f32> = beep_audio()[2..24].concat();
+        let length = steady.len() as f32;
+        let windowed: Vec<f32> = steady
+            .iter()
+            .enumerate()
+            .map(|(n, x)| x * (0.5 - 0.5 * (2.0 * PI * n as f32 / length).cos()))
+            .collect();
+        let pitches: Vec<f32> = (0..=400).map(|step| 668.0 + 0.1 * step as f32).collect();
+        let spectrum: Vec<f32> = pitches
+            .iter()
+            .map(|hz| goertzel_power(&windowed, 2.0 * (2.0 * PI * hz / AUDIO_RATE_HZ).cos()))
+            .collect();
+        let peak = pitches[peak_index(&spectrum)];
+        assert!((peak - TONE_HZ).abs() < 2.0, "peak at {peak} Hz");
+    }
+
+    #[test]
     fn the_real_beep_is_a_beep() {
         let mut detector = ClearTheAirDetector::new();
         let events = call(&mut detector, 1, TALKGROUP, 3.0, &beep_audio());
@@ -657,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn beeps_ten_seconds_apart_make_one_alert_that_ends_after_15_quiet_seconds() {
+    fn beeps_ten_seconds_apart_make_one_alert_that_ends_after_25_quiet_seconds() {
         let mut detector = ClearTheAirDetector::new();
         let beep = beep_audio();
         let mut events = call(&mut detector, 1, TALKGROUP, 0.0, &beep);
@@ -666,12 +694,43 @@ mod tests {
         events.extend(call(&mut detector, 3, TALKGROUP, 20.0, &beep));
         assert_eq!(names(&events), [("clear_the_air_started", TALKGROUP, 1)]);
         // The last beep ends at 20.54 s.
-        assert!(tick(&mut detector, 35.5).is_empty(), "under 15 s quiet");
-        let ended = tick(&mut detector, 35.6);
+        assert!(tick(&mut detector, 45.5).is_empty(), "under 25 s quiet");
+        let ended = tick(&mut detector, 45.6);
         assert_eq!(names(&ended), [("clear_the_air_ended", TALKGROUP, 3)]);
         let ProcessorEvent::ClearTheAir(event) = &ended[0];
-        assert_eq!(event.change().stream_time, Duration::from_secs_f32(35.6));
-        assert!(tick(&mut detector, 60.0).is_empty(), "ended once");
+        assert_eq!(event.change().stream_time, Duration::from_secs_f32(45.6));
+        assert!(tick(&mut detector, 80.0).is_empty(), "ended once");
+    }
+
+    #[test]
+    fn one_lost_beep_does_not_end_the_alert() {
+        let mut detector = ClearTheAirDetector::new();
+        let beep = beep_audio();
+        let mut events = call(&mut detector, 1, TALKGROUP, 0.0, &beep);
+        // The beep at 10 s is not heard.
+        events.extend(tick(&mut detector, 19.9));
+        events.extend(call(&mut detector, 2, TALKGROUP, 20.0, &beep));
+        assert_eq!(names(&events), [("clear_the_air_started", TALKGROUP, 1)]);
+        assert!(tick(&mut detector, 45.5).is_empty(), "under 25 s quiet");
+        let ended = tick(&mut detector, 45.6);
+        assert_eq!(names(&ended), [("clear_the_air_ended", TALKGROUP, 2)]);
+    }
+
+    #[test]
+    fn a_beep_after_an_alert_ended_starts_a_new_one() {
+        let mut detector = ClearTheAirDetector::new();
+        let beep = beep_audio();
+        call(&mut detector, 1, TALKGROUP, 0.0, &beep);
+        let ended = tick(&mut detector, 30.0);
+        assert_eq!(names(&ended), [("clear_the_air_ended", TALKGROUP, 1)]);
+        let started = call(&mut detector, 2, TALKGROUP, 40.0, &beep);
+        assert_eq!(names(&started), [("clear_the_air_started", TALKGROUP, 1)]);
+    }
+
+    #[test]
+    fn a_beep_that_lost_an_ldu_is_still_a_beep() {
+        // The first LDU (frames 0 to 8) was missed: 15 tone blocks left.
+        assert!(is_beep(&beep_audio()[9..]));
     }
 
     #[test]
@@ -684,8 +743,8 @@ mod tests {
         assert!(tick(&mut detector, 29.0).is_empty(), "busy, not quiet");
         detector.on_call_event(&end(2, 1250), Duration::from_secs(30), &mut out);
         assert!(out.is_empty());
-        assert!(tick(&mut detector, 44.0).is_empty(), "quiet since 30 s");
-        let ended = tick(&mut detector, 45.0);
+        assert!(tick(&mut detector, 54.0).is_empty(), "quiet since 30 s");
+        let ended = tick(&mut detector, 55.0);
         assert_eq!(names(&ended), [("clear_the_air_ended", TALKGROUP, 1)]);
     }
 
@@ -699,8 +758,8 @@ mod tests {
         events.extend(call(&mut detector, 3, TALKGROUP, 10.0, &beep));
         assert_eq!(names(&events), [("clear_the_air_started", TALKGROUP, 1)]);
         // Quiet since the second beep ended, at 10.54 s.
-        assert!(tick(&mut detector, 25.5).is_empty());
-        let ended = tick(&mut detector, 25.6);
+        assert!(tick(&mut detector, 35.5).is_empty());
+        let ended = tick(&mut detector, 35.6);
         assert_eq!(names(&ended), [("clear_the_air_ended", TALKGROUP, 2)]);
     }
 
@@ -710,7 +769,7 @@ mod tests {
         let mut out = Vec::new();
         call(&mut detector, 1, TALKGROUP, 0.0, &beep_audio());
         detector.on_call_event(&start(2, OTHER_TALKGROUP), Duration::from_secs(5), &mut out);
-        let ended = tick(&mut detector, 16.0);
+        let ended = tick(&mut detector, 26.0);
         assert_eq!(names(&ended), [("clear_the_air_ended", TALKGROUP, 1)]);
     }
 
@@ -750,12 +809,17 @@ mod tests {
     #[test]
     fn a_long_tone_is_not_a_beep() {
         assert!(!is_beep(&tones(&[(TONE_HZ, 1000.0)], 3.0)));
+        // A one-second page tone in the pitch window (Quick Call II).
+        assert!(!is_beep(&tones(&[(669.9, 1000.0)], 1.0)), "page tone");
+        assert!(is_beep(&tones(&[(TONE_HZ, 1000.0)], 0.72)), "36 blocks");
+        assert!(!is_beep(&tones(&[(TONE_HZ, 1000.0)], 0.74)), "37 blocks");
     }
 
     #[test]
     fn a_short_tone_is_not_a_beep() {
         assert!(!is_beep(&tones(&[(TONE_HZ, 1000.0)], 0.2)));
-        assert!(is_beep(&tones(&[(TONE_HZ, 1000.0)], 0.36)), "18 blocks");
+        assert!(!is_beep(&tones(&[(TONE_HZ, 1000.0)], 0.26)), "13 blocks");
+        assert!(is_beep(&tones(&[(TONE_HZ, 1000.0)], 0.28)), "14 blocks");
     }
 
     #[test]
@@ -816,9 +880,9 @@ mod tests {
 
     #[test]
     fn a_beep_inside_speech_is_not_a_beep() {
-        let mut audio = noise(800.0, 0.3);
-        audio.extend(tones(&[(TONE_HZ, 1000.0)], 0.4));
-        audio.extend(noise(800.0, 0.3));
+        let mut audio = noise(800.0, 0.16);
+        audio.extend(tones(&[(TONE_HZ, 1000.0)], 0.32));
+        audio.extend(noise(800.0, 0.16));
         assert!(!is_beep(&audio), "tone is not the large majority");
     }
 

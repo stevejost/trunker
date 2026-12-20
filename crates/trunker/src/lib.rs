@@ -18,6 +18,7 @@ pub mod params;
 pub mod patch;
 pub mod pipeline;
 pub mod sdr;
+pub mod study;
 pub mod vocoder;
 
 /// The integration tests' missing-sample helper, shared with unit tests so
