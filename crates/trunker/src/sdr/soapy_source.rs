@@ -18,6 +18,8 @@ use num_complex::Complex;
 use soapysdr::{Device, Direction, ErrorCode, RxStream};
 
 use super::error::SdrError;
+use super::iq_recorder::IqTap;
+use super::iq_sidecar::{GainSettings, RadioDescription};
 use super::passband::Passband;
 
 /// Receive channel index (single-channel devices).
@@ -53,6 +55,11 @@ pub struct SoapySource {
     device_error: Option<SdrError>,
     /// The device's analog passband, as configured.
     passband: Passband,
+    /// What the radio is set to, for a recording's sidecar. Boxed to keep
+    /// `SampleSource` small.
+    radio: Box<RadioDescription>,
+    /// Records every chunk handed to the decoder (`--record-iq`).
+    recorder: Option<IqTap>,
 }
 
 impl std::fmt::Debug for SoapySource {
@@ -136,11 +143,26 @@ impl SoapySource {
         // ensures those warnings are visible.
         apply_settings(&device, settings)?;
         log_device_state(&device, antenna);
+        let driver_key = device.driver_key().unwrap_or_default();
         let passband = Passband::for_soapy(
-            &device.driver_key().unwrap_or_default(),
+            &driver_key,
             device.bandwidth(Direction::Rx, RX_CHANNEL).unwrap_or(0.0),
             sample_rate_hz,
         );
+        let radio = Box::new(RadioDescription {
+            center_frequency_hz: frequency_hz,
+            sample_rate_hz,
+            driver: format!("soapysdr/{driver_key}"),
+            // The hardware key names the model (e.g. "RSPdx"), not the unit.
+            model: device.hardware_key().ok().filter(|key| !key.is_empty()),
+            antenna: antenna.map(str::to_string),
+            ppm: None,
+            gain: GainSettings::Soapy {
+                gain_db: gain,
+                settings: settings.iter().map(|(k, v)| format!("{k}={v}")).collect(),
+            },
+            passband,
+        });
 
         // Compute channel capacity from buffer_ms.
         let buffer_ms = buffer_ms.max(1);
@@ -206,6 +228,8 @@ impl SoapySource {
             overflow_count,
             device_error: None,
             passband,
+            radio,
+            recorder: None,
         })
     }
 
@@ -243,6 +267,21 @@ impl SoapySource {
     pub fn device_error(&self) -> Option<&SdrError> {
         self.device_error.as_ref()
     }
+
+    /// What the radio is set to (no serial number).
+    pub fn radio_description(&self) -> &RadioDescription {
+        &self.radio
+    }
+
+    /// Record every sample handed to the decoder from now on.
+    pub fn record_to(&mut self, tap: IqTap) {
+        self.recorder = Some(tap);
+    }
+
+    /// Stop recording and return the tap, if one was set.
+    pub fn take_recorder(&mut self) -> Option<IqTap> {
+        self.recorder.take()
+    }
 }
 
 impl Iterator for SoapySource {
@@ -260,6 +299,9 @@ impl Iterator for SoapySource {
         let receiver = self.receiver.as_ref()?;
         match receiver.recv() {
             Ok(Ok(chunk)) => {
+                if let Some(tap) = &mut self.recorder {
+                    tap.record(&chunk);
+                }
                 self.current_chunk = chunk;
                 self.position = 1;
                 Some(self.current_chunk[0])
@@ -719,7 +761,64 @@ mod tests {
             overflow_count: Arc::new(AtomicU64::new(0)),
             device_error: None,
             passband: Passband::Flat,
+            radio: Box::new(RadioDescription {
+                center_frequency_hz: 852_453_125,
+                sample_rate_hz: 2_400_000,
+                driver: "soapysdr/test".into(),
+                model: None,
+                antenna: None,
+                ppm: None,
+                gain: GainSettings::Soapy {
+                    gain_db: None,
+                    settings: Vec::new(),
+                },
+                passband: Passband::Flat,
+            }),
+            recorder: None,
         }
+    }
+
+    /// Float samples off the 16-bit grid, as an RTL-SDR's CF32 is,
+    /// record within half a step of what the decoder got; +1.0 clips.
+    #[test]
+    fn recording_is_within_one_step_of_float_samples() {
+        use crate::sdr::iq_recorder::IqRecorder;
+        use crate::sdr::iq_sidecar::BuildInfo;
+        use crate::sdr::wav_reader::WavIqReader;
+
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let mut source = source_from_receiver(receiver);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rtl.wav");
+        let build = BuildInfo {
+            trunker_version: "test".into(),
+            git_sha: None,
+        };
+        let (recorder, tap) = IqRecorder::start(&path, (*source.radio).clone(), build).unwrap();
+        source.record_to(tap);
+        // SoapyRTLSDR's (byte - 127.4) / 128 for every byte, which is
+        // off the 16-bit grid, then a full-scale +1.0.
+        let rtl: Vec<_> = (0..=255u8)
+            .map(|b| (f32::from(b) - 127.4) / 128.0)
+            .map(|v| Complex::new(v, -v))
+            .collect();
+        sender.send(Ok(rtl[..100].to_vec())).unwrap();
+        sender.send(Ok(rtl[100..].to_vec())).unwrap();
+        sender.send(Ok(vec![Complex::new(1.0, 0.0)])).unwrap();
+        drop(sender);
+        let decoded: Vec<_> = source.by_ref().collect();
+        let sidecar = recorder.finish(source.take_recorder(), None).unwrap();
+
+        assert_eq!(sidecar.samples_written, 257);
+        assert_eq!(sidecar.clipped_samples, 1);
+        let recorded: Vec<_> = WavIqReader::open(&path).unwrap().collect();
+        assert_eq!(recorded.len(), decoded.len());
+        let half_step = 0.5 / 32768.0;
+        for (got, want) in recorded.iter().zip(&decoded).take(256) {
+            let error = (got.re - want.re).abs().max((got.im - want.im).abs());
+            assert!(error <= half_step * 1.001, "{got} vs {want}");
+        }
+        assert_eq!(recorded[256], Complex::new(32767.0 / 32768.0, 0.0));
     }
 
     #[test]

@@ -72,6 +72,15 @@ not given it is taken from a `_<digits>HZ` suffix of the file name, as
 SDRconnect writes it. Raw files without a WAV header are still read as CF32
 unless `--format u8` is given, at `-s` or 2400000 by default.
 
+**Recording while decoding.** `--record-iq PATH` on `p25 cc` or `p25 trunk`
+with `--device` saves the radio's IQ, exactly as the decoder receives it, to
+a 16-bit stereo WAV at PATH (RF64 past 4 GiB; SDRconnect-style tools open
+it), with the radio's settings and any dropped or clipped samples in
+`PATH.json`. It never overwrites a file. `p25 trunk --input PATH` decodes the
+recording later with no other flags: the centre frequency comes from
+`PATH.json`. A slow disk drops samples from the recording, never from the
+decode, and the sidecar counts them.
+
 **Following a moving control channel.** Some sites rotate their control
 channel (SRRCS uses 852.350, 853.1875, 853.450 and 853.875 MHz). Repeat
 `--frequency` to list the candidates; the decoder probes each for 1 s in

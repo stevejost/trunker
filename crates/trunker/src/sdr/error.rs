@@ -149,6 +149,80 @@ pub enum SdrError {
         /// How long the stream had been silent, in milliseconds.
         milliseconds: u128,
     },
+
+    /// The sidecar next to an IQ file cannot be read.
+    #[error("IQ sidecar {path}: {source}; fix or remove it, or give --center-freq")]
+    Sidecar {
+        /// Path to the sidecar.
+        path: PathBuf,
+        /// What is wrong with it.
+        source: SidecarError,
+    },
+
+    /// An IQ file's name and its sidecar give different centre frequencies.
+    #[error(
+        "centre frequency conflict for {path}: the file name says {file_name_hz} Hz but \
+         its sidecar says {sidecar_hz} Hz; rename the file or give --center-freq"
+    )]
+    CenterFrequencyConflict {
+        /// Path to the IQ file.
+        path: PathBuf,
+        /// Centre frequency from the `_<digits>HZ` file name, in hertz.
+        file_name_hz: u64,
+        /// Centre frequency from the sidecar, in hertz.
+        sidecar_hz: u64,
+    },
+}
+
+/// Errors reading the JSON sidecar of an IQ recording.
+#[derive(Debug, thiserror::Error)]
+pub enum SidecarError {
+    /// The sidecar exists but cannot be read.
+    #[error("read error: {0}")]
+    Read(std::io::Error),
+
+    /// The sidecar is not valid JSON.
+    #[error("not valid JSON: {0}")]
+    Json(#[from] serde_json::Error),
+
+    /// A trunker sidecar without a usable centre frequency.
+    #[error("center_frequency_hz is {found}; expected a positive whole number of hertz")]
+    BadCenterFrequency {
+        /// The field's JSON text, or "nothing" when it is missing.
+        found: String,
+    },
+}
+
+/// Errors starting or finishing an IQ recording (`--record-iq`).
+#[derive(Debug, thiserror::Error)]
+pub enum RecordError {
+    /// The recording's file already exists; recordings are never overwritten.
+    #[error("IQ recording {path} already exists; choose a new file name")]
+    Exists {
+        /// Path of the existing file.
+        path: PathBuf,
+    },
+
+    /// The recording or its sidecar cannot be created or written.
+    #[error("cannot write IQ recording {path}: {source}")]
+    Io {
+        /// Path of the file that failed.
+        path: PathBuf,
+        /// Underlying I/O error.
+        source: std::io::Error,
+    },
+
+    /// The writer thread could not be started.
+    #[error("cannot start the IQ recording writer thread: {0}")]
+    Spawn(std::io::Error),
+
+    /// The writer thread panicked; the file may be unfinished.
+    #[error("the IQ recording writer thread panicked; the file may be unfinished")]
+    WriterPanicked,
+
+    /// Only a live radio can be recorded.
+    #[error("--record-iq records a live radio, and this input is a file")]
+    NotLive,
 }
 
 /// Errors in the header of a WAV IQ file.

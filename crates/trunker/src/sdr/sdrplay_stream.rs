@@ -19,6 +19,7 @@ use num_complex::Complex;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use super::error::SdrError;
+use super::iq_recorder::IqTap;
 
 /// Scale from a signed 16-bit sample to a float in [-1, 1).
 ///
@@ -256,6 +257,8 @@ pub struct SampleConsumer {
     last_data: Instant,
     logged: LoggedFlags,
     error: Option<SdrError>,
+    /// Records every chunk handed to the decoder (`--record-iq`).
+    recorder: Option<IqTap>,
 }
 
 impl SampleConsumer {
@@ -280,7 +283,18 @@ impl SampleConsumer {
             last_data: Instant::now(),
             logged: LoggedFlags::default(),
             error: None,
+            recorder: None,
         }
+    }
+
+    /// Record every sample from now on through `tap`.
+    pub fn record_to(&mut self, tap: IqTap) {
+        self.recorder = Some(tap);
+    }
+
+    /// Stop recording and return the tap, if one was set.
+    pub fn take_recorder(&mut self) -> Option<IqTap> {
+        self.recorder.take()
     }
 
     /// The error that ended the stream, if it did not end normally.
@@ -310,6 +324,9 @@ impl SampleConsumer {
                 .map(|&pair| i16_to_cf32(pair)),
         );
         read.commit_all();
+        if let Some(tap) = &mut self.recorder {
+            tap.record(&self.chunk);
+        }
         self.position = 0;
         self.last_data = Instant::now();
         true
@@ -419,6 +436,62 @@ mod tests {
         assert_eq!(samples, expected);
         assert_eq!(load(&shared.callbacks), 2);
         assert_eq!(load(&shared.overflow_events), 0);
+    }
+
+    /// A live-like stream through the recorder reads back, through the
+    /// WAV reader, as exactly the samples the decoder was given: after
+    /// the settling discard, bit for bit, across several refills.
+    #[test]
+    fn recording_reads_back_as_exactly_what_the_decoder_got() {
+        use crate::sdr::iq_recorder::IqRecorder;
+        use crate::sdr::iq_sidecar::{BuildInfo, GainSettings, RadioDescription};
+        use crate::sdr::wav_reader::WavIqReader;
+
+        const SETTLE: usize = 1000;
+        const TOTAL: usize = 3 * CONSUMER_CHUNK_SAMPLES + 123;
+        let (writer, consumer, shared) = setup(TOTAL);
+        let value = |n: usize| (n as i32 * 7919 % 65_536 - 32_768) as i16;
+        let xi: Vec<i16> = (0..TOTAL).map(value).collect();
+        let xq: Vec<i16> = (0..TOTAL).map(|n| value(n + 17)).collect();
+        for (number, (i, q)) in xi.chunks(1000).zip(xq.chunks(1000)).enumerate() {
+            let first = Some((number * 1000) as u32);
+            StreamWriter::on_stream(&writer, &shared, i, q, first, false);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.wav");
+        let radio = RadioDescription {
+            center_frequency_hz: 852_453_125,
+            sample_rate_hz: 6_000_000,
+            driver: "sdrplay_api".into(),
+            model: Some("RSPdx-R2".into()),
+            antenna: Some("A".into()),
+            ppm: Some(0.0),
+            gain: GainSettings::Sdrplay {
+                lna_state: 5,
+                if_gain_reduction_db: 40,
+                agc: false,
+                bandwidth_khz: 5000,
+            },
+            passband: crate::sdr::passband::Passband::Analog {
+                bandwidth_hz: 5_000_000,
+            },
+        };
+        let build = BuildInfo {
+            trunker_version: "test".into(),
+            git_sha: None,
+        };
+        let (recorder, tap) = IqRecorder::start(&path, radio, build).unwrap();
+        let mut source = consumer_for(consumer, &shared, false, SETTLE);
+        source.record_to(tap);
+        let decoded: Vec<_> = source.by_ref().collect();
+        let sidecar = recorder.finish(source.take_recorder(), None).unwrap();
+
+        assert_eq!(decoded.len(), TOTAL - SETTLE);
+        assert_eq!(sidecar.samples_written, decoded.len() as u64);
+        assert_eq!(sidecar.clipped_samples, 0);
+        let recorded: Vec<_> = WavIqReader::open(&path).unwrap().collect();
+        assert_eq!(recorded, decoded);
     }
 
     #[test]

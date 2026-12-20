@@ -2,6 +2,8 @@
 
 pub mod cf32_reader;
 pub mod error;
+pub mod iq_recorder;
+pub mod iq_sidecar;
 pub mod pacer;
 pub mod passband;
 pub mod sample_source;
@@ -21,6 +23,7 @@ pub mod soapy_source;
 pub mod soapy_source;
 pub mod u8_reader;
 pub mod wav_reader;
+pub mod wav_writer;
 
 /// Whether this build has the native SDRplay source (feature `sdrplay`).
 pub const SDRPLAY_BUILT: bool = cfg!(feature = "sdrplay");

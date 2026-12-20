@@ -21,22 +21,24 @@ use std::path::Path;
 use num_complex::Complex;
 
 use super::error::{SdrError, WavError};
+use super::iq_sidecar::{read_center_frequency, read_passband, sidecar_path};
+use super::passband::Passband;
 
 /// RIFF magic: a WAV file under 4 GiB.
-const MAGIC_RIFF: &[u8; 4] = b"RIFF";
+pub(super) const MAGIC_RIFF: &[u8; 4] = b"RIFF";
 /// RF64 magic (EBU Tech 3306): a WAV file whose sizes are in `ds64`.
-const MAGIC_RF64: &[u8; 4] = b"RF64";
+pub(super) const MAGIC_RF64: &[u8; 4] = b"RF64";
 /// BW64 magic (ITU-R BS.2088): the same layout as RF64.
 const MAGIC_BW64: &[u8; 4] = b"BW64";
 /// Form type at bytes 8..12 of every WAV file.
-const FORM_WAVE: &[u8; 4] = b"WAVE";
+pub(super) const FORM_WAVE: &[u8; 4] = b"WAVE";
 
 /// Chunk ids the reader acts on; every other chunk is skipped.
-const CHUNK_DS64: &[u8; 4] = b"ds64";
+pub(super) const CHUNK_DS64: &[u8; 4] = b"ds64";
 /// Format chunk id (note the trailing space).
-const CHUNK_FMT: &[u8; 4] = b"fmt ";
+pub(super) const CHUNK_FMT: &[u8; 4] = b"fmt ";
 /// Sample data chunk id.
-const CHUNK_DATA: &[u8; 4] = b"data";
+pub(super) const CHUNK_DATA: &[u8; 4] = b"data";
 
 /// Bytes in the RIFF header: magic, size and form type.
 const RIFF_HEADER_BYTES: usize = 12;
@@ -45,7 +47,7 @@ const CHUNK_HEADER_BYTES: usize = 8;
 /// Bytes of a `ds64` chunk that are read: riffSize and dataSize (u64 each).
 const DS64_MIN_BYTES: u32 = 16;
 /// Bytes of a `fmt ` chunk that every format has.
-const FMT_MIN_BYTES: u32 = 16;
+pub(super) const FMT_MIN_BYTES: u32 = 16;
 /// Bytes of a `fmt ` chunk with `WAVE_FORMAT_EXTENSIBLE` fields.
 const FMT_EXTENSIBLE_BYTES: u32 = 40;
 /// Bytes of the `fmt ` chunk the reader looks at.
@@ -54,10 +56,10 @@ const FMT_READ_BYTES: usize = 40;
 const FMT_SUBFORMAT_OFFSET: usize = 24;
 
 /// A 32-bit chunk size meaning "see `ds64`" (RF64) or "unknown" (RIFF).
-const SIZE_IN_DS64: u32 = 0xFFFF_FFFF;
+pub(super) const SIZE_IN_DS64: u32 = 0xFFFF_FFFF;
 
 /// `wFormatTag` for integer PCM.
-const FORMAT_TAG_PCM: u16 = 0x0001;
+pub(super) const FORMAT_TAG_PCM: u16 = 0x0001;
 /// `wFormatTag` for `WAVE_FORMAT_EXTENSIBLE`.
 const FORMAT_TAG_EXTENSIBLE: u16 = 0xFFFE;
 /// `KSDATAFORMAT_SUBTYPE_PCM`, 00000001-0000-0010-8000-00AA00389B71, in
@@ -67,17 +69,17 @@ const SUBFORMAT_PCM: [u8; 16] = [
 ];
 
 /// Channels in an IQ WAV: I (left) and Q (right).
-const IQ_CHANNELS: u16 = 2;
+pub(super) const IQ_CHANNELS: u16 = 2;
 /// Bits per channel value.
-const IQ_BITS_PER_SAMPLE: u16 = 16;
+pub(super) const IQ_BITS_PER_SAMPLE: u16 = 16;
 /// Bytes per complex sample: two 16-bit values.
-const IQ_BLOCK_ALIGN: u16 = 4;
+pub(super) const IQ_BLOCK_ALIGN: u16 = 4;
 /// Bytes per complex sample, as a buffer size.
-const BYTES_PER_SAMPLE: usize = IQ_BLOCK_ALIGN as usize;
+pub(super) const BYTES_PER_SAMPLE: usize = IQ_BLOCK_ALIGN as usize;
 
 /// Divisor that maps a 16-bit value to [-1.0, 1.0). A power of two, so
 /// the conversion is exact.
-const I16_FULL_SCALE: f32 = 32768.0;
+pub(super) const I16_FULL_SCALE: f32 = 32768.0;
 
 /// Complex samples converted per file read (256 KiB of WAV data).
 const BUFFER_SAMPLES: usize = 65_536;
@@ -148,6 +150,31 @@ pub fn center_frequency_from_filename(path: &Path) -> Option<u64> {
         return None;
     }
     digits.parse::<u64>().ok().filter(|&hz| hz > 0)
+}
+
+/// The centre frequency in hertz of the IQ file at `path`: from its
+/// `--record-iq` sidecar (`<path>.json`, #144), else from a `_<digits>HZ`
+/// file name ([`center_frequency_from_filename`]), else `None`.
+///
+/// When both are present they must agree, or this fails with
+/// [`SdrError::CenterFrequencyConflict`]. A sidecar that exists but
+/// cannot be read fails with [`SdrError::Sidecar`].
+pub fn capture_center_frequency(path: &Path) -> Result<Option<u64>, SdrError> {
+    let from_name = center_frequency_from_filename(path);
+    let from_sidecar = read_center_frequency(path).map_err(|source| SdrError::Sidecar {
+        path: sidecar_path(path),
+        source,
+    })?;
+    match (from_name, from_sidecar) {
+        (Some(file_name_hz), Some(sidecar_hz)) if file_name_hz != sidecar_hz => {
+            Err(SdrError::CenterFrequencyConflict {
+                path: path.to_path_buf(),
+                file_name_hz,
+                sidecar_hz,
+            })
+        }
+        (from_name, from_sidecar) => Ok(from_sidecar.or(from_name)),
+    }
 }
 
 /// Read the WAV header and find the sample data.
@@ -331,6 +358,8 @@ pub struct WavIqReader {
     raw: Vec<u8>,
     buffer: Vec<Complex<f32>>,
     position: usize,
+    /// The analog passband from a `--record-iq` sidecar, if any.
+    recorded_passband: Option<Passband>,
 }
 
 impl WavIqReader {
@@ -358,7 +387,14 @@ impl WavIqReader {
             raw: vec![0u8; BUFFER_SAMPLES * BYTES_PER_SAMPLE],
             buffer: Vec::with_capacity(BUFFER_SAMPLES),
             position: 0,
+            recorded_passband: read_passband(path),
         })
+    }
+
+    /// The analog passband the live decode used, from the file's
+    /// `--record-iq` sidecar; `None` without one (e.g. SDRconnect files).
+    pub fn recorded_passband(&self) -> Option<Passband> {
+        self.recorded_passband
     }
 
     /// Return the sample rate from the WAV header, in hertz.
@@ -781,6 +817,43 @@ mod tests {
         assert_eq!(parse("capture_85x2HZ.wav"), None);
         assert_eq!(parse("capture_99999999999999999999999HZ.wav"), None);
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn capture_center_frequency_prefers_an_agreeing_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_sidecar = |path: &Path, hz: u64| {
+            let json = format!(r#"{{"format":"trunker-iq-recording","center_frequency_hz":{hz}}}"#);
+            std::fs::write(sidecar_path(path), json).unwrap();
+        };
+        let plain = dir.path().join("live.wav");
+        assert_eq!(capture_center_frequency(&plain).unwrap(), None);
+        write_sidecar(&plain, 852_453_125);
+        assert_eq!(capture_center_frequency(&plain).unwrap(), Some(852_453_125));
+
+        let named = dir.path().join("live_852453125HZ.wav");
+        assert_eq!(capture_center_frequency(&named).unwrap(), Some(852_453_125));
+        write_sidecar(&named, 852_453_125);
+        assert_eq!(capture_center_frequency(&named).unwrap(), Some(852_453_125));
+
+        write_sidecar(&named, 852_350_000);
+        let err = capture_center_frequency(&named).unwrap_err();
+        assert!(
+            matches!(err, SdrError::CenterFrequencyConflict { .. }),
+            "{err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("852453125") && msg.contains("852350000"),
+            "{msg}"
+        );
+
+        std::fs::write(sidecar_path(&plain), "{").unwrap();
+        let msg = capture_center_frequency(&plain).unwrap_err().to_string();
+        assert!(
+            msg.contains("live.wav.json") && msg.contains("JSON"),
+            "{msg}"
+        );
     }
 
     /// Compare the first 64 MB of a real SDRconnect WAV with its CF32
