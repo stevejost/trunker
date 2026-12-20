@@ -951,13 +951,14 @@ fn run() -> Result<()> {
                 sdrplay: &sdrplay,
                 buffer_ms,
             };
-            let center_freq = resolve_center_freq(center_freq, source.input.as_deref())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "--center-freq is required: give it in Hz, or name the IQ file \
-                         with a _<digits>HZ suffix (e.g. capture_852453125HZ.wav)"
-                    )
-                })?;
+            let capture = resolve_capture(center_freq, source.input.as_deref())?;
+            let center_freq = capture.center_freq.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--center-freq is required: give it in Hz, or keep the IQ file's \
+                     --record-iq sidecar (PATH.json) next to it, or name the file with a \
+                     _<digits>HZ suffix (e.g. capture_852453125HZ.wav)"
+                )
+            })?;
             let input_arguments = trunk_input_arguments(&source, format, sample_rate, &live);
             // No control channel is known yet, so none to warn about on
             // the DC spike: 0 Hz never is.
@@ -970,6 +971,7 @@ fn run() -> Result<()> {
                 0,
                 running.clone(),
             )?;
+            apply_recorded_passband(&mut sample_source, capture.passband);
             let center = Frequency::from_hz(center_freq);
             let config = FindConfig {
                 sample_rate,
