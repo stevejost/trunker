@@ -290,18 +290,21 @@ The diff is one pure function (previous import, new import, overrides) → chang
 covered by table-driven tests. It needs the gateway's storage, so it lands
 with or after the gateway MVP.
 
-**Managing for someone else.** A user can grant another user "manage my
-profile", and revoke it. The manager switches to "Managing: <name>" and edits
+**Managing for someone else.** A user can grant another user edit rights on
+their profile ("manage my profile"), and revoke them. The manager switches to "Managing: <name>" and edits
 that library, its scan lists and priorities, and does its reviews. The
 manager sees with their own role; the profile's owner keeps theirs. Changes
 are labelled with who made them. A live link (following another library) is
 deferred.
 
-**Open:** whose RadioReference credentials an import uses while a manager
-acts for another user, and whether "start from another user's library" may
-copy imported data between accounts. Check RadioReference's terms first;
-until then, an import into a managed profile asks for that profile owner's
-credentials, and copying is not built.
+**Imports and copies across profiles (maintainer, 2026-12-20):**
+
+- An import into a managed profile may use the manager's RadioReference
+  credentials. Credentials are never stored, so an import succeeds exactly
+  when the account behind them has premium access and the web service
+  returns data.
+- "Copy my setup to" copies a user's library, scan lists, priorities and
+  avoids to a profile they manage. The copy is independent afterwards.
 
 ## Content rules the gateway enforces
 
