@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use num_complex::Complex;
 
 use super::error::SdrError;
+use super::iq_recorder::IqTap;
+use super::iq_sidecar::RadioDescription;
 use super::passband::Passband;
 use super::sdrplay_config::{DeviceInfo, SdrplayConfig};
 use super::sdrplay_stream::SharedState;
@@ -49,6 +51,21 @@ impl SdrplaySource {
 
     /// The analog passband (unreachable).
     pub fn passband(&self) -> Passband {
+        match *self {}
+    }
+
+    /// What the radio is set to (unreachable).
+    pub fn radio_description(&self) -> &RadioDescription {
+        match *self {}
+    }
+
+    /// Record every sample from now on (unreachable).
+    pub fn record_to(&mut self, _tap: IqTap) {
+        match *self {}
+    }
+
+    /// Stop recording (unreachable).
+    pub fn take_recorder(&mut self) -> Option<IqTap> {
         match *self {}
     }
 }

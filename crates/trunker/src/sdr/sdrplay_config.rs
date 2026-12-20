@@ -5,6 +5,7 @@
 //! API 3.15 specification for the RSPdx and RSPdx-R2.
 
 use super::error::SdrError;
+use super::iq_sidecar::{GainSettings, RadioDescription};
 use super::passband::Passband;
 
 /// Hertz in a kilohertz.
@@ -293,6 +294,38 @@ pub struct SdrplayConfig {
     /// Sample ring depth in milliseconds.
     pub buffer_ms: u32,
 }
+
+impl SdrplayConfig {
+    /// What the radio is set to, for an IQ recording's sidecar, with
+    /// `model` from the device's `hwVer`. Leaves out the serial number.
+    pub fn radio_description(&self, model: &str) -> RadioDescription {
+        let antenna = match self.antenna {
+            Antenna::A => "A",
+            Antenna::B => "B",
+            Antenna::C => "C",
+        };
+        RadioDescription {
+            center_frequency_hz: self.center_frequency_hz,
+            sample_rate_hz: self.sample_rate_hz,
+            driver: SDRPLAY_DRIVER_NAME.into(),
+            model: Some(model.into()),
+            antenna: Some(antenna.into()),
+            ppm: Some(self.ppm),
+            gain: GainSettings::Sdrplay {
+                lna_state: self.lna_state.value(),
+                if_gain_reduction_db: self.if_gain_reduction.decibels(),
+                agc: self.agc != AgcMode::Disabled,
+                bandwidth_khz: self.bandwidth.khz(),
+            },
+            passband: self.bandwidth.passband(),
+            device_center_frequency_hz: None,
+            device_sample_rate_hz: None,
+        }
+    }
+}
+
+/// Driver name the native source puts in a recording's sidecar.
+pub const SDRPLAY_DRIVER_NAME: &str = "sdrplay_api";
 
 /// Unvalidated SDRplay settings, as they come from the CLI.
 #[derive(Debug, Clone, Default)]
@@ -588,6 +621,41 @@ mod tests {
         assert_eq!(config.antenna, Antenna::A);
         assert_eq!(config.ppm, 0.0);
         assert_eq!(config.serial, None);
+    }
+
+    #[test]
+    fn radio_description_has_the_resolved_settings_and_no_serial() {
+        let config = SdrplayOptions {
+            serial: Some("SECRET123".into()),
+            antenna: Some("B".into()),
+            ..options()
+        }
+        .validate()
+        .unwrap();
+        let radio = config.radio_description("RSPdx-R2");
+        assert_eq!(radio.center_frequency_hz, SRRCS_CENTER_HZ);
+        assert_eq!(radio.sample_rate_hz, 6_000_000);
+        assert_eq!(radio.driver, SDRPLAY_DRIVER_NAME);
+        assert_eq!(radio.model.as_deref(), Some("RSPdx-R2"));
+        assert_eq!(radio.antenna.as_deref(), Some("B"));
+        assert_eq!(radio.ppm, Some(0.0));
+        assert_eq!(
+            radio.gain,
+            GainSettings::Sdrplay {
+                lna_state: DEFAULT_LNA_STATE,
+                if_gain_reduction_db: DEFAULT_IF_GAIN_REDUCTION_DB,
+                agc: false,
+                bandwidth_khz: 5000,
+            }
+        );
+        assert_eq!(
+            radio.passband,
+            Passband::Analog {
+                bandwidth_hz: 5_000_000
+            }
+        );
+        let json = serde_json::to_string(&radio).unwrap();
+        assert!(!json.contains("SECRET123"), "{json}");
     }
 
     #[test]

@@ -20,9 +20,11 @@ use std::sync::{Arc, Mutex};
 use num_complex::Complex;
 
 use super::error::SdrError;
+use super::iq_recorder::IqTap;
+use super::iq_sidecar::RadioDescription;
 use super::passband::Passband;
 use super::sdrplay_config::{
-    AGC_SET_POINT_DBFS, AgcMode, DeviceInfo, SdrplayConfig, choose_device,
+    AGC_SET_POINT_DBFS, AgcMode, DeviceInfo, SdrplayConfig, choose_device, model_name,
 };
 use super::sdrplay_ffi::*;
 use super::sdrplay_stream::{
@@ -483,8 +485,9 @@ pub struct SdrplaySource {
     stream: Box<StreamingDevice>,
     samples: SampleConsumer,
     shared: Arc<SharedState>,
-    /// The tuner filter's passband.
-    passband: Passband,
+    /// What the radio is set to, the tuner filter's passband included.
+    /// Boxed to keep `SampleSource` small.
+    radio: Box<RadioDescription>,
 }
 
 impl std::fmt::Debug for SdrplaySource {
@@ -513,6 +516,7 @@ impl SdrplaySource {
             shared: shared.clone(),
             device: Some(DeviceHandle(selected.device.dev)),
         };
+        let radio = Box::new(config.radio_description(model_name(selected.info.hardware_version)));
         let stream = Box::new(StreamingDevice::init(selected, context)?);
         tracing::info!(
             device = ?stream.selected.info,
@@ -531,7 +535,7 @@ impl SdrplaySource {
             stream,
             samples,
             shared,
-            passband: config.bandwidth.passband(),
+            radio,
         })
     }
 
@@ -557,7 +561,22 @@ impl SdrplaySource {
 
     /// The tuner filter's passband.
     pub fn passband(&self) -> Passband {
-        self.passband
+        self.radio.passband
+    }
+
+    /// What the radio is set to (no serial number).
+    pub fn radio_description(&self) -> &RadioDescription {
+        &self.radio
+    }
+
+    /// Record every sample handed to the decoder from now on.
+    pub fn record_to(&mut self, tap: IqTap) {
+        self.samples.record_to(tap);
+    }
+
+    /// Stop recording and return the tap, if one was set.
+    pub fn take_recorder(&mut self) -> Option<IqTap> {
+        self.samples.take_recorder()
     }
 }
 

@@ -7,6 +7,8 @@ use num_complex::Complex;
 
 use super::cf32_reader::Cf32Reader;
 use super::error::SdrError;
+use super::iq_recorder::{IqTap, SourceCounts};
+use super::iq_sidecar::RadioDescription;
 use super::passband::Passband;
 use super::sdrplay_config::TunerBandwidth;
 use super::sdrplay_source::SdrplaySource;
@@ -51,19 +53,23 @@ impl SampleSource {
     }
 
     /// The analog passband in front of the samples (#168): the tuner
-    /// filter of a live radio. A file does not record its filter:
+    /// filter of a live radio. A file records its filter only in a
+    /// `--record-iq` sidecar (#144):
     ///
-    /// - a WAV is an SDRconnect capture, so from an SDRplay, and gets the
-    ///   tuner filter the native source picks for its rate (5 MHz at
-    ///   6 MS/s, as measured on RUSH1M; 1.536 MHz at 2.4 to 4.8 MS/s);
+    /// - a WAV with a sidecar gets the passband the live decode used, once
+    ///   the caller has read it and set it ([`WavIqReader::set_passband`]);
+    /// - a WAV without one is an SDRconnect capture, so from an SDRplay,
+    ///   and gets the tuner filter the native source picks for its rate
+    ///   (5 MHz at 6 MS/s, as measured on RUSH1M; 1.536 MHz at 2.4 to
+    ///   4.8 MS/s);
     /// - CF32 and U8 files are taken to come from an RTL-SDR, and are
     ///   [`Passband::Flat`].
     pub fn passband(&self) -> Passband {
         match self {
             SampleSource::Cf32(_) | SampleSource::U8(_) => Passband::Flat,
-            SampleSource::Wav(reader) => {
-                TunerBandwidth::default_for(reader.sample_rate()).passband()
-            }
+            SampleSource::Wav(reader) => reader
+                .passband()
+                .unwrap_or_else(|| TunerBandwidth::default_for(reader.sample_rate()).passband()),
             SampleSource::Soapy(source) => source.passband(),
             SampleSource::Sdrplay(source) => source.passband(),
         }
@@ -83,6 +89,59 @@ impl SampleSource {
                 chunk_count: source.chunk_count_handle(),
                 overflow_count: source.overflow_count_handle(),
             }),
+            _ => None,
+        }
+    }
+
+    /// What a live radio is set to, for an IQ recording's sidecar; `None`
+    /// for a file.
+    pub fn radio_description(&self) -> Option<&RadioDescription> {
+        match self {
+            SampleSource::Soapy(source) => Some(source.radio_description()),
+            SampleSource::Sdrplay(source) => Some(source.radio_description()),
+            _ => None,
+        }
+    }
+
+    /// Record every sample the decoder is given from now on through
+    /// `tap` (`--record-iq`, #144): after the driver and the settling
+    /// discard, before the DC blocker and channelizer.
+    ///
+    /// Only a live radio is recorded: a file source, which has no
+    /// [`Self::radio_description`], drops `tap`.
+    pub fn record_to(&mut self, tap: IqTap) {
+        match self {
+            SampleSource::Soapy(source) => source.record_to(tap),
+            SampleSource::Sdrplay(source) => source.record_to(tap),
+            _ => {}
+        }
+    }
+
+    /// What a live radio has counted so far, for an IQ recording's
+    /// sidecar: overflow events, and ADC overloads where the source
+    /// reports them (the native SDRplay source). Empty for a file.
+    pub fn radio_counts(&self) -> SourceCounts {
+        match self {
+            SampleSource::Soapy(source) => SourceCounts {
+                overflow_events: Some(source.overflow_count_handle().load(Ordering::Relaxed)),
+                adc_overload_events: None,
+            },
+            SampleSource::Sdrplay(source) => {
+                let shared = source.shared();
+                SourceCounts {
+                    overflow_events: Some(shared.overflow_events.load(Ordering::Relaxed)),
+                    adc_overload_events: Some(shared.overload_count.load(Ordering::Relaxed)),
+                }
+            }
+            _ => SourceCounts::default(),
+        }
+    }
+
+    /// Stop recording and return the tap given to [`Self::record_to`].
+    pub fn take_recorder(&mut self) -> Option<IqTap> {
+        match self {
+            SampleSource::Soapy(source) => source.take_recorder(),
+            SampleSource::Sdrplay(source) => source.take_recorder(),
             _ => None,
         }
     }
@@ -156,6 +215,8 @@ mod tests {
         assert!(source.reads_regular_file());
         assert!(source.sdr_stats_handles().is_none());
         assert!(source.device_error().is_none());
+        assert!(source.radio_description().is_none());
+        assert_eq!(source.radio_counts(), SourceCounts::default());
         assert_eq!(source.passband(), Passband::Flat);
         assert_eq!(source.count(), 2);
     }
@@ -193,6 +254,17 @@ mod tests {
         assert!(source.reads_regular_file());
         assert!(source.sdr_stats_handles().is_none());
         assert_eq!(source.collect::<Vec<_>>(), [Complex::new(0.5, -0.5)]);
+    }
+
+    #[test]
+    fn a_wav_takes_the_passband_its_sidecar_gives() {
+        // An RTL-SDR recording at 2.4 MS/s, where the SDRplay default
+        // would be the 1.536 MHz filter.
+        let (_file, mut source) = wav_source(2_400_000);
+        if let SampleSource::Wav(reader) = &mut source {
+            reader.set_passband(Passband::Flat);
+        }
+        assert_eq!(source.passband(), Passband::Flat);
     }
 
     #[test]

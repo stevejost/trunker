@@ -25,6 +25,8 @@
 //! tests the nominal offset, so an LO error eats into its guard: 20 ppm,
 //! a dongle without a TCXO, is 17 kHz at 852 MHz.
 
+use serde::{Deserialize, Serialize};
+
 use crate::p25::consts::CHANNEL_BANDWIDTH_HZ;
 
 /// Half a P25 channel in hertz: a channel at offset f occupies f ± this
@@ -84,7 +86,11 @@ const RTLSDR_DRIVER_KEY: &str = "rtlsdr";
 pub const DC_GUARD_HZ: u64 = 12_500;
 
 /// What a sample source knows of the analog filter in front of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Serialized in a `--record-iq` sidecar as `{"kind":"flat"}` or
+/// `{"kind":"analog","bandwidth_hz":5000000}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Passband {
     /// No analog filter narrower than the sample rate: the band is usable
     /// up to its digital limit, [`nyquist_guard_hz`] inside ±Fs/2.
