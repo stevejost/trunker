@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,12 +8,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use trunker::decode::ControlChannelConfig;
 use trunker::decode::TrunkedDecoderConfig;
 use trunker::decode::control_channel;
+use trunker::decode::find::{self, FindConfig, FindReport};
 use trunker::decode::heartbeat;
 use trunker::decode::trunked;
 use trunker::dsp::cqpsk_rx_filter::{self, CqpskRxFilter};
 use trunker::investigate::bundle::{self as investigate_bundle, RunSettings};
 use trunker::investigate::{self, InvestigateConfig, Investigation};
 use trunker::output::call_writer::AudioFormat;
+use trunker::output::json;
 use trunker::p25::nid::NidIntegrityPolicy;
 use trunker::p25::types::Frequency;
 use trunker::pipeline;
@@ -499,6 +501,59 @@ enum Command {
         cqpsk_rx_filter: CliCqpskRxFilter,
     },
 
+    /// Find the P25 control channels in a capture or a live band.
+    ///
+    /// Screens the band for channels above the noise floor, listens to
+    /// each with CQPSK and C4FM receivers, and reports every channel
+    /// that carries a continuous stream of valid TSBKs: its frequency,
+    /// NAC, WACN, system, RFSS, site and the receiver that decoded it
+    /// best, with the control channels the site announces and a
+    /// `p25 trunk` command line. It stops once every channel it screened
+    /// has been checked, usually within ten seconds.
+    Find {
+        #[command(flatten)]
+        source: InputSource,
+
+        #[command(flatten)]
+        gain_control: GainControl,
+
+        #[command(flatten)]
+        device_settings: DeviceSettings,
+
+        #[command(flatten)]
+        sdrplay: SdrplayArgs,
+
+        /// Antenna port name (e.g. "Antenna A"). See `p25 devices` output.
+        #[arg(long)]
+        antenna: Option<String>,
+
+        /// Raw IQ file format: cf32 or u8 (RTL-SDR native / .cu8).
+        /// Without it, a WAV file (16-bit stereo IQ, e.g. from SDRconnect)
+        /// is detected by its header and anything else is read as cf32.
+        #[arg(long)]
+        format: Option<CliFormat>,
+
+        /// Sample rate in Hz [default: 2400000]. WAV input takes it from
+        /// the file header.
+        #[arg(short, long)]
+        sample_rate: Option<u32>,
+
+        /// Center frequency of the capture in Hz; for live SDR, the
+        /// frequency to tune. For file input it defaults to a
+        /// `_<digits>HZ` suffix of the file name.
+        #[arg(short = 'f', long)]
+        center_freq: Option<u64>,
+
+        /// Print one JSON line per control channel found instead of a
+        /// table.
+        #[arg(long)]
+        json_output: bool,
+
+        /// SDR read buffer depth in milliseconds (live SDR mode only).
+        #[arg(long, default_value_t = 500)]
+        buffer_ms: u32,
+    },
+
     /// Diagnostic tools for inspecting IQ files and debugging the DSP pipeline.
     Debug {
         #[command(subcommand)]
@@ -581,8 +636,15 @@ fn run() -> Result<()> {
             json_output,
             ..
         } => serve.is_some() || web.is_some() || !json_output,
-        Command::Listen { .. } | Command::Debug { .. } => true,
+        // `p25 find` logs its screen, its cap and what it skipped there.
+        Command::Listen { .. } | Command::Debug { .. } | Command::Find { .. } => true,
         _ => false,
+    };
+    // `p25 find` runs two control channel pipelines per candidate, and
+    // their sync-timeout resets would bury its own lines at info.
+    let default_filter = match &cli.command {
+        Command::Find { .. } => "info,trunker::pipeline=warn",
+        _ => "info",
     };
     if !std::io::stdout().is_terminal()
         && std::io::stderr().is_terminal()
@@ -595,7 +657,7 @@ fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter)),
         )
         .with_writer(std::io::stderr)
         .init();
@@ -868,6 +930,57 @@ fn run() -> Result<()> {
             result?;
             check_device_error(&sample_source);
         }
+        Command::Find {
+            source,
+            gain_control,
+            device_settings,
+            sdrplay,
+            antenna,
+            format,
+            sample_rate,
+            center_freq,
+            json_output,
+            buffer_ms,
+        } => {
+            let running = setup_signal_handler()?;
+            let settings = parse_settings(&device_settings.settings)?;
+            let live = LiveDeviceArgs {
+                gain_control: &gain_control,
+                antenna: antenna.as_deref(),
+                settings: &settings,
+                sdrplay: &sdrplay,
+                buffer_ms,
+            };
+            let center_freq = resolve_center_freq(center_freq, source.input.as_deref())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--center-freq is required: give it in Hz, or name the IQ file \
+                         with a _<digits>HZ suffix (e.g. capture_852453125HZ.wav)"
+                    )
+                })?;
+            let input_arguments = trunk_input_arguments(&source, format, sample_rate, &live);
+            // No control channel is known yet, so none to warn about on
+            // the DC spike: 0 Hz never is.
+            let (mut sample_source, sample_rate) = open_sample_source(
+                source,
+                format,
+                &live,
+                sample_rate,
+                center_freq,
+                0,
+                running.clone(),
+            )?;
+            let center = Frequency::from_hz(center_freq);
+            let config = FindConfig {
+                sample_rate,
+                center_frequency: center,
+                passband: sample_source.passband(),
+            };
+            tracing::info!(sample_rate, center_freq, "scanning for control channels");
+            let report = find::find_control_channels(&mut sample_source, config, &running)?;
+            check_device_error(&sample_source);
+            print_find_report(&report, center, &input_arguments, json_output)?;
+        }
         Command::Debug { action } => {
             trunker::debug::run(action)?;
         }
@@ -899,6 +1012,72 @@ fn run() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// The `p25 trunk` arguments that open the input `p25 find` scanned:
+/// the file with its `--format` and `-s`, or the radio with its rate,
+/// gain and device options, as they were given. The SDRplay flags come
+/// from [`SdrplayArgs::to_arguments`]; a device flag added to `p25 trunk`
+/// outside those must be added here too.
+fn trunk_input_arguments(
+    source: &InputSource,
+    format: Option<CliFormat>,
+    sample_rate: Option<u32>,
+    live: &LiveDeviceArgs,
+) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let flag = |words: &mut Vec<String>, name: &str, value: String| {
+        words.extend([name.to_string(), value]);
+    };
+    if let Some(input) = &source.input {
+        flag(&mut words, "--input", input.clone());
+        if let Some(name) = format.and_then(|format| format.to_possible_value()) {
+            flag(&mut words, "--format", name.get_name().to_string());
+        }
+    } else if let Some(device) = &source.device {
+        flag(&mut words, "--device", device.clone());
+        if let Some(gain) = live.gain_control.gain {
+            flag(&mut words, "--gain", gain.to_string());
+        }
+        if let Some(antenna) = live.antenna {
+            flag(&mut words, "--antenna", antenna.to_string());
+        }
+        for (key, value) in live.settings {
+            flag(&mut words, "--setting", format!("{key}={value}"));
+        }
+        words.extend(live.sdrplay.to_arguments());
+    }
+    if let Some(sample_rate) = sample_rate {
+        flag(&mut words, "-s", sample_rate.to_string());
+    }
+    if source.input.is_none() && live.gain_control.auto_gain {
+        words.push("--auto-gain".to_string());
+    }
+    words
+}
+
+/// Print what `p25 find` found: a table, or with `json_output` one JSON
+/// line per control channel and a `find_summary` line.
+fn print_find_report(
+    report: &FindReport,
+    center: Frequency,
+    input_arguments: &[String],
+    json_output: bool,
+) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    if !json_output {
+        find::write_table(report, center, input_arguments, &mut stdout)?;
+        return Ok(());
+    }
+    for found in &report.control_channels {
+        let command = report
+            .site_of(found)
+            .map(|site| find::trunk_command(site, center, input_arguments))
+            .unwrap_or_default();
+        writeln!(stdout, "{}", json::control_channel_line(found, &command))?;
+    }
+    writeln!(stdout, "{}", json::find_summary_line(report))?;
     Ok(())
 }
 
@@ -1710,6 +1889,155 @@ mod tests {
         let source = SampleSource::Cf32(reader);
         let samples: Vec<_> = source.collect();
         assert!(samples.is_empty());
+    }
+
+    // -- Find CLI tests --
+
+    /// The parsed `p25 find` command of `args` (after `p25 find`).
+    fn parse_find(args: &[&str]) -> Command {
+        let mut argv = vec!["p25", "find"];
+        argv.extend(args);
+        Cli::try_parse_from(argv).unwrap().command
+    }
+
+    #[test]
+    fn cli_find_parses_with_defaults() {
+        let Command::Find {
+            source,
+            center_freq,
+            json_output,
+            ..
+        } = parse_find(&["--input", "capture.wav"])
+        else {
+            panic!("expected Find");
+        };
+        assert_eq!(source.input.as_deref(), Some("capture.wav"));
+        assert_eq!(center_freq, None);
+        assert!(!json_output);
+    }
+
+    #[test]
+    fn cli_find_takes_centre_and_json_output() {
+        let Command::Find {
+            center_freq,
+            json_output,
+            sample_rate,
+            ..
+        } = parse_find(&[
+            "--device",
+            "driver=rtlsdr",
+            "--gain",
+            "40",
+            "-s",
+            "2400000",
+            "-f",
+            "852350000",
+            "--json-output",
+        ])
+        else {
+            panic!("expected Find");
+        };
+        assert_eq!(center_freq, Some(852_350_000));
+        assert!(json_output);
+        assert_eq!(sample_rate, Some(2_400_000));
+    }
+
+    #[test]
+    fn cli_find_has_no_modulation_or_duration_flag() {
+        for flag in [["--modulation", "c4fm"], ["--duration", "20"]] {
+            let mut argv = vec!["p25", "find", "--input", "x.iq"];
+            argv.extend(flag);
+            assert!(Cli::try_parse_from(argv).is_err(), "{flag:?}");
+        }
+    }
+
+    /// The `p25 trunk` input arguments `find` derives from `args`.
+    fn input_arguments(args: &[&str]) -> Vec<String> {
+        let Command::Find {
+            source,
+            gain_control,
+            device_settings,
+            sdrplay,
+            antenna,
+            format,
+            sample_rate,
+            buffer_ms,
+            ..
+        } = parse_find(args)
+        else {
+            panic!("expected Find");
+        };
+        let settings = parse_settings(&device_settings.settings).unwrap();
+        let live = LiveDeviceArgs {
+            gain_control: &gain_control,
+            antenna: antenna.as_deref(),
+            settings: &settings,
+            sdrplay: &sdrplay,
+            buffer_ms,
+        };
+        trunk_input_arguments(&source, format, sample_rate, &live)
+    }
+
+    #[test]
+    fn find_suggests_trunk_with_the_same_file_input() {
+        assert_eq!(
+            input_arguments(&["--input", "live.u8", "--format", "u8", "-s", "2400000"]),
+            ["--input", "live.u8", "--format", "u8", "-s", "2400000"]
+        );
+        assert_eq!(
+            input_arguments(&["--input", "rush.wav"]),
+            ["--input", "rush.wav"]
+        );
+    }
+
+    #[test]
+    fn find_suggests_trunk_with_the_same_radio_settings() {
+        assert_eq!(
+            input_arguments(&[
+                "--device",
+                "driver=rtlsdr",
+                "--gain",
+                "40",
+                "--setting",
+                "biastee=true",
+                "-s",
+                "2400000",
+            ]),
+            [
+                "--device",
+                "driver=rtlsdr",
+                "--gain",
+                "40",
+                "--setting",
+                "biastee=true",
+                "-s",
+                "2400000"
+            ]
+        );
+        assert_eq!(
+            input_arguments(&[
+                "--device",
+                "sdrplay",
+                "--lna-state",
+                "4",
+                "--ppm",
+                "-0.5",
+                "--auto-gain",
+                "-s",
+                "6000000",
+            ]),
+            [
+                "--device",
+                "sdrplay",
+                "--lna-state",
+                "4",
+                "--ppm",
+                "-0.5",
+                "-s",
+                "6000000",
+                "--auto-gain"
+            ]
+        );
     }
 
     // -- Trunk CLI parsing tests --

@@ -413,7 +413,7 @@ fn validate_sample_rate(sample_rate_hz: u32) -> Result<u32, SdrError> {
     }
 }
 
-/// SDRplay-only CLI flags, shared by `p25 cc` and `p25 trunk`.
+/// SDRplay-only CLI flags, shared by `p25 cc`, `p25 trunk` and `p25 find`.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct SdrplayArgs {
     /// SDRplay LNA state; 0 is the most gain (0-20 at 420-1000 MHz).
@@ -439,16 +439,35 @@ pub struct SdrplayArgs {
 }
 
 impl SdrplayArgs {
+    /// Every SDRplay-only flag with its value as given, `None` if it was
+    /// not: the one list of them, in their order on the command line.
+    fn flags(&self) -> [(&'static str, Option<String>); 4] {
+        [
+            ("--lna-state", self.lna_state.map(|v| v.to_string())),
+            (
+                "--if-gain-reduction",
+                self.if_gain_reduction.map(|v| v.to_string()),
+            ),
+            ("--bandwidth", self.bandwidth.map(|v| v.to_string())),
+            ("--ppm", self.ppm.map(|v| v.to_string())),
+        ]
+    }
+
     /// Name of the first SDRplay-only flag that was given, if any.
     pub fn first_flag_used(&self) -> Option<&'static str> {
-        [
-            ("--lna-state", self.lna_state.is_some()),
-            ("--if-gain-reduction", self.if_gain_reduction.is_some()),
-            ("--bandwidth", self.bandwidth.is_some()),
-            ("--ppm", self.ppm.is_some()),
-        ]
-        .into_iter()
-        .find_map(|(flag, used)| used.then_some(flag))
+        self.flags()
+            .into_iter()
+            .find_map(|(flag, value)| value.is_some().then_some(flag))
+    }
+
+    /// The SDRplay-only flags that were given, as command-line words
+    /// (`--lna-state 4 --ppm -0.5`), to repeat them in another command.
+    pub fn to_arguments(&self) -> Vec<String> {
+        self.flags()
+            .into_iter()
+            .filter_map(|(flag, value)| value.map(|value| [flag.to_string(), value]))
+            .flatten()
+            .collect()
     }
 
     /// Fail if any SDRplay-only flag was given for another kind of input.
@@ -888,6 +907,30 @@ mod tests {
             ..SdrplayArgs::default()
         };
         assert_eq!(args.first_flag_used(), Some("--lna-state"));
+    }
+
+    #[test]
+    fn sdrplay_args_repeat_as_arguments() {
+        assert!(SdrplayArgs::default().to_arguments().is_empty());
+        let args = SdrplayArgs {
+            lna_state: Some(4),
+            if_gain_reduction: Some(40),
+            bandwidth: Some(5000),
+            ppm: Some(-0.5),
+        };
+        assert_eq!(
+            args.to_arguments(),
+            [
+                "--lna-state",
+                "4",
+                "--if-gain-reduction",
+                "40",
+                "--bandwidth",
+                "5000",
+                "--ppm",
+                "-0.5"
+            ]
+        );
     }
 
     fn device(serial: &str, hardware_version: u8) -> DeviceInfo {
