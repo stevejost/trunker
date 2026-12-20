@@ -1,12 +1,11 @@
 # scanner-web
 
 trunker's React web client: Vite, React, TypeScript and Tailwind. It will
-hold the scanner (#253); so far it holds the Signal screen, the developer
-signal debugger (#203), and the shared header. Design:
+hold the scanner (#253); so far it holds the Signal screen (#203) and
+the shared header. Design:
 `docs/plans/2026-12-20-scanner-clients-design.md`; the approved board is
-`docs/mockups/scanner-clients/SignalDebugger.dc.html`. How the engine's
-feed and its figures work, and how to turn it on, is in `docs/TUNING.md`
-("Signal feed", "Shadow receiver"), the only place that documents it.
+`docs/mockups/scanner-clients/SignalDebugger.dc.html`. The signal screen
+is documented in `docs/TUNING.md` ("Signal page") only.
 
 The page talks trunker-wire over a WebSocket at `/wire` on its own origin
 (`@trunker/client-core`'s connection, `@trunker/protocol`'s codec). It asks
@@ -31,12 +30,12 @@ above.
 
 ## Develop against a running engine
 
-Run a decode with the web server on, then the Vite dev server, which
+Run a decode with the web server on (for the signal screen, as
+`docs/TUNING.md` "Signal page" says), then the Vite dev server, which
 proxies `/wire` to it (`TRUNKER_WEB`, default `127.0.0.1:8080`):
 
 ```bash
-p25 trunk --input <file> --center-freq <Hz> --frequency <CC Hz> \
-    --web 127.0.0.1:8080 --signal-debug     # the feed's flag, docs/TUNING.md
+p25 trunk --input <file> --center-freq <Hz> --frequency <CC Hz> --web 127.0.0.1:8080
 TRUNKER_WEB=127.0.0.1:8080 pnpm -C clients --filter @trunker/scanner-web dev
 ```
 

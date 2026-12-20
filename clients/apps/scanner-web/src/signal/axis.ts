@@ -24,11 +24,6 @@ export function fractionOf(hz: number, axis: SpectrumAxis): number {
   return (hz - lowHz) / (highHz - lowHz);
 }
 
-/** The centre frequency of column `column`. */
-export function columnCentreHz(axis: SpectrumAxis, column: number): number {
-  return axis.first_hz + (column + 0.5) * axis.column_hz;
-}
-
 /**
  * Where a channel's carrier sits on the nominal axis: the radio's LO error
  * moves every carrier by the same ppm (signal feed §3.1, `LoError`). With

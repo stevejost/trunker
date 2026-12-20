@@ -56,6 +56,11 @@ export function impairedPercent(counts: FrameCounts): number | null {
   return total > 0 ? ((counts.repeated + counts.muted + counts.lost) / total) * 100 : null;
 }
 
+/** How many cells of the strip each class has, in legend order: the legend counts what the grid shows. */
+export function stripCounts(cells: readonly string[]): (FrameClass & { count: number })[] {
+  return FRAME_CLASSES.map((frameClass) => ({ ...frameClass, count: cells.filter((cell) => cell === frameClass.cell).length }));
+}
+
 /** A sentence for screen readers: "Last 144 voice frames: 120 clean, 20 corrected, 4 lost". */
 export function stripSummary(cells: readonly string[]): string {
   if (cells.length === 0) return "No voice frames yet";

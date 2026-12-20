@@ -12,6 +12,7 @@ import type { Message } from "@trunker/protocol";
 import {
   CLOSE_PROTOCOL_ERROR,
   CLOSE_SERVER_SILENT,
+  CONNECT_TIMEOUT_MS,
   DEFAULT_BACKOFF,
   SILENCE_TIMEOUT_MS,
   WireConnection,
@@ -193,6 +194,21 @@ describe("WireConnection", () => {
     assert.equal(socket(0).closed?.code, CLOSE_SERVER_SILENT);
     timers.advance(DEFAULT_BACKOFF.initialMs);
     assert.equal(sockets.length, 2);
+  });
+
+  it("gives up a socket that never opens, and retries", () => {
+    const { connection, socket, sockets, statuses, timers } = harness();
+    connection.start();
+    timers.advance(CONNECT_TIMEOUT_MS - 1);
+    assert.equal(socket(0).closed, null);
+    timers.advance(1);
+    assert.equal(socket(0).closed?.code, CLOSE_SERVER_SILENT);
+    assert.equal(statuses.at(-1)?.state, "waiting");
+    timers.advance(DEFAULT_BACKOFF.initialMs);
+    assert.equal(sockets.length, 2);
+    socket(1).open();
+    timers.advance(CONNECT_TIMEOUT_MS);
+    assert.equal(socket(1).closed, null, "an open socket answers to the silence watchdog only");
   });
 
   it("stops: closes the socket, cancels the retry and ignores the old socket's events", () => {

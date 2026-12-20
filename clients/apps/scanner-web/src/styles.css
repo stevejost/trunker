@@ -2,7 +2,10 @@
 
 /* The boards' palette (docs/mockups/scanner-clients/): Tailwind's zinc
    plus the few panel shades between zinc-950 and zinc-900. The fonts are
-   the boards' when installed; nothing is fetched from a font service. */
+   the boards' when installed; nothing is fetched from a font service.
+   A colour's name becomes utilities (`border-<name>`, `bg-<name>`), so no
+   name may equal a border style or another utility: a colour named
+   `dashed` turned every `border-dashed` that colour. */
 @theme {
   --font-sans: Inter, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, monospace;
@@ -10,7 +13,7 @@
   --color-header: #0c0c0f;
   --color-inset: #0f0f12;
   --color-plot: #0a0a0c;
-  --color-dashed: #111113;
+  --color-tuning-bg: #111113;
   --color-row: #232327;
   --color-panel: #18181b;
   --color-line: #27272a;

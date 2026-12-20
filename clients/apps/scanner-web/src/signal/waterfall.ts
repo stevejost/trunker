@@ -8,11 +8,17 @@
 
 import type { SignalWindow, SpectrumAxis } from "@trunker/protocol";
 
+import { WINDOW_MS } from "./window.ts";
+
 /** Display rows in each tier: the waterfall's height in rows. */
 export const WATERFALL_ROWS = 200;
 
-/** Length of each window in ms of stream time. */
-export const WINDOW_MS: Record<SignalWindow, number> = { "30s": 30_000, "5m": 300_000, "1h": 3_600_000 };
+/**
+ * Spectrum row intervals (the axis' `interval_ms`, 200 ms) between two
+ * rows past which the rows between are missing. A shorter step that skips
+ * a display row (the 30 s tier's are 150 ms) is the cadence, not a gap.
+ */
+export const GAP_ROW_INTERVALS = 2;
 
 /** Linear power of each level byte, relative to level 0: 10^(step·q/10). */
 export function levelPowers(axis: SpectrumAxis): Float64Array {
@@ -54,18 +60,23 @@ export class WaterfallTier {
   readonly columns: number;
   /** Stream time each display row covers, in ms. */
   readonly bucketMs: number;
+  /** Stream time between two rows past which the rows between are missing, in ms. */
+  readonly gapMs: number;
   readonly #ring: Uint8Array;
   readonly #sum: Float64Array;
   #count = 0;
   #bucket: number | null = null;
+  #lastStreamMs = 0;
   #newest = -1;
   #filled = 0;
   #partial: Uint8Array | null = null;
 
-  constructor(windowMs: number, rows: number, columns: number) {
+  /** `intervalMs`: the engine's spectrum row period (the axis' `interval_ms`). */
+  constructor(windowMs: number, rows: number, columns: number, intervalMs: number) {
     this.rows = rows;
     this.columns = columns;
     this.bucketMs = windowMs / rows;
+    this.gapMs = GAP_ROW_INTERVALS * intervalMs;
     this.#ring = new Uint8Array(rows * columns);
     this.#sum = new Float64Array(columns);
   }
@@ -76,11 +87,15 @@ export class WaterfallTier {
     if (this.#bucket !== null && bucket < this.#bucket) this.clear();
     if (this.#bucket !== null && bucket > this.#bucket) {
       this.#commit(stepDb);
-      // Seconds nobody measured stay empty rows, so time keeps its place.
-      const gaps = Math.min(this.rows, bucket - this.#bucket - 1);
-      for (let gap = 0; gap < gaps; gap += 1) this.#store(new Uint8Array(this.columns));
+      // Display rows no row fell in keep time in place: empty when nobody
+      // measured (a real gap), else the row before held, since rows can
+      // be sparser than display rows.
+      const missing = streamMs - this.#lastStreamMs > this.gapMs;
+      const skipped = Math.min(this.rows, bucket - this.#bucket - 1);
+      for (let skip = 0; skip < skipped; skip += 1) this.#store(missing ? new Uint8Array(this.columns) : this.#newestRow());
     }
     this.#bucket = bucket;
+    this.#lastStreamMs = streamMs;
     const columns = Math.min(this.columns, levels.length);
     for (let column = 0; column < columns; column += 1) {
       this.#sum[column] = (this.#sum[column] ?? 0) + (powers[levels[column] ?? 0] ?? 0);
@@ -113,6 +128,7 @@ export class WaterfallTier {
     this.#sum.fill(0);
     this.#count = 0;
     this.#bucket = null;
+    this.#lastStreamMs = 0;
     this.#newest = -1;
     this.#filled = 0;
     this.#partial = null;
@@ -133,6 +149,12 @@ export class WaterfallTier {
     this.#sum.fill(0);
     this.#count = 0;
     this.#partial = null;
+  }
+
+  /** A copy of the newest finished row (empty before the first). */
+  #newestRow(): Uint8Array {
+    if (this.#newest < 0) return new Uint8Array(this.columns);
+    return this.#ring.slice(this.#newest * this.columns, (this.#newest + 1) * this.columns);
   }
 
   #store(row: Uint8Array): void {
@@ -157,9 +179,9 @@ export class WaterfallHistory {
     this.axis = axis;
     this.#powers = levelPowers(axis);
     this.tiers = {
-      "30s": new WaterfallTier(WINDOW_MS["30s"], rows, axis.columns),
-      "5m": new WaterfallTier(WINDOW_MS["5m"], rows, axis.columns),
-      "1h": new WaterfallTier(WINDOW_MS["1h"], rows, axis.columns),
+      "30s": new WaterfallTier(WINDOW_MS["30s"], rows, axis.columns, axis.interval_ms),
+      "5m": new WaterfallTier(WINDOW_MS["5m"], rows, axis.columns, axis.interval_ms),
+      "1h": new WaterfallTier(WINDOW_MS["1h"], rows, axis.columns, axis.interval_ms),
     };
   }
 
@@ -200,8 +222,12 @@ export function buildPalette(stops: readonly (readonly [number, number])[]): Uin
   return palette;
 }
 
-/** Levels shown from the floor up: 50 dB of colour above the noise floor. */
-export const COLOUR_SPAN_DB = 50;
+/**
+ * Levels shown from the floor up: 35 dB of colour above the noise floor.
+ * Carriers stand 25 to 35 dB above it in dBFS/Hz, so the strong colours
+ * are reached (the board's scale spans about 34 dB).
+ */
+export const COLOUR_SPAN_DB = 35;
 
 /** Levels below the floor still coloured, so the noise itself shows. */
 export const BELOW_FLOOR_DB = 3;

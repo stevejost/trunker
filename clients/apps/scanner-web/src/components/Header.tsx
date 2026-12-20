@@ -33,13 +33,16 @@ export function Header(props: { state: SignalState }) {
         </svg>
         <span className="text-lg font-bold tracking-tight">trunker</span>
       </div>
-      <div className="flex items-center gap-2 rounded-full border border-line bg-panel px-3 py-[5px]" role="status" aria-live="polite">
+      <div className="flex items-center gap-2 rounded-full border border-line bg-panel px-3 py-[5px]">
         <span className={`h-2 w-2 rounded-full ${status.dot} ${status.pulse ? "live-dot" : ""}`} aria-hidden="true" />
         <span className="font-semibold">{state.system?.toUpperCase() ?? "trunker"}</span>
-        <span className="text-zinc-400">{status.word}</span>
+        {/* Only the state is announced, not the figures that change every table. */}
+        <span className="text-zinc-400" role="status" aria-live="polite">
+          {status.word}
+        </span>
         {control !== null && (
           <span className="font-mono text-xs text-zinc-400">
-            · CC {mhz(control.frequency_hz, 4)} · {fixed(control.tsbk_per_s, 1)} msg/s
+            · CC {mhz(control.frequency_hz)} · {fixed(control.tsbk_per_s, 1)} msg/s
           </span>
         )}
       </div>

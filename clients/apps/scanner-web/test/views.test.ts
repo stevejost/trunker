@@ -8,8 +8,8 @@ import type { Knob, LogEntry } from "@trunker/protocol";
 
 import { compareLines, sessionView } from "../src/signal/compare.ts";
 import { EM_DASH, bytes, count, fixed, mhz, seconds, signed } from "../src/signal/format.ts";
-import { classShares, expectedFrames, frameClass, impairedPercent, stripSummary } from "../src/signal/frames.ts";
-import { SeriesRing, Trail } from "../src/signal/history.ts";
+import { classShares, expectedFrames, frameClass, impairedPercent, stripCounts, stripSummary } from "../src/signal/frames.ts";
+import { SeriesRing, Trail, sparklineSpan } from "../src/signal/history.ts";
 import {
   SLIDER_STEPS,
   formatKnobValue,
@@ -44,12 +44,15 @@ describe("format", () => {
   });
 
   it("formats figures with units and signs", () => {
-    assert.equal(fixed(-61.24, 1, "dBFS"), "-61.2 dBFS");
+    assert.equal(fixed(-61.24, 1, "dBFS"), "−61.2 dBFS");
+    assert.equal(fixed(-0.04, 1), "0.0");
     assert.equal(signed(0.3, 1, "Hz"), "+0.3 Hz");
     assert.equal(signed(-1.5, 1), "−1.5");
     assert.equal(signed(-0.04, 1), "0.0");
     assert.equal(count(12150), "12,150");
     assert.equal(mhz(852_737_500), "852.7375");
+    assert.equal(mhz(854_756_250), "854.75625", "a 6.25 kHz raster keeps its fifth decimal");
+    assert.equal(mhz(852_806_436.2), "852.8064", "a computed frequency keeps 4");
     assert.equal(bytes(1_048_576), "1.0 MB");
     assert.deepEqual([seconds(45), seconds(300), seconds(3600), seconds(3720)], ["45 s", "5 min", "1 h", "1 h 2 min"]);
   });
@@ -67,10 +70,14 @@ describe("table", () => {
 
   it("describes roles with talkgroup numbers and the encryption label, never a unit", () => {
     const [control, voice, idle] = table.rows;
-    assert.deepEqual(roleView(control!), { tag: "CC", tone: "control", text: "Control channel" });
-    assert.deepEqual(roleView(voice!), { tag: "VOICE", tone: "voice", text: "Voice · talkgroup 200" });
-    assert.equal(roleView(idle!).text, "Idle voice channel · last talkgroup 300 · encrypted");
-    assert.deepEqual(roleView({ ...idle!, role: "voice" }), { tag: "ENC", tone: "encrypted", text: "Voice · talkgroup 300 · encrypted (algorithm 0x84), silent" });
+    assert.deepEqual(roleView(control!), { tag: "CC", tone: "control", text: "Control channel · 40.5 TSBK/s" });
+    const { tsbk_per_s: _rate, ...withoutRate } = control!;
+    assert.equal(roleView(withoutRate).text, "Control channel");
+    assert.deepEqual(roleView(voice!), { tag: "VOICE", tone: "voice", text: "Talkgroup 200" });
+    assert.equal(roleView({ ...voice!, talkgroup: null }).text, "Voice");
+    assert.equal(roleView(idle!).text, "Last talkgroup 300 · encrypted");
+    assert.equal(roleView({ ...idle!, talkgroup: null, encrypted: false }).text, "Idle");
+    assert.deepEqual(roleView({ ...idle!, role: "voice" }), { tag: "ENC", tone: "encrypted", text: "Talkgroup 300 · encrypted (algorithm 0x84), silent" });
     assert.equal(controlRow(table)?.tsbk_per_s, 40.5);
     assert.equal(controlRow(null), null);
   });
@@ -86,6 +93,13 @@ describe("frames", () => {
     assert.equal(shares.find((share) => share.cell === "encrypted")?.share, 100 / 2056);
     assert.ok(Math.abs((impairedPercent(counts) ?? 0) - (28 / 2056) * 100) < 1e-9);
     assert.equal(impairedPercent({ ...counts, clean: 0, corrected: 0, repeated: 0, muted: 0, silence: 0, fill: 0, source_erasure: 0, lost: 0 }), null);
+  });
+
+  it("counts the strip's own cells for the legend, not the window's", () => {
+    const tallies = stripCounts(["clean", "clean", "lost", "future_class"]);
+    assert.equal(tallies.find((tally) => tally.cell === "clean")?.count, 2);
+    assert.equal(tallies.find((tally) => tally.cell === "lost")?.count, 1);
+    assert.equal(tallies.reduce((sum, tally) => sum + tally.count, 0), 3, "an unknown cell is in no class");
   });
 
   it("summarises the strip and tolerates a cell newer than the page", () => {
@@ -106,7 +120,7 @@ describe("log", () => {
       "Encrypted call on talkgroup 300 (algorithm 0x84): labelled, no audio",
       "Voice sync lost (2 times in 10 s)",
     ]);
-    assert.deepEqual(entries.map(logChannel), ["851.0000", "receiver", "851.0375", "851.0125"]);
+    assert.deepEqual(entries.map(logChannel), ["receiver", "receiver", "851.0375", "851.0125"]);
     assert.deepEqual(entries.map(logTone), ["quiet", "normal", "encrypted", "warning"]);
   });
 
@@ -124,10 +138,18 @@ describe("history", () => {
   it("bins a series into min and max per column, skipping gaps, within the window", () => {
     const ring = new SeriesRing(4);
     for (const [time, value] of [[0, 9], [100, 1], [150, 3], [250, null], [300, 5]] as const) ring.push(time, value);
-    assert.equal(ring.size, 4, "the oldest fell out");
+    assert.equal(ring.oldestMs, 100, "the oldest fell out");
     const { min, max } = ring.columns(0, 400, 4);
     assert.deepEqual([...min], [Number.NaN, 1, Number.NaN, 5]);
     assert.deepEqual([...max], [Number.NaN, 3, Number.NaN, 5]);
+  });
+
+  it("spans a sparkline from its oldest readout, at least 10 s, at most the window", () => {
+    assert.equal(new SeriesRing(4).oldestMs, null);
+    assert.deepEqual(sparklineSpan(100_000, 300_000, 70_000), { fromMs: 70_000, toMs: 100_001 }, "30 s of history fills the width");
+    assert.deepEqual(sparklineSpan(100_000, 300_000, 97_000), { fromMs: 90_000, toMs: 100_001 }, "3 s of history: a 10 s span");
+    assert.deepEqual(sparklineSpan(400_000, 30_000, 0), { fromMs: 370_000, toMs: 400_001 }, "never past the window");
+    assert.deepEqual(sparklineSpan(100_000, 300_000, null), { fromMs: -200_000, toMs: 100_001 });
   });
 
   it("keeps the last items of a trail", () => {

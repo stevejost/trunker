@@ -5,11 +5,11 @@ import { useState } from "react";
 
 import type { ChannelRow } from "@trunker/protocol";
 
-import { EM_DASH, count, fixed, mhz, signed } from "../signal/format.ts";
+import { count, fixed, mhz, signed } from "../signal/format.ts";
 import type { SignalState } from "../signal/store.ts";
 import { CHANNEL_FILTERS, IMPAIRED_THRESHOLD_PCT, filterRows, roleView } from "../signal/table.ts";
 import type { ChannelFilter, RoleTone } from "../signal/table.ts";
-import { windowPhrase } from "./ReceiverStrip.tsx";
+import { windowPhrase } from "../signal/window.ts";
 import { Segmented } from "./ui.tsx";
 
 const TAG_STYLES: Record<RoleTone, string> = {
@@ -32,16 +32,14 @@ const HEADINGS: readonly { label: string; unit?: string; title: string }[] = [
   { label: "Power", unit: "dBFS", title: "Power within ±6 kHz of the carrier, signal plus noise" },
   { label: "SNR", unit: "dB", title: "Es/N0 from the spectrum; — when no carrier is detected" },
   { label: "MER", unit: "dB", title: "Modulation error ratio from the decisions; well below SNR means distortion (simulcast, multipath)" },
-  { label: "Phase err", unit: "°", title: "RMS phase error of the CQPSK decisions" },
   { label: "EVM", unit: "%", title: "RMS error vector magnitude" },
   { label: "Impaired", unit: "%", title: "Voice frames repeated, muted or lost" },
   { label: "Sync lost", title: "Voice transmissions that missed an LDU; control channel sync resets and losses" },
   { label: "Offset", unit: "Hz", title: "Carrier offset from nominal, less the LO correction" },
-  { label: "TSBK/s", title: "Control channel messages per second while locked" },
 ];
 
 function Cell(props: { children: string; warn?: boolean }) {
-  return <td className={`px-1.5 py-2 text-right font-mono ${props.warn ? "text-amber-400" : ""}`}>{props.children}</td>;
+  return <td className={`px-1.5 py-2 text-right font-mono whitespace-nowrap ${props.warn ? "text-amber-400" : ""}`}>{props.children}</td>;
 }
 
 function Row(props: { row: ChannelRow; inspected: boolean; onInspect: (hz: number) => void }) {
@@ -52,21 +50,19 @@ function Row(props: { row: ChannelRow; inspected: boolean; onInspect: (hz: numbe
   return (
     <tr className={`border-t border-row ${inspected ? "bg-row" : ""}`}>
       <td className="px-1.5 py-2 font-mono font-semibold">{frequency}</td>
-      <td className="px-1.5 py-2">
-        <span className="inline-flex items-center gap-2">
-          <span className={`rounded-[5px] px-[7px] py-0.5 text-[11px] font-bold tracking-wider ${TAG_STYLES[role.tone]}`}>{role.tag}</span>
-          <span className={TEXT_STYLES[role.tone]}>{role.text}</span>
+      <td className="max-w-0 px-1.5 py-2" title={role.text}>
+        <span className="flex items-center gap-2 whitespace-nowrap">
+          <span className={`shrink-0 rounded-[5px] px-[7px] py-0.5 text-[11px] font-bold tracking-wider ${TAG_STYLES[role.tone]}`}>{role.tag}</span>
+          <span className={`truncate ${TEXT_STYLES[role.tone]}`}>{role.text}</span>
         </span>
       </td>
       <Cell>{fixed(row.power_dbfs, 1)}</Cell>
       <Cell>{fixed(row.snr_db, 1)}</Cell>
       <Cell>{fixed(row.mer_db, 1)}</Cell>
-      <Cell>{fixed(row.phase_error_deg, 1)}</Cell>
       <Cell>{fixed(row.evm_pct, 1)}</Cell>
       <Cell warn={impaired}>{fixed(row.impaired_pct, 2)}</Cell>
       <Cell warn={row.sync_losses > 0}>{count(row.sync_losses)}</Cell>
       <Cell>{signed(row.offset_hz, 1)}</Cell>
-      <Cell>{row.role === "control" ? fixed(row.tsbk_per_s, 1) : EM_DASH}</Cell>
       <td className="px-1.5 py-[5px] text-right">
         <button
           type="button"
@@ -95,15 +91,17 @@ export function ChannelTable(props: { state: SignalState; onInspect: (hz: number
         <Segmented label="Show channels" options={CHANNEL_FILTERS} value={filter} onChange={setFilter} small />
       </div>
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[860px] border-collapse">
+        <table className="w-full min-w-[720px] border-collapse">
           <thead>
-            <tr className="text-left text-xs text-zinc-400">
-              <th className="px-1.5 py-2 font-medium">Channel MHz</th>
-              <th className="px-1.5 py-2 font-medium">Role</th>
+            <tr className="text-left text-xs whitespace-nowrap text-zinc-400">
+              <th className="px-1.5 py-2 font-medium">
+                Channel <span className="text-zinc-400">MHz</span>
+              </th>
+              <th className="w-full px-1.5 py-2 font-medium">Role</th>
               {HEADINGS.map((heading) => (
                 <th key={heading.label} className="px-1.5 py-2 text-right font-medium" title={heading.title}>
                   {heading.label}
-                  {heading.unit !== undefined && <span className="text-zinc-500"> {heading.unit}</span>}
+                  {heading.unit !== undefined && <span className="text-zinc-400"> {heading.unit}</span>}
                 </th>
               ))}
               <th className="px-1.5 py-2">

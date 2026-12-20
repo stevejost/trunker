@@ -24,6 +24,7 @@ import type {
   SignalWindow,
 } from "@trunker/protocol";
 
+import { mhz } from "./format.ts";
 import { LoopHistory, clearTrails, newTrails } from "./history.ts";
 import type { Trails } from "./history.ts";
 import { refusalText } from "./knobs.ts";
@@ -66,12 +67,14 @@ export type SignalState = {
   log: readonly LogEntry[];
   /** This page's shadow session, from the engine's `shadow` replies. */
   session: ShadowSession | null;
+  /**
+   * Knob values sent and not yet answered, by key: the sliders show them
+   * until the engine's reply, so a step is never taken from a stale value.
+   */
+  pendingTunes: Readonly<Record<string, number>>;
   inspectNotice: Notice | null;
   tuneNotice: Notice | null;
 };
-
-/** Refusals that answer a tune, not a subscribe. */
-const TUNE_REFUSALS: ReadonlySet<SignalRefusal> = new Set(["no_inspection", "unknown_param", "out_of_range", "shadow_busy"]);
 
 const INITIAL: SignalState = {
   connection: { state: "stopped" },
@@ -86,16 +89,23 @@ const INITIAL: SignalState = {
   frames: null,
   log: [],
   session: null,
+  pendingTunes: {},
   inspectNotice: null,
   tuneNotice: null,
 };
+
+/** No tune in flight. */
+const NO_PENDING_TUNES: Readonly<Record<string, number>> = {};
 
 export class SignalStore {
   readonly #send: (command: Command) => boolean;
   #live: SignalState;
   #frozen: SignalState | null = null;
   #snapshot: SignalState;
-  #pendingTune: PendingTune = null;
+  /** The latest tune sent, which a refusal most likely answers. */
+  #lastTune: PendingTune = null;
+  /** Tunes and resets sent and not yet answered (each gets one reply). */
+  #unanswered = 0;
   readonly #listeners = new Set<() => void>();
   readonly #dataListeners = new Set<() => void>();
   /** The spectrum's history; rebuilt when the axis changes. */
@@ -126,7 +136,8 @@ export class SignalStore {
 
   onStatus(connection: ConnectionStatus): void {
     const open = connection.state === "open";
-    this.#update({ connection, ...(open ? {} : { feed: "offline" as const, session: null }) });
+    if (!open) this.#forgetTunes();
+    this.#update({ connection, ...(open ? {} : { feed: "offline" as const, session: null, pendingTunes: NO_PENDING_TUNES }) });
   }
 
   onMessage(message: Message): void {
@@ -155,8 +166,11 @@ export class SignalStore {
   /** Change the time window of the table, the frame counts and the views. */
   setWindow(window: SignalWindow): void {
     if (window === this.#live.window) return;
-    this.#update({ window, table: null });
+    // A control change resumes: frozen figures under new controls would mix two states.
+    this.#frozen = null;
+    this.#update({ window, table: null, paused: false });
     this.#subscribeSignal();
+    this.#notifyData();
   }
 
   /**
@@ -168,7 +182,11 @@ export class SignalStore {
     const endsSession = this.#live.session !== null;
     this.loops.clear();
     clearTrails(this.trails);
+    this.#forgetTunes();
+    this.#frozen = null;
     this.#update({
+      paused: false,
+      pendingTunes: NO_PENDING_TUNES,
       inspectHz: hz,
       inspect: null,
       frames: null,
@@ -177,18 +195,28 @@ export class SignalStore {
       tuneNotice: endsSession ? { tone: "info", text: "Tuning session ended: the inspection moved to another channel." } : this.#live.tuneNotice,
     });
     this.#subscribeSignal();
+    this.#notifyData();
   }
 
-  /** Set a shadow receiver knob on the inspected channel. */
+  /**
+   * Set a shadow receiver knob on the inspected channel. A value already
+   * in flight for the knob is not sent again: each tune restarts the
+   * shadow and its twin, so a repeat would only wipe the comparison.
+   */
   tune(param: string, value: number): void {
-    this.#pendingTune = { param, value };
-    this.#send({ type: "signal_tune", param, value });
+    if (this.#live.pendingTunes[param] === value) return;
+    if (!this.#send({ type: "signal_tune", param, value })) return;
+    this.#lastTune = { param, value };
+    this.#unanswered += 1;
+    this.#update({ pendingTunes: { ...this.#live.pendingTunes, [param]: value } });
   }
 
   /** End the shadow session: every knob back to live. */
   resetTune(): void {
-    this.#pendingTune = null;
-    this.#send({ type: "signal_tune_reset" });
+    if (!this.#send({ type: "signal_tune_reset" })) return;
+    this.#lastTune = null;
+    this.#unanswered += 1;
+    this.#update({ pendingTunes: NO_PENDING_TUNES });
   }
 
   /** Ask for the feed again, after a `busy` refusal. */
@@ -203,9 +231,23 @@ export class SignalStore {
     this.#notifyData();
   }
 
+  /** Every tune in flight is answered or lost: their replies no longer come. */
+  #forgetTunes(): void {
+    this.#lastTune = null;
+    this.#unanswered = 0;
+  }
+
+  /** One tune or reset answered; once all are, no value is pending. */
+  #tuneAnswered(): void {
+    this.#unanswered = Math.max(0, this.#unanswered - 1);
+    if (this.#unanswered === 0) this.#update({ pendingTunes: NO_PENDING_TUNES });
+  }
+
   #subscribeAll(): void {
-    // A fresh connection: the engine knows nothing of this page.
-    this.#update({ feed: "subscribing", info: null, table: null, inspect: null, frames: null, session: null });
+    // A fresh connection: the engine knows nothing of this page. The last
+    // `info` stays until the next, so the screen keeps its layout.
+    this.#forgetTunes();
+    this.#update({ feed: "subscribing", table: null, inspect: null, frames: null, session: null, pendingTunes: NO_PENDING_TUNES });
     this.#send({ type: "subscribe", targets: [] });
     this.#subscribeSignal();
   }
@@ -234,11 +276,12 @@ export class SignalStore {
         this.#update({ log: mergeLog(this.#live.log, event.entries) });
         return;
       case "shadow":
-        this.#pendingTune = null;
+        this.#lastTune = null;
+        this.#tuneAnswered();
         this.#update({
           session: event.active ? event : null,
           tuneNotice: event.active
-            ? { tone: "info", text: `Shadow receiver retuned on ${(event.frequency_hz / 1e6).toFixed(4)} MHz: a new epoch starts.` }
+            ? { tone: "info", text: `Shadow receiver retuned on ${mhz(event.frequency_hz)} MHz: a new epoch starts.` }
             : { tone: "info", text: "Shadow session ended: every knob is live again." },
         });
         return;
@@ -261,18 +304,37 @@ export class SignalStore {
   }
 
   #onRefused(reason: SignalRefusal): void {
-    if (reason === "not_enabled" && this.#live.feed !== "live") {
-      this.#update({ feed: "not_enabled" });
-    } else if (reason === "busy") {
-      this.#update({ feed: "busy" });
-    } else if (reason === "out_of_band") {
-      this.#update({ inspectNotice: { tone: "warning", text: refusalText(reason, null) } });
-    } else if (TUNE_REFUSALS.has(reason) || reason === "not_enabled") {
-      this.#update({ tuneNotice: { tone: "warning", text: refusalText(reason, this.#pendingTune) } });
-      this.#pendingTune = null;
-    } else {
-      this.#update({ tuneNotice: { tone: "warning", text: refusalText(reason, null) } });
+    switch (reason) {
+      case "busy":
+        this.#update({ feed: "busy" });
+        return;
+      case "out_of_band":
+        this.#update({ inspectNotice: { tone: "warning", text: refusalText(reason, null) } });
+        return;
+      case "not_enabled":
+        // Before the feed runs it answers the subscribe; after, a tune.
+        if (this.#live.feed !== "live") {
+          this.#update({ feed: "not_enabled" });
+          return;
+        }
+        this.#onTuneRefused(reason);
+        return;
+      case "no_inspection":
+      case "unknown_param":
+      case "out_of_range":
+      case "shadow_busy":
+        this.#onTuneRefused(reason);
+        return;
+      default:
+        // A refusal newer than this page.
+        this.#update({ tuneNotice: { tone: "warning", text: refusalText(reason, null) } });
     }
+  }
+
+  #onTuneRefused(reason: SignalRefusal): void {
+    this.#update({ tuneNotice: { tone: "warning", text: refusalText(reason, this.#lastTune) } });
+    this.#lastTune = null;
+    this.#tuneAnswered();
   }
 
   #onInspect(inspect: SignalInspect): void {

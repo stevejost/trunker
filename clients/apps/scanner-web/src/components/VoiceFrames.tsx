@@ -2,9 +2,9 @@
 // and its class shares over the window (signal feed §3.4).
 
 import { EM_DASH, mhz } from "../signal/format.ts";
-import { UNKNOWN_CELL_COLOUR, classShares, frameClass, stripSummary } from "../signal/frames.ts";
+import { UNKNOWN_CELL_COLOUR, classShares, frameClass, stripCounts, stripSummary } from "../signal/frames.ts";
 import type { SignalState } from "../signal/store.ts";
-import { windowPhrase } from "./ReceiverStrip.tsx";
+import { windowPhrase } from "../signal/window.ts";
 
 export function VoiceFrames(props: { state: SignalState }) {
   const { frames, inspect, inspectHz, window } = props.state;
@@ -29,11 +29,11 @@ export function VoiceFrames(props: { state: SignalState }) {
             ))}
           </div>
           <div className="flex flex-wrap gap-x-[18px] gap-y-2">
-            {(shares ?? []).map((share) => (
-              <span key={share.cell} className="flex items-center gap-1.5 text-xs">
-                <span className="h-3 w-3 rounded-[3px]" style={{ background: share.colour }} />
-                <span className="text-zinc-300">{share.label}</span>
-                <span className="font-mono text-zinc-400">{share.count.toLocaleString("en-US")}</span>
+            {stripCounts(frames.cells).map((tally) => (
+              <span key={tally.cell} className="flex items-center gap-1.5 text-xs">
+                <span className="h-3 w-3 rounded-[3px]" style={{ background: tally.colour }} />
+                <span className="text-zinc-300">{tally.label}</span>
+                <span className="font-mono text-zinc-400">{tally.count}</span>
               </span>
             ))}
           </div>

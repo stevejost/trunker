@@ -2,30 +2,36 @@
 // window, from the engine's spectrum rows (kind 7), with the capture
 // centre, the inspected channel and its mirror marked.
 
-import { useMemo, useRef } from "react";
+import { useRef } from "react";
 
 import { bandEdges, carrierOnAxis, fractionOf, niceTicks, tickDecimals } from "../signal/axis.ts";
-import { mhz } from "../signal/format.ts";
+import { fixed, mhz } from "../signal/format.ts";
 import { mirrorOf } from "../signal/mirror.ts";
 import type { Mirror } from "../signal/mirror.ts";
 import type { SignalState, SignalStore } from "../signal/store.ts";
 import { WATERFALL_STOPS, buildPalette, colourIndex, levelToDb } from "../signal/waterfall.ts";
+import { windowPhrase } from "../signal/window.ts";
 import { useCanvas } from "./canvas.ts";
-import { windowPhrase } from "./ReceiverStrip.tsx";
 import { Panel } from "./ui.tsx";
 
 const PALETTE = buildPalette(WATERFALL_STOPS);
 
-/** dB shown above and below the noise floor on the spectrum. */
-const SPECTRUM_ABOVE_FLOOR_DB = 60;
-const SPECTRUM_BELOW_FLOOR_DB = 10;
+/**
+ * dB shown above and below the noise floor on the spectrum: carriers
+ * stand 25 to 35 dB above it in dBFS/Hz, so they fill the plot.
+ */
+const SPECTRUM_ABOVE_FLOOR_DB = 40;
+const SPECTRUM_BELOW_FLOOR_DB = 8;
 const SPECTRUM_GRID_DB = 10;
 const SPECTRUM_LABEL_DB = 20;
+
+/** A grid label's text height in CSS px: labels closer than this to an edge are left out. */
+const LABEL_HEIGHT_PX = 12;
 
 /** Most frequency labels under the waterfall. */
 const MAX_TICKS = 11;
 
-const COLOURS = { trace: "#67E8F9", grid: "#27272A", centre: "#71717A", mirror: "#FBBF24", selection: "#FAFAFA", label: "#71717A" };
+const COLOURS = { trace: "#67E8F9", grid: "#27272A", centre: "#71717A", mirror: "#FBBF24", selection: "#FAFAFA", label: "#A1A1AA" };
 
 /** Markers both plots draw, as fractions across the band (null: not shown). */
 type Markers = { centre: number | null; inspected: number | null; mirror: number | null };
@@ -58,14 +64,10 @@ export function BandView(props: { store: SignalStore; state: SignalState }) {
   const { info, table, inspectHz, window } = state;
   const loPpm = table?.receiver.lo_ppm ?? null;
   const mirror: Mirror | null = info !== null && inspectHz !== null ? mirrorOf(inspectHz, info, table) : null;
-  const markers: Markers = useMemo(
-    () => ({
-      centre: info === null ? null : fractionOf(info.center_hz, info.spectrum),
-      inspected: info === null || inspectHz === null ? null : fractionOf(carrierOnAxis(inspectHz, loPpm), info.spectrum),
-      mirror: info === null || mirror === null || !mirror.inBand ? null : fractionOf(mirror.hz, info.spectrum),
-    }),
-    [info, inspectHz, loPpm, mirror?.hz, mirror?.inBand],
-  );
+  const centre = info === null ? null : fractionOf(info.center_hz, info.spectrum);
+  const inspected = info === null || inspectHz === null ? null : fractionOf(carrierOnAxis(inspectHz, loPpm), info.spectrum);
+  const mirrored = info === null || mirror === null || !mirror.inBand ? null : fractionOf(mirror.hz, info.spectrum);
+  const markers: Markers = { centre, inspected, mirror: mirrored };
 
   const spectrumRef = useCanvas(
     store,
@@ -89,7 +91,7 @@ export function BandView(props: { store: SignalStore; state: SignalState }) {
         context.moveTo(0, Math.round(y(db)) + 0.5);
         context.lineTo(width, Math.round(y(db)) + 0.5);
         context.stroke();
-        if (db % SPECTRUM_LABEL_DB === 0 && y(db) > 10) context.fillText(`${db} dBFS/Hz`, 4, y(db) - 2);
+        if (db % SPECTRUM_LABEL_DB === 0 && y(db) > LABEL_HEIGHT_PX && y(db) < height - LABEL_HEIGHT_PX / 2) context.fillText(`${fixed(db, 0)} dBFS/Hz`, 4, y(db) - 2);
       }
       context.strokeStyle = COLOURS.trace;
       context.lineWidth = 1.5;
@@ -103,7 +105,7 @@ export function BandView(props: { store: SignalStore; state: SignalState }) {
       context.stroke();
       drawMarkers(context, width, height, markers, false);
     },
-    [markers],
+    [centre, inspected, mirrored],
   );
 
   const image = useRef<{ data: ImageData; canvas: HTMLCanvasElement } | null>(null);
@@ -138,7 +140,7 @@ export function BandView(props: { store: SignalStore; state: SignalState }) {
       context.drawImage(image.current.canvas, 0, 0, width, height);
       drawMarkers(context, width, height, markers, true);
     },
-    [markers, window],
+    [centre, inspected, mirrored, window],
   );
 
   const edges = info === null ? null : bandEdges(info.spectrum);

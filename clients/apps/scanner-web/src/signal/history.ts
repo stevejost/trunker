@@ -17,6 +17,20 @@ export const POINT_TRAIL = 1_024;
 /** Eye traces kept: about four seconds' worth (25 per event). */
 export const TRACE_TRAIL = 100;
 
+/** Shortest time a sparkline spans, in ms, so the first seconds are not stretched across it. */
+export const SPARKLINE_MIN_SPAN_MS = 10_000;
+
+/**
+ * The stream time a sparkline spans, ending at `nowMs`: the window, but
+ * no further back than the oldest readout held (history starts at
+ * inspection), and at least SPARKLINE_MIN_SPAN_MS.
+ */
+export function sparklineSpan(nowMs: number, windowMs: number, oldestMs: number | null): { fromMs: number; toMs: number } {
+  const windowStart = nowMs - windowMs;
+  const fromMs = oldestMs === null ? windowStart : Math.min(nowMs - SPARKLINE_MIN_SPAN_MS, Math.max(windowStart, oldestMs));
+  return { fromMs, toMs: nowMs + 1 };
+}
+
 /** Timestamped values in a ring; null values are gaps. */
 export class SeriesRing {
   readonly #times: Float64Array;
@@ -29,8 +43,11 @@ export class SeriesRing {
     this.#values = new Float64Array(capacity);
   }
 
-  get size(): number {
-    return this.#size;
+  /** Time of the oldest readout held, or null when empty. */
+  get oldestMs(): number | null {
+    if (this.#size === 0) return null;
+    const capacity = this.#times.length;
+    return this.#times[(this.#next - this.#size + capacity) % capacity] ?? null;
   }
 
   push(timeMs: number, value: number | null): void {
@@ -71,12 +88,10 @@ export class SeriesRing {
   }
 }
 
-/** One sparkline: which readout, its label and unit. */
+/** One sparkline: which readout and its label; the value reads as the readout's (`READOUTS`). */
 export type LoopSeries = {
   key: keyof LoopReadouts;
   label: string;
-  unit: string;
-  digits: number;
   /** Stroke colour, from the board. */
   colour: string;
 };
@@ -84,14 +99,14 @@ export type LoopSeries = {
 /** The sparklines of each modulation: the loops it runs (TUNING.md, "Inspect"). */
 export const LOOP_SERIES: Record<SignalModulation, readonly LoopSeries[]> = {
   cqpsk: [
-    { key: "afc_offset_hz", label: "Carrier offset the AFC removes", unit: "Hz", digits: 1, colour: "#67E8F9" },
-    { key: "carrier_residual_hz", label: "Costas residual carrier", unit: "Hz", digits: 1, colour: "#FBBF24" },
-    { key: "timing_detector_rms_pct", label: "Timing detector rms (mostly pattern noise)", unit: "% sym", digits: 2, colour: "#A5B4FC" },
-    { key: "agc_gain_db", label: "AGC gain", unit: "dB", digits: 1, colour: "#86EFAC" },
+    { key: "afc_offset_hz", label: "Carrier offset the AFC removes", colour: "#67E8F9" },
+    { key: "carrier_residual_hz", label: "Costas residual carrier", colour: "#FBBF24" },
+    { key: "timing_detector_rms_pct", label: "Timing detector rms, of a symbol (mostly pattern noise)", colour: "#A5B4FC" },
+    { key: "agc_gain_db", label: "AGC gain", colour: "#86EFAC" },
   ],
   c4fm: [
-    { key: "c4fm_offset_hz", label: "Carrier offset from the slicer centre", unit: "Hz", digits: 1, colour: "#67E8F9" },
-    { key: "c4fm_deviation_hz", label: "Outer deviation (nominal 1800)", unit: "Hz", digits: 0, colour: "#FBBF24" },
+    { key: "c4fm_offset_hz", label: "Carrier offset from the slicer centre", colour: "#67E8F9" },
+    { key: "c4fm_deviation_hz", label: "Outer deviation (nominal 1800)", colour: "#FBBF24" },
   ],
 };
 

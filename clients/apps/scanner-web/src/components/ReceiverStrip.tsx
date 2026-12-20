@@ -5,19 +5,8 @@ import type { SignalWindow } from "@trunker/protocol";
 
 import { EM_DASH, bytes, count, seconds, signed } from "../signal/format.ts";
 import type { SignalState } from "../signal/store.ts";
-import { WINDOW_MS } from "../signal/waterfall.ts";
+import { WINDOWS, WINDOW_MS } from "../signal/window.ts";
 import { Segmented, Tile } from "./ui.tsx";
-
-export const WINDOWS: readonly { key: SignalWindow; label: string }[] = [
-  { key: "30s", label: "30 s" },
-  { key: "5m", label: "5 min" },
-  { key: "1h", label: "1 h" },
-];
-
-/** "the last 5 min", for notes under the panels. */
-export function windowPhrase(window: SignalWindow): string {
-  return { "30s": "the last 30 s", "5m": "the last 5 min", "1h": "the last hour" }[window];
-}
 
 function events(value: number | null): { value: string; tone: "good" | "warn" | "plain" } {
   if (value === null) return { value: EM_DASH, tone: "plain" };
@@ -62,7 +51,7 @@ export function ReceiverStrip(props: {
           type="button"
           aria-pressed={paused}
           onClick={() => props.onPause(!paused)}
-          className="flex items-center gap-2 rounded-[10px] border border-edge bg-line px-3.5 py-[9px] font-semibold text-zinc-50"
+          className="flex min-w-[112px] items-center justify-center gap-2 rounded-[10px] border border-edge bg-line px-3.5 py-[9px] font-semibold text-zinc-50"
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             <path d={paused ? "M7 4l13 8-13 8z" : "M8 4v16M16 4v16"} />

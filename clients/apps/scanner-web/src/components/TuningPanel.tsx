@@ -3,7 +3,7 @@
 // twin. Knobs, units, ranges and live values all come from `info.knobs`.
 // Listeners never hear any of it: the knobs drive a second receiver.
 
-import { useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { Knob, SignalInspect } from "@trunker/protocol";
 
@@ -27,37 +27,79 @@ function sliderOf(knob: Knob): { min: number; max: number; step: number; toSlide
   return { min: 0, max: SLIDER_STEPS, step: 1, toSlider: (value) => knobToPosition(knob, value), fromSlider: (position) => positionToKnob(knob, position) };
 }
 
-function KnobControl(props: { knob: Knob; session: SessionView; disabled: boolean; onTune: (param: string, value: number) => void }) {
+/**
+ * Quiet time after the last key before a keyboard change is sent, in ms:
+ * each tune restarts the shadow and its twin, so a run of arrow steps is
+ * one tune.
+ */
+const KEY_COMMIT_MS = 400;
+
+/**
+ * A slider's value while it is moved: shown in place of `current` until
+ * committed, then sent once if it differs (the store skips a value already
+ * in flight). Keys commit after KEY_COMMIT_MS of quiet.
+ */
+function useDraft(current: number, send: (value: number) => void) {
+  const [draft, setDraftState] = useState<number | null>(null);
+  const draftRef = useRef<number | null>(null);
+  const currentRef = useRef(current);
+  const sendRef = useRef(send);
+  useLayoutEffect(() => {
+    currentRef.current = current;
+    sendRef.current = send;
+  });
+  const keyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stopTimer = () => {
+    if (keyTimer.current !== null) clearTimeout(keyTimer.current);
+    keyTimer.current = null;
+  };
+  useEffect(() => stopTimer, []);
+  const change = (next: number) => {
+    draftRef.current = next;
+    setDraftState(next);
+  };
+  const commit = () => {
+    stopTimer();
+    const next = draftRef.current;
+    draftRef.current = null;
+    setDraftState(null);
+    if (next !== null && next !== currentRef.current) sendRef.current(next);
+  };
+  const commitAfterKeys = () => {
+    stopTimer();
+    keyTimer.current = setTimeout(commit, KEY_COMMIT_MS);
+  };
+  return { shown: draft ?? current, change, commit, commitAfterKeys };
+}
+
+function KnobControl(props: { knob: Knob; session: SessionView; pending: number | undefined; disabled: boolean; onTune: (param: string, value: number) => void }) {
   const { knob, session, disabled } = props;
   const { value, overridden } = knobValue(knob, session.overrides);
-  const [draft, setDraft] = useState<number | null>(null);
-  const shown = draft ?? value;
+  // The value the engine has or is about to have: a sent value shows until its reply.
+  const current = props.pending ?? value;
+  const { shown, change, commit, commitAfterKeys } = useDraft(current, (next) => props.onTune(knob.param, next));
   const slider = sliderOf(knob);
-  const commit = () => {
-    if (draft !== null && draft !== value) props.onTune(knob.param, draft);
-    setDraft(null);
-  };
   const id = `knob-${knob.param}`;
   return (
-    <div className="flex flex-[1_1_260px] flex-col gap-1 text-xs text-zinc-400">
+    <div className="flex max-w-[420px] flex-[1_1_260px] flex-col gap-1 text-xs text-zinc-400">
       <div className="flex items-baseline justify-between gap-2">
         <label htmlFor={id} className="font-mono text-zinc-300">
           {knob.param}
         </label>
-        <span className={`font-mono ${overridden || draft !== null ? "text-amber-300" : "text-zinc-300"}`}>{formatKnobValue(knob, shown)}</span>
+        <span className={`font-mono ${overridden || shown !== value ? "text-amber-300" : "text-zinc-300"}`}>{formatKnobValue(knob, shown)}</span>
       </div>
       <span id={`${id}-doc`}>{knob.doc}</span>
       {knob.kind === "flag" ? (
         <button
           id={id}
           type="button"
-          aria-pressed={value >= 0.5}
+          aria-pressed={current >= 0.5}
           aria-describedby={`${id}-doc`}
           disabled={disabled}
-          onClick={() => props.onTune(knob.param, value >= 0.5 ? 0 : 1)}
+          onClick={() => props.onTune(knob.param, current >= 0.5 ? 0 : 1)}
           className="self-start rounded-lg border border-edge bg-line px-3 py-1.5 font-semibold text-zinc-100 disabled:text-zinc-500"
         >
-          {value >= 0.5 ? "On" : "Off"}
+          {current >= 0.5 ? "On" : "Off"}
         </button>
       ) : (
         <input
@@ -70,9 +112,9 @@ function KnobControl(props: { knob: Knob; session: SessionView; disabled: boolea
           step={slider.step}
           value={slider.toSlider(shown)}
           disabled={disabled}
-          onChange={(event) => setDraft(slider.fromSlider(Number(event.currentTarget.value)))}
+          onChange={(event) => change(slider.fromSlider(Number(event.currentTarget.value)))}
           onPointerUp={commit}
-          onKeyUp={commit}
+          onKeyUp={commitAfterKeys}
           onBlur={commit}
           className={disabled ? "accent-zinc-500" : "accent-amber-400"}
         />
@@ -183,7 +225,7 @@ export function TuningPanel(props: { store: SignalStore; state: SignalState }) {
   const line = stateLine(state, session, knobs);
   const disabled = state.feed !== "live" || inspectHz === null || session.owner === "other";
   return (
-    <section aria-label="Developer tuning" className="flex flex-col gap-3 rounded-2xl border border-dashed border-zinc-600 bg-dashed p-4">
+    <section aria-label="Developer tuning" className="flex flex-col gap-3 rounded-2xl border border-dashed border-zinc-600 bg-tuning-bg p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="m-0 text-[15px] font-semibold">
           Developer tuning{inspectHz !== null && <span className="font-mono"> · {mhz(inspectHz)}</span>}
@@ -211,7 +253,14 @@ export function TuningPanel(props: { store: SignalStore; state: SignalState }) {
           <legend className="px-1 text-[13px] font-semibold text-zinc-200">{group.label}</legend>
           <div className="flex flex-wrap gap-x-7 gap-y-4">
             {group.knobs.map((knob) => (
-              <KnobControl key={knob.param} knob={knob} session={session} disabled={disabled} onTune={(param, value) => store.tune(param, value)} />
+              <KnobControl
+                key={knob.param}
+                knob={knob}
+                session={session}
+                pending={state.pendingTunes[knob.param]}
+                disabled={disabled}
+                onTune={(param, value) => store.tune(param, value)}
+              />
             ))}
           </div>
         </fieldset>
@@ -236,7 +285,9 @@ export function TuningPanel(props: { store: SignalStore; state: SignalState }) {
       {inspect !== null && <Comparison store={store} inspect={inspect} />}
       <div className="flex flex-wrap items-center gap-2.5">
         <span className="text-xs text-zinc-400">Reproduce offline:</span>
-        <code className="rounded-lg border border-line bg-inset px-2.5 py-1.5 font-mono text-xs text-zinc-300">p25 debug probe --set &lt;key&gt;=&lt;value&gt;</code>
+        <code className="rounded-lg border border-line bg-inset px-2.5 py-1.5 font-mono text-xs text-zinc-300">
+          p25 debug probe --role {profile} --set &lt;key&gt;=&lt;value&gt;
+        </code>
       </div>
     </section>
   );

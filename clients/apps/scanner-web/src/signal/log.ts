@@ -4,7 +4,7 @@
 
 import type { LogEntry } from "@trunker/protocol";
 
-import { mhz } from "./format.ts";
+import { mhz, signed } from "./format.ts";
 
 /** Entries kept, as the engine's own ring. */
 export const LOG_LIMIT = 256;
@@ -31,9 +31,9 @@ export function mergeLog(entries: readonly LogEntry[], incoming: readonly LogEnt
   return [...entries, ...fresh].sort((a, b) => b.timestamp_ms - a.timestamp_ms || b.stream_ms - a.stream_ms).slice(0, LOG_LIMIT);
 }
 
-/** The channel an entry names, or "receiver". */
+/** The channel an entry names, or "receiver" (a receiver start names the capture centre, not a channel). */
 export function logChannel(entry: LogEntry): string {
-  return entry.frequency_hz === undefined ? "receiver" : mhz(entry.frequency_hz);
+  return entry.frequency_hz === undefined || entry.kind === "started" ? "receiver" : mhz(entry.frequency_hz);
 }
 
 /** An entry in words. */
@@ -51,7 +51,7 @@ export function logText(entry: LogEntry): string {
     case "voice_sync_lost":
       return `Voice sync lost${times}`;
     case "lo_correction": {
-      const ppm = entry.ppm === undefined ? "" : `: ${entry.ppm > 0 ? "+" : ""}${entry.ppm.toFixed(3)} ppm`;
+      const ppm = entry.ppm === undefined ? "" : `: ${signed(entry.ppm, 3, "ppm")}`;
       return `LO correction updated from the control channel${ppm}`;
     }
     case "encrypted_call": {

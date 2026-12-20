@@ -26,7 +26,7 @@ function FeedMessage(props: { store: SignalStore; state: SignalState }) {
     text = refusalText("busy", null);
     retry = true;
   } else if (connection.state === "waiting") {
-    text = `Lost the connection to the engine (${connection.reason}). Retrying in ${Math.ceil(connection.retryInMs / 1000)} s…`;
+    text = `Lost the connection to the engine (${connection.reason}). Reconnecting…`;
   } else if (connection.state === "open") {
     text = "Connected. Waiting for the signal feed…";
   } else {
@@ -48,14 +48,17 @@ export function App(props: { store: SignalStore }) {
   const { store } = props;
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const live = state.feed === "live";
+  // Once the feed has run, a lost connection keeps the screen (dimmed,
+  // with its filters and tabs) under the message, rather than blanking it.
+  const screen = state.info !== null && state.feed !== "not_enabled";
   return (
     <div className="min-h-screen">
       <Header state={state} />
       <main className="mx-auto box-border flex max-w-[1440px] flex-col gap-5 px-6 py-5">
         <h1 className="sr-only">Signal debugger</h1>
         {!live && <FeedMessage store={store} state={state} />}
-        {live && (
-          <>
+        {screen && (
+          <div className={`flex flex-col gap-5 ${live ? "" : "opacity-50"}`} aria-busy={!live}>
             <ReceiverStrip state={state} onWindow={(window) => store.setWindow(window)} onPause={(paused) => store.setPaused(paused)} />
             <BandView store={store} state={state} />
             <div className="flex flex-wrap items-start gap-5">
@@ -67,7 +70,7 @@ export function App(props: { store: SignalStore }) {
               <ReceiverEvents state={state} />
             </div>
             <TuningPanel store={store} state={state} />
-          </>
+          </div>
         )}
       </main>
     </div>

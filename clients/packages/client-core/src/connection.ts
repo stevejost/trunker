@@ -24,6 +24,13 @@ const SOCKET_OPEN = 1;
 /** Silence after which the server is presumed dead, in ms: two heartbeat intervals and a margin. */
 export const SILENCE_TIMEOUT_MS = 2 * HEARTBEAT_INTERVAL_MS + 5_000;
 
+/**
+ * Time a socket may take to open, in ms, before it is given up and
+ * retried: a LAN server answers at once, and the browser's own limit can
+ * be minutes.
+ */
+export const CONNECT_TIMEOUT_MS = 10_000;
+
 /** Reconnect delays: `initialMs · factor^(attempt − 1)`, at most `maxMs`, before jitter. */
 export type Backoff = {
   /** Delay before the first retry, in ms. */
@@ -127,8 +134,8 @@ export class WireConnection {
   /** Close the connection and stop reconnecting. */
   stop(): void {
     this.#stopped = true;
-    this.#clearTimer("retry");
-    this.#clearTimer("watchdog");
+    this.#clearRetry();
+    this.#clearWatchdog();
     const socket = this.#socket;
     this.#socket = null;
     socket?.close(CLOSE_NORMAL, "client stopped");
@@ -149,9 +156,10 @@ export class WireConnection {
     const socket = (this.#options.createSocket ?? openWebSocket)(this.#options.url);
     socket.binaryType = "arraybuffer";
     this.#socket = socket;
+    this.#armWatchdog(CONNECT_TIMEOUT_MS, `not open after ${CONNECT_TIMEOUT_MS / 1000} s`);
     socket.onopen = () => {
       if (socket !== this.#socket) return;
-      this.#armWatchdog();
+      this.#armSilenceWatchdog();
       this.#status({ state: "open" });
     };
     socket.onmessage = (event) => {
@@ -168,7 +176,7 @@ export class WireConnection {
   }
 
   #receive(data: unknown): void {
-    this.#armWatchdog();
+    this.#armSilenceWatchdog();
     if (!(data instanceof ArrayBuffer)) {
       this.#drop(CLOSE_PROTOCOL_ERROR, "a text message: /wire sends binary frames only");
       return;
@@ -201,7 +209,7 @@ export class WireConnection {
   }
 
   #retryLater(reason: string): void {
-    this.#clearTimer("watchdog");
+    this.#clearWatchdog();
     if (this.#stopped) return;
     this.#failures += 1;
     const retryInMs = backoffDelay(this.#failures, this.#options.backoff ?? DEFAULT_BACKOFF, this.#options.random ?? Math.random);
@@ -209,19 +217,27 @@ export class WireConnection {
     this.#retry = this.#timers.set(() => this.#open(), retryInMs);
   }
 
-  #armWatchdog(): void {
-    this.#clearTimer("watchdog");
-    this.#watchdog = this.#timers.set(() => {
-      this.#watchdog = null;
-      this.#drop(CLOSE_SERVER_SILENT, `no frame for ${SILENCE_TIMEOUT_MS / 1000} s`);
-    }, SILENCE_TIMEOUT_MS);
+  #armSilenceWatchdog(): void {
+    this.#armWatchdog(SILENCE_TIMEOUT_MS, `no frame for ${SILENCE_TIMEOUT_MS / 1000} s`);
   }
 
-  #clearTimer(which: "retry" | "watchdog"): void {
-    const handle = which === "retry" ? this.#retry : this.#watchdog;
-    if (handle !== null) this.#timers.clear(handle);
-    if (which === "retry") this.#retry = null;
-    else this.#watchdog = null;
+  /** Drop the socket unless the watchdog is re-armed within `ms`. */
+  #armWatchdog(ms: number, reason: string): void {
+    this.#clearWatchdog();
+    this.#watchdog = this.#timers.set(() => {
+      this.#watchdog = null;
+      this.#drop(CLOSE_SERVER_SILENT, reason);
+    }, ms);
+  }
+
+  #clearWatchdog(): void {
+    if (this.#watchdog !== null) this.#timers.clear(this.#watchdog);
+    this.#watchdog = null;
+  }
+
+  #clearRetry(): void {
+    if (this.#retry !== null) this.#timers.clear(this.#retry);
+    this.#retry = null;
   }
 
   #status(status: ConnectionStatus): void {

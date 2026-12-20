@@ -74,7 +74,7 @@ describe("SignalStore", () => {
     store.onMessage(asMessage(inspect));
     assert.equal(store.getSnapshot().inspect?.readouts.agc_gain_db, 41.3);
     assert.equal(store.trails.points.items.length, inspect.constellation.length);
-    assert.equal(store.loops.series.get("agc_gain_db")?.size, 1);
+    assert.equal(store.loops.series.get("agc_gain_db")?.oldestMs, inspect.stream_ms);
   });
 
   it("keeps the frame strip, which comes once a second, between inspect events", () => {
@@ -157,17 +157,68 @@ describe("SignalStore", () => {
     assert.match(store.getSnapshot().tuneNotice?.text ?? "", /session ended/);
   });
 
-  it("freezes the figures while paused, but not the controls", () => {
+  it("freezes the figures while paused, and resumes on a control change", () => {
     const { store } = liveHarness();
     store.onMessage(message("signal_table"));
+    store.onMessage(message("signal_inspect"));
     store.setPaused(true);
     const table = signalEvent("signal_table", "table");
     store.onMessage(asMessage({ ...table, coverage_s: 99 }));
     assert.equal(store.getSnapshot().table?.coverage_s, 61);
-    store.setWindow("30s");
-    assert.equal(store.getSnapshot().window, "30s");
     store.setPaused(false);
-    assert.equal(store.getSnapshot().table, null, "the 30 s window has no table yet");
+    assert.equal(store.getSnapshot().table?.coverage_s, 99);
+
+    store.setPaused(true);
+    store.setWindow("30s");
+    let state = store.getSnapshot();
+    assert.equal(state.paused, false, "a window change resumes");
+    assert.equal(state.window, "30s");
+    assert.equal(state.table, null, "never a 5 min table under the 30 s label");
+
+    store.setPaused(true);
+    store.inspect(852_737_500);
+    state = store.getSnapshot();
+    assert.equal(state.paused, false, "inspecting resumes");
+    assert.equal(state.inspectHz, 852_737_500);
+    assert.equal(state.inspect, null, "never the old channel's readouts under the new frequency");
+  });
+
+  it("sends a knob value once while it is in flight, and shows it until the reply", () => {
+    const { store, sent } = liveHarness();
+    store.tune("agc.alpha", 0.002);
+    store.tune("agc.alpha", 0.002);
+    assert.equal(sent.length, 1, "a repeat restarts the shadow for nothing");
+    assert.deepEqual(store.getSnapshot().pendingTunes, { "agc.alpha": 0.002 });
+    store.tune("agc.alpha", 0.003);
+    store.tune("costas.alpha", 0.02);
+    assert.deepEqual(store.getSnapshot().pendingTunes, { "agc.alpha": 0.003, "costas.alpha": 0.02 });
+    store.onMessage(message("signal_shadow"));
+    store.onMessage(message("signal_shadow"));
+    assert.equal(Object.keys(store.getSnapshot().pendingTunes).length, 2, "one reply per tune: one still to come");
+    store.onMessage(message("signal_shadow"));
+    assert.deepEqual(store.getSnapshot().pendingTunes, {});
+    store.tune("agc.alpha", 0.003);
+    assert.equal(sent.length, 4, "answered, a value may be sent again");
+  });
+
+  it("drops pending values on a refusal, a reset, or a lost connection", () => {
+    const { store } = liveHarness();
+    store.tune("gardner.gain_mu", 0.5);
+    store.onMessage(message("signal_refused_out_of_range"));
+    assert.deepEqual(store.getSnapshot().pendingTunes, {});
+    store.tune("agc.alpha", 0.002);
+    store.resetTune();
+    assert.deepEqual(store.getSnapshot().pendingTunes, {});
+    store.tune("agc.alpha", 0.002);
+    store.onStatus({ state: "waiting", attempt: 1, retryInMs: 500, reason: "closed with code 1006" });
+    assert.deepEqual(store.getSnapshot().pendingTunes, {});
+  });
+
+  it("sends nothing and keeps nothing pending while the socket is closed", () => {
+    const { store, sent } = harness({ open: false });
+    store.tune("agc.alpha", 0.002);
+    assert.equal(sent.length, 1, "the attempt");
+    assert.deepEqual(store.getSnapshot().pendingTunes, {});
   });
 
   it("merges the log backlog again after a reconnect without repeats", () => {
@@ -175,6 +226,7 @@ describe("SignalStore", () => {
     store.onMessage(message("signal_log"));
     store.onStatus({ state: "waiting", attempt: 1, retryInMs: 500, reason: "closed with code 1006" });
     assert.equal(store.getSnapshot().feed, "offline");
+    assert.notEqual(store.getSnapshot().info, null, "the screen keeps its layout while it reconnects");
     store.onStatus({ state: "open" });
     store.onMessage(message("hello"));
     store.onMessage(message("signal_info"));

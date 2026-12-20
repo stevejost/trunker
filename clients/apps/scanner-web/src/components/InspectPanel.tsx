@@ -6,14 +6,13 @@ import { useState } from "react";
 import type { SignalInspect } from "@trunker/protocol";
 
 import { EM_DASH, count, fixed, mhz, signed } from "../signal/format.ts";
-import { LOOP_SERIES } from "../signal/history.ts";
+import { LOOP_SERIES, sparklineSpan } from "../signal/history.ts";
 import { READOUTS, readoutText } from "../signal/readouts.ts";
 import type { SignalState, SignalStore } from "../signal/store.ts";
 import { roleView } from "../signal/table.ts";
-import { WINDOW_MS } from "../signal/waterfall.ts";
+import { WINDOW_MS, windowPhrase } from "../signal/window.ts";
 import { useCanvas } from "./canvas.ts";
 import { drawConstellation, drawEye, drawSparkline } from "./plots.ts";
-import { windowPhrase } from "./ReceiverStrip.tsx";
 import { Readout, Segmented } from "./ui.tsx";
 
 type Plot = "constellation" | "eye" | "loops";
@@ -59,17 +58,19 @@ function Sparkline(props: { store: SignalStore; series: (typeof LOOP_SERIES)["cq
   const ref = useCanvas(
     store,
     (context, width, height) => {
-      const now = store.getSnapshot().inspect?.stream_ms ?? 0;
-      drawSparkline(context, width, height, store.loops.series.get(series.key), now - windowMs, now + 1, series.colour);
+      const ring = store.loops.series.get(series.key);
+      const span = sparklineSpan(store.getSnapshot().inspect?.stream_ms ?? 0, windowMs, ring?.oldestMs ?? null);
+      drawSparkline(context, width, height, ring, span.fromMs, span.toMs, series.colour);
     },
     [series.key, windowMs],
   );
-  const latest = state.inspect?.readouts[series.key] ?? null;
+  const spec = READOUTS[state.inspect?.modulation ?? "cqpsk"].find((candidate) => candidate.key === series.key);
+  const latest = spec === undefined ? EM_DASH : readoutText(spec, state.inspect?.readouts ?? null);
   return (
     <div>
       <div className="flex justify-between text-xs">
         <span className="text-zinc-400">{series.label}</span>
-        <span className="font-mono">{fixed(latest, series.digits, series.unit)}</span>
+        <span className="font-mono">{latest}</span>
       </div>
       <canvas ref={ref} className="block h-10 w-full rounded-md" role="img" aria-label={`${series.label} over ${windowPhrase(state.window)}`} />
     </div>
@@ -147,7 +148,7 @@ export function InspectPanel(props: { store: SignalStore; state: SignalState }) 
           Record 30 s IF clip
         </button>
       </div>
-      <p className="m-0 text-xs text-zinc-500">Investigate and IF clips from this page: coming soon (#251).</p>
+      <p className="m-0 text-xs text-zinc-400">Investigate and IF clips from this page: coming soon (#251).</p>
     </section>
   );
 }

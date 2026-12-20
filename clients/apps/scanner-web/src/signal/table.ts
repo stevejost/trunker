@@ -4,6 +4,8 @@
 
 import type { ChannelRow, SignalTable } from "@trunker/protocol";
 
+import { fixed } from "./format.ts";
+
 /** The table's filters, as on the board. */
 export type ChannelFilter = "all" | "busy" | "impaired";
 
@@ -35,20 +37,23 @@ export function filterRows(rows: readonly ChannelRow[], filter: ChannelFilter): 
 /** The tag a role shows, and its tone (a colour in the component). */
 export type RoleTone = "control" | "alternate" | "voice" | "encrypted" | "idle";
 
-/** How a row's role reads: a short tag and a description. */
+/**
+ * How a row's role reads: a short tag and a description. The tag already
+ * says voice or idle, so the description is short enough for one line.
+ */
 export function roleView(row: ChannelRow): { tag: string; tone: RoleTone; text: string } {
-  const talkgroup = row.talkgroup === null ? null : `talkgroup ${row.talkgroup}`;
+  const talkgroup = row.talkgroup === null ? null : `Talkgroup ${row.talkgroup}`;
   const encrypted = row.encrypted ? `encrypted${row.algorithm_id === null ? "" : ` (algorithm 0x${hex(row.algorithm_id)})`}, silent` : null;
   switch (row.role) {
     case "control":
-      return { tag: "CC", tone: "control", text: "Control channel" };
+      return { tag: "CC", tone: "control", text: row.tsbk_per_s === undefined ? "Control channel" : `Control channel · ${fixed(row.tsbk_per_s, 1)} TSBK/s` };
     case "alternate_control":
       return { tag: "ALT", tone: "alternate", text: "Alternate control channel" };
     case "voice":
-      if (row.encrypted) return { tag: "ENC", tone: "encrypted", text: join(["Voice", talkgroup, encrypted]) };
-      return { tag: "VOICE", tone: "voice", text: join(["Voice", talkgroup]) };
+      if (row.encrypted) return { tag: "ENC", tone: "encrypted", text: join([talkgroup ?? "Voice", encrypted]) };
+      return { tag: "VOICE", tone: "voice", text: talkgroup ?? "Voice" };
     case "voice_idle":
-      return { tag: "IDLE", tone: "idle", text: join(["Idle voice channel", talkgroup && `last ${talkgroup}`, encrypted && "encrypted"]) };
+      return { tag: "IDLE", tone: "idle", text: join([talkgroup === null ? "Idle" : `Last talkgroup ${row.talkgroup}`, encrypted && "encrypted"]) };
     default:
       return { tag: "?", tone: "idle", text: String(row.role) };
   }

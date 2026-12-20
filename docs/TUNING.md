@@ -1322,16 +1322,22 @@ page adds to the engine's figures, all client side:
 - The waterfall keeps its own history (the engine sends none): 200 rows
   per window, each the linear-power mean of the rows in its slice (150 ms
   at 30 s, 1.5 s at 5 min, 18 s at 1 h), coloured from the noise floor (a
-  running 20th percentile of the columns) up 50 dB. Its history and the
-  loop trends start when the page subscribes; `coverage_s` in the strip
-  says how much of the window the engine measured.
+  running 20th percentile of the columns) up 35 dB. A slice no row fell
+  in holds the row before; only a step of more than two row intervals
+  (400 ms) is drawn as a gap. Its history and the loop trends start when
+  the page subscribes (the trends span from their first readout, at
+  least 10 s); `coverage_s` in the strip says how much of the window the
+  engine measured.
 - The dashed amber line is the inspected channel's IQ image, 2c − d on
   the nominal axis (signal feed §7), marked busy when a channel there has
   a receiver or a detected carrier. The true alias is past the band edge
   and never drawn.
 - The tuning panel shows the knobs of the inspected receiver's profile,
   grouped by loop (the key's prefix); sliders follow each knob's scale and
-  send one `signal_tune` on release. Refusals are explained in words.
+  send one `signal_tune` on release, or 0.4 s after the last arrow key. A
+  value sent shows until the reply, and is never sent twice while in
+  flight (each tune restarts the shadow and twin). Refusals are explained
+  in words.
   Twin and shadow totals sit side by side, with the live receiver's loops
   beside the shadow's (no twin loops are sent).
 
