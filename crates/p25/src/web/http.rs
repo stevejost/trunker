@@ -2,9 +2,10 @@
 //!
 //! Requests are parsed with `httparse` (already built for tungstenite's
 //! handshake). `GET /` and the page's four assets are answered from files
-//! compiled into the binary; `GET /ws` with a valid WebSocket upgrade is
-//! answered with `101 Switching Protocols`; anything else is `404`. Every
-//! response closes the connection, except the upgrade.
+//! compiled into the binary; `GET /ws` (web protocol v1) or `GET /wire`
+//! (trunker-wire) with a valid WebSocket upgrade is answered with
+//! `101 Switching Protocols`; anything else is `404`. Every response closes
+//! the connection, except the upgrade.
 
 use std::io::{self, Read, Write};
 
@@ -21,8 +22,11 @@ const MAX_HEADERS: usize = 64;
 /// Bytes read from the socket at a time while reading the request head.
 const READ_CHUNK_BYTES: usize = 1024;
 
-/// The WebSocket endpoint.
+/// The WebSocket endpoint of web protocol v1.
 const WEBSOCKET_PATH: &str = "/ws";
+
+/// The WebSocket endpoint of trunker-wire.
+const WIRE_PATH: &str = "/wire";
 
 /// The only WebSocket version there is (RFC 6455 §4.1).
 const WEBSOCKET_VERSION: &str = "13";
@@ -164,13 +168,27 @@ impl Request {
     }
 }
 
+/// Which protocol an upgraded connection speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endpoint {
+    /// Web protocol v1, for the vanilla page (`/ws`).
+    WebV1,
+    /// trunker-wire, one frame per binary message (`/wire`).
+    Wire,
+}
+
 /// What to answer a request with.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
     /// `200` with a page file.
     File(&'static StaticFile),
-    /// `101`, then the WebSocket feed; carries `Sec-WebSocket-Accept`.
-    Upgrade(String),
+    /// `101`, then the WebSocket feed.
+    Upgrade {
+        /// The protocol the connection speaks.
+        endpoint: Endpoint,
+        /// The `Sec-WebSocket-Accept` value.
+        accept_key: String,
+    },
     /// An error status.
     Reject(Status),
 }
@@ -228,8 +246,10 @@ pub fn route(request: &Request) -> Route {
     if request.method != "GET" {
         return Route::Reject(Status::NotFound);
     }
-    if request.path == WEBSOCKET_PATH {
-        return upgrade_route(request);
+    match request.path.as_str() {
+        WEBSOCKET_PATH => return upgrade_route(request, Endpoint::WebV1),
+        WIRE_PATH => return upgrade_route(request, Endpoint::Wire),
+        _ => {}
     }
     STATIC_FILES
         .iter()
@@ -243,7 +263,7 @@ pub fn route(request: &Request) -> Route {
 /// read it through the user's browser: a request with an `Origin` header
 /// is accepted only when the origin's host is the `Host` it was sent to.
 /// Clients that send no `Origin` (not browsers) are accepted.
-fn upgrade_route(request: &Request) -> Route {
+fn upgrade_route(request: &Request, endpoint: Endpoint) -> Route {
     let valid = request.header_has_token("Upgrade", "websocket")
         && request.header_has_token("Connection", "upgrade")
         && request.header("Sec-WebSocket-Version") == Some(WEBSOCKET_VERSION);
@@ -255,7 +275,10 @@ fn upgrade_route(request: &Request) -> Route {
     {
         return Route::Reject(Status::Forbidden);
     }
-    Route::Upgrade(derive_accept_key(key.as_bytes()))
+    Route::Upgrade {
+        endpoint,
+        accept_key: derive_accept_key(key.as_bytes()),
+    }
 }
 
 /// Whether an `Origin` (`scheme://host[:port]`) names the `Host` header's
@@ -319,8 +342,12 @@ mod tests {
     }
 
     fn upgrade_request(extra: &str) -> String {
+        upgrade_request_to("/ws", extra)
+    }
+
+    fn upgrade_request_to(path: &str, extra: &str) -> String {
         format!(
-            "GET /ws HTTP/1.1\r\nHost: scanner.lan:8080\r\nUpgrade: websocket\r\n\
+            "GET {path} HTTP/1.1\r\nHost: scanner.lan:8080\r\nUpgrade: websocket\r\n\
              Connection: keep-alive, Upgrade\r\nSec-WebSocket-Key: {SAMPLE_KEY}\r\n\
              Sec-WebSocket-Version: 13\r\n{extra}\r\n"
         )
@@ -424,14 +451,32 @@ mod tests {
     fn valid_upgrade_gets_the_rfc_accept_key() {
         assert_eq!(
             route(&request(&upgrade_request(""))),
-            Route::Upgrade(SAMPLE_ACCEPT.into())
+            Route::Upgrade {
+                endpoint: Endpoint::WebV1,
+                accept_key: SAMPLE_ACCEPT.into()
+            }
         );
+    }
+
+    #[test]
+    fn wire_path_upgrades_to_the_wire_protocol_under_the_same_origin_rule() {
+        assert_eq!(
+            route(&request(&upgrade_request_to("/wire", ""))),
+            Route::Upgrade {
+                endpoint: Endpoint::Wire,
+                accept_key: SAMPLE_ACCEPT.into()
+            }
+        );
+        let cross = upgrade_request_to("/wire", "Origin: http://evil.example\r\n");
+        assert_eq!(route(&request(&cross)), Route::Reject(Status::Forbidden));
+        let plain = "GET /wire HTTP/1.1\r\nHost: scanner.lan\r\n\r\n";
+        assert_eq!(route(&request(plain)), Route::Reject(Status::BadRequest));
     }
 
     #[test]
     fn same_origin_upgrade_is_accepted_and_cross_site_refused() {
         let same = upgrade_request("Origin: http://SCANNER.lan:8080\r\n");
-        assert!(matches!(route(&request(&same)), Route::Upgrade(_)));
+        assert!(matches!(route(&request(&same)), Route::Upgrade { .. }));
         for origin in ["http://evil.example", "http://scanner.lan:9999", "null"] {
             let cross = upgrade_request(&format!("Origin: {origin}\r\n"));
             assert_eq!(

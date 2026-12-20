@@ -297,7 +297,8 @@ impl CallBook {
 
 /// The servers `p25 trunk` runs, fed from one event sink.
 pub struct Servers {
-    /// The TCP wire server (`--serve`).
+    /// The wire feed: with `--serve` its TCP server, and with `--web` the
+    /// feed of the web server's `/wire` clients. Shut down before `web`.
     pub wire: Option<WireSink>,
     /// The web server (`--web`).
     pub web: Option<WebSink>,

@@ -1,9 +1,17 @@
 #!/usr/bin/env node
-// Mock of `p25 trunk --web` (web protocol v1) for exercising the scanner page
-// without a radio. Serves crates/p25/web/ and plays a scripted loop of
-// synthetic calls with tone audio. Node stdlib only; synthetic IDs only.
+// Mock of `p25 trunk --web` for exercising clients without a radio. Serves
+// crates/p25/web/ and plays a scripted loop of synthetic calls with tone
+// audio, over web protocol v1 at /ws (raw PCM) and trunker-wire at /wire
+// (Opus; one frame per binary message, as crates/p25/src/web/wire.rs). Node
+// stdlib only; synthetic IDs only.
 //
 //   node tools/web_mock.mjs [--host 127.0.0.1] [--port 8089]
+//
+// --port 0 picks a free port; the listening line names it.
+//
+// /wire replays the golden frames in clients/packages/protocol/fixtures/:
+// the hello as is, and the audio fixture's Opus packet for every 20 ms of
+// every call, under the call's id and sequence. No Opus encoder needed.
 //
 // Mark "Sheriff Dispatch" P1 in the page to see it preempt Fire Dispatch.
 // Sheriff Tac 4 and Fire Tac 5 are patched into a supergroup (#174) for the
@@ -22,6 +30,15 @@ const WEB = fileURLToPath(new URL('../crates/p25/web/', import.meta.url));
 const FILES = { '/': 'index.html', '/app.js': 'app.js', '/scanner.js': 'scanner.js', '/audio.js': 'audio.js', '/style.css': 'style.css' };
 const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8' };
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const FIXTURES = fileURLToPath(new URL('../clients/packages/protocol/fixtures/', import.meta.url));
+// trunker-wire (crates/wire/src/frame.rs): length:u32 BE (kind + payload) | kind:u8 | payload.
+const WIRE = { hello: 1, event: 2, audio: 3, command: 4, heartbeat: 5 };
+const WIRE_HEADER_BYTES = 5;
+const WIRE_AUDIO_HEADER_BYTES = 12; // call id u64 BE, sequence u32 BE
+const WIRE_HELLO = readFileSync(FIXTURES + 'hello.bin');
+const WIRE_OPUS_PACKET = readFileSync(FIXTURES + 'audio.bin').subarray(WIRE_HEADER_BYTES + WIRE_AUDIO_HEADER_BYTES);
+const WIRE_HEARTBEAT_MS = 15_000;
+const CLOSE_PROTOCOL_ERROR = 1002;
 const MAX_QUEUE_BYTES = 1 << 20;
 const SYSTEM = 'Synthetic County';
 const LOOP_MS = 40_000;
@@ -46,7 +63,8 @@ const SCRIPT = [
   [33000, 6000, PATCH.supergroup, 1303, { patched: PATCH.members }],
 ];
 
-const clients = new Set();
+const clients = new Set(); // web protocol v1 at /ws
+const wireClients = new Set(); // trunker-wire at /wire; socket.targets is null (all audio) or a Set of talkgroups
 const active = new Map();
 let nextCallId = 1;
 
@@ -59,12 +77,38 @@ function frame(opcode, payload) {
   return Buffer.concat([head, payload]);
 }
 
+function forget(socket) { clients.delete(socket); wireClients.delete(socket); }
+
 function send(socket, opcode, payload) {
-  if (socket.writableLength > MAX_QUEUE_BYTES) { socket.destroy(); clients.delete(socket); return; }
+  if (socket.writableLength > MAX_QUEUE_BYTES) { socket.destroy(); forget(socket); return; }
   socket.write(frame(opcode, payload));
 }
 const sendJson = (socket, value) => send(socket, 1, Buffer.from(JSON.stringify(value)));
-const broadcast = (value) => { for (const s of clients) sendJson(s, value); };
+
+function wireFrame(kind, payload) {
+  const out = Buffer.alloc(WIRE_HEADER_BYTES + payload.length);
+  out.writeUInt32BE(1 + payload.length, 0);
+  out[4] = kind;
+  payload.copy(out, WIRE_HEADER_BYTES);
+  return out;
+}
+const sendWire = (socket, bytes) => send(socket, 2, bytes);
+const wireEvent = (value) => wireFrame(WIRE.event, Buffer.from(JSON.stringify(value)));
+
+// Events go to every client; the v1 and wire events have the same JSON.
+function broadcast(value) {
+  for (const s of clients) sendJson(s, value);
+  const event = wireEvent(value);
+  for (const s of wireClients) sendWire(s, event);
+}
+
+function closeWith(socket, code) {
+  const payload = Buffer.alloc(2);
+  payload.writeUInt16BE(code);
+  send(socket, 8, payload);
+  socket.end();
+  forget(socket);
+}
 
 // Minimal client frame parser: answers ping, close and investigate requests
 // (#236), ignores everything else.
@@ -84,10 +128,40 @@ function onClientData(socket, chunk) {
     if (mask) for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i & 3];
     socket.buf = b.subarray(start + len);
     const opcode = b[0] & 0x0f;
-    if (opcode === 8) { send(socket, 8, payload.subarray(0, 2)); socket.end(); clients.delete(socket); return; }
+    if (opcode === 8) { send(socket, 8, payload.subarray(0, 2)); socket.end(); forget(socket); return; }
     if (opcode === 9) send(socket, 10, payload);
-    if (opcode === 1) onClientText(socket, payload.toString());
+    if (socket.wire && (opcode === 1 || opcode === 2)) { if (!onWireMessage(socket, opcode, payload)) return; }
+    else if (opcode === 1) onClientText(socket, payload.toString());
   }
+}
+
+// A /wire client's message: exactly one frame. Commands set its audio
+// subscription; heartbeats and unknown kinds are skipped; text, a broken
+// frame or a server-only kind closes with 1002. Returns false once closed.
+function onWireMessage(socket, opcode, payload) {
+  const length = payload.length >= 4 ? payload.readUInt32BE(0) : 0;
+  if (opcode !== 2 || length === 0 || payload.length !== 4 + length) { closeWith(socket, CLOSE_PROTOCOL_ERROR); return false; }
+  const kind = payload[4];
+  if (kind === WIRE.heartbeat || !Object.values(WIRE).includes(kind)) return true;
+  if (kind !== WIRE.command) { closeWith(socket, CLOSE_PROTOCOL_ERROR); return false; }
+  let command;
+  try { command = JSON.parse(payload.subarray(WIRE_HEADER_BYTES).toString()); } catch { return true; }
+  if (command?.type === 'subscribe_all') socket.targets = null;
+  else if (command?.type === 'subscribe' && Array.isArray(command.targets)) {
+    socket.targets = new Set(command.targets.filter((t) => t?.system === SYSTEM).map((t) => t.talkgroup));
+  }
+  return true;
+}
+
+const wantsAudio = (socket, start) => socket.targets === null
+  || [start.talkgroup, ...(start.patched_talkgroups ?? [])].some((talkgroup) => socket.targets.has(talkgroup));
+
+function wireAudio(call, sequence) {
+  const payload = Buffer.alloc(WIRE_AUDIO_HEADER_BYTES + WIRE_OPUS_PACKET.length);
+  payload.writeBigUInt64BE(BigInt(call.start.call_id), 0);
+  payload.writeUInt32BE(sequence, 8);
+  WIRE_OPUS_PACKET.copy(payload, WIRE_AUDIO_HEADER_BYTES);
+  return wireFrame(WIRE.audio, payload);
 }
 
 // Saves are not written anywhere: every second request is refused, so the
@@ -113,14 +187,25 @@ const server = createServer((req, res) => {
 
 server.on('upgrade', (req, socket) => {
   const key = req.headers['sec-websocket-key'];
-  if (req.url !== '/ws' || !key || (req.headers.upgrade ?? '').toLowerCase() !== 'websocket') { socket.destroy(); return; }
+  const path = req.url.split('?')[0];
+  if (!['/ws', '/wire'].includes(path) || !key || (req.headers.upgrade ?? '').toLowerCase() !== 'websocket') { socket.destroy(); return; }
   const accept = createHash('sha1').update(key + WS_GUID).digest('base64');
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   socket.setNoDelay(true);
   socket.buf = Buffer.alloc(0);
   socket.on('data', (chunk) => onClientData(socket, chunk));
-  socket.on('close', () => clients.delete(socket));
-  socket.on('error', () => clients.delete(socket));
+  socket.on('close', () => forget(socket));
+  socket.on('error', () => forget(socket));
+  if (path === '/wire') {
+    // Hello, then the replay of open patches and calls, as the engine does.
+    socket.wire = true;
+    socket.targets = null;
+    sendWire(socket, WIRE_HELLO);
+    sendWire(socket, wireEvent(PATCH));
+    for (const call of active.values()) sendWire(socket, wireEvent(call.start));
+    wireClients.add(socket);
+    return;
+  }
   sendJson(socket, { type: 'hello', protocol: 'trunker-web', version: 1, system: SYSTEM,
     audio: { codec: 'pcm_s16le', sample_rate: 8000, channels: 1, frame_ms: 20 },
     investigate: { enabled: true, window_s: 120 } });
@@ -170,11 +255,23 @@ setInterval(() => {
   for (; nextBlockAt <= now; nextBlockAt += 20) {
     for (const call of active.values()) {
       if (call.start.encrypted) continue; // never any audio for an encrypted call
+      const sequence = call.seq;
       const block = audioBlock(call);
       for (const s of clients) send(s, 2, block);
+      const listeners = [...wireClients].filter((s) => wantsAudio(s, call.start));
+      if (listeners.length > 0) {
+        const audio = wireAudio(call, sequence);
+        for (const s of listeners) sendWire(s, audio);
+      }
     }
   }
 }, 5);
-setInterval(() => { for (const s of clients) send(s, 9, Buffer.alloc(0)); }, 10_000);
+setInterval(() => { for (const s of [...clients, ...wireClients]) send(s, 9, Buffer.alloc(0)); }, 10_000);
+// The engine sends a heartbeat after 15 s idle; the mock is never idle long, so it just sends one every 15 s.
+const WIRE_HEARTBEAT = wireFrame(WIRE.heartbeat, Buffer.alloc(0));
+setInterval(() => { for (const s of wireClients) sendWire(s, WIRE_HEARTBEAT); }, WIRE_HEARTBEAT_MS);
 
-server.listen(PORT, HOST, () => console.log(`web mock: http://${HOST}:${PORT}/ (${SYSTEM}, ${LOOP_MS / 1000} s loop)`));
+server.listen(PORT, HOST, () => {
+  const { port } = server.address();
+  console.log(`web mock: http://${HOST}:${port}/ (${SYSTEM}, ${LOOP_MS / 1000} s loop; trunker-wire at /wire)`);
+});

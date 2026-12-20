@@ -1234,8 +1234,9 @@ Wideband IQ @ input sample rate (e.g. 6 MS/s, covering 851.05–853.90 MHz)
                                     │
            ┌────────────────────────┼─────────────────────────┐
            ▼                        ▼                         ▼
-    JSON lines (stdout)      wire server (--serve)      call recorder
-    → p25 monitor, jq        → p25 listen clients       (--output-dir)
+    JSON lines (stdout)      wire feed: --serve (TCP),  call recorder
+    → p25 monitor, jq        --web /wire (WebSocket)    (--output-dir)
+                             → p25 listen, web clients
 
 Each voice channel:
   - A channelizer tap at the channel's offset makes its IF on the main

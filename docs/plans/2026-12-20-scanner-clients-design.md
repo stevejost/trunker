@@ -143,6 +143,35 @@ One client protocol: **trunker-wire over WebSocket, one binary message per
 frame**, Opus audio. Web protocol v1 (raw PCM to every client) retires once
 the React app plays Opus.
 
+**Framing on WebSocket (#250, done).** `--web` serves it at `/wire`. Each
+binary message is one whole wire frame, length prefix and kind byte
+included: byte for byte what `--serve` writes on TCP, so there is one codec
+(and one set of golden fixtures, `clients/packages/protocol/fixtures/`) for
+both transports. Client commands travel the same way. A text message, or a
+binary one that is not exactly one frame, is a protocol violation and
+closes the connection (WebSocket close code 1002); a message longer than
+the largest frame closes it with 1009. The server also sends the wire
+heartbeat frame after 15 s idle, so a browser client, which cannot see
+WebSocket pings, can detect a dead server. Servers accept heartbeat frames
+from clients too and ignore them, so a client or gateway may send its own
+keepalive. `tools/web_mock.mjs` serves `/wire` as well, from the golden
+fixtures, and the protocol package's tests decode it.
+
+**One feed for both transports.** `--serve`'s TCP clients and `/wire`'s
+WebSocket clients register in the same hub (`crates/p25/src/hub.rs`):
+the same hello, replay of open patches, alerts and calls to late joiners,
+subscriptions (`hub::apply_frame`), bounded per-client queues and dropping
+of a lagging client. Each frame is encoded once and its bytes shared, so
+Opus runs once per call whichever transports are on. `--web` runs the wire
+feed even without `--serve`, and a call's audio is encoded only while some
+client subscribes to it; a call nobody hears loses its encoder, so a
+later subscriber gets a fresh Opus stream.
+
+The per-client queue (240 frames, about 0.45 s of every call's audio at
+SRRCS's peak) was sized for wired TCP clients. A phone on Wi-Fi that
+stalls longer is dropped and reconnects. Measure it with a phone before
+#252 settles on a size (time-based, or larger for WebSocket clients).
+
 Additions the protocol needs (each a new frame kind or `Command`/`Event`
 variant, so older peers skip it):
 
@@ -159,9 +188,32 @@ variant, so older peers skip it):
   and, later, commands such as retune (#25).
 
 **TypeScript types are generated from the Rust types** in `trunker-wire`
-with ts-rs (decided 2026-12-20: a derive on the wire types, and a test that
-fails when the checked-in TypeScript is stale), so a protocol change is one
-PR that updates both sides.
+with ts-rs (decided 2026-12-20; #246, done), so a protocol change is one PR
+that updates both sides. `clients/packages/protocol` holds:
+
+- `src/generated/`: one file per wire type, plus `constants.ts` (protocol
+  name and version, heartbeat interval, maximum frame length, frame kind
+  bytes, audio format). A unit test in `crates/wire` fails when the
+  checked-in files differ from a fresh generation.
+- `src/framing.ts`: the frame codec, mirroring `crates/wire/src/frame.rs`:
+  read a frame from a message or a stream, decode it by kind, encode a
+  command with serde's key order so its bytes match Rust's. Unknown frame
+  kinds decode as `unknown` and event types newer than the package as
+  `unknown_event`, both for the caller to skip, so `Event` stays exact and
+  a client's `switch` over it can be exhaustive. A newer call end reason
+  reads as `"unknown"`.
+- Tests that decode every golden fixture byte for byte, re-encode it, and
+  check each fixture's JSON against its generated type, and that decode
+  the mock's `/wire`.
+
+The bindings describe the JSON as `JSON.parse` returns it: 64-bit integers
+(call ids, hertz, Unix milliseconds) are `number`, fields the server omits
+when empty are optional (`?:`), as are the `call_start` fields older
+servers left out. `Event::Unknown` is left out (the codec's
+`unknown_event` stands for it); `CallEndReason::Unknown` is `"unknown"`.
+The wire JSON did not change. Bare integers in Rust get TypeScript names (`TalkgroupId`,
+`UnitId`, `Frequency`, `TimestampMs`; `CallId` is already a Rust newtype)
+through `#[ts(as = ...)]`, so the Rust API is unchanged too.
 
 **Browser Opus decoding** needs a spike: WebCodecs `AudioDecoder` where the
 browser supports Opus in it, else a WASM decoder. The spike must cover
@@ -334,7 +386,27 @@ them, not just the clients:
 
 ## Toolchain impact
 
-- CLAUDE.md's gates gain `pnpm install`, `pnpm -r build` and `pnpm -r test`.
+- CLAUDE.md's gates gain `pnpm -C clients install --frozen-lockfile`,
+  `pnpm -C clients -r typecheck` and `pnpm -C clients -r test` (#245; a
+  `build` gate joins when `scanner-web` exists). Until #245's hosted CI
+  workflow lands, the local gates are the gates: "CI fails" in the client
+  issues means they fail.
+- **Node runs TypeScript directly** (type stripping, Node 22.18+), so
+  packages need no build step for their tests, and `tsc` only checks
+  (`noEmit`). The price: only erasable syntax (`erasableSyntaxOnly`), and
+  relative imports name the `.ts` file. TypeScript and `@types/node` are
+  pinned exactly; pnpm is pinned with `packageManager`, and Node 22 with
+  `clients/.nvmrc`.
+- **ts-rs, not schemars plus a JSON Schema generator** (#246): one derive
+  on the types that already define the JSON, which reads their `serde`
+  attributes, so there is no intermediate schema and no second tool to
+  pin. It is a dev-dependency used only under `cfg(test)`, so
+  `trunker-wire` gains no dependency for its users (the WASM and desktop
+  clients included). `CallId` is a plain newtype, which serde_json writes
+  as its number, so ts-rs reads every serde attribute on the wire types
+  and the wire crate's tests build without warnings. The generated files
+  and fixtures are checked out with LF line endings (`.gitattributes`), so
+  the byte-for-byte staleness tests pass on Windows too.
 - `--web` embeds the built `scanner-web` bundle through a `web-ui` Cargo
   feature that embeds `clients/apps/scanner-web/dist` and fails the build
   with a clear message if it is missing. Decided 2026-12-20: the feature is
@@ -343,7 +415,9 @@ them, not just the clients:
   by default when the vanilla page retires. `dist/` is built, never checked
   in.
 - `tools/web_mock.mjs` stays the no-radio development server: it serves
-  synthetic calls over the new protocol.
+  synthetic calls over web protocol v1 at `/ws` and trunker-wire at
+  `/wire`, replaying the golden fixtures' hello and Opus packet, so it
+  needs no Opus encoder.
 
 ## Phases
 

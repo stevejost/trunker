@@ -11,3 +11,8 @@ license = "MIT OR Apache-2.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+
+[dev-dependencies]
+# Generates clients/packages/protocol/src/generated/ (src/typescript.rs). Used
+# only in test builds, so the crate's users never compile it.
+ts-rs = "12.0.1"

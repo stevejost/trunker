@@ -12,22 +12,43 @@
 //! | 2    | server -> client | [`Event`] as JSON                               |
 //! | 3    | server -> client | [`AudioPacket`]: call id, sequence, Opus packet |
 //! | 4    | client -> server | [`Command`] as JSON                             |
-//! | 5    | server -> client | Heartbeat on an idle connection; empty, ignored |
+//! | 5    | either           | Heartbeat on an idle connection; empty, ignored |
 //!
 //! Receivers skip frames of any other kind ([`FrameKind::Unknown`]), so
 //! later revisions can add kinds without breaking older peers.
 //!
-//! The same byte stream works over a pipe, TCP, or one WebSocket binary
-//! message per frame.
+//! # Transports
+//!
+//! There is one codec for every transport:
+//!
+//! - **TCP** (`p25 trunk --serve`): the frames back to back on the stream,
+//!   read with [`read_frame`].
+//! - **WebSocket** (`p25 trunk --web`, path `/wire`): each binary message
+//!   carries exactly one frame, length prefix and kind byte included, so a
+//!   message's bytes are the very bytes the TCP stream carries for the same
+//!   frame. Decode one with [`Frame::from_message`]. Client commands go the
+//!   same way, one per binary message. Text messages are not part of the
+//!   protocol: a server closes the connection on one. The length prefix is
+//!   redundant on a WebSocket, but keeping it means one encoder, one
+//!   decoder and one set of test fixtures for both transports.
+//!
+//! On either transport the server sends a heartbeat after
+//! [`HEARTBEAT_INTERVAL_MS`] with no other frame, so a client that hears
+//! nothing for a few intervals can treat the server as gone and reconnect.
+//! A client may send heartbeats too, where it cannot send WebSocket pings;
+//! servers ignore them. Any other server-to-client kind from a client is a
+//! protocol violation.
 
 mod error;
 mod frame;
 mod message;
+#[cfg(test)]
+mod typescript;
 
 pub use error::WireError;
 pub use frame::{Frame, FrameKind, MAX_FRAME_LENGTH, read_frame, write_frame};
 pub use message::{
     AUDIO_CHANNELS, AUDIO_CODEC, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ,
-    AudioFormat, AudioPacket, CallEndReason, CallId, ClearTheAir, Command, Event, Hello,
-    PROTOCOL_NAME, PROTOCOL_VERSION, Patch, Target,
+    AudioFormat, AudioPacket, CallEndReason, CallId, ClearTheAir, Command, Event,
+    HEARTBEAT_INTERVAL_MS, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, Patch, Target,
 };

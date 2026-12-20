@@ -1,0 +1,6 @@
+# Files the crates/wire tests compare byte for byte with a fresh generation:
+# keep them LF on every checkout (Git for Windows defaults to CRLF), and
+# never convert the binary fixtures.
+clients/packages/protocol/src/generated/** text eol=lf
+clients/packages/protocol/fixtures/*.json text eol=lf
+clients/packages/protocol/fixtures/*.bin binary
