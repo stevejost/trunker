@@ -1,0 +1,218 @@
+// The trunker-wire frame codec, mirroring crates/wire/src/frame.rs and the
+// audio payload in crates/wire/src/message.rs:
+//
+//   frame := length:u32 (big-endian, counts kind + payload) | kind:u8 | payload
+//
+// A WebSocket binary message carries exactly one frame (frameFromMessage);
+// a TCP stream carries them back to back (readFrame). The bytes are the
+// same on both transports.
+
+import type { AudioPacket, Command, Event, Hello } from "./generated/index.ts";
+import { FRAME_KIND, MAX_FRAME_LENGTH } from "./generated/constants.ts";
+
+/** Size of the big-endian length prefix in bytes. */
+const LENGTH_PREFIX_BYTES = 4;
+
+/** Size of the kind byte that follows the length prefix. */
+const KIND_BYTES = 1;
+
+/** Size of the call id at the start of an audio payload, in bytes. */
+const CALL_ID_BYTES = 8;
+
+/** Size of the sequence number after the call id, in bytes. */
+const SEQUENCE_BYTES = 4;
+
+/** Size of the fixed audio header: call id + sequence. */
+const AUDIO_HEADER_BYTES = CALL_ID_BYTES + SEQUENCE_BYTES;
+
+/** What went wrong, one code per `WireError` variant in crates/wire. */
+export type WireErrorCode =
+  | "truncated"
+  | "frame_too_long"
+  | "frame_too_short"
+  | "trailing_bytes"
+  | "json"
+  | "audio_too_short"
+  | "call_id_too_large";
+
+/** An error reading, writing or decoding a wire frame. */
+export class WireError extends Error {
+  readonly code: WireErrorCode;
+
+  constructor(code: WireErrorCode, message: string) {
+    super(message);
+    this.name = "WireError";
+    this.code = code;
+  }
+}
+
+/** One frame: its kind byte and raw payload. */
+export type Frame = {
+  /** The kind byte; see `FRAME_KIND`. Other values are kinds added by a later revision. */
+  kind: number;
+  /** Payload bytes, excluding the length prefix and kind byte. */
+  payload: Uint8Array;
+};
+
+/**
+ * A decoded frame. A frame of a kind this version does not know is
+ * `unknown`: receivers skip it, as the protocol's forward-compatibility
+ * rule requires.
+ *
+ * Event types and call end reasons newer than this package also arrive,
+ * as they are: switch on them with a default that ignores the rest.
+ */
+export type Message =
+  | { kind: "hello"; hello: Hello }
+  | { kind: "event"; event: Event }
+  | { kind: "audio"; audio: AudioPacket }
+  | { kind: "command"; command: Command }
+  | { kind: "heartbeat" }
+  | { kind: "unknown"; kindByte: number };
+
+/**
+ * Read one frame starting at `offset`. Returns the frame and the offset
+ * just past it, so a stream of frames can be read in a loop.
+ *
+ * Throws `truncated` when the bytes end inside the frame; a stream reader
+ * keeps the bytes and waits for more. The payload is a view into `bytes`,
+ * not a copy.
+ */
+export function readFrame(bytes: Uint8Array, offset = 0): { frame: Frame; end: number } {
+  const available = bytes.length - offset;
+  if (available < LENGTH_PREFIX_BYTES) {
+    throw truncated(LENGTH_PREFIX_BYTES, available);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset + offset, available);
+  const length = view.getUint32(0);
+  if (length === 0) {
+    throw new WireError("frame_too_short", `frame length ${length} is too short to contain a kind byte`);
+  }
+  if (length > MAX_FRAME_LENGTH) {
+    throw new WireError("frame_too_long", `frame length ${length} exceeds maximum ${MAX_FRAME_LENGTH} bytes`);
+  }
+  const frameBytes = LENGTH_PREFIX_BYTES + length;
+  if (available < frameBytes) {
+    throw truncated(frameBytes, available);
+  }
+  const kindAt = offset + LENGTH_PREFIX_BYTES;
+  const end = offset + frameBytes;
+  // The bounds check above guarantees the kind byte exists.
+  const kind = bytes[kindAt] ?? 0;
+  return { frame: { kind, payload: bytes.subarray(kindAt + KIND_BYTES, end) }, end };
+}
+
+/**
+ * Decode a message that holds exactly one frame, such as one WebSocket
+ * binary message. Bytes after the frame's end are `trailing_bytes`.
+ */
+export function frameFromMessage(message: Uint8Array): Frame {
+  const { frame, end } = readFrame(message);
+  if (end !== message.length) {
+    const extra = message.length - end;
+    throw new WireError("trailing_bytes", `${extra} bytes after the end of the frame; a message holds exactly one frame`);
+  }
+  return frame;
+}
+
+/** Encode one frame: length prefix, kind byte, payload. */
+export function encodeFrame(kind: number, payload: Uint8Array): Uint8Array {
+  const length = payload.length + KIND_BYTES;
+  if (length > MAX_FRAME_LENGTH) {
+    throw new WireError("frame_too_long", `frame length ${length} exceeds maximum ${MAX_FRAME_LENGTH} bytes`);
+  }
+  const bytes = new Uint8Array(LENGTH_PREFIX_BYTES + length);
+  new DataView(bytes.buffer).setUint32(0, length);
+  bytes[LENGTH_PREFIX_BYTES] = kind;
+  bytes.set(payload, LENGTH_PREFIX_BYTES + KIND_BYTES);
+  return bytes;
+}
+
+/** Decode a frame's payload by its kind. */
+export function decodeFrame(frame: Frame): Message {
+  switch (frame.kind) {
+    case FRAME_KIND.hello:
+      return { kind: "hello", hello: parseJson(frame.payload) as Hello };
+    case FRAME_KIND.event:
+      return { kind: "event", event: parseTagged(frame.payload) as Event };
+    case FRAME_KIND.audio:
+      return { kind: "audio", audio: decodeAudio(frame.payload) };
+    case FRAME_KIND.command:
+      return { kind: "command", command: parseTagged(frame.payload) as Command };
+    case FRAME_KIND.heartbeat:
+      return { kind: "heartbeat" };
+    default:
+      return { kind: "unknown", kindByte: frame.kind };
+  }
+}
+
+/** Decode an audio payload: call id (u64), sequence (u32), Opus packet. */
+export function decodeAudio(payload: Uint8Array): AudioPacket {
+  if (payload.length < AUDIO_HEADER_BYTES) {
+    throw new WireError("audio_too_short", `audio payload is ${payload.length} bytes, need at least ${AUDIO_HEADER_BYTES}`);
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.length);
+  const callId = view.getBigUint64(0);
+  // Event JSON carries call ids as numbers, so ids past 2^53 could not be
+  // matched to their call. The engine counts calls from 1.
+  if (callId > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new WireError("call_id_too_large", `call id ${callId} exceeds ${Number.MAX_SAFE_INTEGER}`);
+  }
+  return {
+    call_id: Number(callId),
+    sequence: view.getUint32(CALL_ID_BYTES),
+    data: payload.subarray(AUDIO_HEADER_BYTES),
+  };
+}
+
+/**
+ * Encode a command as one frame, byte for byte as the Rust side encodes
+ * it (serde's field order).
+ */
+export function encodeCommand(command: Command): Uint8Array {
+  return encodeFrame(FRAME_KIND.command, new TextEncoder().encode(commandJson(command)));
+}
+
+/** A command's JSON, with the keys in the order serde writes them. */
+function commandJson(command: Command): string {
+  switch (command.type) {
+    case "subscribe": {
+      const targets = command.targets.map(({ system, talkgroup }) => ({ system, talkgroup }));
+      return JSON.stringify({ type: command.type, targets });
+    }
+    case "subscribe_all":
+      return JSON.stringify({ type: command.type });
+    default: {
+      // A command added in crates/wire fails to typecheck here.
+      const unhandled: never = command;
+      throw new TypeError(`unknown command ${JSON.stringify(unhandled)}`);
+    }
+  }
+}
+
+/** Parse a JSON payload that must be an object. */
+function parseJson(payload: Uint8Array): Record<string, unknown> {
+  let value: unknown;
+  try {
+    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(payload));
+  } catch (error) {
+    throw new WireError("json", `invalid JSON payload: ${String(error)}`);
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new WireError("json", "invalid JSON payload: not an object");
+  }
+  return value as Record<string, unknown>;
+}
+
+/** Parse an event or command: an object with a string `type`. */
+function parseTagged(payload: Uint8Array): Record<string, unknown> {
+  const value = parseJson(payload);
+  if (typeof value["type"] !== "string") {
+    throw new WireError("json", "invalid JSON payload: missing field `type`");
+  }
+  return value;
+}
+
+function truncated(needed: number, available: number): WireError {
+  return new WireError("truncated", `frame needs ${needed} bytes, ${available} available`);
+}

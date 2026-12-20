@@ -39,6 +39,8 @@
 mod error;
 mod frame;
 mod message;
+#[cfg(test)]
+mod typescript;
 
 pub use error::WireError;
 pub use frame::{Frame, FrameKind, MAX_FRAME_LENGTH, read_frame, write_frame};

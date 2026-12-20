@@ -178,9 +178,28 @@ variant, so older peers skip it):
   and, later, commands such as retune (#25).
 
 **TypeScript types are generated from the Rust types** in `trunker-wire`
-with ts-rs (decided 2026-12-20: a derive on the wire types, and a test that
-fails when the checked-in TypeScript is stale), so a protocol change is one
-PR that updates both sides.
+with ts-rs (decided 2026-12-20; #246, done), so a protocol change is one PR
+that updates both sides. `clients/packages/protocol` holds:
+
+- `src/generated/`: one file per wire type, plus `constants.ts` (protocol
+  name and version, heartbeat interval, maximum frame length, frame kind
+  bytes, audio format). A unit test in `crates/wire` fails when the
+  checked-in files differ from a fresh generation.
+- `src/framing.ts`: the frame codec, mirroring `crates/wire/src/frame.rs`:
+  read a frame from a message or a stream, decode it by kind, encode a
+  command with serde's key order so its bytes match Rust's. Unknown frame
+  kinds decode as `unknown` for the caller to skip; newer event types and
+  end reasons pass through, so a client's `switch` needs a default.
+- Tests that decode every golden fixture byte for byte, re-encode it, and
+  check each fixture's JSON against its generated type.
+
+The bindings describe the JSON as `JSON.parse` returns it: 64-bit integers
+(call ids, hertz, Unix milliseconds) are `number`, fields the server omits
+when empty are optional (`?:`), and the variants servers never send
+(`Event::Unknown`, `CallEndReason::Unknown`) are left out. The wire JSON
+did not change. Bare integers in Rust get TypeScript names (`TalkgroupId`,
+`UnitId`, `Frequency`, `TimestampMs`; `CallId` is already a Rust newtype)
+through `#[ts(as = ...)]`, so the Rust API is unchanged too.
 
 **Browser Opus decoding** needs a spike: WebCodecs `AudioDecoder` where the
 browser supports Opus in it, else a WASM decoder. The spike must cover
@@ -353,7 +372,24 @@ them, not just the clients:
 
 ## Toolchain impact
 
-- CLAUDE.md's gates gain `pnpm install`, `pnpm -r build` and `pnpm -r test`.
+- CLAUDE.md's gates gain `pnpm -C clients install --frozen-lockfile`,
+  `pnpm -C clients -r typecheck` and `pnpm -C clients -r test` (#245; a
+  `build` gate joins when `scanner-web` exists). The repository has no
+  hosted CI, so "CI fails" in the client issues means these local gates
+  fail.
+- **Node runs TypeScript directly** (type stripping, Node 22.18+), so
+  packages need no build step for their tests, and `tsc` only checks
+  (`noEmit`). The price: only erasable syntax (`erasableSyntaxOnly`), and
+  relative imports name the `.ts` file. TypeScript and `@types/node` are
+  pinned exactly; pnpm is pinned with `packageManager`.
+- **ts-rs, not schemars plus a JSON Schema generator** (#246): one derive
+  on the types that already define the JSON, which reads their `serde`
+  attributes, so there is no intermediate schema and no second tool to
+  pin. It is a dev-dependency used only under `cfg(test)`, so
+  `trunker-wire` gains no dependency for its users (the WASM and desktop
+  clients included). The one attribute it does not read,
+  `#[serde(transparent)]` on `CallId`, produces the same binding anyway
+  and is reported as a build warning in the wire crate's tests.
 - `--web` embeds the built `scanner-web` bundle through a `web-ui` Cargo
   feature that embeds `clients/apps/scanner-web/dist` and fails the build
   with a clear message if it is missing. Decided 2026-12-20: the feature is
@@ -362,7 +398,10 @@ them, not just the clients:
   by default when the vanilla page retires. `dist/` is built, never checked
   in.
 - `tools/web_mock.mjs` stays the no-radio development server: it serves
-  synthetic calls over the new protocol.
+  synthetic calls over the new protocol. Not yet: it still speaks only web
+  protocol v1, and needs an Opus encoder (or canned Opus packets) before it
+  can serve `/wire`. That is the remainder of #250, needed by #252's
+  connection tests at the latest.
 
 ## Phases
 

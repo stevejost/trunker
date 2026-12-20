@@ -15,3 +15,6 @@ thiserror = "2"
 [dev-dependencies]
 # The golden-fixture test checks its Opus packet decodes.
 opus = "0.3"
+# Generates clients/packages/protocol/src/generated/ (src/typescript.rs). Used
+# only in test builds, so the crate's users never compile it.
+ts-rs = "12.0.1"

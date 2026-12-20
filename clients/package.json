@@ -1,0 +1,14 @@
+{
+  "name": "trunker-clients",
+  "private": true,
+  "description": "trunker's TypeScript clients: one pnpm workspace",
+  "license": "MIT OR Apache-2.0",
+  "packageManager": "pnpm@12.16.1",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test"
+  }
+}

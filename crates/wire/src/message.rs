@@ -65,33 +65,40 @@ pub const AUDIO_FRAME_SAMPLES: usize =
 
 /// Engine-assigned identifier for one call, unique per server run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(transparent)]
 pub struct CallId(pub u64);
 
 /// Something a client can subscribe to: a talkgroup on a named system.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct Target {
     /// Operator-assigned system name, such as `"srrcs"`.
     pub system: String,
     /// Talkgroup number (protocol-agnostic width).
+    #[cfg_attr(test, ts(as = "crate::typescript::TalkgroupId"))]
     pub talkgroup: u32,
 }
 
 /// A supergroup patch (#174): talkgroups the system has patched together,
 /// whose calls it grants to the supergroup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct Patch {
     /// Operator-assigned system name.
     pub system: String,
     /// The talkgroup the patch's calls are granted to: their
     /// `call_start` talkgroup.
+    #[cfg_attr(test, ts(as = "crate::typescript::TalkgroupId"))]
     pub supergroup: u32,
     /// The patched talkgroups, ascending. On SRRCS the supergroup is one
     /// of them. In `patch_ended`, those the patch last had.
+    #[cfg_attr(test, ts(as = "Vec<crate::typescript::TalkgroupId>"))]
     pub members: Vec<u32>,
     /// Wall-clock time of the change in milliseconds since the Unix
     /// epoch. A `patch_started` replayed to a client that joins later
     /// keeps the time the patch started, with its current members.
+    #[cfg_attr(test, ts(as = "crate::typescript::TimestampMs"))]
     pub timestamp_ms: u64,
 }
 
@@ -99,10 +106,12 @@ pub struct Patch {
 /// sending its periodic alert tone to hold the talkgroup clear. The beeps
 /// themselves are ordinary calls on the talkgroup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct ClearTheAir {
     /// Operator-assigned system name.
     pub system: String,
     /// The talkgroup held clear.
+    #[cfg_attr(test, ts(as = "crate::typescript::TalkgroupId"))]
     pub talkgroup: u32,
     /// Beeps heard in the alert: 1 in `clear_the_air_started`, all of
     /// them in `clear_the_air_ended`.
@@ -110,11 +119,13 @@ pub struct ClearTheAir {
     /// Wall-clock time of the change in milliseconds since the Unix
     /// epoch. A `clear_the_air_started` replayed to a client that joins
     /// later keeps the time the alert started.
+    #[cfg_attr(test, ts(as = "crate::typescript::TimestampMs"))]
     pub timestamp_ms: u64,
 }
 
 /// Audio encoding used by every [`AudioPacket`] on a connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct AudioFormat {
     /// Codec name; currently always [`AUDIO_CODEC`].
     pub codec: String,
@@ -141,6 +152,7 @@ impl AudioFormat {
 
 /// First frame the server sends on every connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct Hello {
     /// Always [`PROTOCOL_NAME`].
     pub protocol: String,
@@ -156,6 +168,7 @@ pub struct Hello {
 /// revision deserializes as [`CallEndReason::Unknown`], so the call still
 /// ends on clients that predate it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(rename_all = "snake_case"))]
 pub enum CallEndReason {
     /// The radio sent an end-of-transmission terminator.
     Terminator,
@@ -164,6 +177,7 @@ pub enum CallEndReason {
     /// A new call replaced this one on the same channel.
     Displaced,
     /// A reason this version does not know. Servers never send it.
+    #[cfg_attr(test, ts(skip))]
     Unknown,
 }
 
@@ -206,6 +220,7 @@ impl<'de> Deserialize<'de> for CallEndReason {
 /// An event type added by a later protocol revision deserializes as
 /// [`Event::Unknown`], which clients ignore.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     /// A call started producing audio.
@@ -215,14 +230,18 @@ pub enum Event {
         /// Operator-assigned system name.
         system: String,
         /// Talkgroup number.
+        #[cfg_attr(test, ts(as = "crate::typescript::TalkgroupId"))]
         talkgroup: u32,
         /// Transmitting unit, when the protocol reports one.
+        #[cfg_attr(test, ts(as = "Option<crate::typescript::UnitId>"))]
         source: Option<u32>,
         /// Voice channel receive frequency in hertz.
+        #[cfg_attr(test, ts(as = "crate::typescript::Frequency"))]
         frequency_hz: u64,
         /// TDMA timeslot, or `None` on FDMA channels.
         slot: Option<u8>,
         /// Wall-clock start time in milliseconds since the Unix epoch.
+        #[cfg_attr(test, ts(as = "crate::typescript::TimestampMs"))]
         timestamp_ms: u64,
         /// Whether the call is encrypted. Encrypted calls carry no audio;
         /// trunker never decrypts. Absent (false) from older servers.
@@ -240,6 +259,7 @@ pub enum Event {
         /// Absent (empty) otherwise, and from older servers. A client
         /// following a member talkgroup should take the call.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(test, ts(as = "Vec<crate::typescript::TalkgroupId>"))]
         patched_talkgroups: Vec<u32>,
     },
     /// Something about a started call changed. Only the changed fields
@@ -254,13 +274,16 @@ pub enum Event {
         call_id: CallId,
         /// New transmitting unit; never 0.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(as = "Option<crate::typescript::UnitId>", optional))]
         source: Option<u32>,
         /// New emergency label.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
         emergency: Option<bool>,
         /// New encryption label. A call that becomes encrypted sends no
         /// more audio.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
         encrypted: Option<bool>,
     },
     /// A call ended; no more audio will arrive for it.
@@ -272,6 +295,7 @@ pub enum Event {
         /// Number of voice frames the call carried.
         frame_count: u32,
         /// Wall-clock end time in milliseconds since the Unix epoch.
+        #[cfg_attr(test, ts(as = "crate::typescript::TimestampMs"))]
         timestamp_ms: u64,
     },
     /// The system patched talkgroups into a supergroup (#174). Sent when
@@ -292,11 +316,13 @@ pub enum Event {
     /// An event type this version does not know; its fields are dropped.
     /// Servers never send it.
     #[serde(other)]
+    #[cfg_attr(test, ts(skip))]
     Unknown,
 }
 
 /// A client-to-server request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
     /// Receive audio only for these targets (replaces any prior choice).
@@ -310,12 +336,14 @@ pub enum Command {
 
 /// One encoded audio packet belonging to a call.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct AudioPacket {
     /// Call this packet belongs to.
     pub call_id: CallId,
     /// Packet index within the call, starting at 0.
     pub sequence: u32,
     /// Encoded audio in the connection's [`AudioFormat`].
+    #[cfg_attr(test, ts(type = "Uint8Array"))]
     pub data: Vec<u8>,
 }
 
