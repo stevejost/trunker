@@ -34,7 +34,7 @@ own ABBA measurement (docs/TUNING.md).
 
 ## Scoreboard
 
-trunker is main 808a962. Each recording's full scoreboard is
+trunker is main 78dbb46 (2026-12-19, after #240). Each recording's full scoreboard is
 `benchmark/<recording>.md`, with the same figures in `.json`. "Shared LDUs"
 are the LDUs trunker and that competitor both recovered.
 
@@ -67,13 +67,16 @@ What it shows:
   TSBKs of trunker. DSD-FME misses 1% to 43%; it does worst on the weak CC
   recording. trunker's 3 TSBKs on CC that no other decoder has sit at the
   two ends of the file.
-- **Voice.** trunker and SDRTrunk recover the same voice. On RUSH both
-  have 6588 complete LDUs, and on RUSH and RUSH1M no channel differs by
-  more than one LDU.
+- **Voice.** trunker and SDRTrunk recover nearly the same voice. trunker
+  has 3 more complete LDUs on RUSH (6591 against 6588) and on RUSH1M
+  (1779 against 1776). No channel differs by more than two LDUs, and every
+  difference is in trunker's favour.
   - On the LDUs both decoded, trunker has more clean codewords than
-    SDRTrunk on all three trunked recordings. SDRTrunk has fewer impaired
-    codewords on RUSH (0.74% against 0.86%) and RUSH1M (0.67% against
-    0.80%); on OLD the two are level.
+    SDRTrunk on all three trunked recordings. Impaired codewords:
+    - RUSH: SDRTrunk 0.76%, trunker 0.78%; the difference is not
+      significant (#201).
+    - RUSH1M: SDRTrunk 0.68%, trunker 0.73%.
+    - OLD: trunker 1.32%, SDRTrunk 1.38%.
   - Against OP25, on the LDUs both decoded, trunker has fewer impaired
     codewords on all three recordings. Clean codewords are level on RUSH
     and higher for trunker on OLD and RUSH1M.

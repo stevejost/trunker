@@ -8,7 +8,7 @@ Note: OP25's voice and transmission figures here are dominated by a capture arte
 
 | Decoder | Version | CPU user s | CPU sys s | Cores used | x real time, one core | Channels | CPU s per channel | Wall s | Max RSS MB | Clock |
 |---|---|---|---|---|---|---|---|---|---|---|
-| trunker | main 808a962 (sha256 00f9c6d63fe7) | 10.85 | - | 0.044 | 22.8 | 16 | 0.68 | 11 | - | broadcast |
+| trunker | main 78dbb46 (sha256 fa01c6d4ddac) | 9.64 | 2.68 | 0.05 | 20.1 | 16 | 0.77 | 10.59 | 23 | broadcast |
 | op25 | boatbod op25 87fb375 | 107.46 | 214.64 | 1.301 | 0.8 | 19 | 16.95 | 253.07 | 218 | wall |
 | sdrtrunk | v1.1.0 | 19.83 | 2.59 | 0.091 | 11 | 19 | 1.18 | 249.87 | 270 | sample |
 | dsd-fme | d2b36f9a6478d3c58ec261278f0fb33e16de9f6f+bench-tsbk-print | 8.28 | 1.06 | 0.038 | 26.5 | 18 | 0.52 | 247.68 | 23 | wall |
@@ -26,7 +26,7 @@ Note: OP25's voice and transmission figures here are dominated by a capture arte
 
 | Decoder | LDUs | Partial LDUs | Frequencies | IMBE codewords | Clean % | Mean corrected bits | Impaired % |
 |---|---|---|---|---|---|---|---|
-| trunker | 1292 | 0 | 15 | 11628 | 94.21 | 0.376 | 1.41 |
+| trunker | 1292 | 0 | 15 | 11628 | 94.45 | 0.362 | 1.34 |
 | op25 | 941 | 0 | 18 | 8469 | 94.43 | 0.356 | 1.28 |
 | sdrtrunk | 1519 | 0 | 18 | 13671 | 94.7 | 0.333 | 1.21 |
 | dsd-fme | 634 | 0 | 17 | 5706 | 74.48 | 1.028 | 0.77 |
@@ -35,8 +35,8 @@ On the LDUs this decoder and trunker both recovered (same frequency, within 90 m
 
 | Decoder | Shared LDUs | trunker clean % | This clean % | trunker impaired % | This impaired % |
 |---|---|---|---|---|---|
-| op25 | 785 | 94.17 | 93.4 | 1.27 | 1.44 |
-| sdrtrunk | 1283 | 94.43 | 93.85 | 1.35 | 1.36 |
+| op25 | 785 | 94.39 | 93.4 | 1.25 | 1.44 |
+| sdrtrunk | 1284 | 94.63 | 93.82 | 1.32 | 1.38 |
 | dsd-fme | - | - | - | - | - |
 
 Complete LDUs per frequency:
@@ -77,7 +77,7 @@ Complete LDUs per frequency:
 
 | Decoder | Captured | Captured % | Grant to first LDU, median s | p90 s | First LDU late % | First LDU impaired % | First LDU lost % |
 |---|---|---|---|---|---|---|---|
-| trunker | 60 | 84.51 | 0.617 | 0.677 | 0 | 1.67 | 16.9 |
+| trunker | 60 | 84.51 | 0.617 | 0.677 | 0 | 0 | 15.49 |
 | op25 | 47 | 66.2 | 0.81 | 0.981 | 76.6 | 2.13 | 84.51 |
 | sdrtrunk | 71 | 100 | 0.624 | 0.685 | 5.63 | 0 | 5.63 |
 | dsd-fme | 21 | 29.58 | - | - | - | 9.52 | - |

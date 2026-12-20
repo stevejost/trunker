@@ -6,7 +6,7 @@ Recording 30.68 s. Decoders: trunker, op25, sdrtrunk, dsd-fme. Times on the cloc
 
 | Decoder | Version | CPU user s | CPU sys s | Cores used | x real time, one core | Channels | CPU s per channel | Wall s | Max RSS MB | Clock |
 |---|---|---|---|---|---|---|---|---|---|---|
-| trunker | main 808a962 (sha256 00f9c6d63fe7) | 0.48 | - | 0.016 | 64.2 | 1 | 0.48 | 0.51 | - | broadcast |
+| trunker | main 78dbb46 (sha256 fa01c6d4ddac) | 0.55 | 0.15 | 0.023 | 43.8 | 1 | 0.7 | 0.7 | 23 | broadcast |
 | op25 | boatbod op25 87fb375 | 4.65 | 4.21 | 0.289 | 3.5 | 1 | 8.86 | 35.92 | 146 | wall |
 | sdrtrunk | v1.1.0 | 4.94 | 0.58 | 0.18 | 5.6 | 1 | 5.52 | 35.37 | 255 | sample |
 | dsd-fme | d2b36f9a6478d3c58ec261278f0fb33e16de9f6f+bench-tsbk-print | 0.92 | 0.08 | 0.033 | 30.7 | 4 | 0.25 | 30.68 | 20 | wall |
@@ -18,7 +18,7 @@ Recording 30.68 s. Decoders: trunker, op25, sdrtrunk, dsd-fme. Times on the cloc
 | trunker | 1226 | - | - | - | - | 3 | 0.032 |
 | op25 | 1221 | 1221 | 0 | yes | 5 | 0 | 0.028 |
 | sdrtrunk | 1221 | 1221 | 0 | yes | 5 | 0 | 0 |
-| dsd-fme | 701 | 701 | 0 | yes | 525 | 0 | 0.069 |
+| dsd-fme | 701 | 701 | 0 | yes | 525 | 0 | 0.071 |
 
 Only trunker (3): MOT_GRG_ADD_CMD 1, SCCB 1, SYNC_BCST 1. Examples:
 

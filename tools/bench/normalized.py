@@ -336,8 +336,14 @@ STANDARD_FIELDS = {
                      "service_class": "0x%02X" % b[9]},
     IDEN_UP: _iden_up,
 }
+def _motorola_group_regroup(b):
+    """MOT_GRG_ADD_CMD and MOT_GRG_DEL_CMD: a supergroup and three talkgroups."""
+    return {"supergroup": _u16(b, 2), "talkgroups": [_u16(b, 4), _u16(b, 6), _u16(b, 8)]}
+
+
 MOTOROLA_FIELDS = {
-    0x00: lambda b: {"supergroup": _u16(b, 2), "talkgroups": [_u16(b, 4), _u16(b, 6), _u16(b, 8)]},
+    0x00: _motorola_group_regroup,
+    0x01: _motorola_group_regroup,
     MOT_GRG_CN_GRANT: lambda b: {"service_options": b[2], "channel": _u16(b, 3), "supergroup": _u16(b, 5),
                                  "source": _u24(b, 7)},
     0x03: lambda b: {"channel_a": _u16(b, 2), "supergroup_a": _u16(b, 4), "channel_b": _u16(b, 6),
@@ -361,7 +367,7 @@ STANDARD_NAMES = {
     0x34: "IDEN_UP_VU", 0x35: "TIME_DATE_ANN", 0x38: "SYS_SRV_BCST", 0x39: "SCCB", 0x3A: "RFSS_STS_BCST",
     0x3B: "NET_STS_BCST", 0x3C: "ADJ_STS_BCST", 0x3D: "IDEN_UP",
 }
-MOTOROLA_NAMES = {0x00: "MOT_GRG_ADD_CMD", 0x02: "MOT_GRG_CN_GRANT", 0x03: "MOT_GRG_CN_GRANT_UPDT"}
+MOTOROLA_NAMES = {0x00: "MOT_GRG_ADD_CMD", 0x01: "MOT_GRG_DEL_CMD", 0x02: "MOT_GRG_CN_GRANT", 0x03: "MOT_GRG_CN_GRANT_UPDT"}
 
 
 def message_name(mfid, opcode):
@@ -405,7 +411,10 @@ def tsbk_from_trunker(line):
         return mfid, opcode, last, {}
     parser = field_parser(mfid, opcode)
     if parser is None:
-        return mfid, opcode, last, {}
+        # trunker parsed this message but this module cannot key it, so it
+        # would never match another decoder's octets: fail, don't miscount.
+        raise ValueError("no field parser for %s (MFID 0x%02X opcode 0x%02X): add one to normalized.py"
+                         % (line.get("name"), mfid, opcode))
     names = parser(bytes(10)).keys()
     fields = {name: line.get(name) for name in names if name != "system_minute"}
     if mfid in MFID_STANDARD and opcode == SYNC_BCST:
