@@ -207,8 +207,8 @@ mod tests {
 
     #[test]
     fn applies_the_shared_vocoder_level() {
-        // Typical vocoder output (peak ~1000) gets the fixed +24 dB gain.
-        assert_eq!(round_trip(&[1000.0, -500.0, 0.0]), [16_000, -8_000, 0]);
+        // Vocoder output below the limit gets the fixed +18 dB gain.
+        assert_eq!(round_trip(&[1000.0, -500.0, 0.0]), [8_000, -4_000, 0]);
     }
 
     #[test]
