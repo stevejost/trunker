@@ -390,4 +390,6 @@ IDs go to operators and admins only. See "Decisions so far".
    2026-12-20); a gateway fed by several SDRs on different systems is later.
 5. ~~Desktop mockups~~: approved (maintainer, 2026-12-20). The boards
    (scanner, library, import, inbox, people and access) are in
-   `docs/mockups/scanner-clients/`. The phone layout is next (#256).
+   `docs/mockups/scanner-clients/`, with the admin signal debugger (#203),
+   which is desktop only: no phone layout (maintainer, 2026-12-20). The
+   phone layout is next (#256).

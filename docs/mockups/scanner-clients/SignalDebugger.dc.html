@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>trunker · signal debugger</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#09090B}
+a{color:#E4E4E7}a:hover{color:#FFFFFF}
+button{font-family:inherit;cursor:pointer}
+button:disabled{cursor:not-allowed}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #FAFAFA;outline-offset:2px}
+.mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+@keyframes pulse{from{opacity:1}50%{opacity:0.35}to{opacity:1}}
+.live{animation:pulse 1.6s ease-in-out infinite}
+@media (prefers-reduced-motion: reduce){.live{animation:none}}
+</style>
+</helmet>
+<div style="min-height:100vh;background:#09090B;color:#F4F4F5;font-family:Inter,system-ui,sans-serif;font-size:14px;line-height:1.45">
+
+<header style="display:flex;flex-wrap:wrap;align-items:center;gap:20px;padding:12px 24px;border-bottom:1px solid #27272A;background:#0C0C0F">
+  <div style="display:flex;align-items:center;gap:10px">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#F4F4F5" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="2"></circle><path d="M8.5 8.5a5 5 0 0 0 0 7"></path><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M5.6 5.6a9 9 0 0 0 0 12.8"></path><path d="M18.4 5.6a9 9 0 0 1 0 12.8"></path></svg>
+    <span style="font-weight:700;font-size:18px;letter-spacing:-0.01em">trunker</span>
+  </div>
+  <div style="display:flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid #27272A;border-radius:999px;background:#18181B">
+    <span class="live" style="width:8px;height:8px;border-radius:50%;background:{{ liveDot }}"></span>
+    <span style="font-weight:600">SRRCS</span>
+    <span style="color:#A1A1AA">{{ liveWord }}</span>
+    <span class="mono" style="color:#A1A1AA;font-size:12px">· CC 853.450 · NAC 5FC · 38 msg/s</span>
+  </div>
+  <nav aria-label="Main" style="display:flex;gap:2px">
+    <a href="ScannerDesktop.dc.html" style="padding:8px 14px;border-radius:8px;color:#A1A1AA;text-decoration:none;font-weight:500">Scanner</a>
+    <a href="Library.dc.html" style="padding:8px 14px;border-radius:8px;color:#A1A1AA;text-decoration:none;font-weight:500">Library</a>
+    <a href="ScannerDesktop.dc.html" style="padding:8px 14px;border-radius:8px;color:#A1A1AA;text-decoration:none;font-weight:500">History</a>
+    <a href="SignalDebugger.dc.html" aria-current="page" style="padding:8px 14px;border-radius:8px;background:#27272A;color:#FAFAFA;text-decoration:none;font-weight:600">Signal</a>
+  </nav>
+  <div style="flex:1"></div>
+  <span style="padding:4px 10px;border-radius:6px;border:1px solid #3F3F46;color:#D4D4D8;font-size:12px;font-weight:600;letter-spacing:0.04em">ADMIN ONLY</span>
+  <button aria-label="Account and settings" style="display:flex;align-items:center;gap:10px;padding:5px 12px 5px 5px;border:1px solid #27272A;border-radius:999px;background:#18181B;color:#F4F4F5">
+    <span style="width:30px;height:30px;border-radius:50%;background:#3F3F46;display:grid;place-items:center;font-weight:700;font-size:12px">AR</span>
+    <span style="text-align:left;line-height:1.2"><span style="display:block;font-weight:600">Alex R.</span><span style="display:block;color:#A1A1AA;font-size:12px">Admin</span></span>
+  </button>
+</header>
+
+<div style="max-width:1440px;margin:0 auto;display:flex;flex-direction:column;gap:20px;padding:20px 24px;box-sizing:border-box">
+
+  <section aria-label="Receiver" style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;background:#18181B;border:1px solid #27272A;border-radius:16px;padding:14px 16px">
+    <div style="display:flex;flex-wrap:wrap;gap:8px;flex:1 1 700px">
+      <sc-for list="{{ rx }}" as="r" hint-placeholder-count="7">
+        <div style="padding:8px 12px;border-radius:10px;background:#0F0F12;border:1px solid #27272A;min-width:112px">
+          <div style="color:#A1A1AA;font-size:12px">{{ r.k }}</div>
+          <div class="mono" style="font-weight:600;font-size:13px;color:{{ r.c }}">{{ r.v }}</div>
+        </div>
+      </sc-for>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
+      <div role="group" aria-label="Time window" style="display:flex;padding:3px;border-radius:10px;background:#0F0F12;border:1px solid #27272A">
+        <sc-for list="{{ windows }}" as="w" hint-placeholder-count="3">
+          <button onClick="{{ w.pick }}" aria-pressed="{{ w.pressed }}" style="padding:7px 12px;border-radius:8px;border:0;font-weight:600;font-size:13px;{{ w.style }}">{{ w.label }}</button>
+        </sc-for>
+      </div>
+      <button onClick="{{ togglePause }}" aria-pressed="{{ pausedText }}" style="display:flex;align-items:center;gap:8px;padding:9px 14px;border-radius:10px;border:1px solid #3F3F46;background:#27272A;color:#FAFAFA;font-weight:600">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{ pauseIcon }}"></path></svg>
+        {{ pauseLabel }}
+      </button>
+    </div>
+  </section>
+
+  <section style="background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px">
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:10px">
+      <h2 style="margin:0;font-size:15px">Band · spectrum and waterfall</h2>
+      <span style="color:#A1A1AA;font-size:12px">851.0 – 854.0 MHz of the 6 MHz passband · channelizer FFT · {{ windowLabel }} · dashed line: the inspected channel's alias mirror</span>
+    </div>
+    <svg viewBox="0 0 1000 100" preserveAspectRatio="none" style="width:100%;height:100px;display:block;background:#0F0F12;border-radius:10px 10px 0 0" role="img" aria-label="Spectrum across the band now">
+      <line x1="0" y1="25" x2="1000" y2="25" stroke="#27272A" vector-effect="non-scaling-stroke"></line>
+      <line x1="0" y1="50" x2="1000" y2="50" stroke="#27272A" vector-effect="non-scaling-stroke"></line>
+      <line x1="0" y1="75" x2="1000" y2="75" stroke="#27272A" vector-effect="non-scaling-stroke"></line>
+      <polyline points="{{ spectrum }}" fill="none" stroke="#67E8F9" stroke-width="1.5" vector-effect="non-scaling-stroke"></polyline>
+      <line x1="{{ dcX }}" y1="0" x2="{{ dcX }}" y2="100" stroke="#71717A" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"></line>
+    </svg>
+    <svg viewBox="0 0 1000 200" preserveAspectRatio="none" style="width:100%;height:200px;display:block;background:#0A0A0C;border-radius:0 0 10px 10px" role="img" aria-label="Waterfall: channel activity over the time window">
+      <sc-for list="{{ falls }}" as="b" hint-placeholder-count="60">
+        <rect x="{{ b.x }}" y="{{ b.y }}" width="4.5" height="{{ b.h }}" fill="{{ b.c }}"></rect>
+      </sc-for>
+      <line x1="{{ dcX }}" y1="0" x2="{{ dcX }}" y2="200" stroke="#71717A" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"></line>
+      <line x1="{{ mirrorX }}" y1="0" x2="{{ mirrorX }}" y2="200" stroke="#FBBF24" stroke-dasharray="6 4" vector-effect="non-scaling-stroke"></line>
+      <rect x="{{ selX }}" y="0" width="10" height="200" fill="none" stroke="#FAFAFA" stroke-width="1.5" vector-effect="non-scaling-stroke"></rect>
+    </svg>
+    <div class="mono" style="display:flex;justify-content:space-between;color:#A1A1AA;font-size:12px;margin-top:6px"><span>851.0</span><span>851.5</span><span>852.0</span><span>852.5</span><span>853.0</span><span>853.5</span><span>854.0</span></div>
+    <div style="display:flex;flex-wrap:wrap;gap:16px;margin-top:10px;color:#A1A1AA;font-size:12px">
+      <span style="display:flex;align-items:center;gap:6px"><span style="width:28px;height:8px;border-radius:2px;background:linear-gradient(90deg,#1E3A8A,#0891B2,#67E8F9,#FDE047)"></span>weak → strong</span>
+      <span style="display:flex;align-items:center;gap:6px"><span style="width:16px;border-top:1px dashed #71717A"></span>centre (DC, blocked)</span>
+      <span style="display:flex;align-items:center;gap:6px"><span style="width:16px;border-top:2px dashed #FBBF24"></span>mirror of {{ sel.f }}: <span class="mono" style="color:#FDE68A">{{ mirrorF }}</span> · {{ mirrorState }}</span>
+    </div>
+  </section>
+
+  <div style="display:flex;flex-wrap:wrap;gap:20px;align-items:flex-start">
+
+    <section style="flex:999 1 640px;min-width:0;background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px">
+        <h2 style="margin:0;font-size:15px">Channels</h2>
+        <div role="group" aria-label="Show channels" style="display:flex;padding:3px;border-radius:10px;background:#0F0F12;border:1px solid #27272A">
+          <sc-for list="{{ filters }}" as="f" hint-placeholder-count="3">
+            <button onClick="{{ f.pick }}" aria-pressed="{{ f.pressed }}" style="padding:6px 12px;border-radius:8px;border:0;font-weight:600;font-size:13px;{{ f.style }}">{{ f.label }}</button>
+          </sc-for>
+        </div>
+      </div>
+      <div style="overflow-x:auto">
+      <table style="width:100%;border-collapse:collapse;min-width:760px">
+        <thead><tr style="color:#A1A1AA;font-size:12px;text-align:left">
+          <th style="padding:8px 6px;font-weight:500">Channel</th>
+          <th style="padding:8px 6px;font-weight:500">Role</th>
+          <th style="padding:8px 6px;font-weight:500;text-align:right">Power</th>
+          <th style="padding:8px 6px;font-weight:500;text-align:right">SNR</th>
+          <th style="padding:8px 6px;font-weight:500;text-align:right">EVM</th>
+          <th style="padding:8px 6px;font-weight:500;text-align:right">Impaired</th>
+          <th style="padding:8px 6px;font-weight:500;text-align:right">Sync lost</th>
+          <th style="padding:8px 6px;font-weight:500;text-align:right">Offset</th>
+          <th style="padding:8px 6px"><span style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">Inspect</span></th>
+        </tr></thead>
+        <tbody>
+        <sc-for list="{{ chans }}" as="c" hint-placeholder-count="12">
+          <tr style="border-top:1px solid #232327;{{ c.rowStyle }}">
+            <td class="mono" style="padding:8px 6px;font-weight:600">{{ c.f }}</td>
+            <td style="padding:8px 6px">
+              <span style="display:inline-flex;align-items:center;gap:8px">
+                <span style="padding:2px 7px;border-radius:5px;font-size:11px;font-weight:700;letter-spacing:0.04em;{{ c.tagStyle }}">{{ c.tag }}</span>
+                <span style="color:{{ c.roleColor }}">{{ c.role }}</span>
+              </span>
+            </td>
+            <td class="mono" style="padding:8px 6px;text-align:right">{{ c.pwr }}</td>
+            <td class="mono" style="padding:8px 6px;text-align:right">{{ c.snr }}</td>
+            <td class="mono" style="padding:8px 6px;text-align:right">{{ c.evm }}</td>
+            <td class="mono" style="padding:8px 6px;text-align:right;color:{{ c.impColor }}">{{ c.imp }}</td>
+            <td class="mono" style="padding:8px 6px;text-align:right;color:{{ c.syncColor }}">{{ c.sync }}</td>
+            <td class="mono" style="padding:8px 6px;text-align:right">{{ c.off }}</td>
+            <td style="padding:5px 6px;text-align:right"><button onClick="{{ c.pick }}" aria-pressed="{{ c.pressed }}" aria-label="{{ c.inspectLabel }}" style="padding:6px 12px;border-radius:8px;font-weight:600;font-size:13px;{{ c.btnStyle }}">Inspect</button></td>
+          </tr>
+        </sc-for>
+        </tbody>
+      </table>
+      </div>
+      <p style="margin:10px 0 0;color:#A1A1AA;font-size:12px">Impaired: share of voice frames repeated, muted or lost over {{ windowLabel }}. Encrypted calls are labelled and never decoded.</p>
+    </section>
+
+    <section aria-label="Inspected channel" style="flex:1 1 420px;min-width:0;background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px;display:flex;flex-direction:column;gap:12px">
+      <div>
+        <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap">
+          <h2 style="margin:0;font-size:15px">Inspecting</h2>
+          <span class="mono" style="font-size:18px;font-weight:600">{{ sel.f }}</span>
+        </div>
+        <div style="color:#A1A1AA;font-size:13px">{{ sel.desc }}</div>
+      </div>
+      <div role="group" aria-label="Plot" style="display:flex;padding:3px;border-radius:10px;background:#0F0F12;border:1px solid #27272A;align-self:flex-start">
+        <sc-for list="{{ tabs }}" as="t" hint-placeholder-count="3">
+          <button onClick="{{ t.pick }}" aria-pressed="{{ t.pressed }}" style="padding:7px 12px;border-radius:8px;border:0;font-weight:600;font-size:13px;{{ t.style }}">{{ t.label }}</button>
+        </sc-for>
+      </div>
+
+      <sc-if value="{{ showCons }}" hint-placeholder-val="{{ true }}">
+        <svg viewBox="0 0 220 220" style="width:100%;max-width:300px;align-self:center;display:block;margin:0 auto;background:#0F0F12;border-radius:10px" role="img" aria-label="Symbol constellation of the inspected channel">
+          <circle cx="110" cy="110" r="77" fill="none" stroke="#27272A" stroke-dasharray="3 4"></circle>
+          <line x1="110" y1="10" x2="110" y2="210" stroke="#27272A"></line><line x1="10" y1="110" x2="210" y2="110" stroke="#27272A"></line>
+          <sc-for list="{{ pts }}" as="p" hint-placeholder-count="200">
+            <circle cx="{{ p.x }}" cy="{{ p.y }}" r="1.5" fill="#67E8F9" fill-opacity="0.65"></circle>
+          </sc-for>
+        </svg>
+        <div style="color:#A1A1AA;font-size:12px;text-align:center">π/4-DQPSK after the differential decoder: four points at ±45° and ±135°. Spread is noise; a slow spin is a carrier offset the AFC has not taken out.</div>
+      </sc-if>
+
+      <sc-if value="{{ showEye }}" hint-placeholder-val="{{ false }}">
+        <svg viewBox="0 0 240 200" style="width:100%;max-width:340px;align-self:center;display:block;margin:0 auto;background:#0F0F12;border-radius:10px" role="img" aria-label="Eye diagram of the inspected channel">
+          <line x1="120" y1="10" x2="120" y2="190" stroke="#3F3F46" stroke-dasharray="3 3"></line>
+          <sc-for list="{{ eye }}" as="e" hint-placeholder-count="60">
+            <path d="{{ e.d }}" fill="none" stroke="#67E8F9" stroke-opacity="0.22" stroke-width="1"></path>
+          </sc-for>
+        </svg>
+        <div style="color:#A1A1AA;font-size:12px;text-align:center">Soft levels ±1, ±3 over two symbols; the dashed line is the Gardner sampling instant.</div>
+      </sc-if>
+
+      <sc-if value="{{ showLoops }}" hint-placeholder-val="{{ false }}">
+        <div style="display:flex;flex-direction:column;gap:10px">
+          <sc-for list="{{ sparks }}" as="s" hint-placeholder-count="4">
+            <div>
+              <div style="display:flex;justify-content:space-between;font-size:12px"><span style="color:#A1A1AA">{{ s.k }}</span><span class="mono">{{ s.now }}</span></div>
+              <svg viewBox="0 0 300 40" preserveAspectRatio="none" style="width:100%;height:40px;display:block;background:#0F0F12;border-radius:6px" role="img" aria-label="{{ s.k }} over the time window">
+                <line x1="0" y1="20" x2="300" y2="20" stroke="#27272A" vector-effect="non-scaling-stroke"></line>
+                <polyline points="{{ s.pts }}" fill="none" stroke="{{ s.c }}" stroke-width="1.5" vector-effect="non-scaling-stroke"></polyline>
+              </svg>
+            </div>
+          </sc-for>
+        </div>
+      </sc-if>
+
+      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
+        <sc-for list="{{ loops }}" as="l" hint-placeholder-count="8">
+          <div style="background:#0F0F12;border:1px solid #27272A;border-radius:10px;padding:8px 10px">
+            <div style="color:#A1A1AA;font-size:12px">{{ l.k }}</div>
+            <div class="mono" style="font-size:15px;font-weight:600;color:{{ l.c }}">{{ l.v }}</div>
+          </div>
+        </sc-for>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;gap:8px">
+        <button onClick="{{ saveInvestigate }}" style="flex:1 1 160px;padding:10px 12px;border-radius:10px;border:1px solid #3F3F46;background:#27272A;color:#FAFAFA;font-weight:600">Save last 2 min (Investigate)</button>
+        <button onClick="{{ recordClip }}" style="flex:1 1 160px;padding:10px 12px;border-radius:10px;border:1px solid #3F3F46;background:#0F0F12;color:#FAFAFA;font-weight:600">Record 30 s IF clip</button>
+      </div>
+      <sc-if value="{{ showToast }}" hint-placeholder-val="{{ false }}">
+        <div role="status" class="mono" style="padding:8px 10px;border-radius:8px;background:#052E16;border:1px solid #166534;color:#BBF7D0;font-size:12px">{{ toast }}</div>
+      </sc-if>
+    </section>
+  </div>
+
+  <div style="display:flex;flex-wrap:wrap;gap:20px;align-items:flex-start">
+
+    <section style="flex:999 1 640px;min-width:0;background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px;display:flex;flex-direction:column;gap:12px">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px">
+        <h2 style="margin:0;font-size:15px">Voice frames · <span class="mono">{{ sel.f }}</span></h2>
+        <span style="color:#A1A1AA;font-size:12px">last 144 frames, oldest first · one cell per IMBE frame (20 ms)</span>
+      </div>
+      <div role="img" aria-label="{{ frameSummary }}" style="display:grid;grid-template-columns:repeat(36,minmax(0,1fr));gap:3px">
+        <sc-for list="{{ frames }}" as="fr" hint-placeholder-count="144">
+          <span style="height:16px;border-radius:3px;background:{{ fr.c }}"></span>
+        </sc-for>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px 18px">
+        <sc-for list="{{ classes }}" as="k" hint-placeholder-count="7">
+          <span style="display:flex;align-items:center;gap:6px;font-size:12px">
+            <span style="width:12px;height:12px;border-radius:3px;background:{{ k.c }}"></span>
+            <span style="color:#D4D4D8">{{ k.label }}</span>
+            <span class="mono" style="color:#A1A1AA">{{ k.n }}</span>
+          </span>
+        </sc-for>
+      </div>
+      <div>
+        <div style="color:#A1A1AA;font-size:12px;margin-bottom:6px">Frame classes over {{ windowLabel }}</div>
+        <div style="display:flex;height:14px;border-radius:4px;overflow:hidden;background:#0F0F12" role="img" aria-label="{{ frameSummary }}">
+          <sc-for list="{{ classBar }}" as="cb" hint-placeholder-count="7">
+            <span style="width:{{ cb.w }};background:{{ cb.c }}"></span>
+          </sc-for>
+        </div>
+      </div>
+    </section>
+
+    <section style="flex:1 1 420px;min-width:0;background:#18181B;border:1px solid #27272A;border-radius:16px;padding:16px;display:flex;flex-direction:column;gap:8px">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
+        <h2 style="margin:0;font-size:15px">Receiver events</h2>
+        <span style="color:#A1A1AA;font-size:12px">newest first</span>
+      </div>
+      <ol style="list-style:none;margin:0;padding:0;display:flex;flex-direction:column">
+        <sc-for list="{{ events }}" as="ev" hint-placeholder-count="8">
+          <li style="display:grid;grid-template-columns:64px 78px minmax(0,1fr);gap:8px;padding:7px 0;border-top:1px solid #232327;font-size:12px">
+            <span class="mono" style="color:#A1A1AA">{{ ev.t }}</span>
+            <span class="mono" style="color:#D4D4D8">{{ ev.ch }}</span>
+            <span style="color:{{ ev.c }}">{{ ev.text }}</span>
+          </li>
+        </sc-for>
+      </ol>
+    </section>
+  </div>
+
+  <section style="background:#111113;border:1px dashed #52525B;border-radius:16px;padding:16px;display:flex;flex-direction:column;gap:12px">
+    <div style="display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px">
+      <h2 style="margin:0;font-size:15px">Developer tuning</h2>
+      <span class="mono" style="font-size:12px;color:{{ tuneStateColor }}">{{ tuneState }}</span>
+    </div>
+    <p style="margin:0;color:#A1A1AA;max-width:880px">Shown only when the engine runs with the hidden debug flag. Changes apply to the inspected channel for this session, are logged, and never become defaults without a measured round on the gold recordings. Users get no RF settings.</p>
+    <div style="display:flex;flex-wrap:wrap;gap:16px 28px">
+      <sc-for list="{{ knobs }}" as="kn" hint-placeholder-count="4">
+        <label style="display:flex;flex-direction:column;gap:4px;color:#A1A1AA;font-size:12px;flex:1 1 220px">
+          <span style="display:flex;justify-content:space-between"><span>{{ kn.k }}</span><span class="mono" style="color:#D4D4D8">{{ kn.v }}</span></span>
+          <sc-if value="{{ locked }}" hint-placeholder-val="{{ true }}">
+            <input type="range" min="0" max="100" value="{{ kn.pos }}" disabled style="accent-color:#71717A">
+          </sc-if>
+          <sc-if value="{{ unlocked }}" hint-placeholder-val="{{ false }}">
+            <input type="range" min="0" max="100" value="{{ kn.pos }}" style="accent-color:#FBBF24">
+          </sc-if>
+        </label>
+      </sc-for>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px">
+      <span style="color:#A1A1AA;font-size:12px">Measure offline instead:</span>
+      <code class="mono" style="padding:6px 10px;border-radius:8px;background:#0F0F12;border:1px solid #27272A;font-size:12px;color:#D4D4D8">p25 debug sweep --clips &lt;IF clips&gt;</code>
+    </div>
+  </section>
+
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"debugFlag":{"editor":"enum","options":["off","on"],"default":"off","section":"Engine"},"$preview":{"width":1440,"height":1720}}'>
+class Component extends DCLogic {
+  constructor(p) {
+    super(p);
+    this.state = { sel: '852.7375', tab: 'cons', filter: 'all', win: '5m', paused: false, toast: '' };
+  }
+  renderVals() {
+    const st = this.state;
+    let seed = 11;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+    const gauss = () => { let s = 0; for (let i = 0; i < 6; i++) s += rnd(); return s - 3; };
+    const on = 'background:#FAFAFA;color:#09090B';
+    const off = 'background:transparent;color:#A1A1AA';
+    const centre = 852.453;
+    const svc = {
+      cc: ['CC', 'background:#422006;color:#FDE68A'],
+      law: ['LAW', 'background:#172554;color:#93C5FD'],
+      fire: ['FIRE', 'background:#431407;color:#FDBA74'],
+      ems: ['EMS', 'background:#042F2E;color:#5EEAD4'],
+      enc: ['ENC', 'background:#2E1065;color:#C4B5FD'],
+      idle: ['IDLE', 'background:#27272A;color:#A1A1AA'],
+      unk: ['NEW', 'background:#27272A;color:#E4E4E7'],
+    };
+    // frequency, kind, role text, power dBFS, snr dB, impaired %, sync losses, offset Hz
+    const defs = [
+      ['851.3250', 'fire', 'Metro Fire Dispatch', -61, 26, 0.3, 0, -14],
+      ['851.6500', 'unk', 'Talkgroup 4977 (not in library)', -74, 19, 0.6, 1, 9],
+      ['851.8250', 'law', 'Police Ops 2', -86, 12, 2.7, 6, 22],
+      ['852.0125', 'ems', 'EMS Med 4', -70, 21, 0.5, 0, -6],
+      ['852.2500', 'enc', 'Investigations · encrypted, silent', -66, 23, 0.4, 0, 11],
+      ['852.3500', 'idle', 'Alternate CC · not active', -97, 0, null, null, null],
+      ['852.4625', 'law', 'Sheriff Dispatch', -59, 27, 0.2, 0, 4],
+      ['852.7375', 'fire', 'Metro Fire Tac 3 (patched)', -83, 15, 2.2, 4, 31],
+      ['853.1875', 'idle', 'Alternate CC · not active', -97, 0, null, null, null],
+      ['853.4500', 'cc', 'Control channel · TSBK 38/s', -58, 28, null, 0, -2],
+      ['853.6125', 'law', 'Sheriff Ops 1', -63, 24, 0.5, 0, -9],
+      ['853.8750', 'idle', 'Alternate CC · not active', -97, 0, null, null, null],
+    ];
+    const selDef = defs.find((d) => d[0] === st.sel) || defs[7];
+    const snr = selDef[4] || 3;
+    const xOf = (f) => (parseFloat(f) - 851.0) / 3.0 * 1000;
+
+    const keep = (d) => st.filter === 'all' ? true : (st.filter === 'busy' ? d[1] !== 'idle' : (d[5] !== null && d[5] > 1));
+    const chans = defs.filter(keep).map((d) => {
+      const [f, kind, role, p, s, imp, sync, offHz] = d;
+      const t = svc[kind];
+      const isSel = st.sel === f;
+      return {
+        f, tag: t[0], tagStyle: t[1], role,
+        roleColor: kind === 'idle' ? '#A1A1AA' : (kind === 'enc' ? '#C4B5FD' : '#F4F4F5'),
+        pwr: p + ' dBFS', snr: s ? s + ' dB' : '—', evm: s ? (-s - 1) + ' dB' : '—',
+        imp: imp === null ? '—' : imp.toFixed(1) + '%',
+        impColor: imp !== null && imp > 1 ? '#FBBF24' : '#F4F4F5',
+        sync: sync === null ? '—' : String(sync), syncColor: sync ? '#FBBF24' : '#F4F4F5',
+        off: offHz === null ? '—' : (offHz > 0 ? '+' : '') + offHz + ' Hz',
+        rowStyle: isSel ? 'background:#232327' : '',
+        btnStyle: isSel ? 'border:1px solid #FAFAFA;' + on : 'border:1px solid #3F3F46;background:#18181B;color:#F4F4F5',
+        pressed: isSel ? 'true' : 'false',
+        inspectLabel: 'Inspect ' + f,
+        pick: () => this.setState({ sel: f }),
+      };
+    });
+
+    const winDefs = [['30s', '30 s'], ['5m', '5 min'], ['1h', '1 h']];
+    const windowLabel = { '30s': 'the last 30 s', '5m': 'the last 5 min', '1h': 'the last hour' }[st.win];
+    const windows = winDefs.map(([k, label]) => ({ label, pressed: st.win === k ? 'true' : 'false', style: st.win === k ? on : off, pick: () => this.setState({ win: k }) }));
+    const filters = [['all', 'All'], ['busy', 'Busy'], ['weak', 'Impaired > 1%']].map(([k, label]) => ({ label, pressed: st.filter === k ? 'true' : 'false', style: st.filter === k ? on : off, pick: () => this.setState({ filter: k }) }));
+    const tabs = [['cons', 'Constellation'], ['eye', 'Eye'], ['loops', 'Loops over time']].map(([k, label]) => ({ label, pressed: st.tab === k ? 'true' : 'false', style: st.tab === k ? on : off, pick: () => this.setState({ tab: k }) }));
+
+    const heat = (v) => v > 0.8 ? '#FDE047' : (v > 0.6 ? '#67E8F9' : (v > 0.4 ? '#0891B2' : '#1E3A8A'));
+    const falls = [];
+    defs.forEach(([f, kind, , p]) => {
+      const x = xOf(f) - 2.25;
+      const v = Math.min(1, Math.max(0, (p + 92) / 34));
+      if (kind === 'cc') { falls.push({ x, y: 0, h: 200, c: heat(v) }); return; }
+      if (p < -95) return;
+      let y = 0;
+      while (y < 200) {
+        y += 6 + rnd() * 34;
+        const len = 8 + rnd() * 46;
+        if (y < 200) falls.push({ x, y, h: Math.min(len, 200 - y), c: heat(v - rnd() * 0.15) });
+        y += len;
+      }
+    });
+    let spectrum = '';
+    for (let x = 0; x <= 1000; x += 4) {
+      let level = 86 + rnd() * 6;
+      defs.forEach(([f, , , p]) => { const d = (x - xOf(f)) / 2.6; level -= Math.max(0, p + 97) * 1.6 * Math.exp(-d * d); });
+      spectrum += x + ',' + Math.max(4, level).toFixed(1) + ' ';
+    }
+    const mirror = (2 * centre - parseFloat(selDef[0])).toFixed(4);
+    const mirrorBusy = defs.some((d) => Math.abs(parseFloat(d[0]) - parseFloat(mirror)) < 0.007 && d[1] !== 'idle');
+
+    const sigma = 0.9 / Math.pow(10, snr / 20);
+    const pts = [];
+    for (let i = 0; i < 240; i++) {
+      const a = Math.PI / 4 + Math.floor(rnd() * 4) * Math.PI / 2 + (snr < 18 ? 0.06 : 0.01) * gauss();
+      pts.push({ x: (110 + 77 * (Math.cos(a) + sigma * gauss())).toFixed(1), y: (110 + 77 * (Math.sin(a) + sigma * gauss())).toFixed(1) });
+    }
+    const lv = [-3, -1, 1, 3];
+    const yOf = (l) => 100 - l * 26;
+    const eye = [];
+    for (let i = 0; i < 60; i++) {
+      const a = lv[Math.floor(rnd() * 4)], b = lv[Math.floor(rnd() * 4)], c = lv[Math.floor(rnd() * 4)];
+      const n = () => sigma * 30 * gauss();
+      const ya = (yOf(a) + n()).toFixed(1), yb = (yOf(b) + n()).toFixed(1), yc = (yOf(c) + n()).toFixed(1);
+      eye.push({ d: 'M0,' + ya + ' C60,' + ya + ' 60,' + yb + ' 120,' + yb + ' C180,' + yb + ' 180,' + yc + ' 240,' + yc });
+    }
+    const spark = (k, now, c, amp, drift) => {
+      let s = '', v = 0;
+      for (let x = 0; x <= 300; x += 5) { v = v * 0.85 + gauss() * amp + drift; s += x + ',' + Math.max(2, Math.min(38, 20 - v)).toFixed(1) + ' '; }
+      return { k, now, c, pts: s };
+    };
+    const weak = snr < 18;
+    const sparks = [
+      spark('Carrier offset (AFC), Hz', (selDef[7] > 0 ? '+' : '') + (selDef[7] || 0) + ' Hz', '#67E8F9', weak ? 2.2 : 0.8, 0),
+      spark('Costas phase error, degrees rms', weak ? '7.8°' : '2.9°', '#FBBF24', weak ? 3.5 : 1.2, 0),
+      spark('Gardner timing error, symbols', '+0.02 sym', '#A5B4FC', weak ? 2.5 : 0.9, 0),
+      spark('AGC level, dB', selDef[3] + ' dBFS', '#86EFAC', weak ? 3 : 0.6, 0),
+    ];
+    const isCC = selDef[1] === 'cc';
+    const loops = [
+      { k: 'Sync', v: weak ? 'locked · 4 losses' : 'locked', c: weak ? '#FBBF24' : '#86EFAC' },
+      { k: 'NAC', v: '5FC', c: '#F4F4F5' },
+      { k: 'SNR', v: selDef[4] ? selDef[4] + ' dB' : '—', c: weak ? '#FBBF24' : '#F4F4F5' },
+      { k: 'EVM', v: selDef[4] ? (-selDef[4] - 1) + ' dB' : '—', c: '#F4F4F5' },
+      { k: 'Loop profile', v: isCC ? 'control (fast)' : 'voice (slow)', c: '#F4F4F5' },
+      { k: 'Symbol rate error', v: '−3 ppm', c: '#F4F4F5' },
+      { k: 'Bit errors corrected', v: weak ? '412 / min' : '38 / min', c: weak ? '#FBBF24' : '#F4F4F5' },
+      { k: 'Demodulator', v: 'CQPSK', c: '#F4F4F5' },
+    ];
+
+    const classDefs = [
+      ['clean', 'Clean', '#166534'], ['corrected', 'Corrected', '#65A30D'], ['repeated', 'Repeated', '#FBBF24'],
+      ['muted', 'Muted', '#EA580C'], ['lost', 'Lost', '#DC2626'], ['fill', 'Fill / silence', '#52525B'], ['enc', 'Encrypted', '#7C3AED'],
+    ];
+    const colorOf = Object.fromEntries(classDefs.map(([k, , c]) => [k, c]));
+    const frames = [];
+    const counts = { clean: 0, corrected: 0, repeated: 0, muted: 0, lost: 0, fill: 0, enc: 0 };
+    const isEnc = selDef[1] === 'enc';
+    const noVoice = selDef[1] === 'cc' || selDef[3] < -95;
+    for (let i = 0; i < 144; i++) {
+      let k;
+      if (noVoice) k = 'fill';
+      else if (isEnc) k = 'enc';
+      else {
+        const fade = weak && i > 60 && i < 84;
+        const r = rnd();
+        if (fade) k = r < 0.3 ? 'lost' : (r < 0.55 ? 'muted' : (r < 0.8 ? 'repeated' : 'corrected'));
+        else if (i > 126) k = 'fill';
+        else k = r < (weak ? 0.45 : 0.8) ? 'clean' : (r < 0.97 ? 'corrected' : 'repeated');
+      }
+      counts[k] += 1;
+      frames.push({ c: colorOf[k] });
+    }
+    const classes = classDefs.map(([k, label, c]) => ({ label, c, n: counts[k] }));
+    const share = weak
+      ? { clean: 51, corrected: 38.8, repeated: 1.2, muted: 0.6, lost: 0.4, fill: 8, enc: 0 }
+      : { clean: 83, corrected: 9.7, repeated: 0.2, muted: 0.05, lost: 0.05, fill: 7, enc: 0 };
+    const shareOf = isEnc ? { enc: 100 } : (noVoice ? { fill: 100 } : share);
+    const classBar = classDefs.filter(([k]) => shareOf[k]).map(([k, , c]) => ({ w: shareOf[k] + '%', c }));
+    const frameSummary = 'Last 144 voice frames: ' + classes.filter((k) => k.n).map((k) => k.n + ' ' + k.label.toLowerCase()).join(', ');
+
+    const events = [
+      { t: '17:42:08', ch: '852.7375', text: 'Sync lost in a fade; reacquired after 180 ms (2 LDUs missed)', c: '#FBBF24' },
+      { t: '17:42:02', ch: '851.8250', text: '9 frames repeated, 3 muted in one call', c: '#FBBF24' },
+      { t: '17:41:50', ch: '852.2500', text: 'Encrypted call (ALGID AES-256): labelled, no audio', c: '#C4B5FD' },
+      { t: '17:41:31', ch: '852.7375', text: 'Grant followed; voice loops on the slow profile', c: '#D4D4D8' },
+      { t: '17:40:55', ch: '853.4500', text: '2 TSBKs failed CRC after trellis; dropped', c: '#D4D4D8' },
+      { t: '17:39:12', ch: 'receiver', text: 'LO correction updated from the control channel: +0.61 ppm', c: '#D4D4D8' },
+      { t: '17:36:40', ch: '851.6500', text: 'Talkgroup 4977 heard, not in the library: sent to the inbox', c: '#D4D4D8' },
+      { t: '17:30:02', ch: 'receiver', text: 'Started: 6 MS/s, 23 channels, DC blocker settled after 0.32 s', c: '#A1A1AA' },
+    ];
+
+    const locked = (this.props.debugFlag ?? 'off') !== 'on';
+    const knobs = [
+      { k: 'Costas loop bandwidth', v: '0.008 rad/sym', pos: 35 },
+      { k: 'Gardner timing gain', v: '0.012', pos: 45 },
+      { k: 'AGC alpha', v: '0.0005', pos: 25 },
+      { k: 'AFC step limit', v: '120 Hz', pos: 55 },
+    ];
+
+    const rx = [
+      { k: 'Device', v: 'RSPdx-R2', c: '#F4F4F5' },
+      { k: 'Sample rate', v: '6.000 MS/s', c: '#F4F4F5' },
+      { k: 'Centre', v: centre.toFixed(3) + ' MHz', c: '#F4F4F5' },
+      { k: 'ADC overloads', v: '0 in 1 h', c: '#86EFAC' },
+      { k: 'Dropped samples', v: '0', c: '#86EFAC' },
+      { k: 'LO correction', v: '+0.61 ppm', c: '#F4F4F5' },
+      { k: 'CPU', v: '38% · 23 ch', c: '#F4F4F5' },
+      { k: 'Investigate buffer', v: '120 s · on', c: '#F4F4F5' },
+    ];
+
+    return {
+      rx, windows, windowLabel, filters, tabs, chans, falls, spectrum,
+      dcX: xOf(centre), selX: xOf(selDef[0]) - 5, mirrorX: xOf(mirror), mirrorF: mirror,
+      mirrorState: mirrorBusy ? 'busy: aliasing possible' : 'idle',
+      sel: { f: selDef[0], desc: selDef[2] + ' · ' + selDef[3] + ' dBFS' + (selDef[4] ? ' · SNR ' + selDef[4] + ' dB' : '') },
+      showCons: st.tab === 'cons', showEye: st.tab === 'eye', showLoops: st.tab === 'loops',
+      pts, eye, sparks, loops,
+      frames, classes, classBar, frameSummary, events, knobs, locked, unlocked: !locked,
+      tuneState: locked ? 'locked · debug flag off' : 'unlocked · session only · logged',
+      tuneStateColor: locked ? '#A1A1AA' : '#FBBF24',
+      paused: st.paused, pausedText: st.paused ? 'true' : 'false',
+      pauseLabel: st.paused ? 'Resume' : 'Pause', pauseIcon: st.paused ? 'M7 4l13 8-13 8z' : 'M8 4v16M16 4v16',
+      liveWord: st.paused ? 'Paused' : 'Live', liveDot: st.paused ? '#A1A1AA' : '#4ADE80',
+      togglePause: () => this.setState({ paused: !st.paused }),
+      showToast: !!st.toast, toast: st.toast,
+      saveInvestigate: () => this.setState({ toast: 'Saved investigate/2026-12-20T17-42-10_' + selDef[0] + '/ · IF, frames, audio, CC' }),
+      recordClip: () => this.setState({ toast: 'Recording 30 s of ' + selDef[0] + ' at the 24 kHz IF…' }),
+    };
+  }
+}
+</script>
+</body>
+</html>
