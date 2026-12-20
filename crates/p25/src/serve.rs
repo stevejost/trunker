@@ -1,10 +1,15 @@
-//! `p25 trunk --serve`: stream call events and per-call audio to TCP clients.
+//! The trunker-wire feed: call events and per-call Opus audio for
+//! `p25 trunk --serve`'s TCP clients and `--web`'s `/wire` WebSocket
+//! clients.
 //!
 //! Every call is its own Opus stream; the server never mixes. All clients
 //! receive every event, and each client's subscription filters audio only.
 //! The decode thread encodes each frame once and hands the bytes to the
 //! [`Hub`], which queues them for per-client writer threads without ever
-//! blocking. Encrypted calls are announced and carry no audio (#161).
+//! blocking. Both transports register in the same hub, so a frame is
+//! encoded once and its bytes are identical on TCP and WebSocket. A
+//! call's audio is encoded only while some client subscribes to it.
+//! Encrypted calls are announced and carry no audio (#161).
 //!
 //! Audio is leveled one 20 ms block behind (see [`CallBook`]): each block
 //! is sent when the call's next one is decoded, and the last just before
@@ -51,16 +56,15 @@ pub fn start(address: &str, system: String) -> Result<WireSink> {
     serve(listener, system)
 }
 
-/// Serve clients from an already-bound listener.
+/// Serve TCP clients from an already-bound listener.
 fn serve(listener: TcpListener, system: String) -> Result<WireSink> {
     let local_addr = listener.local_addr()?;
-    let hello = hello_frame().context("cannot encode the wire hello frame")?;
-    let hub = Arc::new(Mutex::new(Hub::default()));
-
+    let mut sink = feed(system.clone())?;
     let accept_listener = listener
         .try_clone()
         .context("cannot share the wire listener with its accept thread")?;
-    let accept_hub = Arc::clone(&hub);
+    let accept_hub = Arc::clone(&sink.hub);
+    let hello = sink.hello.clone();
     let accept = thread::Builder::new()
         .name("wire-accept".into())
         .spawn(move || {
@@ -71,14 +75,45 @@ fn serve(listener: TcpListener, system: String) -> Result<WireSink> {
         .context("cannot spawn the wire accept thread")?;
 
     tracing::info!(%local_addr, %system, "wire server listening");
+    sink.tcp = Some(TcpServer { accept, listener });
+    Ok(sink)
+}
+
+/// The wire feed with no TCP server, for `--web`'s `/wire` clients alone
+/// (`--web` without `--serve`). `system` names this system in events and
+/// subscriptions.
+pub fn feed(system: String) -> Result<WireSink> {
     Ok(WireSink {
         book: CallBook::new(system),
-        hub,
-        accept,
-        listener,
+        hub: Arc::new(Mutex::new(Hub::default())),
+        hello: hello_frame().context("cannot encode the wire hello frame")?,
+        heartbeat: raw_frame(FrameKind::Heartbeat, &[])
+            .context("cannot encode the wire heartbeat frame")?,
+        tcp: None,
         encoders: HashMap::new(),
         packet: vec![0; MAX_PACKET_BYTES],
     })
+}
+
+/// What a wire client joins: the feed's hub, and the frames the
+/// connection starts with and idles on. Cheap to clone.
+#[derive(Clone)]
+pub struct WireEndpoint {
+    /// The hub every wire client registers in, whatever its transport.
+    pub hub: Arc<Mutex<Hub>>,
+    /// The hello frame every connection starts with.
+    pub hello: SharedFrame,
+    /// The heartbeat frame sent on an idle connection.
+    pub heartbeat: SharedFrame,
+}
+
+/// `--serve`'s TCP listener and the thread accepting from it.
+struct TcpServer {
+    /// Thread accepting new clients, stopped on shutdown.
+    accept: JoinHandle<()>,
+    /// The accept thread's listener, held open until shutdown so the
+    /// accept thread can always be woken.
+    listener: TcpListener,
 }
 
 /// Event sink that publishes call events and audio to wire clients.
@@ -86,11 +121,12 @@ pub struct WireSink {
     /// The open calls as wire events.
     book: CallBook,
     hub: Arc<Mutex<Hub>>,
-    /// Thread accepting new clients, stopped on shutdown.
-    accept: JoinHandle<()>,
-    /// The accept thread's listener, held open until shutdown so the
-    /// accept thread can always be woken.
-    listener: TcpListener,
+    /// The hello frame every connection starts with.
+    hello: SharedFrame,
+    /// The heartbeat frame, for WebSocket clients' threads.
+    heartbeat: SharedFrame,
+    /// The TCP server, with `--serve`.
+    tcp: Option<TcpServer>,
     /// Each open call's Opus encoder, created on its first audio; `None`
     /// if it could not be created, in which case the call has no audio.
     encoders: HashMap<CallId, Option<opus::Encoder>>,
@@ -99,16 +135,37 @@ pub struct WireSink {
 }
 
 impl WireSink {
+    /// The endpoint WebSocket wire clients join.
+    pub fn endpoint(&self) -> WireEndpoint {
+        WireEndpoint {
+            hub: Arc::clone(&self.hub),
+            hello: self.hello.clone(),
+            heartbeat: self.heartbeat.clone(),
+        }
+    }
+
+    /// The TCP server's address, with `--serve`.
+    #[cfg(test)]
+    pub fn tcp_address(&self) -> Option<std::net::SocketAddr> {
+        self.tcp
+            .as_ref()
+            .map(|tcp| tcp.listener.local_addr().unwrap())
+    }
+
     /// Stop accepting clients and disconnect every client after flushing
     /// what is already queued.
     ///
     /// Writers flush in parallel and share one deadline,
     /// [`hub::SHUTDOWN_FLUSH_TIMEOUT`]; clients that have not taken their
     /// last frames by then are cut off. Shutdown therefore takes at most
-    /// that long however many clients have stalled.
+    /// that long however many clients have stalled. WebSocket clients are
+    /// closed here too; the web server stops accepting them on its own
+    /// shutdown, and refuses them once this hub is closed.
     pub fn shutdown(self) {
         let writers = lock(&self.hub).close();
-        hub::stop_accept_loop(self.accept, &self.listener);
+        if let Some(tcp) = self.tcp {
+            hub::stop_accept_loop(tcp.accept, &tcp.listener);
+        }
         hub::join_writers(writers, hub::SHUTDOWN_FLUSH_TIMEOUT);
     }
 
@@ -180,13 +237,17 @@ impl WireSink {
 }
 
 /// Encode one leveled block of a call's audio and send it to every client
-/// subscribed to the call.
+/// subscribed to the call. With no such client the block is not encoded:
+/// `--web` alone runs the feed for `/wire` clients that may never come.
 fn send_block(
     hub: &Mutex<Hub>,
     encoders: &mut HashMap<CallId, Option<opus::Encoder>>,
     packet: &mut [u8],
     block: &AudioBlock,
 ) {
+    if !lock(hub).wants_audio(block.system, block.talkgroups) {
+        return;
+    }
     if let Some(frame) = audio_frame(encoders, packet, block) {
         lock(hub).send_audio(block.system, block.talkgroups, &frame);
     }
@@ -434,6 +495,23 @@ mod tests {
     }
 
     #[test]
+    fn opus_packets_are_silk_narrowband_20_ms_like_the_client_fixture() {
+        // RFC 6716 §3.1, configuration 1, mono, one frame: the TOC byte of
+        // the audio frame in clients/packages/protocol/fixtures.
+        const SILK_NARROWBAND_20_MS_TOC: u8 = 0x08;
+        let mut encoder = create_call_encoder().unwrap();
+        let tone: Vec<i16> = (0..AUDIO_FRAME_SAMPLES)
+            .map(|i| ((i as f32 * 0.314).sin() * 8000.0) as i16)
+            .collect();
+        let mut packet = [0; MAX_PACKET_BYTES];
+        for _ in 0..3 {
+            let length = encoder.encode(&tone, &mut packet).unwrap();
+            assert!(length > 1);
+            assert_eq!(packet[0], SILK_NARROWBAND_20_MS_TOC);
+        }
+    }
+
+    #[test]
     fn one_vocoder_block_is_one_wire_packet() {
         assert_eq!(AUDIO_FRAME_SAMPLES, trunker::vocoder::SAMPLES_PER_FRAME);
     }
@@ -474,6 +552,48 @@ mod tests {
         }
         decode(read_audio(&mut client), 1, 2);
         expect_end(&mut client, 1, CallEndReason::Terminator);
+        sink.shutdown();
+    }
+
+    #[test]
+    fn audio_nobody_subscribes_to_is_not_encoded() {
+        // --web alone: the feed runs for /wire clients that never come.
+        let mut sink = feed(SYSTEM.into()).unwrap();
+        sink.handle(started(1, 100, None));
+        for sequence in 0..3 {
+            sink.handle(audio(1, sequence));
+        }
+        assert!(sink.encoders.is_empty(), "no client, no encoder");
+
+        let (mut sink, address) = start_server();
+        let mut client = connect(address);
+        send_command(
+            &mut client,
+            &Command::Subscribe {
+                targets: vec![Target {
+                    system: SYSTEM.into(),
+                    talkgroup: 200,
+                }],
+            },
+        );
+        wait_for_filter(
+            &sink,
+            &hub::AudioFilter::Targets(vec![Target {
+                system: SYSTEM.into(),
+                talkgroup: 200,
+            }]),
+        );
+        sink.handle(started(1, 100, None));
+        sink.handle(started(2, 200, None));
+        for sequence in 0..3 {
+            sink.handle(audio(1, sequence));
+            sink.handle(audio(2, sequence));
+        }
+        assert_eq!(
+            sink.encoders.keys().collect::<Vec<_>>(),
+            [&CallId(2)],
+            "only the subscribed call"
+        );
         sink.shutdown();
     }
 

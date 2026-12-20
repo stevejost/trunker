@@ -143,6 +143,25 @@ One client protocol: **trunker-wire over WebSocket, one binary message per
 frame**, Opus audio. Web protocol v1 (raw PCM to every client) retires once
 the React app plays Opus.
 
+**Framing on WebSocket (#250, done).** `--web` serves it at `/wire`. Each
+binary message is one whole wire frame, length prefix and kind byte
+included: byte for byte what `--serve` writes on TCP, so there is one codec
+(and one set of golden fixtures, `clients/packages/protocol/fixtures/`) for
+both transports. Client commands travel the same way. A text message, or a
+binary one that is not exactly one frame, is a protocol violation and
+closes the connection (WebSocket close code 1002). The server also sends
+the wire heartbeat frame after 15 s idle, so a browser client, which cannot
+see WebSocket pings, can detect a dead server.
+
+**One feed for both transports.** `--serve`'s TCP clients and `/wire`'s
+WebSocket clients register in the same hub (`crates/p25/src/hub.rs`):
+the same hello, replay of open patches, alerts and calls to late joiners,
+subscriptions (`hub::apply_frame`), bounded per-client queues and dropping
+of a lagging client. Each frame is encoded once and its bytes shared, so
+Opus runs once per call whichever transports are on. `--web` runs the wire
+feed even without `--serve`, and a call's audio is encoded only while some
+client subscribes to it.
+
 Additions the protocol needs (each a new frame kind or `Command`/`Event`
 variant, so older peers skip it):
 

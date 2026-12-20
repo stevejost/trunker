@@ -32,12 +32,17 @@ Decimal,Hex,Alpha Tag,Mode,Description,Tag,Category
 
 type Client = tungstenite::WebSocket<TcpStream>;
 
+/// A wire feed for the web server's `/wire`, which these tests leave idle.
+fn idle_wire() -> crate::serve::WireEndpoint {
+    crate::serve::feed(SYSTEM.into()).unwrap().endpoint()
+}
+
 fn start_server() -> (WebSink, SocketAddr) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let table = TalkgroupTable::parse(TALKGROUPS_CSV, Path::new("test.csv")).unwrap();
     (
-        serve(listener, SYSTEM.into(), &table, None).unwrap(),
+        serve(listener, SYSTEM.into(), &table, None, idle_wire()).unwrap(),
         address,
     )
 }
@@ -423,6 +428,7 @@ fn bind_failure_is_actionable() {
         SYSTEM.into(),
         &TalkgroupTable::default(),
         None,
+        idle_wire(),
     )
     .err()
     .unwrap();
@@ -475,6 +481,7 @@ fn start_investigating_server(dir: &Path) -> (WebSink, SocketAddr, Investigation
         SYSTEM.into(),
         &table,
         Some(investigation.handle()),
+        idle_wire(),
     )
     .unwrap();
     (sink, address, investigation)

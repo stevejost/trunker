@@ -328,6 +328,12 @@ p25 trunk --input samples/iq/srrcs_wideband_852350000_2400k_cf32.iq \
   -f 852350000 --modulation cqpsk --web 0.0.0.0:8080 --talkgroups talkgroups.csv
 ```
 
+The same port also serves the trunker-wire protocol at `ws://<host>:8080/wire`:
+the events and per-call Opus audio `--serve` sends, one wire frame per
+WebSocket binary message, with the same subscriptions. It is there for the
+coming React clients and for your own tools; `--serve` is not needed for
+it. It has no authentication either, so it stays on your LAN.
+
 `--talkgroups FILE` is optional. Without it every talkgroup shows as
 `TG <number>` in one scan list, "Other". With it, the page shows each
 talkgroup's Alpha Tag and builds its scan lists from the Category column.

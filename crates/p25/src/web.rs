@@ -31,9 +31,15 @@
 //! ignored. Each client has a bounded queue, as in [`hub`](crate::hub):
 //! the decode thread never waits for a client, and a client that falls
 //! behind is dropped (the page reconnects).
+//!
+//! The same port serves trunker-wire at `/wire` (see [`wire`]): one wire
+//! frame per binary message, byte for byte what `--serve` sends on TCP,
+//! from the same wire feed, so Opus is encoded once for both. Web protocol
+//! v1 and its page stay until the React scanner replaces them (#253).
 
 mod client;
 mod http;
+mod wire;
 
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -56,8 +62,9 @@ use tungstenite::protocol::{Role, WebSocketConfig};
 use tungstenite::{Message, WebSocket};
 
 use crate::feed::{AudioBlock, CallBook};
-use crate::hub::{self, CLIENT_QUEUE_FRAMES, Client, Hub};
+use crate::hub::{self, AudioFilter, CLIENT_QUEUE_FRAMES, Client, Hub};
 use crate::lock;
+use crate::serve::WireEndpoint;
 use crate::talkgroups::{Talkgroup, TalkgroupTable};
 
 /// Protocol name in the `hello` message.
@@ -87,8 +94,9 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 /// costs a thread for up to [`SOCKET_TIMEOUT`].
 const MAX_PENDING_CONNECTIONS: usize = 32;
 
-/// Largest message accepted from a client. v1 clients send none; this
-/// bounds what a misbehaving one can make the server buffer.
+/// Largest message accepted from a client. Investigate requests and wire
+/// commands are tiny; this bounds what a misbehaving client can make the
+/// server buffer.
 const MAX_CLIENT_MESSAGE_BYTES: usize = 64 * 1024;
 
 /// The `hello` message.
@@ -157,25 +165,27 @@ struct WebTalkgroups<'a> {
 /// decoding starts. `system` names the system in `hello` and in events.
 /// With `investigate`, `hello` says the investigate buffer is on and the
 /// page's requests are answered from it; without, it says off and every
-/// request is refused.
+/// request is refused. `/wire` clients join `wire`, the wire feed.
 pub fn start(
     address: &str,
     system: String,
     talkgroups: &TalkgroupTable,
     investigate: Option<InvestigateHandle>,
+    wire: WireEndpoint,
 ) -> Result<WebSink> {
     let listener = TcpListener::bind(address).with_context(|| {
         format!("cannot listen on {address} for --web; use HOST:PORT such as 0.0.0.0:8080")
     })?;
-    serve(listener, system, talkgroups, investigate)
+    serve(listener, system, talkgroups, investigate, wire)
 }
 
-/// Serve the page and feed from an already-bound listener.
+/// Serve the page and feeds from an already-bound listener.
 fn serve(
     listener: TcpListener,
     system: String,
     talkgroups: &TalkgroupTable,
     investigate: Option<InvestigateHandle>,
+    wire: WireEndpoint,
 ) -> Result<WebSink> {
     let local_addr = listener.local_addr()?;
     let greeting = Arc::new([
@@ -190,6 +200,7 @@ fn serve(
         hub: Arc::clone(&hub),
         greeting,
         investigate: investigate.clone(),
+        wire,
     };
     let pending = Arc::new(AtomicUsize::new(0));
     let accept = thread::Builder::new()
@@ -309,6 +320,28 @@ fn note_heard(investigate: Option<&InvestigateHandle>, block: &AudioBlock) {
     }
 }
 
+/// Web protocol v1's side of one connection: the queue holds finished
+/// messages, and the page's text messages are investigate requests.
+struct WebV1Session {
+    investigate: Option<InvestigateHandle>,
+}
+
+impl client::Protocol for WebV1Session {
+    type Item = Message;
+
+    fn message(&self, message: Message) -> Message {
+        message
+    }
+
+    fn receive(&mut self, message: Message) -> client::Reply {
+        let Message::Text(text) = message else {
+            return client::Reply::Nothing;
+        };
+        answer_request(&text, self.investigate.as_ref())
+            .map_or(client::Reply::Nothing, client::Reply::Send)
+    }
+}
+
 /// Answer a text message from the page: an `investigate` request gets an
 /// `investigate_reply`; anything else is ignored.
 fn answer_request(text: &str, investigate: Option<&InvestigateHandle>) -> Option<Message> {
@@ -417,13 +450,14 @@ impl Drop for PendingSlot {
     }
 }
 
-/// What every connection shares: the hub, the greeting and the
-/// investigate buffer. Cheap to clone.
+/// What every connection shares: web protocol v1's hub and greeting, the
+/// investigate buffer, and the wire feed. Cheap to clone.
 #[derive(Clone)]
 struct Connection {
     hub: Arc<Mutex<Hub<Message>>>,
     greeting: Arc<[Message; 2]>,
     investigate: Option<InvestigateHandle>,
+    wire: WireEndpoint,
 }
 
 /// Hand a new connection to its own thread, so a slow peer never holds up
@@ -481,28 +515,77 @@ fn handle_connection(
             tracing::debug!(%peer, path = %request.path, ?status, "web request refused");
             http::write_status(&mut stream, status)
         }
-        http::Route::Upgrade(accept_key) => {
+        http::Route::Upgrade {
+            endpoint,
+            accept_key,
+        } => {
             http::write_upgrade(&mut stream, &accept_key)?;
-            start_client(stream, request.rest, peer, connection)
+            let upgraded = Upgraded {
+                stream,
+                received: request.rest,
+                peer,
+            };
+            start_session(upgraded, endpoint, connection)
         }
     }
 }
 
-/// Register an upgraded connection with the hub and start its thread.
+/// Start an upgraded connection's client in the hub of its protocol.
+/// Every client starts out receiving every call's audio.
+fn start_session(
+    upgraded: Upgraded,
+    endpoint: http::Endpoint,
+    connection: Connection,
+) -> io::Result<()> {
+    let filter = Arc::new(Mutex::new(AudioFilter::All));
+    match endpoint {
+        http::Endpoint::WebV1 => {
+            let session = WebV1Session {
+                investigate: connection.investigate,
+            };
+            let greeting = &connection.greeting[..];
+            start_client(upgraded, &connection.hub, greeting, filter, session)
+        }
+        http::Endpoint::Wire => {
+            let wire = connection.wire;
+            let session =
+                wire::WireSession::new(Arc::clone(&filter), upgraded.peer, wire.heartbeat);
+            let greeting = std::slice::from_ref(&wire.hello);
+            start_client(upgraded, &wire.hub, greeting, filter, session)
+        }
+    }
+}
+
+/// A connection that has just switched to WebSocket.
+struct Upgraded {
+    stream: TcpStream,
+    /// Bytes read past the request head: the start of WebSocket frames.
+    received: Vec<u8>,
+    peer: SocketAddr,
+}
+
+/// Register an upgraded connection with `hub` and start its thread, which
+/// speaks `session`. The client starts with `greeting`, then the hub's
+/// replay, and gets the audio `filter` lets through.
 ///
 /// The thread learns its client id once registration is done, so it can
 /// remove the client however soon its connection ends.
-fn start_client(
-    stream: TcpStream,
-    received: Vec<u8>,
-    peer: SocketAddr,
-    connection: Connection,
-) -> io::Result<()> {
-    let Connection {
-        hub,
-        greeting,
-        investigate,
-    } = connection;
+fn start_client<P>(
+    upgraded: Upgraded,
+    hub: &Arc<Mutex<Hub<P::Item>>>,
+    greeting: &[P::Item],
+    filter: Arc<Mutex<AudioFilter>>,
+    mut session: P,
+) -> io::Result<()>
+where
+    P: client::Protocol + Send + 'static,
+    P::Item: Clone + Send + 'static,
+{
+    let Upgraded {
+        stream,
+        received,
+        peer,
+    } = upgraded;
     stream.set_read_timeout(None)?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_CLIENT_MESSAGE_BYTES))
@@ -511,25 +594,24 @@ fn start_client(
         WebSocket::from_partially_read(stream.try_clone()?, received, Role::Server, Some(config));
     let (sender, queue) = bounded(CLIENT_QUEUE_FRAMES);
     let (id_sender, id_receiver) = bounded(1);
-    let thread_hub = Arc::clone(&hub);
+    let thread_hub = Arc::clone(hub);
     let peer_name = peer.to_string();
     let writer = thread::Builder::new()
         .name(format!("web-client-{peer}"))
         .spawn(move || {
-            let mut requests = |text: &str| answer_request(text, investigate.as_ref());
             client::run(
                 socket,
                 &queue,
                 &peer_name,
-                client::Keepalive::V1,
-                &mut requests,
+                client::Keepalive::DEFAULT,
+                &mut session,
             );
             if let Ok(id) = id_receiver.recv() {
                 lock(&thread_hub).remove_client(id);
             }
         })?;
-    let client = Client::new(peer.to_string(), sender, stream, writer);
-    if let Some(id) = lock(&hub).add_client(client, &greeting[..]) {
+    let client = Client::new(peer.to_string(), sender, filter, stream, writer);
+    if let Some(id) = lock(hub).add_client(client, greeting) {
         // The thread may already have ended; then nobody needs the id.
         let _ = id_sender.send(id);
     }
@@ -538,3 +620,5 @@ fn start_client(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wire_tests;

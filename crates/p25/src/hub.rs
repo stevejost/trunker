@@ -7,10 +7,13 @@
 //! decode thread: a client whose queue is full is dropped.
 //!
 //! The hub is generic over the frame type `F`: complete wire frames
-//! ([`SharedFrame`]) for `--serve`, WebSocket messages for `--web`. Either
-//! is cheap to clone, so one encoding is shared by every client. The wire
-//! protocol's client threads ([`connect_client`] and its loops) live here
-//! too; the web server has its own.
+//! ([`SharedFrame`]) for trunker-wire clients, WebSocket messages for web
+//! protocol v1. Either is cheap to clone, so one encoding is shared by
+//! every client. One wire hub serves both wire transports: TCP clients of
+//! `--serve` and WebSocket clients of `--web`'s `/wire`, which get the same
+//! frame bytes. The TCP client threads ([`connect_client`] and its loops)
+//! live here; the WebSocket thread is the web server's, and applies client
+//! commands with the same [`apply_frame`].
 //!
 //! Resource limits: at most [`MAX_CLIENTS`] clients are registered; a
 //! client is removed as soon as its reader thread sees the connection end,
@@ -73,7 +76,7 @@ pub const MAX_CLIENTS: usize = 64;
 /// How long a connection may go without a frame before the writer sends
 /// a heartbeat. Writing is what reveals a peer that vanished without
 /// closing the connection.
-pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(trunker_wire::HEARTBEAT_INTERVAL_MS);
 
 /// Pause after a failed `accept`, so a persistent failure such as running
 /// out of file descriptors does not spin the accept thread.
@@ -130,13 +133,20 @@ pub struct Client<F> {
 }
 
 impl<F> Client<F> {
-    /// A client that receives every call's audio, whose writer thread
-    /// drains `sender`'s queue onto `socket`.
-    pub fn new(peer: String, sender: Sender<F>, socket: TcpStream, writer: JoinHandle<()>) -> Self {
+    /// A client whose writer thread drains `sender`'s queue onto `socket`,
+    /// receiving the audio `filter` lets through. The filter is shared
+    /// with whichever thread applies the client's commands.
+    pub fn new(
+        peer: String,
+        sender: Sender<F>,
+        filter: Arc<Mutex<AudioFilter>>,
+        socket: TcpStream,
+        writer: JoinHandle<()>,
+    ) -> Self {
         Self {
             peer,
             sender,
-            filter: Arc::new(Mutex::new(AudioFilter::All)),
+            filter,
             socket,
             writer,
         }
@@ -308,6 +318,14 @@ impl<F: Clone> Hub<F> {
     pub fn clear_the_air_changed(&mut self, talkgroup: u32, replay: Option<F>, frame: F) {
         set_replay(&mut self.open_alerts, talkgroup, replay);
         self.broadcast(&frame);
+    }
+
+    /// Whether any client is subscribed to `system` and any of
+    /// `talkgroups`, so that a call's audio is worth encoding.
+    pub fn wants_audio(&self, system: &str, talkgroups: &[u32]) -> bool {
+        self.clients
+            .values()
+            .any(|client| lock(&client.filter).wants(system, talkgroups))
     }
 
     /// Send an audio frame of a call to clients subscribed to `system` and
@@ -556,8 +574,9 @@ fn read_loop(mut stream: TcpStream, filter: &Mutex<AudioFilter>, peer: SocketAdd
 ///
 /// Frames of kinds this version does not know are skipped; other
 /// non-command frames are a protocol violation. A command frame whose JSON
-/// does not parse is ignored and the previous filter is kept.
-fn apply_frame(frame: &Frame, filter: &Mutex<AudioFilter>, peer: SocketAddr) -> bool {
+/// does not parse is ignored and the previous filter is kept. Both wire
+/// transports use it: TCP here, WebSocket in the web server.
+pub fn apply_frame(frame: &Frame, filter: &Mutex<AudioFilter>, peer: SocketAddr) -> bool {
     match frame.kind {
         FrameKind::Command => {}
         FrameKind::Unknown(byte) => {
@@ -706,6 +725,19 @@ mod tests {
         hub.send_audio("srrcs", &[100], &frame(3));
         assert_eq!(received(&wanted_rx), [1, 3]);
         assert_eq!(received(&other_rx), [1]);
+    }
+
+    #[test]
+    fn audio_is_wanted_only_while_a_client_subscribes_to_it() {
+        let mut hub = Hub::default();
+        assert!(!hub.wants_audio("srrcs", &[100]), "no clients");
+        let (client, _receiver, filter) =
+            test_client(AudioFilter::Targets(vec![target("srrcs", 200)]));
+        hub.add_client(client, &[frame(1)]);
+        assert!(!hub.wants_audio("srrcs", &[100]));
+        assert!(hub.wants_audio("srrcs", &[100, 200]), "a patch member");
+        *lock(&filter) = AudioFilter::All;
+        assert!(hub.wants_audio("srrcs", &[100]));
     }
 
     #[test]

@@ -20,6 +20,11 @@ pub enum WireError {
     #[error("frame length {0} is too short to contain a kind byte")]
     FrameTooShort(u32),
 
+    /// A message meant to hold exactly one frame, such as a WebSocket
+    /// binary message, continues past the frame's end.
+    #[error("{0} bytes after the end of the frame; a message holds exactly one frame")]
+    TrailingBytes(usize),
+
     /// A frame of one kind was received where another was expected.
     #[error("expected {expected:?} frame, got {actual:?}")]
     UnexpectedKind {

@@ -30,6 +30,10 @@ pub const PROTOCOL_NAME: &str = "trunker";
 /// events (#176): they are new event types, which old receivers ignore.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// How long a server lets a connection go without a frame before it sends
+/// a heartbeat, in milliseconds.
+pub const HEARTBEAT_INTERVAL_MS: u64 = 15_000;
+
 /// Size of the call id at the start of an audio payload, in bytes.
 const CALL_ID_BYTES: usize = 8;
 

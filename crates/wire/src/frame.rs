@@ -129,6 +129,23 @@ pub fn read_frame(reader: &mut impl Read) -> Result<Frame, WireError> {
     })
 }
 
+impl Frame {
+    /// Decode a frame that fills a whole message, such as one WebSocket
+    /// binary message: the same bytes [`write_frame`] writes, length
+    /// prefix and kind byte included.
+    ///
+    /// A message that ends inside the frame is an I/O error
+    /// ([`std::io::ErrorKind::UnexpectedEof`]); bytes after the frame's end
+    /// are [`WireError::TrailingBytes`].
+    pub fn from_message(mut message: &[u8]) -> Result<Self, WireError> {
+        let frame = read_frame(&mut message)?;
+        if !message.is_empty() {
+            return Err(WireError::TrailingBytes(message.len()));
+        }
+        Ok(frame)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +260,28 @@ mod tests {
         ] {
             assert_eq!(FrameKind::from_byte(kind.to_byte()), kind);
         }
+    }
+
+    #[test]
+    fn a_message_holding_one_frame_decodes() {
+        let mut message = Vec::new();
+        write_frame(&mut message, FrameKind::Command, b"{}").unwrap();
+        let frame = Frame::from_message(&message).unwrap();
+        assert_eq!(frame.kind, FrameKind::Command);
+        assert_eq!(frame.payload, b"{}");
+    }
+
+    #[test]
+    fn a_message_must_hold_exactly_one_frame() {
+        let mut two = Vec::new();
+        write_frame(&mut two, FrameKind::Command, b"{}").unwrap();
+        write_frame(&mut two, FrameKind::Heartbeat, &[]).unwrap();
+        assert!(matches!(
+            Frame::from_message(&two),
+            Err(WireError::TrailingBytes(5))
+        ));
+        let cut = &two[..4];
+        assert!(matches!(Frame::from_message(cut), Err(WireError::Io(_))));
+        assert!(matches!(Frame::from_message(&[]), Err(WireError::Io(_))));
     }
 }

@@ -857,16 +857,29 @@ fn run() -> Result<()> {
                 None
             };
             let investigate = investigation.as_ref().map(Investigation::handle);
-            let mut servers = feed::Servers {
-                wire: serve
-                    .map(|address| serve::start(&address, system.clone()))
-                    .transpose()?,
-                web: web
-                    .map(|address| {
-                        web::start(&address, system, &talkgroup_table, investigate.clone())
-                    })
+            // --web serves the wire protocol at /wire, so it needs the
+            // wire feed even without --serve.
+            let wire = match &serve {
+                Some(address) => Some(serve::start(address, system.clone())?),
+                None => web
+                    .is_some()
+                    .then(|| serve::feed(system.clone()))
                     .transpose()?,
             };
+            let web = web
+                .zip(wire.as_ref())
+                .map(|(address, wire)| {
+                    let endpoint = wire.endpoint();
+                    web::start(
+                        &address,
+                        system,
+                        &talkgroup_table,
+                        investigate.clone(),
+                        endpoint,
+                    )
+                })
+                .transpose()?;
+            let mut servers = feed::Servers { wire, web };
 
             let heartbeat_seconds =
                 heartbeat::resolve_heartbeat_interval(heartbeat_interval, no_heartbeat, is_sdr);
