@@ -479,13 +479,15 @@ enum Command {
         cqpsk_rx_filter: CliCqpskRxFilter,
     },
 
-    /// Find the P25 control channels in a capture or a live band (#134).
+    /// Find the P25 control channels in a capture or a live band.
     ///
     /// Screens the band for channels above the noise floor, listens to
     /// each with CQPSK and C4FM receivers, and reports every channel
     /// that carries a continuous stream of valid TSBKs: its frequency,
-    /// NAC, WACN, system, RFSS, site and modulation, with the control
-    /// channels the site announces and a `p25 trunk` command line.
+    /// NAC, WACN, system, RFSS, site and the receiver that decoded it
+    /// best, with the control channels the site announces and a
+    /// `p25 trunk` command line. It stops once every channel it screened
+    /// has been checked, usually within ten seconds.
     Find {
         #[command(flatten)]
         source: InputSource,
@@ -519,11 +521,6 @@ enum Command {
         /// `_<digits>HZ` suffix of the file name.
         #[arg(short = 'f', long)]
         center_freq: Option<u64>,
-
-        /// Seconds of signal to scan: a file's first seconds, or this long
-        /// live. At least 5.
-        #[arg(long, value_name = "SECONDS", default_value_t = find::DEFAULT_SCAN_SECONDS)]
-        duration: f64,
 
         /// Print one JSON line per control channel found instead of a
         /// table.
@@ -621,6 +618,12 @@ fn run() -> Result<()> {
         Command::Listen { .. } | Command::Debug { .. } | Command::Find { .. } => true,
         _ => false,
     };
+    // `p25 find` runs two control channel pipelines per candidate, and
+    // their sync-timeout resets would bury its own lines at info.
+    let default_filter = match &cli.command {
+        Command::Find { .. } => "info,trunker::pipeline=warn",
+        _ => "info",
+    };
     if !std::io::stdout().is_terminal()
         && std::io::stderr().is_terminal()
         && !rust_log_set
@@ -632,7 +635,7 @@ fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter)),
         )
         .with_writer(std::io::stderr)
         .init();
@@ -900,7 +903,6 @@ fn run() -> Result<()> {
             format,
             sample_rate,
             center_freq,
-            duration,
             json_output,
             buffer_ms,
         } => {
@@ -937,14 +939,8 @@ fn run() -> Result<()> {
                 sample_rate,
                 center_frequency: center,
                 passband: sample_source.passband(),
-                scan_seconds: duration,
             };
-            tracing::info!(
-                sample_rate,
-                center_freq,
-                duration,
-                "scanning for control channels"
-            );
+            tracing::info!(sample_rate, center_freq, "scanning for control channels");
             let report = find::find_control_channels(&mut sample_source, config, &running)?;
             check_device_error(&sample_source);
             print_find_report(&report, center, &input_arguments, json_output)?;
@@ -985,7 +981,9 @@ fn run() -> Result<()> {
 
 /// The `p25 trunk` arguments that open the input `p25 find` scanned:
 /// the file with its `--format` and `-s`, or the radio with its rate,
-/// gain and device options, as they were given.
+/// gain and device options, as they were given. The SDRplay flags come
+/// from [`SdrplayArgs::to_arguments`]; a device flag added to `p25 trunk`
+/// outside those must be added here too.
 fn trunk_input_arguments(
     source: &InputSource,
     format: Option<CliFormat>,
@@ -993,41 +991,29 @@ fn trunk_input_arguments(
     live: &LiveDeviceArgs,
 ) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
-    let mut flag = |name: &str, value: String| words.extend([name.to_string(), value]);
+    let flag = |words: &mut Vec<String>, name: &str, value: String| {
+        words.extend([name.to_string(), value]);
+    };
     if let Some(input) = &source.input {
-        flag("--input", input.clone());
+        flag(&mut words, "--input", input.clone());
         if let Some(name) = format.and_then(|format| format.to_possible_value()) {
-            flag("--format", name.get_name().to_string());
+            flag(&mut words, "--format", name.get_name().to_string());
         }
     } else if let Some(device) = &source.device {
-        flag("--device", device.clone());
+        flag(&mut words, "--device", device.clone());
         if let Some(gain) = live.gain_control.gain {
-            flag("--gain", gain.to_string());
+            flag(&mut words, "--gain", gain.to_string());
         }
         if let Some(antenna) = live.antenna {
-            flag("--antenna", antenna.to_string());
+            flag(&mut words, "--antenna", antenna.to_string());
         }
         for (key, value) in live.settings {
-            flag("--setting", format!("{key}={value}"));
+            flag(&mut words, "--setting", format!("{key}={value}"));
         }
-        let sdrplay = live.sdrplay;
-        let sdrplay_flags = [
-            ("--lna-state", sdrplay.lna_state.map(|v| v.to_string())),
-            (
-                "--if-gain-reduction",
-                sdrplay.if_gain_reduction.map(|v| v.to_string()),
-            ),
-            ("--bandwidth", sdrplay.bandwidth.map(|v| v.to_string())),
-            ("--ppm", sdrplay.ppm.map(|v| v.to_string())),
-        ];
-        for (name, value) in sdrplay_flags {
-            if let Some(value) = value {
-                flag(name, value);
-            }
-        }
+        words.extend(live.sdrplay.to_arguments());
     }
     if let Some(sample_rate) = sample_rate {
-        flag("-s", sample_rate.to_string());
+        flag(&mut words, "-s", sample_rate.to_string());
     }
     if source.input.is_none() && live.gain_control.auto_gain {
         words.push("--auto-gain".to_string());
@@ -1036,7 +1022,7 @@ fn trunk_input_arguments(
 }
 
 /// Print what `p25 find` found: a table, or with `json_output` one JSON
-/// line per control channel.
+/// line per control channel and a `find_summary` line.
 fn print_find_report(
     report: &FindReport,
     center: Frequency,
@@ -1055,6 +1041,7 @@ fn print_find_report(
             .unwrap_or_default();
         writeln!(stdout, "{}", json::control_channel_line(found, &command))?;
     }
+    writeln!(stdout, "{}", json::find_summary_line(report))?;
     Ok(())
 }
 
@@ -1781,7 +1768,6 @@ mod tests {
         let Command::Find {
             source,
             center_freq,
-            duration,
             json_output,
             ..
         } = parse_find(&["--input", "capture.wav"])
@@ -1790,15 +1776,13 @@ mod tests {
         };
         assert_eq!(source.input.as_deref(), Some("capture.wav"));
         assert_eq!(center_freq, None);
-        assert_eq!(duration, find::DEFAULT_SCAN_SECONDS);
         assert!(!json_output);
     }
 
     #[test]
-    fn cli_find_takes_centre_duration_and_json_output() {
+    fn cli_find_takes_centre_and_json_output() {
         let Command::Find {
             center_freq,
-            duration,
             json_output,
             sample_rate,
             ..
@@ -1811,24 +1795,23 @@ mod tests {
             "2400000",
             "-f",
             "852350000",
-            "--duration",
-            "20",
             "--json-output",
         ])
         else {
             panic!("expected Find");
         };
         assert_eq!(center_freq, Some(852_350_000));
-        assert_eq!(duration, 20.0);
         assert!(json_output);
         assert_eq!(sample_rate, Some(2_400_000));
     }
 
     #[test]
-    fn cli_find_has_no_modulation_flag() {
-        let result =
-            Cli::try_parse_from(["p25", "find", "--input", "x.iq", "--modulation", "c4fm"]);
-        assert!(result.is_err());
+    fn cli_find_has_no_modulation_or_duration_flag() {
+        for flag in [["--modulation", "c4fm"], ["--duration", "20"]] {
+            let mut argv = vec!["p25", "find", "--input", "x.iq"];
+            argv.extend(flag);
+            assert!(Cli::try_parse_from(argv).is_err(), "{flag:?}");
+        }
     }
 
     /// The `p25 trunk` input arguments `find` derives from `args`.

@@ -1,5 +1,4 @@
-//! `p25 find` gold test on the first 10 s of the rush-hour recording
-//! (#134).
+//! `p25 find` gold test on the start of the rush-hour recording (#134).
 //!
 //! The capture (2026-12-17, 6 MS/s, centre 852.453125 MHz, an SDRplay
 //! with its 5 MHz tuner filter) holds the SRRCS control channel on
@@ -9,7 +8,9 @@
 //! frequency over the same 10 s: one NAC, every RFSS_STS_BCST and
 //! NET_STS_BCST alike, and each naming its own frequency as the control
 //! channel), and none of the 23 SRRCS voice channels of the gold decode.
-//! The scan reads only its 10 s, and is run twice to check that it is
+//! Each is reported on its raster channel: the receiver's carrier offset
+//! there is 0.42 to 0.44 kHz (half a ppm). The scan stops once every
+//! candidate is judged, 5 s in, and is run twice to check that it is
 //! deterministic.
 //!
 //! The capture is git-ignored (7.3 GB), so the test is `#[ignore]`. A
@@ -42,8 +43,12 @@ const RUSH_WAV: Sample = Sample {
 /// Centre frequency in the file name, in Hz.
 const CENTER_FREQUENCY_HZ: u64 = 852_453_125;
 
-/// Seconds scanned.
-const SCAN_SECONDS: f64 = 10.0;
+/// Sample rate of the capture, in hertz.
+const SAMPLE_RATE: u32 = 6_000_000;
+
+/// Samples scanned (measured): the 1 s screen and one 4 s listen, to the
+/// channelizer block that ends it (5.005 s).
+const SCANNED_SAMPLES: u64 = 30_029_500;
 
 /// Candidates the screen finds (measured).
 const CANDIDATES: usize = 13;
@@ -96,15 +101,14 @@ const EXPECTED: [Expected; 3] = [
     },
 ];
 
-/// Scan the first [`SCAN_SECONDS`] of the capture at `path`.
+/// Scan the capture at `path`.
 fn scan(path: &Path) -> FindReport {
     let reader = WavIqReader::open(path).expect("open the rush-hour WAV");
     let source = SampleSource::Wav(reader);
     let config = FindConfig {
-        sample_rate: 6_000_000,
+        sample_rate: SAMPLE_RATE,
         center_frequency: Frequency::from_hz(CENTER_FREQUENCY_HZ),
         passband: source.passband(),
-        scan_seconds: SCAN_SECONDS,
     };
     let running = AtomicBool::new(true);
     find::find_control_channels(source, config, &running).expect("scan the capture")
@@ -119,7 +123,8 @@ fn find_on_rush_hour_reports_the_three_control_channels() {
     let report = scan(&path);
     println!("{report:#?}");
 
-    assert_eq!(report.scanned_seconds, SCAN_SECONDS);
+    let scanned_samples = (report.scanned_seconds * f64::from(SAMPLE_RATE)).round() as u64;
+    assert_eq!(scanned_samples, SCANNED_SAMPLES);
     assert_eq!(report.candidates, CANDIDATES);
     assert_eq!((report.checked, report.unchecked), (CANDIDATES, 0));
     assert_eq!(report.control_channels.len(), EXPECTED.len());
@@ -131,7 +136,7 @@ fn find_on_rush_hour_reports_the_three_control_channels() {
         assert_eq!(identity.site.system_id.value(), expected.system_id);
         assert_eq!(identity.site.rfss_id.value(), expected.rfss_id);
         assert_eq!(identity.site.site_id.value(), expected.site_id);
-        assert_eq!(found.modulation, Modulation::Cqpsk);
+        assert_eq!(found.receiver, Modulation::Cqpsk);
         assert_eq!(found.tsbks, expected.tsbks);
         let announced: Vec<u64> = found.announced.iter().map(|f| f.hz()).collect();
         assert_eq!(announced, expected.announced_hz);

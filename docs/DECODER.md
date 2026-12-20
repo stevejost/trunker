@@ -129,6 +129,14 @@ IQ Source: SDRplay (native API) · SoapySDR · CF32 / U8 / WAV file
 │  └─────────────────────────────────────────────┘                         │
 │                                                                          │
 │  ┌─────────────────────────────────────────────┐                         │
+│  │ p25 find (decode/find.rs)                   │                         │
+│  │ Finds the control channels in a band        │                         │
+│  │ → Energy screen of the first second         │                         │
+│  │ → CQPSK + C4FM CC pipelines per candidate   │                         │
+│  │ → Table or JSON, with a p25 trunk command   │                         │
+│  └─────────────────────────────────────────────┘                         │
+│                                                                          │
+│  ┌─────────────────────────────────────────────┐                         │
 │  │ p25 listen (crates/p25/src/listen.rs)       │                         │
 │  │ Wire client for p25 trunk --serve           │                         │
 │  │ → Mixes calls, pans by talkgroup            │                         │
@@ -1160,6 +1168,41 @@ Each voice channel:
     call_timeout, or soon after the grant if no carrier ever appears.
     (A TDU ends the call in CallStream; the channel may carry the next one.)
 ```
+
+---
+
+## Control Channel Search (`p25 find`, #134)
+
+**File:** `decode/find.rs`
+
+`p25 find` reads one capture's band, without retuning, in three steps:
+
+1. **Screen.** The first second is averaged into a Hann-windowed power
+   spectrum (bins of at most 1 kHz). A 6.25 kHz raster channel inside the
+   usable band (#168) is a candidate when its power over ±4 kHz is 6 dB
+   over the band's median bin and its power over ±2 kHz is a peak against
+   both raster neighbours. The narrow peak window keeps a channel 12.5 kHz
+   from a stronger one: over ±4 kHz the raster point between them collects
+   both carriers' edges. The three bins on 0 Hz are left out, as the
+   channelizer's DC blocker (#169) removes what lands there.
+2. **Listen.** Each candidate gets a channelizer tap and two production
+   control channel pipelines (CQPSK and C4FM) for 4 s, or 2 s if neither
+   decodes a TSBK. At most 24 listen at once. The scan stops once every
+   candidate is judged (60 s at most).
+3. **Judge.** At least 20 CRC-valid TSBKs; TSDUs and PDUs (AABB-B §4.2)
+   more than half the decoded data units; one site in the RFSS_STS_BCSTs
+   and NET_STS_BCSTs. The CQPSK receiver's settled carrier offset must be
+   within half a raster step (3.125 kHz): further out its AFC pulled in a
+   carrier that belongs to another raster channel. The frequency reported
+   is the site's Primary control channel from its RFSS_STS_BCST
+   (AABC-E §6.2.15.1) when that lies within four raster steps (25 kHz) of
+   where the carrier was heard, so a radio with a frequency error still
+   reports the true channel and logs the error; otherwise the raster
+   channel. Channels of one site within 12.5 kHz of each other are one
+   transmitter heard twice, and only the one with more TSBKs is kept.
+
+On the recordings the carrier offsets of the found channels are 0.35 to
+0.64 kHz, and every found channel is the raster channel listened to.
 
 ---
 

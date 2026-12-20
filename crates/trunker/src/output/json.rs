@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::call_stream::EndedCallQuality;
 use crate::channel_manager::DroppedCall;
 use crate::decode::cc_follow::{CcAcquired, CcLost};
-use crate::decode::find::FoundControlChannel;
+use crate::decode::find::{FindReport, FoundControlChannel};
 use crate::decode::mos::mos_estimate;
 use crate::decode::quality::{CallQuality, ChannelQuality, PROTECTED_BITS_PER_FRAME, percent};
 use crate::dsp::afc::LoError;
@@ -1950,12 +1950,13 @@ pub struct ControlChannelJson<'a> {
     pub rfss_id: u8,
     /// Site identifier.
     pub site_id: u8,
-    /// The receive chain that decoded it: `cqpsk` or `c4fm`.
-    pub modulation: Modulation,
-    /// CRC-valid TSBKs decoded while listening.
+    /// The receiver that decoded it best, `cqpsk` or `c4fm`: the
+    /// `--modulation` to decode it with. Not the transmitter's
+    /// modulation: the CQPSK receiver decodes C4FM transmitters too, and
+    /// is named when both decode it equally well.
+    pub receiver: Modulation,
+    /// CRC-valid TSBKs that receiver decoded while listening.
     pub tsbks: u32,
-    /// Seconds listened to.
-    pub listen_seconds: f64,
     /// Other control channels the site announces, in MHz: announced, not
     /// found.
     pub announced: Vec<f64>,
@@ -1975,9 +1976,8 @@ pub fn control_channel_line(found: &FoundControlChannel, trunk_command: &str) ->
         system_id: identity.site.system_id.to_string(),
         rfss_id: identity.site.rfss_id.value(),
         site_id: identity.site.site_id.value(),
-        modulation: found.modulation,
+        receiver: found.receiver,
         tsbks: found.tsbks,
-        listen_seconds: round_to(found.listen_seconds, 2),
         announced: found
             .announced
             .iter()
@@ -1986,6 +1986,38 @@ pub fn control_channel_line(found: &FoundControlChannel, trunk_command: &str) ->
         trunk_command,
     };
     serde_json::to_string(&line).expect("ControlChannelJson serialization should not fail")
+}
+
+/// The `find_summary` line `p25 find` ends with: what the scan covered,
+/// so "none found" is told apart from a scan that never ran.
+#[derive(Debug, Serialize)]
+pub struct FindSummaryJson {
+    /// Event type discriminator (always "find_summary").
+    #[serde(rename = "type")]
+    pub event_type: &'static str,
+    /// Seconds of signal scanned.
+    pub scanned_seconds: f64,
+    /// Candidates the energy screen found.
+    pub candidates: usize,
+    /// Candidates listened to in full and judged.
+    pub checked: usize,
+    /// Candidates not listened to in full before the scan ended.
+    pub unchecked: usize,
+    /// Control channels found.
+    pub found: usize,
+}
+
+/// Serialize the summary of a `p25 find` scan to a single JSON line.
+pub fn find_summary_line(report: &FindReport) -> String {
+    let line = FindSummaryJson {
+        event_type: "find_summary",
+        scanned_seconds: round_to(report.scanned_seconds, 2),
+        candidates: report.candidates,
+        checked: report.checked,
+        unchecked: report.unchecked,
+        found: report.control_channels.len(),
+    };
+    serde_json::to_string(&line).expect("FindSummaryJson serialization should not fail")
 }
 
 #[cfg(test)]
@@ -3360,9 +3392,8 @@ mod tests {
                     site_id: SiteId::new(7),
                 },
             },
-            modulation: Modulation::Cqpsk,
+            receiver: Modulation::Cqpsk,
             tsbks: 157,
-            listen_seconds: 4.0,
             announced: vec![Frequency::from_hz(853_187_500)],
         };
         let line = control_channel_line(&found, "p25 trunk -f 852350000");
@@ -3374,9 +3405,9 @@ mod tests {
         assert_eq!(value["system_id"], "0x123");
         assert_eq!(value["rfss_id"], 2);
         assert_eq!(value["site_id"], 7);
-        assert_eq!(value["modulation"], "cqpsk");
+        assert_eq!(value["receiver"], "cqpsk");
         assert_eq!(value["tsbks"], 157);
-        assert_eq!(value["listen_seconds"], 4.0);
+        assert!(value.get("modulation").is_none());
         assert_eq!(value["announced"], serde_json::json!([853.1875]));
         assert_eq!(value["trunk_command"], "p25 trunk -f 852350000");
         let unknown_wacn = FoundControlChannel {
@@ -3389,6 +3420,29 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(&control_channel_line(&unknown_wacn, "")).unwrap();
         assert!(value["wacn"].is_null());
+    }
+
+    #[test]
+    fn find_summary_line_counts_the_scan() {
+        let report = FindReport {
+            candidates: 13,
+            checked: 12,
+            unchecked: 1,
+            scanned_seconds: 5.123,
+            ..FindReport::default()
+        };
+        let value: serde_json::Value = serde_json::from_str(&find_summary_line(&report)).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "find_summary",
+                "scanned_seconds": 5.12,
+                "candidates": 13,
+                "checked": 12,
+                "unchecked": 1,
+                "found": 0
+            })
+        );
     }
 
     #[test]

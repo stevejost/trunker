@@ -173,37 +173,60 @@ p25 cc --input capture.cf32 | p25 monitor --grant-timeout 5
 Finds the P25 control channels in a capture or a live band, so you do not
 need to know their frequencies first. It screens the band for channels above
 the noise floor, listens to each with both receivers (CQPSK and C4FM), and
-reports only channels that carry a continuous stream of valid TSBKs (a voice
-channel is never reported). For each it gives the frequency, NAC, WACN,
-system, RFSS, site, the receiver that decoded it best, and the TSBK count,
-then the other control channels the site announces (announced, not found)
-and a `p25 trunk` command line for the site. It takes the same input options
-as `p25 trunk` and scans 10 seconds of signal by default (a file's first 10
-seconds).
+reports only channels that carry a continuous stream of valid TSBKs; a voice
+channel is rejected because it carries none. For each it gives the
+frequency, NAC, WACN, system, RFSS, site, the receiver that decoded it best,
+and the TSBK count, then the other control channels the site announces
+(announced, not found) and a `p25 trunk` command line for the site. It takes
+the same input options as `p25 trunk`, and stops once every channel it
+screened has been checked, usually about five seconds into the signal.
 
 ```bash
 # A recording
 p25 find --input SDRconnect_IQ_20261217_101353_852453125HZ.wav
 
-# Live, scanning 20 seconds; one JSON line per control channel
-p25 find --device sdrplay -s 6000000 -f 852453125 --auto-gain \
-  --duration 20 --json-output
+# Live; one JSON line per control channel, then a find_summary line
+p25 find --device sdrplay -s 6000000 -f 852453125 --json-output
 ```
 
-Part of the table for the first command (that capture holds two other
-sites' control channels too):
+The whole output of the first command (that capture holds two other sites'
+control channels besides SRRCS on 853.45 MHz):
 
 ```text
-Frequency MHz    NAC    WACN     System  RFSS  Site  Modulation  TSBKs
-853.45000        0x5FC  0xBEE00  0x5F2      1    12  CQPSK         158
+Scanned 5.0 s around 852.453125 MHz: 13 candidates, 13 checked, 3 control channel(s) found.
+
+Frequency MHz    NAC    WACN     System  RFSS  Site  Receiver  TSBKs
+853.35000        0x73B  0xBEE01  0x73B      1     1  CQPSK       158
+853.45000        0x5FC  0xBEE00  0x5F2      1    12  CQPSK       158
+854.75625        0x942  0xBEE00  0x94C      1     2  CQPSK       157
+
+System 0x73B RFSS 1 site 1:
+  other control channels it announces (announced, not found): 851.57500, 852.37500, 852.82500 MHz
+  p25 trunk --input SDRconnect_IQ_20261217_101353_852453125HZ.wav -f 852453125 --frequency 853350000 --frequency 851575000 --frequency 852375000 --frequency 852825000
 
 System 0x5F2 RFSS 1 site 12:
   other control channels it announces (announced, not found): 852.35000, 853.18750, 853.87500 MHz
   p25 trunk --input SDRconnect_IQ_20261217_101353_852453125HZ.wav -f 852453125 --frequency 853450000 --frequency 852350000 --frequency 853187500 --frequency 853875000
+
+System 0x94C RFSS 1 site 2:
+  other control channels it announces (announced, not found): 855.75625, 856.33125, 857.30625 MHz
+  p25 trunk --input SDRconnect_IQ_20261217_101353_852453125HZ.wav -f 852453125 --frequency 854756250
 ```
 
-The CQPSK receiver decodes C4FM transmitters too, so when both receivers
-decode a channel equally well it is listed as CQPSK.
+The Receiver column (`receiver` in the JSON) names the receiver to decode
+the channel with, which is not always the transmitter's modulation: the
+CQPSK receiver decodes C4FM transmitters too, so when both receivers decode
+a channel equally well it is listed as CQPSK.
+
+When the radio's frequency is off, a control channel can be heard a raster
+step or more from where it really is. `find` then reports the channel the
+site itself names as its control channel (in its RFSS_STS_BCST) and logs
+the radio's frequency error.
+
+Limitations: a site is identified by the single-block RFSS_STS_BCST. A site
+that sends only the extended (multiple block) form, which the standard
+describes for VHF and UHF, is rejected as "no single-block RFSS_STS_BCST"
+in the log and not reported.
 
 ### `p25 devices` — List SDR Hardware
 

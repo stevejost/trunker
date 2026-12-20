@@ -12,7 +12,10 @@
 //!
 //! The scan must report both control channels with their identity and
 //! the alternates the first site announces, and not the voice channel.
-//! All IDs are synthetic.
+//! A second capture moves the first site's channels 4 kHz off their
+//! frequencies, as a radio with that frequency error hears them: the
+//! control channel must still be reported on its own frequency, which
+//! its RFSS_STS_BCST names. All IDs are synthetic.
 
 mod synthetic;
 
@@ -46,8 +49,8 @@ const C4FM_CONTROL_HZ: u64 = CENTER_HZ + 25_000;
 /// The voice channel (hertz).
 const VOICE_HZ: u64 = CENTER_HZ + 12_500;
 
-/// Seconds of signal: the shortest scan.
-const SECONDS: f64 = find::MIN_SCAN_SECONDS;
+/// Seconds of signal: the 1 s screen, a 4 s listen, and a margin.
+const SECONDS: f64 = 5.5;
 
 /// Noise power against each channel's unit power (about 25 dB of SNR in
 /// a channel's ±4 kHz once mixed).
@@ -264,22 +267,45 @@ fn noise(length: usize, power: f64) -> Vec<Complex<f32>> {
         .collect()
 }
 
+/// Offset of `hz` from the capture's centre, in hertz.
+fn offset(hz: u64) -> f64 {
+    hz as f64 - CENTER_HZ as f64
+}
+
+/// A CQPSK channel's samples at unit power.
+fn cqpsk(dibits: &[Dibit]) -> Vec<Complex<f32>> {
+    unit_power(cqpsk_modulate(dibits, SAMPLES_PER_SYMBOL, 0.2))
+}
+
+/// `channels` at their offsets, plus noise.
+fn with_noise(channels: &[(Vec<Complex<f32>>, f64)]) -> Vec<Complex<f32>> {
+    let mixed = synthetic::mix(channels, SAMPLE_RATE);
+    let noise = noise(mixed.len(), NOISE_POWER);
+    mixed.iter().zip(noise).map(|(x, n)| x + n).collect()
+}
+
 /// The capture: the three channels at their offsets, plus noise.
 fn capture() -> Vec<Complex<f32>> {
-    let offset = |hz: u64| hz as f64 - CENTER_HZ as f64;
-    let cqpsk = |dibits: &[Dibit]| unit_power(cqpsk_modulate(dibits, SAMPLES_PER_SYMBOL, 0.2));
     let c4fm = c4fm_modulate(&control_channel(SECOND_NAC, SECOND_SITE, C4FM_CONTROL_HZ));
-    let channels = [
+    with_noise(&[
         (
             cqpsk(&control_channel(NAC, SITE, CQPSK_CONTROL_HZ)),
             offset(CQPSK_CONTROL_HZ),
         ),
         (unit_power(c4fm), offset(C4FM_CONTROL_HZ)),
         (cqpsk(&voice_channel()), offset(VOICE_HZ)),
-    ];
-    let mixed = synthetic::mix(&channels, SAMPLE_RATE);
-    let noise = noise(mixed.len(), NOISE_POWER);
-    mixed.iter().zip(noise).map(|(x, n)| x + n).collect()
+    ])
+}
+
+/// The scan of `samples` centred on [`CENTER_HZ`].
+fn scan(samples: Vec<Complex<f32>>) -> find::FindReport {
+    let config = FindConfig {
+        sample_rate: SAMPLE_RATE,
+        center_frequency: Frequency::from_hz(CENTER_HZ),
+        passband: Passband::Flat,
+    };
+    let running = AtomicBool::new(true);
+    find::find_control_channels(samples.into_iter(), config, &running).unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -288,14 +314,7 @@ fn capture() -> Vec<Complex<f32>> {
 
 #[test]
 fn find_reports_both_control_channels_and_not_the_voice_channel() {
-    let config = FindConfig {
-        sample_rate: SAMPLE_RATE,
-        center_frequency: Frequency::from_hz(CENTER_HZ),
-        passband: Passband::Flat,
-        scan_seconds: SECONDS,
-    };
-    let running = AtomicBool::new(true);
-    let report = find::find_control_channels(capture().into_iter(), config, &running).unwrap();
+    let report = scan(capture());
 
     assert_eq!(report.candidates, 3, "{report:?}");
     assert_eq!((report.checked, report.unchecked), (3, 0));
@@ -315,7 +334,7 @@ fn find_reports_both_control_channels_and_not_the_voice_channel() {
     assert_eq!(first.identity.site.system_id.value(), SYSTEM);
     assert_eq!(first.identity.site.rfss_id.value(), RFSS);
     assert_eq!(first.identity.site.site_id.value(), SITE);
-    assert_eq!(first.modulation, Modulation::Cqpsk);
+    assert_eq!(first.receiver, Modulation::Cqpsk);
     assert!(first.tsbks >= find::MIN_CONTROL_TSBKS, "{first:?}");
     let announced: Vec<u64> = first.announced.iter().map(|f| f.hz()).collect();
     assert_eq!(announced, [ALTERNATE_IN_BAND_HZ, ALTERNATE_OUT_OF_BAND_HZ]);
@@ -325,9 +344,9 @@ fn find_reports_both_control_channels_and_not_the_voice_channel() {
     assert_eq!(second.identity.site.site_id.value(), SECOND_SITE);
     assert!(second.announced.is_empty(), "{second:?}");
     // A clean C4FM transmitter decodes alike on both receivers (BAAA-B
-    // §8.1), so the tie goes to the CQPSK receiver: `modulation` names the
+    // §8.1), so the tie goes to the CQPSK receiver: `receiver` names the
     // receiver to use, not what the transmitter is.
-    assert_eq!(second.modulation, Modulation::Cqpsk);
+    assert_eq!(second.receiver, Modulation::Cqpsk);
 
     // One suggestion per site; the out-of-band alternate is left out.
     assert_eq!(report.sites.len(), 2);
@@ -342,4 +361,37 @@ fn find_reports_both_control_channels_and_not_the_voice_channel() {
             "851000000"
         ]
     );
+}
+
+/// The radio's frequency error in the second capture, in hertz: its
+/// carriers land this far above their frequencies.
+const LO_ERROR_HZ: f64 = 4_000.0;
+
+#[test]
+fn a_control_channel_heard_off_frequency_is_reported_on_its_own_channel() {
+    // The control channel lands 4 kHz above 850.9875 MHz, nearer the
+    // 850.99375 MHz raster point, which is where it is listened to.
+    let samples = with_noise(&[
+        (
+            cqpsk(&control_channel(NAC, SITE, CQPSK_CONTROL_HZ)),
+            offset(CQPSK_CONTROL_HZ) + LO_ERROR_HZ,
+        ),
+        (cqpsk(&voice_channel()), offset(VOICE_HZ) + LO_ERROR_HZ),
+    ]);
+    let report = scan(samples);
+
+    let found: Vec<u64> = report
+        .control_channels
+        .iter()
+        .map(|c| c.frequency.hz())
+        .collect();
+    assert_eq!(found, [CQPSK_CONTROL_HZ], "{report:?}");
+    let channel = &report.control_channels[0];
+    assert_eq!(channel.identity.site.site_id.value(), SITE);
+    // Its own channel is not also listed as announced, not found.
+    let announced: Vec<u64> = channel.announced.iter().map(|f| f.hz()).collect();
+    assert_eq!(announced, [ALTERNATE_IN_BAND_HZ, ALTERNATE_OUT_OF_BAND_HZ]);
+    assert_eq!(report.sites.len(), 1);
+    let frequencies: Vec<u64> = report.sites[0].frequencies.iter().map(|f| f.hz()).collect();
+    assert_eq!(frequencies, [CQPSK_CONTROL_HZ, ALTERNATE_IN_BAND_HZ]);
 }
