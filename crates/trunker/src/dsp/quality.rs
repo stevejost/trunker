@@ -101,6 +101,20 @@ impl SymbolQuality {
         std::mem::take(self)
     }
 
+    /// The symbols added since `earlier`, a copy of these sums taken
+    /// before; all of these sums when they were taken since (fewer
+    /// symbols than `earlier`).
+    pub(crate) fn since(&self, earlier: &Self) -> Self {
+        if self.symbols < earlier.symbols {
+            return *self;
+        }
+        Self {
+            symbols: self.symbols - earlier.symbols,
+            sum_level_error_sq: self.sum_level_error_sq - earlier.sum_level_error_sq,
+            sum_power: self.sum_power - earlier.sum_power,
+        }
+    }
+
     /// Number of symbols measured.
     pub fn symbols(&self) -> u64 {
         self.symbols

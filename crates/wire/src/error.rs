@@ -46,4 +46,13 @@ pub enum WireError {
         /// Minimum payload length in bytes.
         minimum: usize,
     },
+
+    /// A signal data payload was shorter than its fixed header.
+    #[error("signal data payload is {length} bytes, need at least {minimum}")]
+    SignalDataTooShort {
+        /// Actual payload length in bytes.
+        length: usize,
+        /// Minimum payload length in bytes.
+        minimum: usize,
+    },
 }

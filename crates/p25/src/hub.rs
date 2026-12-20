@@ -32,7 +32,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
-use trunker_wire::{CallId, Command, Frame, FrameKind, read_frame, write_frame};
+use trunker::signal::{SignalControl, SignalOutput, SignalSubscription};
+use trunker_wire::{
+    CallId, Command, Frame, FrameKind, SignalEvent, SignalRefusal, read_frame, write_frame,
+};
 
 use crate::lock;
 
@@ -53,6 +56,12 @@ const QUEUE_CALL_HEADROOM: usize = 16;
 
 /// Frames a client's outgoing queue holds before the client is dropped.
 pub const CLIENT_QUEUE_FRAMES: usize = QUEUE_FRAMES_PER_CALL * QUEUE_CALL_HEADROOM;
+
+/// A signal feed frame is skipped, never queued, for a client whose queue
+/// already holds this many frames (#203): the feed's next message
+/// supersedes it, and a lagging client must keep its audio and its
+/// connection.
+pub const SIGNAL_QUEUE_WATERMARK: usize = 24;
 
 /// Longest a single socket write may block before the client is dropped.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -109,12 +118,87 @@ impl AudioFilter {
     }
 }
 
-impl From<Command> for AudioFilter {
-    fn from(command: Command) -> Self {
-        match command {
-            Command::Subscribe { targets } => Self::Targets(targets),
-            Command::SubscribeAll => Self::All,
+/// What a client subscribed to, shared between its hub entry and the
+/// thread that applies its commands.
+#[derive(Debug)]
+pub struct Subscriptions {
+    /// Which calls' audio it gets.
+    pub(crate) audio: Mutex<AudioFilter>,
+    /// Its signal feed subscription; dropping it unsubscribes.
+    signal: Mutex<Option<SignalSubscription>>,
+    /// The signal feed, when the server runs one (`--signal-debug`).
+    feed: Option<Arc<SignalControl>>,
+}
+
+impl Subscriptions {
+    /// A new connection's: every call's audio, no signal feed. `feed` is
+    /// the server's signal feed, if it runs one.
+    pub fn new(feed: Option<Arc<SignalControl>>) -> Self {
+        Self {
+            audio: Mutex::new(AudioFilter::All),
+            signal: Mutex::new(None),
+            feed,
         }
+    }
+
+    /// Whether audio for a call on `system` with `talkgroups` passes.
+    fn wants_audio(&self, system: &str, talkgroups: &[u32]) -> bool {
+        lock(&self.audio).wants(system, talkgroups)
+    }
+
+    /// Whether the client gets `output` of the signal feed.
+    fn wants_signal(&self, output: &SignalOutput) -> bool {
+        lock(&self.signal)
+            .as_ref()
+            .is_some_and(|subscription| output.is_for(subscription))
+    }
+
+    /// Apply a command; returns the signal events to reply with.
+    fn apply(&self, command: Command, peer: SocketAddr) -> Vec<SignalEvent> {
+        match command {
+            Command::Subscribe { targets } => self.set_audio(AudioFilter::Targets(targets), peer),
+            Command::SubscribeAll => self.set_audio(AudioFilter::All, peer),
+            Command::SignalSubscribe { window, inspect_hz } => {
+                return self.subscribe_signal(window, inspect_hz, peer);
+            }
+            Command::SignalUnsubscribe => {
+                tracing::info!(%peer, "client left the signal feed");
+                *lock(&self.signal) = None;
+            }
+            Command::Unknown => {
+                tracing::debug!(%peer, "ignoring a command this version does not know")
+            }
+        }
+        Vec::new()
+    }
+
+    fn set_audio(&self, filter: AudioFilter, peer: SocketAddr) {
+        tracing::info!(%peer, ?filter, "client changed audio subscription");
+        *lock(&self.audio) = filter;
+    }
+
+    /// Subscribe to the signal feed, replacing any earlier subscription.
+    fn subscribe_signal(
+        &self,
+        window: trunker_wire::SignalWindow,
+        inspect_hz: Option<u64>,
+        peer: SocketAddr,
+    ) -> Vec<SignalEvent> {
+        let Some(feed) = &self.feed else {
+            tracing::info!(%peer, "signal feed asked for but not enabled");
+            return vec![SignalEvent::Refused {
+                reason: SignalRefusal::NotEnabled,
+            }];
+        };
+        let mut signal = lock(&self.signal);
+        // Release the old subscription first, so it does not count
+        // against the caps.
+        *signal = None;
+        let subscribed = feed.subscribe(window, inspect_hz);
+        tracing::info!(%peer, ?window, ?inspect_hz, accepted = subscribed.subscription.is_some(),
+            "client asked for the signal feed");
+        *signal = subscribed.subscription;
+        subscribed.replies
     }
 }
 
@@ -124,8 +208,11 @@ pub struct Client<F> {
     peer: String,
     /// Outgoing frame queue, drained by the writer thread.
     sender: Sender<F>,
-    /// Audio subscription, updated by the reader thread.
-    filter: Arc<Mutex<AudioFilter>>,
+    /// Subscriptions, updated by the thread applying its commands.
+    subscriptions: Arc<Subscriptions>,
+    /// Signal feed frames skipped because its queue was past the
+    /// watermark.
+    signal_skipped: u64,
     /// Socket, shut down when the client is dropped for misbehaving.
     socket: TcpStream,
     /// Writer thread, joined on server shutdown so queued frames flush.
@@ -134,19 +221,20 @@ pub struct Client<F> {
 
 impl<F> Client<F> {
     /// A client whose writer thread drains `sender`'s queue onto `socket`,
-    /// receiving the audio `filter` lets through. The filter is shared
-    /// with whichever thread applies the client's commands.
+    /// receiving what `subscriptions` let through. They are shared with
+    /// whichever thread applies the client's commands.
     pub fn new(
         peer: String,
         sender: Sender<F>,
-        filter: Arc<Mutex<AudioFilter>>,
+        subscriptions: Arc<Subscriptions>,
         socket: TcpStream,
         writer: JoinHandle<()>,
     ) -> Self {
         Self {
             peer,
             sender,
-            filter,
+            subscriptions,
+            signal_skipped: 0,
             socket,
             writer,
         }
@@ -212,6 +300,8 @@ pub struct Hub<F = SharedFrame> {
     open_alerts: BTreeMap<u32, F>,
     /// Set by [`Hub::close`]; a closed hub registers no new clients.
     closed: bool,
+    /// The signal feed new clients may subscribe to (`--signal-debug`).
+    signal: Option<Arc<SignalControl>>,
 }
 
 impl<F> Default for Hub<F> {
@@ -223,7 +313,20 @@ impl<F> Default for Hub<F> {
             open_patches: BTreeMap::new(),
             open_alerts: BTreeMap::new(),
             closed: false,
+            signal: None,
         }
+    }
+}
+
+impl<F> Hub<F> {
+    /// Let clients subscribe to the signal feed `signal`.
+    pub fn set_signal(&mut self, signal: Arc<SignalControl>) {
+        self.signal = Some(signal);
+    }
+
+    /// A new connection's subscriptions.
+    pub fn new_subscriptions(&self) -> Arc<Subscriptions> {
+        Arc::new(Subscriptions::new(self.signal.clone()))
     }
 }
 
@@ -325,18 +428,53 @@ impl<F: Clone> Hub<F> {
     pub fn wants_audio(&self, system: &str, talkgroups: &[u32]) -> bool {
         self.clients
             .values()
-            .any(|client| lock(&client.filter).wants(system, talkgroups))
+            .any(|client| client.subscriptions.wants_audio(system, talkgroups))
     }
 
     /// Send an audio frame of a call to clients subscribed to `system` and
     /// any of `talkgroups`: the call's own and its patch's members.
     pub fn send_audio(&mut self, system: &str, talkgroups: &[u32], frame: &F) {
         self.clients.retain(|_, client| {
-            if !lock(&client.filter).wants(system, talkgroups) {
+            if !client.subscriptions.wants_audio(system, talkgroups) {
                 return true;
             }
             try_send(client, frame)
         });
+    }
+
+    /// Queue a reply to one client's command. Going through the hub, a
+    /// reply never holds a queue open: a client already removed gets
+    /// none. A reply that does not fit is dropped like a skipped feed
+    /// frame, and never drops the client; it can ask again.
+    pub fn reply(&mut self, id: ClientId, frame: F) {
+        if let Some(client) = self.clients.get(&id) {
+            let _ = client.sender.try_send(frame);
+        }
+    }
+
+    /// Whether any client gets `output` of the signal feed.
+    pub fn wants_signal(&self, output: &SignalOutput) -> bool {
+        self.clients
+            .values()
+            .any(|client| client.subscriptions.wants_signal(output))
+    }
+
+    /// Send a signal feed frame (`output`, encoded) to the clients it is
+    /// for. A client past [`SIGNAL_QUEUE_WATERMARK`] skips it; none is
+    /// ever dropped for it.
+    pub fn send_signal(&mut self, output: &SignalOutput, frame: &F) {
+        for client in self.clients.values_mut() {
+            if !client.subscriptions.wants_signal(output) {
+                continue;
+            }
+            let queued = client.sender.len() < SIGNAL_QUEUE_WATERMARK
+                && client.sender.try_send(frame.clone()).is_ok();
+            if !queued {
+                client.signal_skipped += 1;
+                tracing::debug!(peer = %client.peer, skipped = client.signal_skipped,
+                    "signal feed frame skipped: client lagging");
+            }
+        }
     }
 
     /// Stop registering clients, close every client queue, and return the
@@ -364,7 +502,7 @@ impl<F: Clone> Hub<F> {
     pub fn filters(&self) -> Vec<AudioFilter> {
         self.clients
             .values()
-            .map(|client| lock(&client.filter).clone())
+            .map(|client| lock(&client.subscriptions.audio).clone())
             .collect()
     }
 
@@ -505,7 +643,7 @@ pub fn connect_client(
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let peer = stream.peer_addr()?;
     let (sender, receiver) = bounded(CLIENT_QUEUE_FRAMES);
-    let filter = Arc::new(Mutex::new(AudioFilter::All));
+    let subscriptions = lock(hub).new_subscriptions();
     let reader_stream = stream.try_clone()?;
 
     let writer_stream = stream.try_clone()?;
@@ -513,13 +651,13 @@ pub fn connect_client(
         .name(format!("wire-write-{peer}"))
         .spawn(move || write_loop(writer_stream, &receiver, HEARTBEAT_INTERVAL))?;
 
-    let client = Client {
-        peer: peer.to_string(),
+    let client = Client::new(
+        peer.to_string(),
         sender,
-        filter: Arc::clone(&filter),
-        socket: stream,
+        Arc::clone(&subscriptions),
+        stream,
         writer,
-    };
+    );
     let Some(id) = lock(hub).add_client(client, std::slice::from_ref(hello)) else {
         return Ok(());
     };
@@ -527,7 +665,9 @@ pub fn connect_client(
     let reader = thread::Builder::new()
         .name(format!("wire-read-{peer}"))
         .spawn(move || {
-            read_loop(reader_stream, &filter, peer);
+            read_loop(reader_stream, &subscriptions, peer, |frame| {
+                lock(&reader_hub).reply(id, frame);
+            });
             lock(&reader_hub).remove_client(id);
         });
     if let Err(error) = reader {
@@ -555,52 +695,86 @@ fn write_loop(mut stream: TcpStream, frames: &Receiver<SharedFrame>, heartbeat_i
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-/// Apply the client's commands to its audio filter until it disconnects.
-fn read_loop(mut stream: TcpStream, filter: &Mutex<AudioFilter>, peer: SocketAddr) {
+/// Apply the client's commands to its subscriptions until it
+/// disconnects, handing each reply frame to `reply`.
+fn read_loop(
+    mut stream: TcpStream,
+    subscriptions: &Subscriptions,
+    peer: SocketAddr,
+    mut reply: impl FnMut(SharedFrame),
+) {
     loop {
-        match read_frame(&mut stream) {
-            Ok(frame) if apply_frame(&frame, filter, peer) => {}
-            Ok(_) => break,
+        let applied = match read_frame(&mut stream) {
+            Ok(frame) => apply_frame(&frame, subscriptions, peer),
             Err(error) => {
                 tracing::debug!(%peer, %error, "wire client read ended");
                 break;
             }
-        }
+        };
+        let Applied::Continue(events) = applied else {
+            break;
+        };
+        events
+            .iter()
+            .filter_map(signal_event_frame)
+            .for_each(&mut reply);
     }
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-/// Apply one client frame to its filter; returns false to disconnect.
+/// What applying a client frame came to.
+#[derive(Debug, PartialEq)]
+pub enum Applied {
+    /// Keep the connection, and send the client these replies.
+    Continue(Vec<SignalEvent>),
+    /// The client broke the protocol: disconnect it.
+    Disconnect,
+}
+
+/// Apply one client frame to its subscriptions.
 ///
 /// Heartbeats (a client's way to say it is alive where it cannot send
 /// WebSocket pings) and frames of kinds this version does not know are
 /// skipped; the server-only kinds are a protocol violation. A command
-/// frame whose JSON does not parse is ignored and the previous filter is
+/// frame whose JSON does not parse is ignored and the subscriptions are
 /// kept. Both wire transports use it: TCP here, WebSocket in the web
 /// server.
-pub fn apply_frame(frame: &Frame, filter: &Mutex<AudioFilter>, peer: SocketAddr) -> bool {
+pub fn apply_frame(frame: &Frame, subscriptions: &Subscriptions, peer: SocketAddr) -> Applied {
     match frame.kind {
         FrameKind::Command => {}
-        FrameKind::Heartbeat => return true,
+        FrameKind::Heartbeat => return Applied::Continue(Vec::new()),
         FrameKind::Unknown(byte) => {
             tracing::debug!(%peer, kind = byte, "skipping client frame of unknown kind");
-            return true;
+            return Applied::Continue(Vec::new());
         }
         kind => {
             tracing::warn!(%peer, ?kind, "client sent a server-only frame; disconnecting");
-            return false;
+            return Applied::Disconnect;
         }
     }
     match frame.json::<Command>(FrameKind::Command) {
-        Ok(command) => {
-            tracing::info!(%peer, ?command, "client changed audio subscription");
-            *lock(filter) = AudioFilter::from(command);
-        }
+        Ok(command) => Applied::Continue(subscriptions.apply(command, peer)),
         Err(error) => {
             tracing::warn!(%peer, %error, "ignoring malformed command; subscription unchanged");
+            Applied::Continue(Vec::new())
         }
     }
-    true
+}
+
+/// A signal feed event as a complete frame, or `None` (logged) if it
+/// cannot be encoded.
+pub fn signal_event_frame(event: &SignalEvent) -> Option<SharedFrame> {
+    let mut bytes = Vec::new();
+    let written = serde_json::to_vec(event)
+        .map_err(trunker_wire::WireError::from)
+        .and_then(|payload| write_frame(&mut bytes, FrameKind::SignalEvent, &payload));
+    match written {
+        Ok(()) => Some(Arc::from(bytes)),
+        Err(error) => {
+            tracing::warn!(%error, "cannot encode a signal feed event");
+            None
+        }
+    }
 }
 
 /// Keep `replay` as `key`'s frame for late joiners, or forget `key` when
@@ -628,21 +802,49 @@ mod tests {
     ) -> (
         Client<SharedFrame>,
         Receiver<SharedFrame>,
-        Arc<Mutex<AudioFilter>>,
+        Arc<Subscriptions>,
+    ) {
+        test_client_of(filter, None)
+    }
+
+    /// [`test_client`] of a server with the signal feed `feed`.
+    fn test_client_of(
+        filter: AudioFilter,
+        feed: Option<Arc<SignalControl>>,
+    ) -> (
+        Client<SharedFrame>,
+        Receiver<SharedFrame>,
+        Arc<Subscriptions>,
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (socket, _) = listener.accept().unwrap();
         let (sender, receiver) = bounded(CLIENT_QUEUE_FRAMES);
-        let filter = Arc::new(Mutex::new(filter));
-        let client = Client {
-            peer: "test".into(),
+        let subscriptions = Arc::new(Subscriptions::new(feed));
+        *lock(&subscriptions.audio) = filter;
+        let client = Client::new(
+            "test".into(),
             sender,
-            filter: Arc::clone(&filter),
+            Arc::clone(&subscriptions),
             socket,
-            writer: thread::spawn(|| {}),
-        };
-        (client, receiver, filter)
+            thread::spawn(|| {}),
+        );
+        (client, receiver, subscriptions)
+    }
+
+    /// Subscriptions with the audio filter `filter`.
+    fn subscriptions(filter: AudioFilter) -> Subscriptions {
+        let subscriptions = Subscriptions::new(None);
+        *lock(&subscriptions.audio) = filter;
+        subscriptions
+    }
+
+    /// Whether applying `frame` keeps the connection.
+    fn keeps(frame: &Frame, subscriptions: &Subscriptions) -> bool {
+        matches!(
+            apply_frame(frame, subscriptions, test_peer()),
+            Applied::Continue(_)
+        )
     }
 
     fn target(system: &str, talkgroup: u32) -> Target {
@@ -673,13 +875,16 @@ mod tests {
 
     #[test]
     fn subscribe_empty_means_no_audio() {
-        let filter = AudioFilter::from(Command::Subscribe { targets: vec![] });
-        assert!(!filter.wants("srrcs", &[100]));
+        let subscriptions = subscriptions(AudioFilter::All);
+        subscriptions.apply(Command::Subscribe { targets: vec![] }, test_peer());
+        assert!(!subscriptions.wants_audio("srrcs", &[100]));
     }
 
     #[test]
     fn subscribe_all_command_maps_to_all() {
-        assert_eq!(AudioFilter::from(Command::SubscribeAll), AudioFilter::All);
+        let subscriptions = subscriptions(AudioFilter::Targets(vec![]));
+        subscriptions.apply(Command::SubscribeAll, test_peer());
+        assert_eq!(*lock(&subscriptions.audio), AudioFilter::All);
     }
 
     #[test]
@@ -693,12 +898,10 @@ mod tests {
         let mut hub = Hub::default();
         let (client, receiver, filter) = test_client(AudioFilter::All);
         hub.add_client(client, &[frame(1)]);
-        *lock(&filter) = AudioFilter::from(Command::Subscribe {
-            targets: vec![target("srrcs", 100)],
-        });
-        *lock(&filter) = AudioFilter::from(Command::Subscribe {
-            targets: vec![target("srrcs", 200)],
-        });
+        for talkgroup in [100, 200] {
+            let targets = vec![target("srrcs", talkgroup)];
+            filter.apply(Command::Subscribe { targets }, test_peer());
+        }
 
         hub.send_audio("srrcs", &[100], &frame(3));
         hub.send_audio("srrcs", &[200], &frame(4));
@@ -739,7 +942,7 @@ mod tests {
         hub.add_client(client, &[frame(1)]);
         assert!(!hub.wants_audio("srrcs", &[100]));
         assert!(hub.wants_audio("srrcs", &[100, 200]), "a patch member");
-        *lock(&filter) = AudioFilter::All;
+        *lock(&filter.audio) = AudioFilter::All;
         assert!(hub.wants_audio("srrcs", &[100]));
     }
 
@@ -887,63 +1090,74 @@ mod tests {
 
     #[test]
     fn subscribe_command_frame_updates_filter() {
-        let filter = Mutex::new(AudioFilter::All);
+        let filter = subscriptions(AudioFilter::All);
         let json = r#"{"type":"subscribe","targets":[{"system":"srrcs","talkgroup":42}]}"#;
-        assert!(apply_frame(&command_frame(json), &filter, test_peer()));
+        assert!(keeps(&command_frame(json), &filter));
         assert_eq!(
-            *lock(&filter),
+            *lock(&filter.audio),
             AudioFilter::Targets(vec![target("srrcs", 42)])
         );
     }
 
     #[test]
-    fn malformed_subscribe_keeps_previous_filter() {
+    fn malformed_and_unknown_commands_keep_the_previous_filter() {
         let previous = AudioFilter::Targets(vec![target("srrcs", 42)]);
-        let filter = Mutex::new(previous.clone());
-        for json in [r#"{"type":"subscribe"}"#, "not json", r#"{"type":"bogus"}"#] {
-            assert!(
+        let filter = subscriptions(previous.clone());
+        for json in [
+            r#"{"type":"subscribe"}"#,
+            "not json",
+            r#"{"type":"bogus"}"#,
+            r#"{"type":"signal_unsubscribe"}"#,
+        ] {
+            assert_eq!(
                 apply_frame(&command_frame(json), &filter, test_peer()),
+                Applied::Continue(Vec::new()),
                 "{json}"
             );
-            assert_eq!(*lock(&filter), previous, "{json}");
+            assert_eq!(*lock(&filter.audio), previous, "{json}");
         }
     }
 
     #[test]
     fn server_only_frames_disconnect() {
-        let filter = Mutex::new(AudioFilter::All);
+        let filter = subscriptions(AudioFilter::All);
         for (kind, payload) in [
             (FrameKind::Audio, vec![0; 12]),
             (FrameKind::Event, b"{\"type\":\"call_end\"}".to_vec()),
             (FrameKind::Hello, b"{}".to_vec()),
+            (
+                FrameKind::SignalEvent,
+                b"{\"type\":\"log\",\"entries\":[]}".to_vec(),
+            ),
+            (FrameKind::SignalData, vec![1; 9]),
         ] {
             let frame = Frame { kind, payload };
-            assert!(!apply_frame(&frame, &filter, test_peer()), "{kind:?}");
+            assert!(!keeps(&frame, &filter), "{kind:?}");
         }
     }
 
     #[test]
     fn a_client_heartbeat_is_skipped_and_filter_kept() {
         let previous = AudioFilter::Targets(vec![target("srrcs", 42)]);
-        let filter = Mutex::new(previous.clone());
+        let filter = subscriptions(previous.clone());
         let frame = Frame {
             kind: FrameKind::Heartbeat,
             payload: Vec::new(),
         };
-        assert!(apply_frame(&frame, &filter, test_peer()));
-        assert_eq!(*lock(&filter), previous);
+        assert!(keeps(&frame, &filter));
+        assert_eq!(*lock(&filter.audio), previous);
     }
 
     #[test]
     fn unknown_kind_frame_is_skipped_and_filter_kept() {
         let previous = AudioFilter::Targets(vec![target("srrcs", 42)]);
-        let filter = Mutex::new(previous.clone());
+        let filter = subscriptions(previous.clone());
         let frame = Frame {
             kind: FrameKind::Unknown(0x7F),
             payload: b"{\"type\":\"subscribe_all\"}".to_vec(),
         };
-        assert!(apply_frame(&frame, &filter, test_peer()));
-        assert_eq!(*lock(&filter), previous);
+        assert!(keeps(&frame, &filter));
+        assert_eq!(*lock(&filter.audio), previous);
     }
 
     #[test]
@@ -1225,5 +1439,242 @@ mod tests {
             assert!(Instant::now() < deadline, "client never reaped");
             thread::sleep(JOIN_POLL_INTERVAL);
         }
+    }
+
+    // --- Signal feed (--signal-debug) ---
+
+    use trunker::p25::types::Frequency;
+    use trunker::sdr::passband::Passband;
+    use trunker::signal::{MAX_SUBSCRIBERS, SignalSetup};
+    use trunker_wire::{
+        InspectState, LoopProfile, LoopReadouts, SignalInspect, SignalModulation, SignalTable,
+        SignalWindow, SpectrumRow,
+    };
+
+    const CENTER_HZ: u64 = 851_000_000;
+    const INSPECTED_HZ: u64 = CENTER_HZ + 12_500;
+
+    fn signal_feed() -> Arc<SignalControl> {
+        let setup = SignalSetup {
+            device: "file".into(),
+            sample_rate: 96_000,
+            center: Frequency::from_hz(CENTER_HZ),
+            passband: Passband::Flat,
+        };
+        Arc::new(SignalControl::new(setup).unwrap())
+    }
+
+    fn signal_subscribe(window: SignalWindow, inspect_hz: Option<u64>) -> Command {
+        Command::SignalSubscribe { window, inspect_hz }
+    }
+
+    /// The `type` of each reply.
+    fn reply_types(replies: &[SignalEvent]) -> Vec<String> {
+        replies
+            .iter()
+            .map(|event| match event {
+                SignalEvent::Refused { reason } => format!("refused {reason:?}"),
+                other => serde_json::to_value(other).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            })
+            .collect()
+    }
+
+    fn inspect(frequency_hz: u64, window: Option<SignalWindow>) -> SignalOutput {
+        SignalOutput::Inspect {
+            window,
+            inspect: SignalInspect {
+                stream_ms: 0,
+                frequency_hz,
+                state: InspectState::Receiving,
+                profile: LoopProfile::Voice,
+                modulation: SignalModulation::Cqpsk,
+                readouts: LoopReadouts::default(),
+                constellation: Vec::new(),
+                eye: Vec::new(),
+                frames: None,
+            },
+        }
+    }
+
+    fn table(window: SignalWindow) -> SignalOutput {
+        SignalOutput::Table(SignalTable {
+            stream_ms: 0,
+            window,
+            coverage_s: 1,
+            receiver: trunker_wire::ReceiverStrip {
+                sdr_overflows: None,
+                adc_overloads: None,
+                dropped_iq_batches: 0,
+                lo_ppm: None,
+                investigate: None,
+                voice_channels: 0,
+            },
+            rows: Vec::new(),
+        })
+    }
+
+    fn spectrum() -> SignalOutput {
+        SignalOutput::Spectrum(SpectrumRow {
+            stream_ms: 0,
+            levels: vec![0; 4],
+        })
+    }
+
+    #[test]
+    fn a_signal_subscribe_without_the_flag_is_refused_not_enabled() {
+        let subscriptions = subscriptions(AudioFilter::All);
+        let replies = subscriptions.apply(
+            signal_subscribe(SignalWindow::ThirtySeconds, None),
+            test_peer(),
+        );
+        assert_eq!(reply_types(&replies), ["refused NotEnabled"]);
+        assert!(!subscriptions.wants_signal(&spectrum()));
+        assert_eq!(*lock(&subscriptions.audio), AudioFilter::All, "audio kept");
+    }
+
+    #[test]
+    fn signal_subscribers_are_capped_and_a_resubscribe_replaces() {
+        let feed = signal_feed();
+        let clients: Vec<Subscriptions> = (0..MAX_SUBSCRIBERS)
+            .map(|_| Subscriptions::new(Some(Arc::clone(&feed))))
+            .collect();
+        for client in &clients {
+            let replies = client.apply(
+                signal_subscribe(SignalWindow::FiveMinutes, None),
+                test_peer(),
+            );
+            assert_eq!(reply_types(&replies), ["info", "log"]);
+        }
+        // Subscribing again replaces the client's own subscription, so
+        // it never counts against the cap.
+        let again = clients[0].apply(signal_subscribe(SignalWindow::OneHour, None), test_peer());
+        assert_eq!(reply_types(&again), ["info", "log"]);
+        assert_eq!(feed.subscriber_count(), MAX_SUBSCRIBERS);
+
+        let late = Subscriptions::new(Some(Arc::clone(&feed)));
+        let replies = late.apply(signal_subscribe(SignalWindow::OneHour, None), test_peer());
+        assert_eq!(reply_types(&replies), ["refused Busy"]);
+        assert!(!late.wants_signal(&spectrum()));
+
+        let far = CENTER_HZ + 60_000;
+        clients[1].apply(Command::SignalUnsubscribe, test_peer());
+        let replies = late.apply(
+            signal_subscribe(SignalWindow::OneHour, Some(far)),
+            test_peer(),
+        );
+        assert_eq!(
+            reply_types(&replies),
+            ["refused OutOfBand", "info", "log"],
+            "the band feed goes on without the inspection"
+        );
+    }
+
+    #[test]
+    fn unsubscribe_and_disconnect_end_the_signal_subscription() {
+        let feed = signal_feed();
+        let mut hub = Hub::default();
+        let (client, _receiver, subscriptions) =
+            test_client_of(AudioFilter::All, Some(Arc::clone(&feed)));
+        let id = hub.add_client(client, &[]).unwrap();
+        let subscribe = signal_subscribe(SignalWindow::ThirtySeconds, None);
+        subscriptions.apply(subscribe.clone(), test_peer());
+        assert_eq!(feed.subscriber_count(), 1);
+        subscriptions.apply(Command::SignalUnsubscribe, test_peer());
+        assert_eq!(feed.subscriber_count(), 0, "unsubscribed");
+
+        subscriptions.apply(subscribe, test_peer());
+        assert_eq!(feed.subscriber_count(), 1);
+        hub.remove_client(id);
+        drop(subscriptions);
+        assert_eq!(feed.subscriber_count(), 0, "gone with the connection");
+    }
+
+    #[test]
+    fn signal_frames_go_by_window_and_inspected_channel() {
+        let feed = signal_feed();
+        let mut hub = Hub::default();
+        let (watching, watching_queue, watching_subs) =
+            test_client_of(AudioFilter::All, Some(Arc::clone(&feed)));
+        let (band, band_queue, band_subs) =
+            test_client_of(AudioFilter::All, Some(Arc::clone(&feed)));
+        let (plain, plain_queue, _) = test_client_of(AudioFilter::All, Some(Arc::clone(&feed)));
+        hub.add_client(watching, &[]);
+        hub.add_client(band, &[]);
+        hub.add_client(plain, &[]);
+        watching_subs.apply(
+            signal_subscribe(SignalWindow::ThirtySeconds, Some(INSPECTED_HZ)),
+            test_peer(),
+        );
+        band_subs.apply(
+            signal_subscribe(SignalWindow::FiveMinutes, None),
+            test_peer(),
+        );
+
+        let outputs = [
+            (spectrum(), 1),
+            (table(SignalWindow::ThirtySeconds), 2),
+            (table(SignalWindow::FiveMinutes), 3),
+            (inspect(INSPECTED_HZ, None), 4),
+            (inspect(INSPECTED_HZ, Some(SignalWindow::ThirtySeconds)), 5),
+            (inspect(INSPECTED_HZ, Some(SignalWindow::FiveMinutes)), 6),
+            (inspect(INSPECTED_HZ + 6_250, None), 7),
+            (SignalOutput::Log(Vec::new()), 8),
+        ];
+        for (output, byte) in &outputs {
+            assert_eq!(hub.wants_signal(output), *byte != 6 && *byte != 7, "{byte}");
+            hub.send_signal(output, &frame(*byte));
+        }
+        assert_eq!(received(&watching_queue), [1, 2, 4, 5, 8]);
+        assert_eq!(received(&band_queue), [1, 3, 8]);
+        assert!(
+            received(&plain_queue).is_empty(),
+            "no subscription, no feed"
+        );
+    }
+
+    #[test]
+    fn a_lagging_client_skips_signal_frames_and_keeps_its_audio() {
+        let feed = signal_feed();
+        let mut hub = Hub::default();
+        let (client, queue, subscriptions) =
+            test_client_of(AudioFilter::All, Some(Arc::clone(&feed)));
+        hub.add_client(client, &[]);
+        subscriptions.apply(
+            signal_subscribe(SignalWindow::ThirtySeconds, None),
+            test_peer(),
+        );
+        for _ in 0..SIGNAL_QUEUE_WATERMARK {
+            hub.send_audio("srrcs", &[100], &frame(1));
+        }
+        hub.send_signal(&spectrum(), &frame(2));
+        assert_eq!(hub.client_count(), 1, "skipped, not dropped");
+        hub.send_audio("srrcs", &[100], &frame(3));
+        let backlog = received(&queue);
+        assert_eq!(backlog.len(), SIGNAL_QUEUE_WATERMARK + 1);
+        assert!(!backlog.contains(&2), "the row was skipped");
+        assert_eq!(backlog.last(), Some(&3), "audio still queued");
+
+        hub.send_signal(&spectrum(), &frame(4));
+        assert_eq!(received(&queue), [4], "drained: the next row arrives");
+    }
+
+    #[test]
+    fn a_signal_subscribe_frame_replies_with_its_events() {
+        let subscriptions = Subscriptions::new(Some(signal_feed()));
+        let json = r#"{"type":"signal_subscribe","window":"30s","inspect_hz":851012500}"#;
+        let Applied::Continue(replies) =
+            apply_frame(&command_frame(json), &subscriptions, test_peer())
+        else {
+            panic!("kept");
+        };
+        assert_eq!(reply_types(&replies), ["info", "log"]);
+        let frame = signal_event_frame(&replies[0]).unwrap();
+        let decoded = read_frame(&mut &frame[..]).unwrap();
+        assert_eq!(decoded.kind, FrameKind::SignalEvent);
+        let event: SignalEvent = decoded.json(FrameKind::SignalEvent).unwrap();
+        assert_eq!(event, replies[0]);
     }
 }

@@ -31,6 +31,12 @@ pub enum FrameKind {
     /// been idle so that a client which vanished without closing is
     /// noticed. Clients ignore it.
     Heartbeat,
+    /// Signal debugger event for a `signal_subscribe`d client (JSON,
+    /// [`SignalEvent`](crate::SignalEvent)).
+    SignalEvent,
+    /// Signal debugger binary data for a `signal_subscribe`d client
+    /// ([`SignalData`](crate::SignalData)).
+    SignalData,
     /// A kind added by a later revision of the protocol, carrying its raw
     /// byte. Receivers skip these frames: the length prefix keeps the
     /// stream in sync.
@@ -46,6 +52,8 @@ impl FrameKind {
             Self::Audio => 3,
             Self::Command => 4,
             Self::Heartbeat => 5,
+            Self::SignalEvent => 6,
+            Self::SignalData => 7,
             Self::Unknown(byte) => byte,
         }
     }
@@ -59,6 +67,8 @@ impl FrameKind {
             3 => Self::Audio,
             4 => Self::Command,
             5 => Self::Heartbeat,
+            6 => Self::SignalEvent,
+            7 => Self::SignalData,
             other => Self::Unknown(other),
         }
     }
@@ -255,6 +265,8 @@ mod tests {
             FrameKind::Audio,
             FrameKind::Command,
             FrameKind::Heartbeat,
+            FrameKind::SignalEvent,
+            FrameKind::SignalData,
             FrameKind::Unknown(0),
             FrameKind::Unknown(0xFF),
         ] {

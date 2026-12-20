@@ -82,6 +82,23 @@ pub enum CryptoAlgorithm {
 }
 
 impl CryptoAlgorithm {
+    /// The algorithm's 8-bit identifier (TIA-102.BAAC).
+    pub fn id(self) -> u8 {
+        match self {
+            Self::Accordion => 0x00,
+            Self::BatonEven => 0x01,
+            Self::Firefly => 0x02,
+            Self::Mayfly => 0x03,
+            Self::Saville => 0x04,
+            Self::BatonOdd => 0x41,
+            Self::Unencrypted => 0x80,
+            Self::Des => 0x81,
+            Self::TripleDes => 0x83,
+            Self::Aes => 0x84,
+            Self::Unknown(id) => id,
+        }
+    }
+
     /// Parse a crypto algorithm from its 8-bit identifier.
     pub fn from_byte(byte: u8) -> Self {
         match byte {
@@ -121,6 +138,13 @@ impl fmt::Display for CryptoAlgorithm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn algorithm_ids_round_trip() {
+        for id in 0..=u8::MAX {
+            assert_eq!(CryptoAlgorithm::from_byte(id).id(), id);
+        }
+    }
 
     #[test]
     fn crypto_control_fields_parsing() {

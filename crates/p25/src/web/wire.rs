@@ -12,19 +12,19 @@
 //! closes the connection.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use trunker_wire::{Frame, FrameKind, write_frame};
 use tungstenite::{Bytes, Message};
 
 use super::client::{Protocol, Reply};
-use crate::hub::{self, AudioFilter, HEARTBEAT_INTERVAL, SharedFrame};
+use crate::hub::{self, Applied, HEARTBEAT_INTERVAL, SharedFrame, Subscriptions};
 
 /// One `/wire` connection's side of the protocol.
 pub struct WireSession {
-    /// The client's audio subscription, shared with its hub entry.
-    filter: Arc<Mutex<AudioFilter>>,
+    /// The client's subscriptions, shared with its hub entry.
+    subscriptions: Arc<Subscriptions>,
     /// The peer, for logging.
     peer: SocketAddr,
     /// The heartbeat frame sent on an idle connection.
@@ -32,15 +32,15 @@ pub struct WireSession {
 }
 
 impl WireSession {
-    /// A session whose commands set `filter`.
-    pub fn new(filter: Arc<Mutex<AudioFilter>>, peer: SocketAddr) -> Self {
+    /// A session whose commands set `subscriptions`.
+    pub fn new(subscriptions: Arc<Subscriptions>, peer: SocketAddr) -> Self {
         let mut heartbeat = Vec::new();
         // An empty payload is within MAX_FRAME_LENGTH, and writing to a
         // Vec cannot fail.
         write_frame(&mut heartbeat, FrameKind::Heartbeat, &[])
             .expect("an empty frame always encodes");
         Self {
-            filter,
+            subscriptions,
             peer,
             heartbeat: Bytes::from(heartbeat),
         }
@@ -62,8 +62,17 @@ impl Protocol for WireSession {
             return Reply::Close;
         };
         match Frame::from_message(&bytes) {
-            Ok(frame) if hub::apply_frame(&frame, &self.filter, peer) => Reply::Nothing,
-            Ok(_) => Reply::Close,
+            Ok(frame) => match hub::apply_frame(&frame, &self.subscriptions, peer) {
+                Applied::Continue(events) if events.is_empty() => Reply::Nothing,
+                Applied::Continue(events) => Reply::SendAll(
+                    events
+                        .iter()
+                        .filter_map(hub::signal_event_frame)
+                        .map(|frame| self.message(frame))
+                        .collect(),
+                ),
+                Applied::Disconnect => Reply::Close,
+            },
             Err(error) => {
                 tracing::warn!(%peer, %error, "wire client sent a malformed frame; disconnecting");
                 Reply::Close
@@ -81,6 +90,7 @@ mod tests {
     use trunker_wire::{Command, Target};
 
     use super::*;
+    use crate::hub::AudioFilter;
     use crate::lock;
 
     fn frame(kind: FrameKind, payload: &[u8]) -> Vec<u8> {
@@ -89,10 +99,13 @@ mod tests {
         bytes
     }
 
-    fn session() -> (WireSession, Arc<Mutex<AudioFilter>>) {
-        let filter = Arc::new(Mutex::new(AudioFilter::All));
+    fn session() -> (WireSession, Arc<Subscriptions>) {
+        let subscriptions = Arc::new(Subscriptions::new(None));
         let peer = SocketAddr::from(([127, 0, 0, 1], 0));
-        (WireSession::new(Arc::clone(&filter), peer), filter)
+        (
+            WireSession::new(Arc::clone(&subscriptions), peer),
+            subscriptions,
+        )
     }
 
     #[test]
@@ -116,7 +129,23 @@ mod tests {
         .unwrap();
         let reply = session.receive(Message::binary(frame(FrameKind::Command, &command)));
         assert!(matches!(reply, Reply::Nothing));
-        assert_eq!(*lock(&filter), AudioFilter::Targets(targets));
+        assert_eq!(*lock(&filter.audio), AudioFilter::Targets(targets));
+    }
+
+    #[test]
+    fn a_signal_subscribe_is_answered_on_the_same_connection() {
+        let (mut session, filter) = session();
+        let command = br#"{"type":"signal_subscribe","window":"5m"}"#;
+        let reply = session.receive(Message::binary(frame(FrameKind::Command, command)));
+        let Reply::SendAll(messages) = reply else {
+            panic!("{reply:?}");
+        };
+        let refused = br#"{"type":"refused","reason":"not_enabled"}"#;
+        assert_eq!(
+            messages,
+            [Message::binary(frame(FrameKind::SignalEvent, refused))]
+        );
+        assert_eq!(*lock(&filter.audio), AudioFilter::All, "audio kept");
     }
 
     #[test]
@@ -139,7 +168,7 @@ mod tests {
                 "{message:?}"
             );
         }
-        assert_eq!(*lock(&filter), AudioFilter::All, "nothing applied");
+        assert_eq!(*lock(&filter.audio), AudioFilter::All, "nothing applied");
     }
 
     #[test]

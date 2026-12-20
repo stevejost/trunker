@@ -1140,6 +1140,120 @@ the voice thread's input, quantized to 16 bits per block. Use replay to
 try a receiver or vocoder change on the exact signal a listener
 flagged, then compare its `frames.jsonl` with the bundle's.
 
+## Signal feed (#203)
+
+`p25 trunk --signal-debug` (hidden; needs `--serve` or `--web`) offers wire
+clients a live view of the receiver: a spectrum of the band, a per-channel
+table, one or more inspected channels' loops, constellation and eye, and a
+receiver log. It is an admin diagnostic, not a user feature: it is in no
+help text, and the web page does not use it yet. Without the flag nothing
+is built, and a client that asks gets `refused` / `not_enabled`. With the
+flag and no subscriber the feed keeps only its clock and the receiver log;
+the spectrum, the per-second records and the probes run only while someone
+subscribes. Nothing it does changes the decode: `tests/trunk_synthetic.rs`
+checks the output is byte-identical without the feed, with it idle, and
+with the voice channel and the control channel inspected.
+
+### Subscribing
+
+```bash
+p25 trunk --input rush.wav --serve 127.0.0.1:7355 --signal-debug
+tools/signal_client.py 127.0.0.1:7355 --window 5m --inspect 852737500 --count 50
+```
+
+`tools/signal_client.py` (standard library) subscribes over TCP and prints
+one JSON line per message; spectrum rows are summarised by their peak
+(`--rows` prints every level in dBFS/Hz). Any wire client can do the same
+with two commands (kind 4):
+
+```jsonc
+{"type":"signal_subscribe","window":"5m","inspect_hz":852737500} // inspect_hz optional
+{"type":"signal_unsubscribe"}
+```
+
+`window` (`30s`, `5m`, `1h`) sets the span of the table and of the
+inspected channel's frame counts. A new subscribe replaces the
+connection's last one; a disconnect unsubscribes. At most 4 connections
+subscribe (`refused` / `busy`) and at most 4 distinct channels are
+inspected (`inspect_busy`; with 4 subscribers this cap cannot bind yet).
+An `inspect_hz` outside the usable band gets `out_of_band` and the rest of
+the feed still comes. The reply is `info` (device, sample rate, centre, the
+spectrum axis), then `log` with the backlog of the receiver log.
+
+Messages are kind 6 (`signal_event`, JSON: `info`, `refused`, `table`,
+`inspect`, `log`) and kind 7 (`signal_data`, binary: subtype 1, a
+big-endian u64 stream time in ms, then one byte per spectrum column).
+Clients that do not subscribe never get either. A client whose queue holds
+24 frames or more skips feed frames (the next one supersedes them); it is
+never dropped for them and keeps its audio.
+
+### What each figure measures
+
+All levels are dBFS with 0 dBFS = `|x|²` of 1.0 at the wideband input,
+the `--quality` reference.
+
+- **Spectrum** (5 rows a second): the channelizer's own N-point FFT of
+  every 4th block, Hann-windowed in the frequency domain, averaged over
+  200 ms as PSD = mean `|X_h|²` / (0.375·N²·Δ), Δ = Fs/N. Columns cover
+  the usable band (at most 2048; bins averaged per column). Level byte
+  `l` is `min_dbfs_hz + step_db · l` from `info`.
+- **Table** (once a second, per window in use), one row per channel: the
+  followed control channel, its alternates, voice channels running or
+  heard in the window. Window figures are ratios of per-second sums.
+  - *power dBFS*: Σ PSD·Δ within ±6 kHz of the carrier (signal plus
+    noise), from the one-second PSD at bin resolution.
+  - *SNR dB*: Es/N0 from the spectrum. N0 is the 20th percentile of the
+    reference bins 6.25 to 100 kHz either side (other channels, ±2 kHz
+    around the centre and out-of-band bins excluded), over its bias for
+    the number of spectra averaged; C = P − N0·band; SNR = ΣC/(ΣN0·4800
+    Hz). `null` under 64 reference bins. A 12.5 kHz noise bandwidth would
+    read 4.2 dB lower.
+  - *MER dB*, phase error, EVM: the `--quality` symbol figures
+    (`SymbolQuality`), from the voice events and, for the control channel,
+    the pipeline's running sums read without taking them; `null` under
+    1,000 symbols. On a clean channel MER ≈ SNR; MER well below SNR is
+    distortion the spectrum cannot see (simulcast delay spread,
+    multipath, co-channel).
+  - Power and SNR count only the seconds a channel was on: the control
+    channel while locked, alternates always, voice with at least 45 of 50
+    frames expected.
+  - *impaired %*, *frames*, *bits corrected/min*: `CallQuality`, as
+    `--quality`. *sync losses*: voice transmissions that missed an LDU;
+    control channel sync resets and losses. *offset Hz*: the carrier
+    offset the channel's AFC removes, relative to its tap. The first
+    control channel is tapped at nominal (its offset is where the LO
+    estimate comes from), so it reads the whole LO error: about 450 Hz,
+    0.53 ppm, on RUSH1M. A voice channel tapped after the estimate reads
+    near 0; one whose receiver started before it keeps the whole error
+    (852.575 on RUSH1M reads +450 Hz). *CRC failures*: control channel
+    TSBKs.
+  - Receiver strip: SDR overflows and ADC overloads (SDRplay only) and
+    dropped IQ batches over the window, the LO correction in ppm, the
+    investigate buffer, the voice channels running.
+- **Inspect** (4 a second per inspected channel), from probe test points
+  on the channel's own thread:
+  - constellation: every 19th data symbol, the Costas output `|y|·e^{jθ}`
+    rebuilt from TP6's product and TP7's level, normalised by the running
+    mean `|y|` (64 units = the nominal radius); C4FM: the soft level × 21.
+  - eye: every 49th data symbol, 11 samples of the lag-5 differential
+    phase of the receive filter output (TP3) minus the Costas phase,
+    centred on the Gardner's on-time sample, 31 units per level; C4FM: the
+    integrate-and-dump output (TP10) minus the slicer midpoint.
+  - loops: AGC gain (TP2), AFC offset and Costas residual (TP6; the carrier
+    is their sum), timing error rms in % of a symbol and the share clipped
+    (TP4), symbol level against the nominal (TP6); C4FM offset and outer
+    deviation from the sync thresholds (TP8).
+  - voice frames (once a second): the last 144 frames' classes, fill and
+    source erasures relabelled when proven, lost frames inserted,
+    encrypted frames as `encrypted` alone; with the window's counts.
+- **Log**: typed state transitions (`cc_acquired`, `cc_lost`,
+  `cc_sync_reset`, `voice_sync_lost`, `lo_correction`, `encrypted_call`,
+  `voice_cap`, ...), at most one per kind and channel per 10 s, the rest
+  counted into the next. Recorded whenever the flag is on.
+
+The feed carries no unit IDs, no location and nothing from a call's
+content; encrypted calls are labelled with their algorithm only.
+
 ## Study logs (#176)
 
 Some messages are logged only to study them, at info under the tracing

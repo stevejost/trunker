@@ -5,10 +5,19 @@
 //
 // A WebSocket binary message carries exactly one frame (frameFromMessage);
 // a TCP stream carries them back to back (readFrame). The bytes are the
-// same on both transports.
+// same on both transports. The signal debugger's kinds 6 and 7 (#203) are
+// decoded too, with the spectrum row of crates/wire/src/signal.rs.
 
-import type { AudioPacket, CallEndReason, Command, Event, Hello } from "./generated/index.ts";
-import { FRAME_KIND, MAX_FRAME_LENGTH } from "./generated/constants.ts";
+import type {
+  AudioPacket,
+  CallEndReason,
+  Command,
+  Event,
+  Hello,
+  SignalEvent,
+  SpectrumRow,
+} from "./generated/index.ts";
+import { FRAME_KIND, MAX_FRAME_LENGTH, SIGNAL_DATA_SPECTRUM } from "./generated/constants.ts";
 
 /** Size of the big-endian length prefix in bytes. */
 const LENGTH_PREFIX_BYTES = 4;
@@ -25,6 +34,15 @@ const SEQUENCE_BYTES = 4;
 /** Size of the fixed audio header: call id + sequence. */
 const AUDIO_HEADER_BYTES = CALL_ID_BYTES + SEQUENCE_BYTES;
 
+/** Size of the subtype byte at the start of a signal data payload. */
+const SUBTYPE_BYTES = 1;
+
+/** Size of the stream time after the subtype, in bytes. */
+const STREAM_MS_BYTES = 8;
+
+/** Size of the fixed signal data header: subtype + stream time. */
+const SIGNAL_DATA_HEADER_BYTES = SUBTYPE_BYTES + STREAM_MS_BYTES;
+
 /** What went wrong, one code per `WireError` variant in crates/wire. */
 export type WireErrorCode =
   | "truncated"
@@ -33,7 +51,8 @@ export type WireErrorCode =
   | "trailing_bytes"
   | "json"
   | "audio_too_short"
-  | "call_id_too_large";
+  | "call_id_too_large"
+  | "signal_data_too_short";
 
 /** An error reading, writing or decoding a wire frame. */
 export class WireError extends Error {
@@ -66,6 +85,15 @@ const KNOWN_EVENT_TYPES: Record<Event["type"], true> = {
   clear_the_air_ended: true,
 };
 
+/** Every signal event type this package knows. tsc checks it against `SignalEvent`. */
+const KNOWN_SIGNAL_EVENT_TYPES: Record<SignalEvent["type"], true> = {
+  info: true,
+  refused: true,
+  table: true,
+  inspect: true,
+  log: true,
+};
+
 /** Every call end reason this package knows. tsc checks it against `CallEndReason`. */
 const KNOWN_END_REASONS: Record<CallEndReason, true> = {
   terminator: true,
@@ -78,7 +106,8 @@ const KNOWN_END_REASONS: Record<CallEndReason, true> = {
  * A decoded frame. A frame of a kind this version does not know is
  * `unknown`, and an event of a type it does not know is `unknown_event`:
  * receivers skip both, as the protocol's forward-compatibility rule
- * requires. So `event` is always one of the `Event` types, and a
+ * requires. Likewise for the signal debugger: `unknown_signal_event` and
+ * `unknown_signal_data` (a newer subtype). So `event` is always one of the `Event` types, and a
  * `switch` over them can be exhaustive. A call end reason newer than this
  * package reads as `"unknown"`; the call still ends.
  */
@@ -89,6 +118,10 @@ export type Message =
   | { kind: "audio"; audio: AudioPacket }
   | { kind: "command"; command: Command }
   | { kind: "heartbeat" }
+  | { kind: "signal_event"; event: SignalEvent }
+  | { kind: "unknown_signal_event"; eventType: string }
+  | { kind: "signal_data"; spectrum: SpectrumRow }
+  | { kind: "unknown_signal_data"; subtype: number }
   | { kind: "unknown"; kindByte: number };
 
 /**
@@ -162,6 +195,10 @@ export function decodeFrame(frame: Frame): Message {
       return { kind: "command", command: parseTagged(frame.payload) as Command };
     case FRAME_KIND.heartbeat:
       return { kind: "heartbeat" };
+    case FRAME_KIND.signal_event:
+      return decodeSignalEvent(frame.payload);
+    case FRAME_KIND.signal_data:
+      return decodeSignalData(frame.payload);
     default:
       return { kind: "unknown", kindByte: frame.kind };
   }
@@ -179,6 +216,38 @@ function decodeEvent(payload: Uint8Array): Message {
     value["reason"] = "unknown";
   }
   return { kind: "event", event: value as Event };
+}
+
+/** Decode a signal event payload, setting aside types newer than this package. */
+function decodeSignalEvent(payload: Uint8Array): Message {
+  const value = parseTagged(payload);
+  const eventType = value["type"] as string;
+  if (!Object.hasOwn(KNOWN_SIGNAL_EVENT_TYPES, eventType)) {
+    return { kind: "unknown_signal_event", eventType };
+  }
+  return { kind: "signal_event", event: value as SignalEvent };
+}
+
+/**
+ * Decode a signal data payload: subtype (u8), stream time (u64), body. A
+ * spectrum row's body is one level byte per column; other subtypes are
+ * set aside for the caller to skip.
+ */
+export function decodeSignalData(payload: Uint8Array): Message {
+  if (payload.length < SIGNAL_DATA_HEADER_BYTES) {
+    throw new WireError(
+      "signal_data_too_short",
+      `signal data payload is ${payload.length} bytes, need at least ${SIGNAL_DATA_HEADER_BYTES}`,
+    );
+  }
+  const subtype = payload[0] ?? 0;
+  if (subtype !== SIGNAL_DATA_SPECTRUM) {
+    return { kind: "unknown_signal_data", subtype };
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.length);
+  // Stream milliseconds stay far below 2^53 (285,000 years).
+  const streamMs = Number(view.getBigUint64(SUBTYPE_BYTES));
+  return { kind: "signal_data", spectrum: { stream_ms: streamMs, levels: payload.subarray(SIGNAL_DATA_HEADER_BYTES) } };
 }
 
 /** Decode an audio payload: call id (u64), sequence (u32), Opus packet. */
@@ -216,7 +285,12 @@ function commandJson(command: Command): string {
       return JSON.stringify({ type: command.type, targets });
     }
     case "subscribe_all":
+    case "signal_unsubscribe":
       return JSON.stringify({ type: command.type });
+    case "signal_subscribe": {
+      const { type, window, inspect_hz } = command;
+      return JSON.stringify(inspect_hz === undefined ? { type, window } : { type, window, inspect_hz });
+    }
     default: {
       // A command added in crates/wire fails to typecheck here.
       const unhandled: never = command;

@@ -28,6 +28,12 @@ pub const PROTOCOL_NAME: &str = "trunker";
 ///
 /// Still 1 after the `clear_the_air_started` and `clear_the_air_ended`
 /// events (#176): they are new event types, which old receivers ignore.
+///
+/// Still 1 after the signal debugger (#203): frame kinds 6 and 7, which
+/// old receivers skip, and the `signal_subscribe` and
+/// `signal_unsubscribe` commands, which a server sends nothing for until
+/// a client asks. An old server logs them as malformed and keeps the
+/// connection; a new one ignores any command it does not know.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// How long a server lets a connection go without a frame before it sends
@@ -335,6 +341,24 @@ pub enum Command {
     },
     /// Receive audio for every call (the default for new connections).
     SubscribeAll,
+    /// Receive the signal debugger feed (#203; servers without it reply
+    /// `refused`), replacing this connection's earlier signal
+    /// subscription.
+    SignalSubscribe {
+        /// The span of the table and the frame counts.
+        window: crate::SignalWindow,
+        /// A channel to inspect, in hertz.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(as = "Option<crate::typescript::Frequency>", optional))]
+        inspect_hz: Option<u64>,
+    },
+    /// Stop receiving the signal debugger feed.
+    SignalUnsubscribe,
+    /// A command this version does not know; servers ignore it. Clients
+    /// never send it.
+    #[serde(other)]
+    #[cfg_attr(test, ts(skip))]
+    Unknown,
 }
 
 /// One encoded audio packet belonging to a call.

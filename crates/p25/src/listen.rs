@@ -367,6 +367,8 @@ fn handle_frame(
         }
         // Only there to keep an idle connection checked.
         FrameKind::Heartbeat => Ok(()),
+        // The signal debugger's frames; this client never subscribes.
+        FrameKind::SignalEvent | FrameKind::SignalData => Ok(()),
         FrameKind::Unknown(byte) => {
             tracing::debug!(
                 kind = byte,

@@ -177,6 +177,7 @@ fn decoder_config() -> TrunkedDecoderConfig {
         control_channels: vec![OUT_OF_BAND_CC_HZ, SILENT_CC_HZ, CENTER_FREQUENCY_HZ],
         realtime: false,
         investigate: None,
+        signal: None,
     }
 }
 

@@ -25,6 +25,7 @@ use crate::investigate::{ChannelRecorder, InvestigateHandle};
 use crate::output::call_recorder::{CallRecorder, CompletedRecording};
 use crate::output::call_writer::AudioFormat;
 use crate::output::json;
+use crate::p25::error::P25Error;
 use crate::p25::ident::IdentTable;
 use crate::p25::nid::NidIntegrityPolicy;
 use crate::p25::receiver::ReceiverEvent;
@@ -35,6 +36,7 @@ use crate::pipeline::{self, ChannelPipeline, PipelineConfig};
 use crate::sdr::pacer::Pacer;
 use crate::sdr::passband::Passband;
 use crate::sdr::sample_source::{SampleSource, SdrStatsHandles};
+use crate::signal::{ReceiverView, SignalControl, SignalFeed};
 use crate::study::MotorolaBroadcastStudy;
 
 /// Configuration for the wideband trunked decoder.
@@ -80,6 +82,9 @@ pub struct TrunkedDecoderConfig {
     /// TSBKs and calls in (#236); `None` keeps nothing. It never changes
     /// what the decoder outputs.
     pub investigate: Option<InvestigateHandle>,
+    /// The signal feed (#203, the hidden `--signal-debug`); `None` builds
+    /// nothing of it. It never changes what the decoder outputs.
+    pub signal: Option<Arc<SignalControl>>,
 }
 
 /// Seconds of signal between stats lines in stats mode.
@@ -280,6 +285,8 @@ struct TrunkedDecoder<'a, W: Write> {
     total_elapsed_seconds: u64,
     /// Voice quality figures, with `--quality`.
     quality: Option<QualityTally>,
+    /// The signal feed, with `--signal-debug`.
+    signal: Option<SignalFeed>,
 }
 
 impl<'a, W: Write> TrunkedDecoder<'a, W> {
@@ -300,7 +307,10 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             &control_channel_candidates(config),
             FollowTimings::at_sample_rate(config.sample_rate),
         )?;
-        let voice = VoiceCalls::new(config, iq_delivery, passband)?;
+        let mut voice = VoiceCalls::new(config, iq_delivery, passband)?;
+        if let Some(signal) = &config.signal {
+            voice.channel_manager.set_signal(Arc::clone(signal));
+        }
         let cc = ControlReceiver::new(
             config,
             cc_follower.frequency(),
@@ -334,6 +344,10 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             samples_since_report: 0,
             total_elapsed_seconds: 0,
             quality: None,
+            signal: config
+                .signal
+                .as_ref()
+                .map(|signal| SignalFeed::new(Arc::clone(signal), config.modulation)),
         })
     }
 
@@ -443,6 +457,11 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             return Ok(false);
         }
         let tunes = self.cc_tunes;
+        let frequency = self.cc.frequency;
+        let mut probe = self
+            .signal
+            .as_mut()
+            .and_then(|feed| feed.take_cc_probe(frequency));
         let mut accepting = true;
         for &sample in &if_samples {
             // The rest of the block is the old channel's once the
@@ -453,7 +472,11 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             if retuning || self.cc_tunes != tunes {
                 break;
             }
-            if let Some(event) = self.cc.pipeline.process_sample(sample)
+            let event = match probe.as_mut() {
+                Some(probe) => self.cc.pipeline.process_sample_probed(sample, probe),
+                None => self.cc.pipeline.process_sample(sample),
+            };
+            if let Some(event) = event
                 && !self.process_cc_event(event, sink.as_deref_mut())?
             {
                 accepting = false;
@@ -461,7 +484,35 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             }
         }
         self.cc_if = if_samples;
-        Ok(accepting)
+        if let (Some(feed), Some(probe)) = (self.signal.as_mut(), probe) {
+            feed.return_cc_probe(frequency, probe);
+        }
+        Ok(accepting && self.run_signal_feed(sink))
+    }
+
+    /// Run the signal feed for the block just completed and send its
+    /// messages. Returns `false` if the sink requested shutdown.
+    fn run_signal_feed<S: EventSink + ?Sized>(&mut self, mut sink: Option<&mut S>) -> bool {
+        let Some(feed) = self.signal.as_mut() else {
+            return true;
+        };
+        let manager = &self.voice.channel_manager;
+        let Some(channelizer) = manager.completed_block() else {
+            return true;
+        };
+        let view = ReceiverView {
+            sample_count: manager.sample_count(),
+            cc_frequency: self.cc.frequency,
+            cc_locked: self.cc_follower.is_locked(),
+            cc_pipeline: &self.cc.pipeline,
+            candidates: self.cc_follower.candidates(),
+            manager,
+            sdr: self.sdr_handles.as_ref(),
+            investigate: self.config.investigate.as_ref(),
+        };
+        feed.on_block(channelizer, &view);
+        feed.drain()
+            .all(|output| send(sink.as_deref_mut(), DecoderEvent::Signal(Box::new(output))))
     }
 
     /// Handle an event of the control channel pipeline. Returns
@@ -610,6 +661,10 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
                     self.cc_tunes += 1;
                 }
                 FollowEvent::Acquired(acquired) => {
+                    if let Some(feed) = self.signal.as_mut() {
+                        let sample = self.voice.channel_manager.sample_count();
+                        feed.note_control_channel(acquired.frequency, false, sample);
+                    }
                     // No patch could be re-announced while no control
                     // channel was heard.
                     let now = self.stream_time();
@@ -621,6 +676,10 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
                         accepting && send(sink.as_deref_mut(), DecoderEvent::CcAcquired(acquired));
                 }
                 FollowEvent::Lost(lost) => {
+                    if let Some(feed) = self.signal.as_mut() {
+                        let sample = self.voice.channel_manager.sample_count();
+                        feed.note_control_channel(lost.frequency, true, sample);
+                    }
                     if self.config.json_output {
                         let _ = writeln!(self.out, "{}", json::cc_lost_line(&lost));
                     }
@@ -672,6 +731,9 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             }
             ReceiverEvent::Error(err) => {
                 tracing::debug!(error = %err, "CC decode error");
+                if let (Some(feed), P25Error::CrcMismatch { .. }) = (self.signal.as_mut(), &err) {
+                    feed.note_crc_failure(self.cc.frequency);
+                }
             }
             // CC shouldn't produce voice events, but handle gracefully.
             _ => {}
@@ -696,6 +758,10 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
     fn dispatch_voice_events<S: EventSink + ?Sized>(&mut self, mut sink: Option<&mut S>) -> bool {
         if self.voice_events.is_empty() && self.voice.is_idle() {
             return true;
+        }
+        if let Some(feed) = self.signal.as_mut() {
+            let sample = self.voice.channel_manager.sample_count();
+            feed.observe_voice(&self.voice_events, sample);
         }
         let json_output = self.config.json_output;
         take_voice_events(
@@ -2140,6 +2206,7 @@ mod tests {
             control_channels: Vec::new(),
             realtime: false,
             investigate: None,
+            signal: None,
         }
     }
 
@@ -2526,6 +2593,7 @@ mod tests {
             control_channels: vec![],
             realtime: false,
             investigate: None,
+            signal: None,
         };
         assert_eq!(config.sample_rate, 2_400_000);
         assert_eq!(config.center_frequency, 852_350_000);

@@ -330,6 +330,7 @@ fn decoder_config(sample_rate: u32, center_frequency: u64) -> TrunkedDecoderConf
         control_channels: vec![CONTROL_CHANNEL_HZ],
         realtime: false,
         investigate: None,
+        signal: None,
     }
 }
 

@@ -613,7 +613,7 @@ impl ChannelPipeline {
                     sync_spacing_symbols = self.flywheel.symbols_since_sync().saturating_add(1),
                     "frame sync inside an open data unit: ignored"
                 );
-                self.receive_symbol(symbol)
+                self.receive_symbol(symbol, probe)
             }
             SymbolEvent::SyncDetected(_) => {
                 probe.sync(&self.sync_tap(false));
@@ -622,7 +622,7 @@ impl ChannelPipeline {
                 self.handle_sync();
                 None
             }
-            SymbolEvent::Symbol(symbol) => self.receive_symbol(symbol),
+            SymbolEvent::Symbol(symbol) => self.receive_symbol(symbol, probe),
         }
     }
 
@@ -656,11 +656,17 @@ impl ChannelPipeline {
 
     /// Take one symbol (not a frame sync's last): coast if the flywheel
     /// says the expected frame sync was missed, then decode it.
-    fn receive_symbol(&mut self, symbol: SoftDibit) -> Option<ReceiverEvent> {
+    fn receive_symbol<P: Probe>(
+        &mut self,
+        symbol: SoftDibit,
+        probe: &mut P,
+    ) -> Option<ReceiverEvent> {
         if self.flywheel.on_symbol() {
             self.coast();
         }
-        self.measure_symbol();
+        if self.measure_symbol() {
+            probe.data_symbol();
+        }
         self.handle_symbol(symbol)
     }
 
@@ -673,16 +679,19 @@ impl ChannelPipeline {
     /// tens of ms after a fresh pipeline starts; and not the power at the
     /// decision sample alone, which for CQPSK (not a constant envelope)
     /// depends on the sampling phase.
-    fn measure_symbol(&mut self) {
+    ///
+    /// Returns whether the symbol was counted.
+    fn measure_symbol(&mut self) -> bool {
         let span_power = self.symbol_span_power.take();
         if matches!(self.framing, Framing::Idle | Framing::Coasted) {
-            return;
+            return false;
         }
         let error = match &self.demod_path {
             DemodPath::Cqpsk { demod } => demod.last_level_error(),
             DemodPath::C4fm { timing, .. } => level_error(timing.last_soft_level()),
         };
         self.symbol_quality.add(error, span_power.mean() as f32);
+        true
     }
 
     /// Count an IF sample's power as idle power while the channel is
@@ -719,6 +728,13 @@ impl ChannelPipeline {
     /// again from zero.
     pub fn take_symbol_quality(&mut self) -> SymbolQuality {
         self.symbol_quality.take()
+    }
+
+    /// The symbol quality sums since the last
+    /// [`take_symbol_quality`](Self::take_symbol_quality), without taking
+    /// them: for an observer that must not disturb the owner's sums.
+    pub fn symbol_quality(&self) -> &SymbolQuality {
+        &self.symbol_quality
     }
 
     /// IF power measured while the channel was idle: unsynced, from
@@ -1055,7 +1071,7 @@ impl ChannelPipeline {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::p25::consts::SYMBOL_RATE;
     use crate::p25::nid::NidWord;
@@ -1137,7 +1153,7 @@ mod tests {
     /// A short sync timeout, in post-decimation samples.
     const SHORT_TIMEOUT: u32 = 1_000;
 
-    fn cqpsk_pipeline(sync_timeout_samples: Option<u32>) -> ChannelPipeline {
+    pub(crate) fn cqpsk_pipeline(sync_timeout_samples: Option<u32>) -> ChannelPipeline {
         ChannelPipeline::new(PipelineConfig {
             sample_rate: TEST_RATE,
             modulation: Modulation::Cqpsk,
@@ -1212,7 +1228,7 @@ mod tests {
     }
 
     /// CQPSK baseband: warmup idle, then frames of sync plus a TDU NID.
-    fn synthetic_frames() -> Vec<Complex<f32>> {
+    pub(crate) fn synthetic_frames() -> Vec<Complex<f32>> {
         synthetic_frames_after(WARMUP_SYMBOLS)
     }
 
@@ -1406,7 +1422,7 @@ mod tests {
 
     /// A C4FM pipeline that takes the 24 kHz IF directly, with no
     /// decimation filter to distort the FM spectrum's outer sidebands.
-    fn c4fm_if_pipeline() -> ChannelPipeline {
+    pub(crate) fn c4fm_if_pipeline() -> ChannelPipeline {
         c4fm_if_pipeline_with_timeout(None)
     }
 
@@ -1481,7 +1497,7 @@ mod tests {
 
     /// The synthetic frames as clean spec C4FM, symbol instants on IF
     /// samples or (`half_sample`) halfway between them.
-    fn clean_c4fm_frames(half_sample: bool) -> Vec<Complex<f32>> {
+    pub(crate) fn clean_c4fm_frames(half_sample: bool) -> Vec<Complex<f32>> {
         spec_c4fm_if(&synthetic_dibits(WARMUP_SYMBOLS), 0.0, 0.0, half_sample)
     }
 

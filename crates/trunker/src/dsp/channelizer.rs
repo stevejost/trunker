@@ -229,6 +229,17 @@ impl Channelizer {
         self.decimation
     }
 
+    /// The N-point forward FFT of the last complete block, unnormalised:
+    /// bin k is k·Fs/N hertz from the centre (k ≥ N/2 below it).
+    pub fn last_spectrum(&self) -> &[Complex<f32>] {
+        &self.spectrum
+    }
+
+    /// Input sample rate, hertz.
+    pub fn sample_rate(&self) -> f64 {
+        self.sample_rate
+    }
+
     /// Index (from 0) of the first input sample of the last complete
     /// block: IF sample m of that block is the filter output at input
     /// sample `block_start() + m·D`.

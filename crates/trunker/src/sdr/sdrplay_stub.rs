@@ -44,6 +44,11 @@ impl SdrplaySource {
         match *self {}
     }
 
+    /// Shared ADC power overload counter (unreachable).
+    pub fn overload_count_handle(&self) -> Arc<AtomicU64> {
+        match *self {}
+    }
+
     /// Device error that ended the stream (unreachable).
     pub fn device_error(&self) -> Option<&SdrError> {
         match *self {}

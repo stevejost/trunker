@@ -58,7 +58,7 @@ pub struct SharedState {
     /// Callbacks with the `reset` flag set.
     pub resets: AtomicU64,
     /// Power overload events detected.
-    pub overload_count: AtomicU64,
+    pub overload_count: Arc<AtomicU64>,
     /// Whether the radio is currently in power overload.
     pub overload_active: AtomicBool,
     /// The API reported the device as removed.

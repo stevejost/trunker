@@ -399,3 +399,41 @@ to transitions; the memory estimate raised to 12 MB rather than narrowing
 the record; the trimmed tests. Rejected: none. One deviation: the
 byte-identical test lives in `tests/trunk_synthetic.rs`, which already
 builds the signal, rather than a new file.
+
+## Implementation notes
+
+Where the code departs from the text above:
+
+- **`trunker` depends on `trunker-wire`.** The feed builds the wire types
+  (`SignalTable`, `SignalInspect`, `SpectrumRow`, `LogEntry`) directly, so
+  there is one type tree, not an engine copy mapped field by field in the
+  CLI. The wire crate has no dependencies beyond serde and thiserror.
+- **TCP replies go through the hub** (`Hub::reply(id, frame)`), not a
+  sender clone held by the reader thread: a clone would keep the client's
+  queue open after `Hub::close`, and shutdown would wait for the reader.
+  A reply that does not fit is dropped, like a skipped feed frame.
+- **C4FM eye** is centred 4 samples back from the sample where TP7 fires
+  (the integrate-and-dump decision delay), not on it.
+- **Scopes of inspected channels are made eagerly.** A subscriber may
+  inspect an idle voice channel; its scope is created with the flag on, so
+  the voice thread that starts there later inherits it.
+- **`inspect_busy` cannot bind yet**: with 4 subscribers and 4 inspected
+  channels allowed, the subscriber cap is reached first. The rule is kept
+  for when the caps differ, and tested directly.
+- **Power cross-check.** On the synthetic capture the table's power and
+  `--quality`'s symbol power cover different spans (the first stream
+  second, idle warmup included, against the symbols after sync), which
+  differ by 0.4 dB in true power. The test checks each against the
+  signal's own power over its span (±0.2 dB; measured 0.1 and 0.07 dB).
+- **Offset Hz is not about 0 on the control channel.** The first control
+  channel is tapped at nominal and its AFC offset is the LO estimate, so
+  its row reads the whole LO error (452 Hz, 0.53 ppm, on RUSH1M). A voice
+  receiver started before the estimate keeps the whole error too (852.575
+  on RUSH1M). The figure is the offset relative to the tap, as documented.
+- **Measured on RUSH1M** (release, `--serve --no-realtime`): stdout
+  byte-identical without the flag, with it idle, and with two subscribers
+  inspecting the control channel and 852.7375. User CPU, ABBA: flag off
+  9.59 s, idle 9.59 s; BCCB: idle 9.54 s, two inspecting subscribers
+  9.95 s (+4.3%); one band-only subscriber 9.88 s, so the spectrum is most
+  of it. Max RSS 13.0 MB off, 13.6 MB subscribed for 60 s. The hour-long
+  ring at RUSH load and a live run were not measured.

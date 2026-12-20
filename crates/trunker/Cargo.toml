@@ -23,6 +23,7 @@ serde_json = "1"
 soapysdr = { version = "0.4", optional = true }
 thiserror = "2"
 tracing = "0.1"
+trunker-wire = { path = "../wire" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

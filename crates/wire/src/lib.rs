@@ -13,6 +13,8 @@
 //! | 3    | server -> client | [`AudioPacket`]: call id, sequence, Opus packet |
 //! | 4    | client -> server | [`Command`] as JSON                             |
 //! | 5    | either           | Heartbeat on an idle connection; empty, ignored |
+//! | 6    | server -> client | [`SignalEvent`] as JSON (signal debugger only)  |
+//! | 7    | server -> client | [`SignalData`], binary (signal debugger only)   |
 //!
 //! Receivers skip frames of any other kind ([`FrameKind::Unknown`]), so
 //! later revisions can add kinds without breaking older peers.
@@ -42,6 +44,7 @@
 mod error;
 mod frame;
 mod message;
+mod signal;
 #[cfg(test)]
 mod typescript;
 
@@ -51,4 +54,11 @@ pub use message::{
     AUDIO_CHANNELS, AUDIO_CODEC, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ,
     AudioFormat, AudioPacket, CallEndReason, CallId, ClearTheAir, Command, Event,
     HEARTBEAT_INTERVAL_MS, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, Patch, Target,
+};
+pub use signal::{
+    C4FM_LEVEL_UNIT, CONSTELLATION_UNIT, ChannelRole, ChannelRow, EYE_SAMPLES_PER_TRACE,
+    EYE_UNITS_PER_LEVEL, EyeTrace, FrameCell, FrameCounts, FrameStrip, InspectState,
+    InvestigateBuffer, LogEntry, LogKind, LoopProfile, LoopReadouts, ReceiverStrip,
+    SIGNAL_DATA_SPECTRUM, SignalData, SignalEvent, SignalInfo, SignalInspect, SignalModulation,
+    SignalRefusal, SignalTable, SignalWindow, SpectrumAxis, SpectrumRow,
 };

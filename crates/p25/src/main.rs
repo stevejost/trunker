@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::io::{IsTerminal, Write};
 use std::path::Path;
@@ -30,6 +30,7 @@ use trunker::sdr::sdrplay_source::{self, SdrplaySource};
 use trunker::sdr::soapy_source::{self, SoapySource};
 use trunker::sdr::u8_reader::U8Reader;
 use trunker::sdr::wav_reader::{self, WavIqReader};
+use trunker::signal::{SignalControl, SignalSetup};
 
 mod feed;
 mod hub;
@@ -482,6 +483,12 @@ enum Command {
         #[arg(long, default_value = "p25", requires = "server")]
         system: String,
 
+        /// Offer the signal feed (spectrum, per-channel table, inspected
+        /// channel, receiver log) to wire clients that subscribe. Hidden:
+        /// an admin diagnostic, documented in docs/TUNING.md only.
+        #[arg(long, requires = "server", hide = true)]
+        signal_debug: bool,
+
         /// Report voice quality (#135): what the listener hears (frames
         /// clean, corrected, repeated, muted or lost) and why (EVM, SNR
         /// estimate, power, idle power). With --json-output, a
@@ -794,6 +801,7 @@ fn run() -> Result<()> {
             talkgroups,
             investigate_buffer,
             system,
+            signal_debug,
             quality,
             cqpsk_rx_filter,
         } => {
@@ -878,6 +886,12 @@ fn run() -> Result<()> {
                     )
                 })
                 .transpose()?;
+            let signal = signal_debug
+                .then(|| signal_control(&sample_source, sample_rate, center_freq))
+                .transpose()?;
+            if let (Some(wire), Some(signal)) = (&wire, &signal) {
+                wire.offer_signal(Arc::clone(signal));
+            }
             let mut servers = feed::Servers { wire, web };
 
             let heartbeat_seconds =
@@ -920,6 +934,7 @@ fn run() -> Result<()> {
                 control_channels: frequency,
                 realtime,
                 investigate,
+                signal,
             };
             // Started last, so that nothing above can fail with it open.
             let recording = start_recording(record_iq.as_deref(), &mut sample_source)?;
@@ -1490,6 +1505,32 @@ fn check_record_iq(record_iq: Option<&str>, file_input: bool) -> Result<()> {
     Ok(())
 }
 
+/// The signal feed (`--signal-debug`) for `source`, tuned to `center_hz`
+/// at `sample_rate` samples per second.
+fn signal_control(
+    source: &SampleSource,
+    sample_rate: u32,
+    center_hz: u64,
+) -> Result<Arc<SignalControl>> {
+    // The driver and model only: never a serial number or a path.
+    let device = source.radio_description().map_or_else(
+        || "file".to_owned(),
+        |radio| match &radio.model {
+            Some(model) => format!("{} {model}", radio.driver),
+            None => radio.driver.clone(),
+        },
+    );
+    let setup = SignalSetup {
+        device,
+        sample_rate,
+        center: Frequency::from_hz(center_hz),
+        passband: source.passband(),
+    };
+    let control = SignalControl::new(setup).context("cannot start the signal feed")?;
+    tracing::info!("signal feed offered to wire clients (--signal-debug)");
+    Ok(Arc::new(control))
+}
+
 /// Start `--record-iq PATH`, if given: create the recording and its
 /// sidecar and have `source` feed it every sample the decoder gets.
 fn start_recording(path: Option<&str>, source: &mut SampleSource) -> Result<Option<IqRecorder>> {
@@ -1754,6 +1795,21 @@ mod tests {
                 .to_string();
             assert!(!help.contains("cqpsk-rx-filter"), "{name} help shows it");
         }
+    }
+
+    #[test]
+    fn signal_debug_is_hidden_and_needs_a_server() {
+        use clap::CommandFactory;
+        let help = Cli::command()
+            .find_subcommand_mut("trunk")
+            .expect("subcommand")
+            .render_long_help()
+            .to_string();
+        assert!(!help.contains("signal-debug"));
+        let base = ["p25", "trunk", "--input", "x.iq", "--signal-debug"];
+        assert!(Cli::try_parse_from(base).is_err(), "no server");
+        let served = [&base[..], &["--serve", "127.0.0.1:0"]].concat();
+        assert!(Cli::try_parse_from(served).is_ok());
     }
 
     #[test]

@@ -348,6 +348,12 @@ impl EventSink for Servers {
                     web.handle_clear_the_air(alert);
                 }
             }
+            // The signal feed is a wire-protocol diagnostic alone.
+            DecoderEvent::Signal(output) => {
+                if let Some(wire) = self.wire.as_mut() {
+                    wire.handle_signal(output);
+                }
+            }
             _ => {}
         }
         true

@@ -72,6 +72,11 @@ pub trait Probe {
     /// TP8: a frame sync detection.
     #[inline]
     fn sync(&mut self, _sync: &SyncTap) {}
+
+    /// The symbol just decided (TP7) lies inside a data unit, so it was
+    /// counted in the pipeline's symbol quality sums.
+    #[inline]
+    fn data_symbol(&mut self) {}
 }
 
 /// The production probe: records nothing.

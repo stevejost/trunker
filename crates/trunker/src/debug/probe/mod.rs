@@ -9,7 +9,7 @@
 pub mod clip;
 pub mod pulse;
 mod recorder;
-mod stats;
+pub(crate) mod stats;
 pub mod taps;
 
 use std::io::Write;

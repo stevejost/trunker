@@ -29,9 +29,10 @@ use trunker::call_processor::ClearTheAirEvent;
 use trunker::call_stream::{CallAudio, CallEnd, CallEvent, CallStart, CallUpdate};
 use trunker::decode::{DecoderEvent, EventSink};
 use trunker::patch::PatchEvent;
+use trunker::signal::{SignalControl, SignalOutput};
 use trunker_wire::{
     AUDIO_SAMPLE_RATE_HZ, AudioFormat, AudioPacket, CallId, FrameKind, Hello, PROTOCOL_NAME,
-    PROTOCOL_VERSION, write_frame,
+    PROTOCOL_VERSION, SignalEvent, write_frame,
 };
 
 use crate::feed::{AudioBlock, CallBook};
@@ -129,6 +130,11 @@ pub struct WireSink {
 }
 
 impl WireSink {
+    /// Let clients subscribe to the signal feed `signal`.
+    pub fn offer_signal(&self, signal: Arc<SignalControl>) {
+        lock(&self.hub).set_signal(signal);
+    }
+
     /// The endpoint WebSocket wire clients join.
     pub fn endpoint(&self) -> WireEndpoint {
         WireEndpoint {
@@ -179,6 +185,18 @@ impl WireSink {
         let replay = replay.and_then(|replay| json_frame(FrameKind::Event, &replay));
         if let Some(frame) = json_frame(FrameKind::Event, &event) {
             lock(&self.hub).patch_changed(supergroup, replay, frame);
+        }
+    }
+
+    /// Send a signal feed output to the clients it is for, encoded once.
+    /// Nothing is encoded while no client subscribes.
+    pub fn handle_signal(&mut self, output: &SignalOutput) {
+        let mut hub = lock(&self.hub);
+        if !hub.wants_signal(output) {
+            return;
+        }
+        if let Some(frame) = signal_frame(output) {
+            hub.send_signal(output, &frame);
         }
     }
 
@@ -286,10 +304,25 @@ impl EventSink for WireSink {
             DecoderEvent::Call(call) => self.handle_call(call),
             DecoderEvent::Patch(patch) => self.handle_patch(patch),
             DecoderEvent::ClearTheAir(alert) => self.handle_clear_the_air(alert),
+            DecoderEvent::Signal(output) => self.handle_signal(output),
             _ => {}
         }
         true
     }
+}
+
+/// A signal feed output as the frame its subscribers get: a spectrum row
+/// as binary signal data, everything else as a signal event.
+fn signal_frame(output: &SignalOutput) -> Option<SharedFrame> {
+    let event = match output {
+        SignalOutput::Spectrum(row) => return raw_frame(FrameKind::SignalData, &row.to_payload()),
+        SignalOutput::Table(table) => SignalEvent::Table(table.clone()),
+        SignalOutput::Inspect { inspect, .. } => SignalEvent::Inspect(inspect.clone()),
+        SignalOutput::Log(entries) => SignalEvent::Log {
+            entries: entries.clone(),
+        },
+    };
+    hub::signal_event_frame(&event)
 }
 
 /// Create an Opus encoder for one call: 8 kHz mono narrowband voice.
@@ -620,11 +653,12 @@ mod tests {
     fn a_subscriber_after_a_gap_gets_a_fresh_opus_stream() {
         let (mut sink, address) = start_server();
         let mut client = connect(address);
+        let target = |talkgroup| Target {
+            system: SYSTEM.into(),
+            talkgroup,
+        };
         let only = |talkgroup| Command::Subscribe {
-            targets: vec![Target {
-                system: SYSTEM.into(),
-                talkgroup,
-            }],
+            targets: vec![target(talkgroup)],
         };
         sink.handle(started(1, 200, None));
         for sequence in 0..3 {
@@ -633,14 +667,14 @@ mod tests {
         assert_eq!(sink.encoders.len(), 1, "encoding while subscribed");
 
         send_command(&mut client, &only(300));
-        wait_for_filter(&sink, &hub::AudioFilter::from(only(300)));
+        wait_for_filter(&sink, &hub::AudioFilter::Targets(vec![target(300)]));
         for sequence in 3..6 {
             sink.handle(audio(1, sequence));
         }
         assert!(sink.encoders.is_empty(), "nobody listens: encoder dropped");
 
         send_command(&mut client, &only(200));
-        wait_for_filter(&sink, &hub::AudioFilter::from(only(200)));
+        wait_for_filter(&sink, &hub::AudioFilter::Targets(vec![target(200)]));
         for sequence in 6..9 {
             sink.handle(audio(1, sequence));
         }
@@ -1153,5 +1187,92 @@ mod tests {
             ),
             other => panic!("expected closed connection, got {other:?}"),
         }
+    }
+
+    fn read_signal_event(stream: &mut TcpStream) -> SignalEvent {
+        read_frame(stream)
+            .unwrap()
+            .json(FrameKind::SignalEvent)
+            .unwrap()
+    }
+
+    fn signal_subscribe() -> Command {
+        Command::SignalSubscribe {
+            window: trunker_wire::SignalWindow::ThirtySeconds,
+            inspect_hz: None,
+        }
+    }
+
+    #[test]
+    fn without_the_flag_a_signal_subscribe_is_refused() {
+        let (sink, address) = start_server();
+        let mut client = connect(address);
+        send_command(&mut client, &signal_subscribe());
+        assert_eq!(
+            read_signal_event(&mut client),
+            SignalEvent::Refused {
+                reason: trunker_wire::SignalRefusal::NotEnabled
+            }
+        );
+        sink.shutdown();
+    }
+
+    #[test]
+    fn a_signal_subscriber_gets_info_then_the_feed_over_tcp() {
+        use trunker::p25::types::Frequency;
+        use trunker::sdr::passband::Passband;
+        use trunker::signal::SignalSetup;
+        use trunker_wire::{SignalData, SpectrumRow};
+
+        let (mut sink, address) = start_server();
+        let feed = SignalControl::new(SignalSetup {
+            device: "file".into(),
+            sample_rate: 96_000,
+            center: Frequency::from_hz(851_000_000),
+            passband: Passband::Flat,
+        })
+        .unwrap();
+        let feed = Arc::new(feed);
+        sink.offer_signal(Arc::clone(&feed));
+        let mut subscriber = connect(address);
+        let mut bystander = connect(address);
+        send_command(&mut subscriber, &signal_subscribe());
+        assert!(matches!(
+            read_signal_event(&mut subscriber),
+            SignalEvent::Info(_)
+        ));
+        assert!(matches!(
+            read_signal_event(&mut subscriber),
+            SignalEvent::Log { .. }
+        ));
+        assert_eq!(feed.subscriber_count(), 1);
+
+        let row = SpectrumRow {
+            stream_ms: 1_200,
+            levels: vec![7, 8, 9],
+        };
+        sink.handle(DecoderEvent::Signal(Box::new(SignalOutput::Spectrum(
+            row.clone(),
+        ))));
+        sink.handle(started(1, 200, None));
+        let frame = read_frame(&mut subscriber).unwrap();
+        assert_eq!(frame.kind, FrameKind::SignalData);
+        assert_eq!(
+            SignalData::from_payload(&frame.payload).unwrap(),
+            SignalData::Spectrum(row)
+        );
+        expect_start(&mut subscriber, 1);
+        expect_start(&mut bystander, 1);
+
+        drop(subscriber);
+        let deadline = Instant::now() + READ_TIMEOUT;
+        while feed.subscriber_count() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the subscription outlived its connection"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        sink.shutdown();
     }
 }

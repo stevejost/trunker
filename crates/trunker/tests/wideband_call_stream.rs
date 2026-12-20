@@ -229,6 +229,7 @@ fn decoder_config() -> TrunkedDecoderConfig {
         control_channels: Vec::new(),
         realtime: false,
         investigate: None,
+        signal: None,
     }
 }
 

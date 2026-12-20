@@ -18,10 +18,11 @@
 //! optional, as are the `serde(default)` fields older servers left out.
 //! [`Event::Unknown`] is left out: the TypeScript codec hands an event type
 //! newer than the client to the caller as an `unknown_event` message
-//! instead. [`CallEndReason::Unknown`] stays in, as `"unknown"`, which is
+//! instead, and so [`SignalEvent::Unknown`] as `unknown_signal_event`. [`CallEndReason::Unknown`] stays in, as `"unknown"`, which is
 //! what the codec turns an end reason newer than the client into.
 //!
 //! [`Event::Unknown`]: crate::Event::Unknown
+//! [`SignalEvent::Unknown`]: crate::SignalEvent::Unknown
 //! [`CallEndReason::Unknown`]: crate::CallEndReason::Unknown
 
 use std::any::TypeId;
@@ -31,9 +32,10 @@ use std::path::{Path, PathBuf};
 use ts_rs::{Config, TS, TypeVisitor};
 
 use crate::{
-    AUDIO_CHANNELS, AUDIO_CODEC, AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE_HZ, AudioPacket, CallEndReason,
-    Command, Event, FrameKind, HEARTBEAT_INTERVAL_MS, Hello, MAX_FRAME_LENGTH, PROTOCOL_NAME,
-    PROTOCOL_VERSION,
+    AUDIO_CHANNELS, AUDIO_CODEC, AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE_HZ, AudioPacket,
+    C4FM_LEVEL_UNIT, CONSTELLATION_UNIT, CallEndReason, Command, EYE_SAMPLES_PER_TRACE,
+    EYE_UNITS_PER_LEVEL, Event, FrameKind, HEARTBEAT_INTERVAL_MS, Hello, MAX_FRAME_LENGTH,
+    PROTOCOL_NAME, PROTOCOL_VERSION, SIGNAL_DATA_SPECTRUM, SignalEvent, SpectrumRow,
 };
 
 pub(crate) use names::{Frequency, TalkgroupId, TimestampMs, UnitId};
@@ -140,7 +142,24 @@ export const FRAME_KIND = {{
   audio: {audio},
   command: {command},
   heartbeat: {heartbeat},
+  signal_event: {signal_event},
+  signal_data: {signal_data},
 }} as const;
+
+/** Subtype byte of a spectrum row in a signal data payload. Receivers skip other subtypes. */
+export const SIGNAL_DATA_SPECTRUM = {SIGNAL_DATA_SPECTRUM};
+
+/** CQPSK constellation scale: the running mean magnitude of the differential product. */
+export const CONSTELLATION_UNIT = {CONSTELLATION_UNIT};
+
+/** C4FM constellation scale: units of I per soft level (Q is 0). */
+export const C4FM_LEVEL_UNIT = {C4FM_LEVEL_UNIT};
+
+/** Eye trace scale: units per soft level. */
+export const EYE_UNITS_PER_LEVEL = {EYE_UNITS_PER_LEVEL};
+
+/** IF samples in one eye trace. */
+export const EYE_SAMPLES_PER_TRACE = {EYE_SAMPLES_PER_TRACE};
 
 /** Codec of protocol v1 audio packets. */
 export const AUDIO_CODEC = {AUDIO_CODEC:?};
@@ -159,6 +178,8 @@ export const AUDIO_FRAME_MS = {AUDIO_FRAME_MS};
         audio = kind(FrameKind::Audio),
         command = kind(FrameKind::Command),
         heartbeat = kind(FrameKind::Heartbeat),
+        signal_event = kind(FrameKind::SignalEvent),
+        signal_data = kind(FrameKind::SignalData),
     )
 }
 
@@ -174,6 +195,8 @@ fn generate() -> BTreeMap<String, String> {
     collector.visit::<Event>();
     collector.visit::<Command>();
     collector.visit::<AudioPacket>();
+    collector.visit::<SignalEvent>();
+    collector.visit::<SpectrumRow>();
     let mut files = collector.files;
     files.insert("index.ts".into(), index(&files));
     files.insert("constants.ts".into(), constants());
@@ -224,6 +247,15 @@ fn every_message_type_has_a_binding() {
         "UnitId.ts",
         "Frequency.ts",
         "TimestampMs.ts",
+        "SignalWindow.ts",
+        "SignalEvent.ts",
+        "SignalInfo.ts",
+        "SignalRefusal.ts",
+        "SignalTable.ts",
+        "SignalInspect.ts",
+        "ChannelRow.ts",
+        "LogEntry.ts",
+        "SpectrumRow.ts",
     ] {
         assert!(
             files.contains_key(name),

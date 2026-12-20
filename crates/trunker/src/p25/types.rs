@@ -62,7 +62,7 @@ pub struct Frequency(u64);
 
 impl Frequency {
     /// Create a frequency from a value in hertz.
-    pub fn from_hz(hz: u64) -> Self {
+    pub const fn from_hz(hz: u64) -> Self {
         Self(hz)
     }
 

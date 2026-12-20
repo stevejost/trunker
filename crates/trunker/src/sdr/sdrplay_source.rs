@@ -554,6 +554,11 @@ impl SdrplaySource {
         self.shared.overflow_events.clone()
     }
 
+    /// Shared handle to the ADC power overload counter.
+    pub fn overload_count_handle(&self) -> Arc<AtomicU64> {
+        self.shared.overload_count.clone()
+    }
+
     /// The error that ended the stream, if it did not end normally.
     pub fn device_error(&self) -> Option<&SdrError> {
         self.samples.device_error()

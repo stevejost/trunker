@@ -37,6 +37,7 @@
 //! so a grant is never applied before earlier voice.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -47,6 +48,7 @@ use crate::call_stream::{CallInput, VoiceGrant};
 use crate::decode::quality::{EventQuality, VoiceQualityTap};
 use crate::dsp::afc::LoError;
 use crate::dsp::channelizer::{ChannelTap, Channelizer};
+use crate::dsp::probe::{NoProbe, Probe};
 use crate::dsp::quality::PowerMeter;
 use crate::investigate::ring::FrameRecord;
 use crate::investigate::{ChannelRecorder, InvestigateHandle};
@@ -59,6 +61,7 @@ use crate::pipeline::{
     ChannelPipeline, DecimationError, Modulation, PipelineConfig, VOICE_SYNC_TIMEOUT_SAMPLES,
 };
 use crate::sdr::passband::{Passband, UsableBand};
+use crate::signal::{ChannelScope, SignalControl, SignalProbe};
 use crate::vocoder::{AudioBuffer, ImbeDecoder, SAMPLES_PER_FRAME};
 
 /// A voice channel event with call context.
@@ -124,6 +127,15 @@ struct VoiceChannel {
     /// Keeps the channel's IF and frames for the investigate buffer
     /// (`--web` with `--investigate-buffer`).
     recorder: Option<ChannelRecorder>,
+    /// The channel's signal feed scope (`--signal-debug`).
+    scope: Option<VoiceScope>,
+}
+
+/// A voice channel's signal feed scope, and its probe while inspected.
+struct VoiceScope {
+    scope: Arc<ChannelScope>,
+    modulation: Modulation,
+    probe: Option<SignalProbe>,
 }
 
 /// Handle to a voice channel thread.
@@ -438,14 +450,52 @@ impl PendingInput {
 
 impl VoiceChannel {
     /// Run one batch through the pipeline and send each decoded event,
-    /// tagged with the wideband sample that completed it.
+    /// tagged with the wideband sample that completed it. An inspected
+    /// channel runs it through its signal probe, which only reads.
     fn process_batch(
         &mut self,
         batch: &IqBatch,
         sender: &crossbeam_channel::Sender<VoiceThreadMessage>,
     ) {
+        match self.take_probe() {
+            Some(mut probe) => {
+                self.run_batch(batch, sender, &mut probe);
+                if let Some(scope) = self.scope.as_mut() {
+                    scope.scope.append(&mut probe);
+                    scope.probe = Some(probe);
+                }
+            }
+            None => self.run_batch(batch, sender, &mut NoProbe),
+        }
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.record_block(batch.first_sample, &batch.samples);
+        }
+    }
+
+    /// The signal probe, while the channel is inspected.
+    fn take_probe(&mut self) -> Option<SignalProbe> {
+        let scope = self.scope.as_mut()?;
+        if !scope.scope.is_inspected() {
+            scope.probe = None;
+            return None;
+        }
+        let modulation = scope.modulation;
+        Some(
+            scope
+                .probe
+                .take()
+                .unwrap_or_else(|| SignalProbe::new(modulation)),
+        )
+    }
+
+    fn run_batch<P: Probe>(
+        &mut self,
+        batch: &IqBatch,
+        sender: &crossbeam_channel::Sender<VoiceThreadMessage>,
+        probe: &mut P,
+    ) {
         for (offset, &sample) in batch.samples.iter().enumerate() {
-            if let Some(event) = self.pipeline.process_sample(sample) {
+            if let Some(event) = self.pipeline.process_sample_probed(sample, probe) {
                 let sample_index = batch.sample_index(offset);
                 let event = self.with_context(event, sample_index);
                 self.record_frame(&event, sample_index);
@@ -454,9 +504,6 @@ impl VoiceChannel {
                     event,
                 });
             }
-        }
-        if let Some(recorder) = self.recorder.as_mut() {
-            recorder.record_block(batch.first_sample, &batch.samples);
         }
     }
 
@@ -502,6 +549,7 @@ impl VoiceChannel {
             .observe(&event, sample_index)
             .map(|quality| EventQuality {
                 symbols: self.pipeline.take_symbol_quality(),
+                carrier_offset_hz: self.pipeline.carrier_offset_hz(),
                 ..quality
             });
         VoiceChannelEvent {
@@ -740,6 +788,9 @@ pub struct ChannelManager {
     investigate: Option<InvestigateHandle>,
     /// Idle power reported by exited voice threads, per frequency.
     idle_power: BTreeMap<Frequency, PowerMeter>,
+    /// The signal feed (`--signal-debug`), whose scopes new voice threads
+    /// report to when inspected.
+    signal: Option<Arc<SignalControl>>,
 }
 
 /// Seconds of signal between warnings about calls dropped at the voice
@@ -950,7 +1001,14 @@ impl ChannelManager {
             stopping_threads: Vec::new(),
             investigate: None,
             idle_power: BTreeMap::new(),
+            signal: None,
         })
+    }
+
+    /// Let every voice thread started from now on report to the signal
+    /// feed `signal` while it is inspected.
+    pub fn set_signal(&mut self, signal: Arc<SignalControl>) {
+        self.signal = Some(signal);
     }
 
     /// Record every voice thread started from now on into the
@@ -1286,6 +1344,13 @@ impl ChannelManager {
         self.active_channels.len()
     }
 
+    /// Frequencies of the voice channels running now, ascending.
+    pub fn active_frequencies(&self) -> Vec<Frequency> {
+        let mut frequencies: Vec<Frequency> = self.active_channels.keys().copied().collect();
+        frequencies.sort_unstable();
+        frequencies
+    }
+
     /// Return the total number of wideband samples processed.
     pub fn sample_count(&self) -> u64 {
         self.sample_count
@@ -1452,6 +1517,11 @@ impl ChannelManager {
                     self.sample_count,
                     self.lo_error.map(LoError::ppm),
                 )
+            }),
+            scope: self.signal.as_ref().map(|signal| VoiceScope {
+                scope: signal.scope(frequency),
+                modulation: self.pipeline_config.modulation,
+                probe: None,
             }),
         };
         let (iq_sender, iq_receiver) = crossbeam_channel::bounded(self.iq_channel_capacity());
@@ -2827,6 +2897,7 @@ mod tests {
             carrier_acquired: false,
             quality: VoiceQualityTap::new(config.sample_rate),
             recorder: None,
+            scope: None,
         }
     }
 

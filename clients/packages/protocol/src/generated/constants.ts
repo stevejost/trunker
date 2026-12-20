@@ -19,7 +19,24 @@ export const FRAME_KIND = {
   audio: 3,
   command: 4,
   heartbeat: 5,
+  signal_event: 6,
+  signal_data: 7,
 } as const;
+
+/** Subtype byte of a spectrum row in a signal data payload. Receivers skip other subtypes. */
+export const SIGNAL_DATA_SPECTRUM = 1;
+
+/** CQPSK constellation scale: the running mean magnitude of the differential product. */
+export const CONSTELLATION_UNIT = 64;
+
+/** C4FM constellation scale: units of I per soft level (Q is 0). */
+export const C4FM_LEVEL_UNIT = 21;
+
+/** Eye trace scale: units per soft level. */
+export const EYE_UNITS_PER_LEVEL = 31;
+
+/** IF samples in one eye trace. */
+export const EYE_SAMPLES_PER_TRACE = 11;
 
 /** Codec of protocol v1 audio packets. */
 export const AUDIO_CODEC = "opus";

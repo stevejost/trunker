@@ -18,6 +18,7 @@ pub mod params;
 pub mod patch;
 pub mod pipeline;
 pub mod sdr;
+pub mod signal;
 pub mod study;
 pub mod vocoder;
 
