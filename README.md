@@ -168,6 +168,43 @@ p25 cc --device "driver=rtlsdr" --frequency 852350000 --gain 40 | p25 monitor
 p25 cc --input capture.cf32 | p25 monitor --grant-timeout 5
 ```
 
+### `p25 find` — Find Control Channels
+
+Finds the P25 control channels in a capture or a live band, so you do not
+need to know their frequencies first. It screens the band for channels above
+the noise floor, listens to each with both receivers (CQPSK and C4FM), and
+reports only channels that carry a continuous stream of valid TSBKs (a voice
+channel is never reported). For each it gives the frequency, NAC, WACN,
+system, RFSS, site, the receiver that decoded it best, and the TSBK count,
+then the other control channels the site announces (announced, not found)
+and a `p25 trunk` command line for the site. It takes the same input options
+as `p25 trunk` and scans 10 seconds of signal by default (a file's first 10
+seconds).
+
+```bash
+# A recording
+p25 find --input SDRconnect_IQ_20261217_101353_852453125HZ.wav
+
+# Live, scanning 20 seconds; one JSON line per control channel
+p25 find --device sdrplay -s 6000000 -f 852453125 --auto-gain \
+  --duration 20 --json-output
+```
+
+Part of the table for the first command (that capture holds two other
+sites' control channels too):
+
+```text
+Frequency MHz    NAC    WACN     System  RFSS  Site  Modulation  TSBKs
+853.45000        0x5FC  0xBEE00  0x5F2      1    12  CQPSK         158
+
+System 0x5F2 RFSS 1 site 12:
+  other control channels it announces (announced, not found): 852.35000, 853.18750, 853.87500 MHz
+  p25 trunk --input SDRconnect_IQ_20261217_101353_852453125HZ.wav -f 852453125 --frequency 853450000 --frequency 852350000 --frequency 853187500 --frequency 853875000
+```
+
+The CQPSK receiver decodes C4FM transmitters too, so when both receivers
+decode a channel equally well it is listed as CQPSK.
+
 ### `p25 devices` — List SDR Hardware
 
 Lists all SoapySDR-compatible devices detected on the system.

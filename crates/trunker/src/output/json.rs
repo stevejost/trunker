@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::call_stream::EndedCallQuality;
 use crate::channel_manager::DroppedCall;
 use crate::decode::cc_follow::{CcAcquired, CcLost};
+use crate::decode::find::FoundControlChannel;
 use crate::decode::mos::mos_estimate;
 use crate::decode::quality::{CallQuality, ChannelQuality, PROTECTED_BITS_PER_FRAME, percent};
 use crate::dsp::afc::LoError;
@@ -1927,6 +1928,66 @@ pub fn heartbeat_line(heartbeat: &HeartbeatJson) -> String {
     serde_json::to_string(heartbeat).expect("HeartbeatJson serialization should not fail")
 }
 
+// ---------------------------------------------------------------------------
+// Control channel scan (`p25 find`, #134)
+// ---------------------------------------------------------------------------
+
+/// A `control_channel` line of `p25 find`: one control channel found.
+#[derive(Debug, Serialize)]
+pub struct ControlChannelJson<'a> {
+    /// Event type discriminator (always "control_channel").
+    #[serde(rename = "type")]
+    pub event_type: &'static str,
+    /// Frequency in MHz.
+    pub frequency: f64,
+    /// Network access code (hex string).
+    pub nac: String,
+    /// WACN from NET_STS_BCST (hex string), or null if none was decoded.
+    pub wacn: Option<String>,
+    /// System ID (hex string).
+    pub system_id: String,
+    /// RFSS identifier.
+    pub rfss_id: u8,
+    /// Site identifier.
+    pub site_id: u8,
+    /// The receive chain that decoded it: `cqpsk` or `c4fm`.
+    pub modulation: Modulation,
+    /// CRC-valid TSBKs decoded while listening.
+    pub tsbks: u32,
+    /// Seconds listened to.
+    pub listen_seconds: f64,
+    /// Other control channels the site announces, in MHz: announced, not
+    /// found.
+    pub announced: Vec<f64>,
+    /// Suggested `p25 trunk` command line for the site.
+    pub trunk_command: &'a str,
+}
+
+/// Serialize a control channel `p25 find` found to a single JSON line,
+/// with the `trunk_command` suggested for its site.
+pub fn control_channel_line(found: &FoundControlChannel, trunk_command: &str) -> String {
+    let identity = &found.identity;
+    let line = ControlChannelJson {
+        event_type: "control_channel",
+        frequency: found.frequency.mhz(),
+        nac: identity.nac.to_string(),
+        wacn: identity.wacn.map(|wacn| wacn.to_string()),
+        system_id: identity.site.system_id.to_string(),
+        rfss_id: identity.site.rfss_id.value(),
+        site_id: identity.site.site_id.value(),
+        modulation: found.modulation,
+        tsbks: found.tsbks,
+        listen_seconds: round_to(found.listen_seconds, 2),
+        announced: found
+            .announced
+            .iter()
+            .map(|frequency| frequency.mhz())
+            .collect(),
+        trunk_command,
+    };
+    serde_json::to_string(&line).expect("ControlChannelJson serialization should not fail")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3281,6 +3342,53 @@ mod tests {
             voice_dropped_line(&dropped),
             r#"{"type":"voice_dropped","frequency":851.06875,"talkgroup":200,"reason":"max_voices","active_channels":10}"#
         );
+    }
+
+    #[test]
+    fn control_channel_line_has_the_site_and_the_suggested_command() {
+        use crate::decode::cc_follow::SiteIdentity;
+        use crate::decode::find::SystemIdentity;
+        use crate::p25::types::{RfssId, SiteId, SystemId, Wacn};
+        let found = FoundControlChannel {
+            frequency: Frequency::from_hz(852_350_000),
+            identity: SystemIdentity {
+                nac: Nac::new(0x293),
+                wacn: Some(Wacn::new(0xABCDE)),
+                site: SiteIdentity {
+                    system_id: SystemId::new(0x123),
+                    rfss_id: RfssId::new(2),
+                    site_id: SiteId::new(7),
+                },
+            },
+            modulation: Modulation::Cqpsk,
+            tsbks: 157,
+            listen_seconds: 4.0,
+            announced: vec![Frequency::from_hz(853_187_500)],
+        };
+        let line = control_channel_line(&found, "p25 trunk -f 852350000");
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["type"], "control_channel");
+        assert_eq!(value["frequency"], 852.35);
+        assert_eq!(value["nac"], "0x293");
+        assert_eq!(value["wacn"], "0xABCDE");
+        assert_eq!(value["system_id"], "0x123");
+        assert_eq!(value["rfss_id"], 2);
+        assert_eq!(value["site_id"], 7);
+        assert_eq!(value["modulation"], "cqpsk");
+        assert_eq!(value["tsbks"], 157);
+        assert_eq!(value["listen_seconds"], 4.0);
+        assert_eq!(value["announced"], serde_json::json!([853.1875]));
+        assert_eq!(value["trunk_command"], "p25 trunk -f 852350000");
+        let unknown_wacn = FoundControlChannel {
+            identity: SystemIdentity {
+                wacn: None,
+                ..found.identity
+            },
+            ..found
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&control_channel_line(&unknown_wacn, "")).unwrap();
+        assert!(value["wacn"].is_null());
     }
 
     #[test]
