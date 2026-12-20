@@ -22,7 +22,45 @@ use num_complex::Complex;
 /// noise on the SRRCS clips (voice impaired 2.8 to 3.0%), and a slower
 /// AGC follows a keyup more slowly (to within 2× of the reference in 57
 /// samples at 0.005, 288 at 0.001).
+///
+/// The control channel uses it; voice channels use [`VOICE_ALPHA`] (#201).
 pub const DEFAULT_ALPHA: f32 = 0.005;
+
+/// Smoothing factor of a voice channel's power estimate (#201); see
+/// [`ReceiverParams::for_voice`](crate::params::ReceiverParams::for_voice).
+///
+/// A time constant of 1/alpha = 1000 samples, 42 ms at the 24 kHz IF
+/// (200 symbols), a one-pole low-pass with its corner at 3.8 Hz.
+///
+/// Slow on purpose: the AGC holds its gain through the short
+/// frequency-selective simulcast nulls (they decorrelate in about 20 ms)
+/// instead of raising the noise in them. The phase decisions do not
+/// depend on the gain, but the loops do: the Costas detector is not
+/// normalised, so with a steady gain the symbols in a null, which are
+/// weak, steer the carrier loop less. On 24 kHz IF clips around the 81
+/// voice codewords that only trunker lost on RUSH, this with the slower
+/// timing loop ([`gardner::VOICE_GAIN_MU`](super::gardner::VOICE_GAIN_MU))
+/// left 44 of them impaired against 47 with the timing loop alone and 62
+/// before; the grid of both was a flat plateau over 0.0005 to 0.002.
+/// The #172 RUSH1M clips also ranked 0.001 and 0.002 above 0.005.
+///
+/// The cost is in steps of level. After a step up from noise (a keyup)
+/// the output is too loud until the estimate catches up, within 2x of
+/// the reference after ln(0.75)/ln(1 - alpha) = 288 samples (60 symbols,
+/// 12 ms), against 57 at [`DEFAULT_ALPHA`]. A voice pipeline starts a
+/// median 447 ms before the first header data unit's NID (#201), so it is
+/// in the EMA by then; the Gardner error is normalised and the Costas
+/// detector clipped
+/// ([`CostasParams::error_clip`](crate::params::CostasParams::error_clip)),
+/// so the overshoot cannot kick either loop far. After a step down the
+/// output is too quiet for longer: from 20 dB above the signal to within
+/// 2x of its amplitude takes ln(100/3)/alpha = 3500 samples (0.15 s),
+/// against 700 at [`DEFAULT_ALPHA`].
+///
+/// The control channel keeps [`DEFAULT_ALPHA`]: with both slow loops on
+/// it, the lab's live control channel decoded about 4.5% fewer TSBKs at a
+/// higher phase error in 3 of 4 ABBA pairs, though no recording showed it.
+pub const VOICE_ALPHA: f32 = 0.001;
 
 /// Default target RMS amplitude after normalization (full scale 1.0).
 pub const DEFAULT_REFERENCE: f32 = 0.85;
@@ -372,6 +410,22 @@ mod tests {
             overshoot.is_some_and(|level| level < 2.0 * DEFAULT_REFERENCE),
             "{overshoot:?}"
         );
+    }
+
+    #[test]
+    fn a_voice_agc_follows_a_keyup_more_slowly() {
+        // The voice channel's alpha (#201): within 2x of the reference
+        // after ln(0.75)/ln(1 - alpha) ≈ 288 samples (60 symbols, see
+        // VOICE_ALPHA), and not before 250.
+        let mut agc = Agc::new(VOICE_ALPHA, DEFAULT_REFERENCE);
+        for _ in 0..5 * SETTLE_SAMPLES {
+            agc.process(Complex::new(WEAK_CHANNEL_AMPLITUDE / 31.6, 0.0));
+        }
+        let keyup = Complex::new(WEAK_CHANNEL_AMPLITUDE, 0.0);
+        let levels: Vec<f32> = (0..291).map(|_| agc.process(keyup).norm()).collect();
+        assert!(levels[0] > 10.0 * DEFAULT_REFERENCE, "{}", levels[0]);
+        assert!(levels[250] > 2.0 * DEFAULT_REFERENCE, "{}", levels[250]);
+        assert!(levels[290] < 2.0 * DEFAULT_REFERENCE, "{}", levels[290]);
     }
 
     /// Compute variance of a slice of f32 values.

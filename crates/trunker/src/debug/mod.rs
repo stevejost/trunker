@@ -23,6 +23,7 @@ use crate::output::event_handler::{self, GatedVocoder};
 use crate::output::wav::WavWriter;
 use crate::p25::ident::IdentTable;
 use crate::p25::nid::NidIntegrityPolicy;
+use crate::params::ReceiverParams;
 use crate::pipeline::{ChannelPipeline, Modulation, PipelineConfig};
 use crate::sdr::cf32_reader::Cf32Reader;
 use crate::sdr::u8_reader::U8Reader;
@@ -97,6 +98,11 @@ pub enum DebugAction {
         /// Show the values after a JSON parameter file.
         #[arg(long, value_name = "FILE")]
         params: Option<std::path::PathBuf>,
+
+        /// Show the production values of a control (default) or voice
+        /// channel.
+        #[arg(long, default_value = "control")]
+        role: clip_set::ClipRole,
 
         /// Output format: text, json (a --params file) or markdown.
         #[arg(long, default_value = "text")]
@@ -292,7 +298,8 @@ fn decode_cc(
 ///
 /// Like [`decode_cc`], it tunes with an NCO and the pipeline's own
 /// decimation cascade, not the production channelizer, so its output is
-/// not production-identical.
+/// not production-identical. Its tracking loops are a voice channel's
+/// ([`ReceiverParams::production_voice`], #201), as in production.
 fn decode_voice(
     file: FileInput,
     offset: f64,
@@ -310,7 +317,7 @@ fn decode_voice(
         nid_integrity,
         sync_timeout_samples: Some(crate::pipeline::CC_SYNC_TIMEOUT_SAMPLES),
     };
-    let mut pipeline = ChannelPipeline::new(config)?;
+    let mut pipeline = ChannelPipeline::with_params(config, &ReceiverParams::production_voice())?;
     let mut ident_table = IdentTable::new();
     let mut tsbk_count: u64 = 0;
 
@@ -404,8 +411,9 @@ pub fn run(action: DebugAction) -> Result<()> {
             set,
             params,
             format,
+            role,
         } => {
-            let params = probe::load_params(&set, params.as_deref())?;
+            let params = probe::load_params(role, &set, params.as_deref())?;
             probe::print_params(&params, format, &mut std::io::stdout())
         }
         DebugAction::Filter(args) => filter::run(&args, &mut std::io::stderr()),

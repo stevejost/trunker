@@ -2087,6 +2087,17 @@ mod tests {
     }
 
     #[test]
+    fn the_control_channel_keeps_the_default_tracking_loops() {
+        let config = decoder_config(None);
+        let channelizer =
+            Channelizer::new(config.sample_rate, &ReceiverParams::production().decimation).unwrap();
+        let frequency = Frequency::from_hz(ALTERNATE_CC_HZ);
+        let receiver = ControlReceiver::new(&config, frequency, None, &channelizer).unwrap();
+
+        assert_eq!(*receiver.pipeline.params(), ReceiverParams::production());
+    }
+
+    #[test]
     fn an_unknown_lo_error_leaves_the_offset_to_the_pipeline() {
         let config = decoder_config(None);
         let channelizer =

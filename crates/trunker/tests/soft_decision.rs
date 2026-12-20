@@ -265,7 +265,7 @@ struct Reception {
 /// A voice-channel pipeline as the bench builds one, decoding voice
 /// frames soft or hard.
 fn pipeline(soft: bool) -> ChannelPipeline {
-    let mut params = ReceiverParams::production();
+    let mut params = ReceiverParams::production_voice();
     params.voice.soft_decision = soft;
     let config = PipelineConfig {
         sample_rate: IF_RATE,

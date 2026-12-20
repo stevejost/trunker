@@ -40,13 +40,63 @@ pub const NOMINAL_OMEGA: f32 = 5.0;
 /// error was not normalised: 0.025 on symbols of the nominal power
 /// (about 3.05 after the AGC and the receive filter) was 0.076 in these
 /// units, six times this gain, and more on strong symbols.
+///
+/// The control channel (`p25 cc`, and the trunk decoder's) tracks with
+/// this gain; voice channels track with [`VOICE_GAIN_MU`] (#201).
 pub const GAIN_MU: f32 = 0.012;
+
+/// Proportional gain while tracking on a voice channel, in the units of
+/// [`GAIN_MU`] (#201); see
+/// [`ReceiverParams::for_voice`](crate::params::ReceiverParams::for_voice).
+///
+/// Each symbol corrects 0.003 × 0.68 ≈ 0.2% of a timing error: a time
+/// constant of about 490 symbols (100 ms) on the proportional path, and a
+/// loop noise bandwidth of about 3.3 Hz (2.5 Hz from the proportional
+/// path; the integrator, [`GAIN_OMEGA`], adds the rest at damping 0.87).
+///
+/// Slow on purpose. What the weak simulcast channels lose is single voice
+/// codewords inside short frequency-selective nulls, which decorrelate in
+/// about 20 ms. Inside a null the detector's output is mostly noise; a
+/// loop that follows it ([`GAIN_MU`]: 25 ms, 10 Hz) leaves the timing off
+/// as the signal comes back, and one that averages over the null does
+/// not. The symbol clock itself needs no speed: once seeded from the LO
+/// error it is off by under a ppm, which the proportional path alone
+/// holds to about 0.001 sample. On 24 kHz IF clips around the 81
+/// codewords that only trunker lost on RUSH, 0.003 left 47 of them
+/// impaired against 62 at 0.012 (44 with the slower AGC,
+/// [`agc::VOICE_ALPHA`](super::agc::VOICE_ALPHA)), and the grid of both
+/// was a flat plateau from 0.002 to 0.006. The #163 sweep, which scored
+/// all impaired voice, was flat from 0.006 to 0.016 and worse above: its
+/// lowest point, 0.006, was already its best, and the fade events carry
+/// the trend further down.
+///
+/// The cost is in steps and in clock error. The loop tracks at this gain
+/// from the first frame sync until a sync-timeout reset (0.5 s), so a
+/// step in timing after lock (a slip in a deep null, a sync loss shorter
+/// than the reset, a change of the dominant simulcast transmitter) is
+/// followed slowly: a one-sample step is back within 0.25 sample after
+/// 526 symbols (110 ms) and within 0.1 after 2,716 (0.57 s), past an
+/// overshoot of 0.17 sample from the integrator, against 171 and 270
+/// symbols at [`GAIN_MU`] (test
+/// `recovers_from_a_timing_step_while_tracking`). And on a voice pipeline
+/// not seeded with the clock error (before the trunk decoder's first LO
+/// estimate, and on the bench) the proportional path alone leaves a
+/// static error of 0.12 sample at 50 ppm and 0.25 at the 100 ppm limit
+/// (0.03 and 0.06 at [`GAIN_MU`]) until the integrator removes it, about
+/// 0.5 to 1 s after lock. Every recording (and the lab's RSPdx-R2) is
+/// within 0.6 ppm, so the gold decodes measure neither cost.
+///
+/// The control channel keeps [`GAIN_MU`]: with both slow loops on it, the
+/// lab's live control channel decoded about 4.5% fewer TSBKs at a higher
+/// phase error in 3 of 4 ABBA pairs, though no recording showed it.
+pub const VOICE_GAIN_MU: f32 = 0.003;
 
 /// Proportional gain until the first frame sync: each symbol corrects
 /// about 7% of a timing error, so a loop started half a symbol off
 /// settles within 0.25 sample in about 35 symbols (7 ms), early in the
 /// 82 ms header data unit (#116). The tracking gain alone would take
-/// about 280 symbols (60 ms).
+/// about 280 symbols (60 ms), and the voice tracking gain about 1100
+/// (235 ms), well past the header data unit.
 pub const ACQUISITION_GAIN_MU: f32 = 0.1;
 
 /// Integral gain while tracking: samples per symbol of rate correction
@@ -57,7 +107,8 @@ pub const ACQUISITION_GAIN_MU: f32 = 0.1;
 /// proportional path alone holds a 100 ppm offset to 0.06 sample of
 /// static timing error. The integrator only has to remove that error,
 /// slowly: its time constant is GAIN_MU / GAIN_OMEGA = 6000 symbols
-/// (1.25 s), so symbol noise hardly moves omega (damping 3.5). The
+/// (1.25 s), so symbol noise hardly moves omega (damping 3.5; with
+/// [`VOICE_GAIN_MU`], 1500 symbols, 0.31 s, and damping 0.87). The
 /// #163 sweep found every integral gain from 0 to 1e-5 equal within the
 /// noise, and 8e-5 worse. Before #163 the effective integral gain at the
 /// nominal level was about 170 times this (3.3e-4), and it swung omega
@@ -80,8 +131,11 @@ pub const OMEGA_LIMIT_SAMPLES: f32 = 5e-4;
 pub const ERROR_CLIP: f32 = 1.0;
 
 /// Smoothing factor of the symbol power the error is divided by, per
-/// symbol (about 100 symbols, 21 ms: slower than the AGC, so a fade does
-/// not modulate the loop gain).
+/// symbol (about 100 symbols, 21 ms: slower than the control channel's
+/// AGC, so a fade does not modulate the loop gain). A voice channel's
+/// AGC ([`agc::VOICE_ALPHA`](super::agc::VOICE_ALPHA), 200 symbols) is
+/// the slower of the two, so there symbols in a fade's null, weaker than
+/// the mean, steer the loop less than strong ones (#201).
 pub const POWER_ALPHA: f32 = 0.01;
 
 /// Size of the sample delay line. Must hold the 4 samples around the
@@ -730,6 +784,71 @@ mod tests {
             }
         }
         assert!(beyond, "the raw error reached past the clip");
+    }
+
+    /// Run a noise-free signal through a loop tracking with `gain_mu`,
+    /// locked after 200 symbols, and drop one input sample once it has
+    /// tracked for 2,000 more: the loop's instants step one sample late.
+    /// Returns the symbols until the error, averaged over 8 symbols, stays
+    /// within 0.25 and within 0.1 sample, and the error's largest swing
+    /// past zero (samples early).
+    fn timing_step_recovery(gain_mu: f32) -> (usize, usize, f64) {
+        const STEP_SYMBOL: usize = 2_200;
+        let received = Received::new(8_000, None, 0.0, 0.0, 13);
+        let mut gardner = GardnerTed::with_params(&GardnerParams {
+            gain_mu,
+            ..GardnerParams::default()
+        });
+        let mut decisions = Vec::new();
+        let mut skipped = false;
+        for (n, &sample) in received.samples.iter().enumerate() {
+            if decisions.len() == STEP_SYMBOL && !skipped {
+                skipped = true;
+                continue;
+            }
+            if gardner.process(sample).is_some() {
+                let (error, symbol) =
+                    received.timing(n as f64 - f64::from(gardner.on_time_delay()));
+                decisions.push(Decision {
+                    error,
+                    symbol,
+                    omega: gardner.omega(),
+                });
+                if decisions.len() == 200 {
+                    gardner.on_lock();
+                }
+            }
+        }
+        // Skip the 3 symbols whose interpolator straddles the gap.
+        let after = &decisions[STEP_SYMBOL + 3..];
+        assert!(
+            (after[0].error - 1.0).abs() < 0.1,
+            "step {}",
+            after[0].error
+        );
+        let overshoot = after.iter().map(|d| -d.error).fold(0.0, f64::max);
+        (
+            settling_symbols(after, 0.25),
+            settling_symbols(after, 0.1),
+            overshoot,
+        )
+    }
+
+    #[test]
+    fn recovers_from_a_timing_step_while_tracking() {
+        // The cost of the voice channel's slow tracking gain (see
+        // VOICE_GAIN_MU): 526 symbols to within 0.25 sample and 2,716 to
+        // within 0.1, past an overshoot of 0.17 sample; at GAIN_MU, 171
+        // and 270, past 0.02. The bounds keep a later retune from making
+        // either worse unnoticed.
+        let (quarter, tenth, overshoot) = timing_step_recovery(VOICE_GAIN_MU);
+        assert!(quarter <= 600, "within 0.25 sample after {quarter} symbols");
+        assert!(tenth <= 3_200, "within 0.1 sample after {tenth} symbols");
+        assert!(overshoot < 0.2, "overshoot {overshoot} sample");
+        let (quarter, tenth, overshoot) = timing_step_recovery(GAIN_MU);
+        assert!(quarter <= 200, "within 0.25 sample after {quarter} symbols");
+        assert!(tenth <= 320, "within 0.1 sample after {tenth} symbols");
+        assert!(overshoot < 0.05, "overshoot {overshoot} sample");
     }
 
     #[test]

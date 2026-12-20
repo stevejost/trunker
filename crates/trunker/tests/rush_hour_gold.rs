@@ -83,30 +83,32 @@ const CONTROL_CHANNEL_HZ: u64 = 853_450_000;
 // and for the control channel, in its commit message. docs/DECODER.md
 // ("Gold Baseline History") keeps the account of each past change.
 //
-// #183 and #182 (TSBK field meanings, eleven more TSBKs, withheld
-// arguments), merged onto main after #169. The decode is the same: voice
-// frames (59,305), calls (331), talkgroups, voice frequencies, lines
-// (94,403) and all 12,151 TSBKs in place; every non-TSBK line, --quality
-// lines included, is byte-identical. 3,137 TSBK lines change, exactly as
-// on the branch's older base: 735 + 662 SNDCP renames, 524 ADJ_STS_BCST,
-// 523 RFSS_STS_BCST and 523 NET_STS_BCST gain their flag fields, 16
-// DENY_RSP decode octets 4-6, 30 UNKNOWN 0x2A become GRP_AFF_Q, 8 UNKNOWN
-// 0x15 become SN-DATA_PAGE_REQ, and the 116 UNKNOWN 0x2B lose `data`.
-// tools/score.py --extends: 1,435 missing and 1,435 extra (renames and
-// newly named lines), 132 changed (116 UNKNOWN.data, 16
-// DENY_RSP.additional), none moved. docs/DECODER.md has the details and
-// the earlier changes.
+// #201 (fade retune of the voice channels: Gardner tracking gain 0.012
+// -> 0.003, AGC alpha 0.005 -> 0.001; the control channel keeps both,
+// and its TSBK lines and quality line are byte-identical to main's).
+// Voice frames 59,305 -> 59,323: an LDU found mid-call on 852.7375 and
+// on 853.6125 (+9 each; LDUs missed 3 -> 1). The weak four's impaired
+// share 1.62% -> 1.25% (851.625 0.80 -> 0.49, 851.825 1.76 -> 1.28,
+// 852.7375 2.77 -> 2.14, 853.1625 2.13 -> 1.97), 853.6125 0.50 -> 0.17%,
+// 851.85 0.51 -> 0.63% (one codeword). 490 frames change in place, all on
+// channels with 6 degrees or more of phase error. Lines 94,403 -> 94,411:
+// the 18 frames, an HDU on 853.1625, and link control -11 (+4 on
+// 853.6125 and 853.1625; -15 on 852.7375, 851.825 and 851.625, hang-time
+// TDULC repeats but one CALL_TERM on 852.7375); LSD words net 0. Fill
+// 311 -> 312 (851.825). Calls (331), talkgroups, voice frequencies and
+// all 12,151 TSBKs (in place) are unchanged. docs/DECODER.md has the
+// details and the earlier changes.
 
 /// FNV-1a digest of the default JSON output (every line), on an x86_64
 /// host with AVX and FMA: the channelizer's FFTs pick SIMD kernels for
 /// the CPU at run time, and another CPU's rounding may change a few
 /// marginal frames.
-const EXPECTED_DECODE_DIGEST: u64 = 0x6f13_18e5_9aed_da47;
+const EXPECTED_DECODE_DIGEST: u64 = 0x81fd_9138_5610_5405;
 /// JSON lines in the default output.
-const EXPECTED_LINES: usize = 94_403;
+const EXPECTED_LINES: usize = 94_411;
 
 /// `voice_frame` lines in the decode.
-const EXPECTED_VOICE_FRAMES: usize = 59_305;
+const EXPECTED_VOICE_FRAMES: usize = 59_323;
 /// Distinct voice channel frequencies carrying voice frames.
 const EXPECTED_VOICE_FREQUENCIES: usize = 23;
 /// Distinct talkgroups carrying voice frames.
@@ -116,10 +118,12 @@ const EXPECTED_CALLS: usize = 331;
 /// Voice frames proven to be the end-of-transmission fill (#221), summed
 /// over the call_quality lines and over the voice channel_quality lines:
 /// at #221, 227 that the classifier counts repeated (FC0) and 75 silence
-/// (D80); #171 added 9 in three calls whose last LDU now decodes exactly.
-/// None is in an encrypted call. Fewer means the rule stopped matching;
-/// more, that it may be taking real RF repeats out of the loss figures.
-const EXPECTED_FILL_FRAMES: u64 = 311;
+/// (D80); #171 added 9 in three calls whose last LDU now decodes exactly,
+/// and #201 one more (851.825: a frame of a last LDU that decoded as
+/// silence now decodes exactly as the fill). None is in an encrypted
+/// call. Fewer means the rule stopped matching; more, that it may be
+/// taking real RF repeats out of the loss figures.
+const EXPECTED_FILL_FRAMES: u64 = 312;
 /// Voice frames proven to be source erasures (#224), summed over the
 /// call_quality lines and over the voice channel_quality lines: `FC0`
 /// runs with clean speech after them, all counted repeated before, in 4

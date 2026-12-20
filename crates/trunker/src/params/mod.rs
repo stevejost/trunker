@@ -3,10 +3,12 @@
 //! [`ReceiverParams::default`] is built from the stages' own constants, so a
 //! pipeline built from it decodes exactly as before. Production
 //! ([`ChannelPipeline::for_channelizer`](crate::pipeline::ChannelPipeline::for_channelizer),
-//! with [`ReceiverParams::production`]) always uses the defaults; only the
-//! developer bench (`p25 debug probe`, see docs/TUNING.md) builds pipelines
-//! from changed parameters. There are no
-//! user RF knobs: a sweep that finds a better value changes the constant.
+//! with [`ReceiverParams::production`]) always uses the defaults, except
+//! that voice channels track with slower loops
+//! ([`ReceiverParams::production_voice`], #201); only the developer bench
+//! (`p25 debug probe`, see docs/TUNING.md) builds pipelines from changed
+//! parameters. There are no user RF knobs: a sweep that finds a better
+//! value changes the constant.
 //!
 //! [`registry`] names every field with a dotted key (`agc.alpha`) for
 //! `--set key=value` and JSON parameter files.
@@ -52,6 +54,23 @@ impl ReceiverParams {
         let mut params = Self::default();
         params.rx_filter.kind = cqpsk_rx_filter::process_rx_filter();
         params
+    }
+
+    /// The parameters production voice channel pipelines use:
+    /// [`production`](Self::production) [`for_voice`](Self::for_voice).
+    pub fn production_voice() -> Self {
+        Self::production().for_voice()
+    }
+
+    /// `self` with a voice channel's tracking loops (#201): the CQPSK AGC
+    /// at [`agc::VOICE_ALPHA`] and the Gardner tracking gain at
+    /// [`gardner::VOICE_GAIN_MU`], slow enough to hold through simulcast
+    /// fades. The control channel keeps the defaults: on it the slow loops
+    /// cost TSBKs live.
+    pub fn for_voice(mut self) -> Self {
+        self.agc.alpha = agc::VOICE_ALPHA;
+        self.gardner.gain_mu = gardner::VOICE_GAIN_MU;
+        self
     }
 }
 
@@ -374,6 +393,19 @@ mod tests {
     fn the_experiments_are_off_by_default() {
         let params = ReceiverParams::default();
         assert!(!params.costas.normalize_detector);
+    }
+
+    #[test]
+    fn voice_differs_only_in_the_tracking_loops() {
+        let voice = ReceiverParams::default().for_voice();
+        assert_eq!((voice.agc.alpha, voice.gardner.gain_mu), (0.001, 0.003));
+        let mut control = voice;
+        control.agc.alpha = ReceiverParams::default().agc.alpha;
+        control.gardner.gain_mu = ReceiverParams::default().gardner.gain_mu;
+        assert_eq!(control, ReceiverParams::default());
+        let mut production_voice = ReceiverParams::production_voice();
+        production_voice.rx_filter.kind = CqpskRxFilter::Spec;
+        assert_eq!(production_voice, voice);
     }
 
     #[test]

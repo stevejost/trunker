@@ -136,7 +136,7 @@ fn decode_pair(
     score::decode_clip(
         &clips[pair % clips.len()],
         plan.modulation,
-        &point.params,
+        point.params(clip.role),
         voice,
     )
 }
@@ -199,7 +199,7 @@ fn point_line(plan: &Plan, index: usize, score: &PointScore) -> serde_json::Valu
         "type": "sweep_point",
         "point": index,
         "label": point.label(),
-        "changed": registry::changed(&point.params),
+        "changed": registry::changed(&point.control),
         "objective": score.objective,
         "terms": terms,
         "tie_break": score.tie_break,
@@ -237,12 +237,7 @@ fn table(plan: &Plan, outcomes: &[Vec<ClipOutcome>], scores: &[PointScore]) -> S
             index.to_string(),
             score.rank.map_or("-".to_string(), |r| r.to_string()),
         ];
-        row.extend(
-            point
-                .values
-                .iter()
-                .map(|(key, value)| plan::format_value(key, *value)),
-        );
+        row.extend(point.value_texts());
         row.push(figure(score.objective, 3));
         row.extend(score.terms.iter().map(|value| figure(*value, 2)));
         if plan.objective.tie_break.is_some() {
@@ -471,11 +466,15 @@ mod tests {
     #[test]
     fn the_committed_clip_set_and_plan_are_valid() {
         let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/bench");
+        // Each plan's grid and its base, which is not one of the grid's
+        // points: the base is production for each role, and the voice
+        // clips' production agc.alpha and gardner.gain_mu are not the
+        // control clips' (#201).
         let plan = Plan::load(&bench.join("agc_alpha_plan.json")).unwrap();
-        assert_eq!(plan.points.len(), 4);
+        assert_eq!(plan.points.len(), 5);
         assert_eq!(plan.clips.len(), 4);
         let gains = Plan::load(&bench.join("gardner_gain_plan.json")).unwrap();
-        assert_eq!(gains.points.len(), 15);
+        assert_eq!(gains.points.len(), 16);
         let set = clip_set::ClipSet::load(&bench.join("srrcs_clips.json")).unwrap();
         assert_eq!(gains.clips.len(), set.clips.len(), "every clip of the set");
         for recording in set.recordings.keys() {

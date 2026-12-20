@@ -630,12 +630,15 @@ pub(crate) fn voice_pipeline_config(
 /// its IF by the channelizer, seeded with `lo_error` when it is known:
 /// the pipeline every voice thread starts with, and the one `p25 debug
 /// replay` starts each saved receiver run with.
+///
+/// Its tracking loops are the voice channel's, slower than the control
+/// channel's (#201), so a replay tracks as the live decode did.
 pub(crate) fn voice_pipeline(
     config: PipelineConfig,
     frequency: Frequency,
     lo_error: Option<LoError>,
 ) -> Result<ChannelPipeline, DecimationError> {
-    let mut pipeline = ChannelPipeline::for_channelizer(config)?;
+    let mut pipeline = ChannelPipeline::for_voice_channelizer(config)?;
     pipeline.set_voice_frequency(frequency);
     if let Some(lo_error) = lo_error {
         pipeline.seed_lo_error(lo_error);
@@ -1493,7 +1496,8 @@ impl ChannelManager {
     /// starts at the centre of the right quadrant's basin, where a loop
     /// left with the LO error could lock 90 degrees off (#116, #162). Its
     /// timing loop is centred on the sample clock error the same reference
-    /// implies (#163).
+    /// implies (#163). Its tracking loops are the voice channel's, slower
+    /// than the control channel's (#201).
     fn new_voice_pipeline(&self, frequency: Frequency) -> Result<ChannelPipeline, DecimationError> {
         voice_pipeline(self.pipeline_config, frequency, self.lo_error)
     }
@@ -1655,6 +1659,7 @@ impl Drop for ChannelManager {
 mod tests {
     use super::*;
     use crate::call_stream::{CallEvent, CallStream, GrantKind, VoiceGrant, voice_grants};
+    use crate::dsp::{agc, gardner};
     use crate::p25::ident::IdentTable;
     use crate::p25::nid::DataUnit;
     use crate::p25::service_options::ServiceOptions;
@@ -1758,6 +1763,17 @@ mod tests {
                 talkgroup_b: TalkgroupId::new(talkgroup_b),
             },
         }
+    }
+
+    #[test]
+    fn voice_pipelines_track_with_the_voice_loops() {
+        let manager = ChannelManager::new(make_config()).unwrap();
+        let pipeline = manager
+            .new_voice_pipeline(Frequency::from_hz(852_100_000))
+            .unwrap();
+        assert_eq!(*pipeline.params(), ReceiverParams::production_voice());
+        assert_eq!(pipeline.params().agc.alpha, agc::VOICE_ALPHA);
+        assert_eq!(pipeline.params().gardner.gain_mu, gardner::VOICE_GAIN_MU);
     }
 
     #[test]
@@ -2800,7 +2816,7 @@ mod tests {
             frequency: Frequency::from_hz(851_062_500),
             talkgroup: TalkgroupId::new(100),
             source: SourceId::new(0),
-            pipeline: ChannelPipeline::for_channelizer(PipelineConfig {
+            pipeline: ChannelPipeline::for_voice_channelizer(PipelineConfig {
                 sample_rate: config.sample_rate,
                 modulation: config.modulation,
                 nid_integrity: config.nid_integrity,

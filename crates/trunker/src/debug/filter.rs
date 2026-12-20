@@ -25,7 +25,7 @@ use clap::{ArgGroup, Args};
 use num_complex::Complex;
 
 use super::IqFormat;
-use super::clip_set::{self, ClipSet, Recording};
+use super::clip_set::{self, ClipRole, ClipSet, Recording};
 use super::probe::clip::{self, CLIP_FORMAT, ClipSidecar, ClipSource};
 use super::probe::{OpenedRecording, load_params, open_recording};
 use crate::dsp::channelizer::{ChannelTap, Channelizer};
@@ -120,7 +120,8 @@ pub struct FilterArgs {
 pub fn run(args: &FilterArgs, report: &mut impl Write) -> Result<()> {
     if let Some(path) = &args.clip_set {
         let set = ClipSet::load(path)?;
-        let params = load_params(&args.set, args.params.as_deref())?;
+        // Clips are cut with the decimation only, which no role changes.
+        let params = load_params(ClipRole::Control, &args.set, args.params.as_deref())?;
         return clip_set::ensure(&set, &set.clips, &params, args.force, report);
     }
     let Some(input) = &args.input else {
@@ -142,7 +143,7 @@ fn cut_frequencies(
     dir: &Path,
     report: &mut impl Write,
 ) -> Result<()> {
-    let params = load_params(&args.set, args.params.as_deref())?;
+    let params = load_params(ClipRole::Control, &args.set, args.params.as_deref())?;
     let recording = Recording {
         path: input.to_path_buf(),
         format: args.format,
