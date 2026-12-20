@@ -79,6 +79,8 @@ const commands: Record<string, Command> = {
   "command_signal_subscribe.bin": { type: "signal_subscribe", window: "5m", inspect_hz: 851_012_500 },
   "command_signal_subscribe_band.bin": { type: "signal_subscribe", window: "1h" },
   "command_signal_unsubscribe.bin": { type: "signal_unsubscribe" },
+  "command_signal_tune.bin": { type: "signal_tune", param: "gardner.gain_mu", value: 0.006 },
+  "command_signal_tune_reset.bin": { type: "signal_tune_reset" },
 };
 
 const STREAM_MS = 61_250;
@@ -113,6 +115,8 @@ const rows: ChannelRow[] = [
     sync_losses: 1,
     offset_hz: 0.3,
     crc_failures: 2,
+    tsbks: 12_150,
+    tsbk_per_s: 40.5,
   },
   {
     frequency_hz: 851_012_500,
@@ -135,6 +139,17 @@ const rows: ChannelRow[] = [
   },
   { frequency_hz: 851_037_500, role: "voice_idle", talkgroup: 300, encrypted: true, algorithm_id: 0x84, ...noFigures },
 ];
+const readouts = {
+  agc_gain_db: 41.3,
+  afc_offset_hz: -2.1,
+  carrier_residual_hz: 0.8,
+  carrier_hz: -1.3,
+  timing_detector_rms_pct: 4.12,
+  timing_clipped_pct: 0,
+  symbol_level_db: 1.9,
+  c4fm_offset_hz: null,
+  c4fm_deviation_hz: null,
+};
 const inspect = {
   type: "inspect",
   stream_ms: STREAM_MS,
@@ -142,17 +157,7 @@ const inspect = {
   state: "receiving",
   profile: "voice",
   modulation: "cqpsk",
-  readouts: {
-    agc_gain_db: 41.3,
-    afc_offset_hz: -2.1,
-    carrier_residual_hz: 0.8,
-    carrier_hz: -1.3,
-    timing_detector_rms_pct: 4.12,
-    timing_clipped_pct: 0,
-    symbol_level_db: 1.9,
-    c4fm_offset_hz: null,
-    c4fm_deviation_hz: null,
-  },
+  readouts,
   constellation: [
     [45, 46],
     [-44, 45],
@@ -160,7 +165,30 @@ const inspect = {
     [45, -44],
   ],
   eye: [{ offset: -12, samples: [-60, -40, -10, 20, 50, 93, 50, 20, -10, -40, -60] }],
+  sync: { state: "locked", losses: 1 },
 } satisfies SignalEvent;
+const gainMu = (live: number) => ({
+  param: "gardner.gain_mu",
+  doc: "Timing loop proportional gain after the first sync, samples per unit of normalised error",
+  kind: "real",
+  live,
+  min: 0.0015,
+  max: 0.05,
+  scale: "log",
+  acquisition: false,
+}) as const;
+const compareSide = (mer_db: number | null, phase_error_deg: number, tsbks: number) => ({
+  acquired_ms: 212,
+  symbols: 24_310,
+  mer_db,
+  phase_error_deg,
+  frames: null,
+  sync_losses: 0,
+  tsbks,
+  crc_failures: 1,
+});
+const tapsOverride = [{ param: "rx_filter.taps", value: 31 }];
+const locked = { state: "locked", losses: 0 } as const;
 const logEntry = { timestamp_ms: TIMESTAMP_MS, stream_ms: STREAM_MS };
 
 const signalEvents: Record<string, SignalEvent> = {
@@ -172,8 +200,48 @@ const signalEvents: Record<string, SignalEvent> = {
     center_hz: 851_000_000,
     spectrum: { first_hz: 848_696_000, column_hz: 2_250, columns: 4, min_dbfs_hz: -150, step_db: 0.5, interval_ms: 200 },
     inspect_hz: 851_012_500,
+    knobs: {
+      control: [gainMu(0.012)],
+      voice: [
+        gainMu(0.003),
+        {
+          param: "afc.costas_hold_symbols",
+          doc: "Consecutive symbols outside a data unit before a confirmed Costas loop is held; 0 = never",
+          kind: "integer",
+          live: 360,
+          min: 0,
+          max: 4_800,
+          scale: "linear",
+          acquisition: false,
+        },
+      ],
+    },
   },
   "signal_refused.bin": { type: "refused", reason: "not_enabled" },
+  "signal_refused_no_inspection.bin": { type: "refused", reason: "no_inspection" },
+  "signal_refused_unknown_param.bin": { type: "refused", reason: "unknown_param" },
+  "signal_refused_out_of_range.bin": { type: "refused", reason: "out_of_range" },
+  "signal_refused_shadow_busy.bin": { type: "refused", reason: "shadow_busy" },
+  "signal_shadow.bin": { type: "shadow", frequency_hz: 850_987_500, overrides: tapsOverride, active: true },
+  "signal_shadow_reset.bin": { type: "shadow", frequency_hz: 850_987_500, overrides: [], active: false },
+  "signal_inspect_shadow.bin": {
+    ...inspect,
+    frequency_hz: 850_987_500,
+    profile: "control",
+    constellation: [[45, 46]],
+    eye: [],
+    sync: locked,
+    shadow: {
+      state: "receiving",
+      overrides: tapsOverride,
+      epoch_ms: 56_000,
+      readouts,
+      constellation: [[44, -45]],
+      eye: [],
+      sync: locked,
+      compare: { span_s: 5.25, reference: compareSide(27.1, 2.6, 212), shadow: compareSide(null, 3.1, 211) },
+    },
+  },
   "signal_table.bin": {
     type: "table",
     stream_ms: STREAM_MS,

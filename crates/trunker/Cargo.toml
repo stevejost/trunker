@@ -40,3 +40,4 @@ sdrplay = []
 
 [dev-dependencies]
 tempfile = "3"
+tracing-subscriber = "0.3"

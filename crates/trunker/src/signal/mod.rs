@@ -12,6 +12,9 @@
 //! - [`SignalControl`]: the subscriptions, shared with the connections.
 //! - `feed`: the decode thread's side, which builds [`SignalOutput`]s.
 //! - `spectrum`, `history`, `probe`, `strip`, `log`: the measurements.
+//! - `knobs`, `shadow`: the shadow receiver (developer tuning): a twin and
+//!   a shadow of the inspected channel's receiver, beside it on its own
+//!   thread, built with a subscriber's knobs; readouts only.
 //!
 //! The messages are the wire's ([`trunker_wire::SignalEvent`] and
 //! [`trunker_wire::SpectrumRow`]): they exist for nothing else. They
@@ -21,8 +24,10 @@
 mod control;
 mod feed;
 mod history;
+mod knobs;
 mod log;
 mod probe;
+mod shadow;
 mod spectrum;
 mod strip;
 
@@ -31,6 +36,7 @@ use trunker_wire::{LogEntry, SignalInspect, SignalTable, SignalWindow, SpectrumR
 pub use control::{MAX_SUBSCRIBERS, SignalControl, SignalSetup, SignalSubscription, Subscribed};
 pub(crate) use feed::{ReceiverView, SignalFeed};
 pub(crate) use probe::{ChannelScope, SignalProbe};
+pub(crate) use shadow::{LiveReceiver, ShadowPair};
 
 /// One message of the feed, with what decides who gets it.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,7 +52,7 @@ pub enum SignalOutput {
         /// The window of its frame counts, if it carries them.
         window: Option<SignalWindow>,
         /// The event.
-        inspect: SignalInspect,
+        inspect: Box<SignalInspect>,
     },
     /// Receiver log entries, for every subscriber.
     Log(Vec<LogEntry>),

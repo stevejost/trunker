@@ -286,6 +286,24 @@ Measurements for the PR (release, cached decodes per CLAUDE.md):
 - User CPU on RUSH1M, ABBA: a subscriber inspecting the CC without a
   session against one with a session (target at most +5%).
 
+**Measured** (release, RUSH1M, `--json-output --serve --signal-debug
+--no-realtime`, CC 853.450 inspected; the client connects about 9 s into
+the stream):
+- stdout byte-identical (SHA-256 `a3bec708...`, 24,534 lines, 2,418
+  TSBKs) to the same binary without the flag in every served run: a
+  session with `gardner.gain_mu` 0.05 from 9 s, `rx_filter.taps` 31 added
+  at 20 s and a reset at 45 s; a session from 20 s; four CPU runs.
+- Mid-stream, `costas.alpha` tuned to its live value at 20 s: shadow ==
+  twin in all 161 comparisons to the end (40.25 s, 179,560 symbols, 1,608
+  TSBKs each, acquired 63 ms after the epoch), and the shadow's loop
+  readouts equal the live receiver's at the end.
+- The extreme timing gain moved the shadow's readouts (detector rms 1.9 to
+  2.7% against the live 2.2 to 3.0%) but not its totals on this 28 dB
+  channel (MER within 0.1 dB, the same TSBKs); 31 taps moved the symbol
+  count by 2 and nulled the shadow's MER as designed.
+- User CPU, ABBA: inspecting without a session 10.52 s and 10.65 s, with
+  one (from about 9 s to the end) 10.88 s and 10.93 s: +3.0%.
+
 ## 9. Deferred
 
 Several sessions, more knobs (sync thresholds, soft-decision voice),

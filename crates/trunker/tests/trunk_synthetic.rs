@@ -39,9 +39,11 @@ use trunker::pipeline::Modulation;
 use trunker::sdr::cf32_reader::Cf32Reader;
 use trunker::sdr::passband::Passband;
 use trunker::sdr::sample_source::SampleSource;
-use trunker::signal::{SignalControl, SignalOutput, SignalSetup};
+use trunker::signal::{SignalControl, SignalOutput, SignalSetup, SignalSubscription};
 use trunker::vocoder::{AudioBuffer, ImbeDecoder, ReceivedFrame, SAMPLES_PER_FRAME};
-use trunker_wire::{SignalEvent, SignalWindow};
+use trunker_wire::{
+    CompareSide, ShadowInspect, ShadowState, SignalEvent, SignalInspect, SignalWindow,
+};
 
 use synthetic::{
     ALGORITHM_CLEAR, DUID_LDU1, DUID_LDU2, FRAMES_PER_LDU, ImbeChunks, TSBK_DATA_BYTES,
@@ -624,6 +626,7 @@ fn signal_control() -> Arc<SignalControl> {
         sample_rate: SAMPLE_RATE,
         center: Frequency::from_hz(CENTER_HZ),
         passband: Passband::Flat,
+        modulation: Modulation::Cqpsk,
     };
     Arc::new(SignalControl::new(setup).expect("a valid sample rate"))
 }
@@ -653,7 +656,9 @@ fn serialized(outputs: &[SignalOutput]) -> String {
             let event = match output {
                 SignalOutput::Spectrum(row) => return format!("{:?}\n", row.to_payload()),
                 SignalOutput::Table(table) => SignalEvent::Table(table.clone()),
-                SignalOutput::Inspect { inspect, .. } => SignalEvent::Inspect(inspect.clone()),
+                SignalOutput::Inspect { inspect, .. } => {
+                    SignalEvent::Inspect(inspect.as_ref().clone())
+                }
                 SignalOutput::Log(entries) => SignalEvent::Log {
                     entries: entries.clone(),
                 },
@@ -859,4 +864,270 @@ fn the_spectrum_and_tables_are_reproducible() {
     let first = run();
     assert!(!first.is_empty());
     assert_eq!(first, run());
+}
+
+// ---------------------------------------------------------------------------
+// The shadow receiver (shadow receiver design §5)
+// ---------------------------------------------------------------------------
+
+/// A change a [`Tuning`] sink makes to its subscription's session.
+#[derive(Clone, Copy)]
+enum Change {
+    Tune(&'static str, f64),
+    Reset,
+}
+
+/// A sink that makes `changes` to `subscription`'s shadow receiver
+/// session as the stream passes each one's stream time, in milliseconds,
+/// as a client would, and keeps the replies.
+struct Tuning {
+    with_signal: WithSignal,
+    subscription: SignalSubscription,
+    changes: std::collections::VecDeque<(u64, Change)>,
+    replies: Vec<SignalEvent>,
+}
+
+impl Tuning {
+    fn new(subscription: SignalSubscription, changes: &[(u64, Change)]) -> Self {
+        Self {
+            with_signal: WithSignal::default(),
+            subscription,
+            changes: changes.iter().copied().collect(),
+            replies: Vec::new(),
+        }
+    }
+
+    /// Make the changes due by `stream_ms`.
+    fn tune_to(&mut self, stream_ms: u64) {
+        while let Some(&(at, change)) = self.changes.front() {
+            if at > stream_ms {
+                break;
+            }
+            self.changes.pop_front();
+            self.replies.push(match change {
+                Change::Tune(param, value) => self.subscription.tune(param, value),
+                Change::Reset => self.subscription.tune_reset(),
+            });
+        }
+    }
+
+    /// The inspects of the channel at `frequency_hz`.
+    fn inspects(&self, frequency_hz: u64) -> Vec<&SignalInspect> {
+        self.with_signal
+            .outputs
+            .iter()
+            .filter_map(|output| match output {
+                SignalOutput::Inspect { inspect, .. } if inspect.frequency_hz == frequency_hz => {
+                    Some(inspect.as_ref())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The shadow receivers the inspects of `frequency_hz` carried.
+    fn shadows(&self, frequency_hz: u64) -> Vec<&ShadowInspect> {
+        self.inspects(frequency_hz)
+            .into_iter()
+            .filter_map(|inspect| inspect.shadow.as_deref())
+            .collect()
+    }
+}
+
+impl EventSink for Tuning {
+    fn handle(&mut self, event: DecoderEvent) -> bool {
+        if let DecoderEvent::Signal(output) = &event
+            && let SignalOutput::Spectrum(row) = output.as_ref()
+        {
+            self.tune_to(row.stream_ms);
+        }
+        self.with_signal.handle(event)
+    }
+}
+
+/// Subscribe to `control` inspecting `frequency_hz`, and decode `signal`
+/// making `changes` (the first before the decode starts, at 0 ms).
+fn decode_tuning(
+    signal: &[Complex<f32>],
+    control: &Arc<SignalControl>,
+    frequency_hz: u64,
+    changes: &[(u64, Change)],
+) -> (Tuning, String) {
+    let subscription = control
+        .subscribe(SignalWindow::ThirtySeconds, Some(frequency_hz))
+        .subscription
+        .expect("accepted");
+    let mut sink = Tuning::new(subscription, changes);
+    sink.tune_to(0);
+    let run = Run {
+        signal: Some(Arc::clone(control)),
+        ..Run::default()
+    };
+    let json = decode_into(signal, run, &mut sink);
+    (sink, json)
+}
+
+/// The live value of `param` on the channel profile of `control_channel`,
+/// as the feed offers it.
+fn live_value(control: &Arc<SignalControl>, param: &str, control_channel: bool) -> f64 {
+    let subscribed = control.subscribe(SignalWindow::ThirtySeconds, None);
+    let Some(SignalEvent::Info(info)) = subscribed.replies.first() else {
+        panic!("{:?}", subscribed.replies);
+    };
+    let knobs = info.knobs.as_ref().expect("the knobs");
+    let list = if control_channel {
+        &knobs.control
+    } else {
+        &knobs.voice
+    };
+    list.iter()
+        .find(|knob| knob.param == param)
+        .map(|knob| knob.live)
+        .expect("the knob")
+}
+
+/// The number of TSBK lines in the decoder's JSON output.
+fn tsbk_lines(json: &str) -> u64 {
+    json.lines()
+        .filter(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).expect("a JSON line");
+            value.get("opcode").is_some()
+        })
+        .count() as u64
+}
+
+/// Whether a shadow receiver's two sides differ.
+fn sides_differ(shadow: &ShadowInspect) -> bool {
+    shadow
+        .compare
+        .as_ref()
+        .is_some_and(|compare| compare.reference != compare.shadow)
+}
+
+/// The shadow receiver never changes the decode (design §5, test 1):
+/// with knobs moved before the decode and at 0.5 s, and the session reset
+/// at 1 s, on the control channel and on the voice channel, the decoder's
+/// output is byte-identical to a decode without the feed. The extreme
+/// timing gain changes only the shadow: its side of the comparison
+/// differs from the twin's. Every tune is accepted, and no feed message
+/// carries the unit ID.
+#[test]
+fn the_shadow_receiver_never_changes_the_decode() {
+    let signal = wideband_signal(&imbe_frames());
+    let (plain, plain_json) = decode(&signal);
+    let changes = [
+        (0, Change::Tune("gardner.gain_mu", 0.05)),
+        (500, Change::Tune("rx_filter.taps", 21.0)),
+        (1_000, Change::Reset),
+    ];
+    for frequency_hz in [CONTROL_HZ, VOICE_HZ] {
+        let control = signal_control();
+        let (tuning, json) = decode_tuning(&signal, &control, frequency_hz, &changes);
+        assert_eq!(json, plain_json, "JSON output, shadowing {frequency_hz}");
+        let decoded = &tuning.with_signal.decoded;
+        assert_eq!(decoded.calls, plain.calls, "call events");
+        assert!(decoded.pcm == plain.pcm, "call audio");
+        assert!(decoded.voice_frames == plain.voice_frames, "voice frames");
+        assert_eq!(tuning.replies.len(), 3, "every change made");
+        assert!(
+            tuning
+                .replies
+                .iter()
+                .all(|reply| matches!(reply, SignalEvent::Shadow(_))),
+            "{:?}",
+            tuning.replies
+        );
+        let shadows = tuning.shadows(frequency_hz);
+        assert!(
+            shadows.iter().any(|shadow| sides_differ(shadow)),
+            "the knobs move the shadow of {frequency_hz}"
+        );
+        assert!(
+            tuning
+                .inspects(frequency_hz)
+                .last()
+                .is_some_and(|last| last.shadow.is_none()),
+            "the reset ends the session"
+        );
+        assert!(!serialized(&tuning.with_signal.outputs).contains(&SOURCE.to_string()));
+    }
+}
+
+/// A knob tuned to its live value makes the shadow the twin, exactly
+/// (design §5, test 2), and the twin is the live receiver: shadowed from
+/// its start, the voice channel's twin hears every frame of the call, and
+/// the control channel's counts the TSBKs the decoder decoded up to the
+/// last inspect, which the table counts too (#274).
+#[test]
+fn a_live_value_makes_the_shadow_the_twin_and_the_twin_is_live() {
+    let signal = wideband_signal(&imbe_frames());
+    for (frequency_hz, control_channel) in [(CONTROL_HZ, true), (VOICE_HZ, false)] {
+        let control = signal_control();
+        let live = live_value(&control, "costas.alpha", control_channel);
+        let changes = [(0, Change::Tune("costas.alpha", live))];
+        let (tuning, json) = decode_tuning(&signal, &control, frequency_hz, &changes);
+        let compares: Vec<_> = tuning
+            .shadows(frequency_hz)
+            .into_iter()
+            .filter_map(|shadow| shadow.compare.as_ref())
+            .collect();
+        assert!(!compares.is_empty(), "compared on {frequency_hz}");
+        for compare in &compares {
+            assert_eq!(compare.shadow, compare.reference, "on {frequency_hz}");
+        }
+        let last: &CompareSide = &compares.last().expect("a comparison").reference;
+        assert!(last.symbols > 0 && last.acquired_ms.is_some());
+        if !control_channel {
+            let frames = last.frames.as_ref().expect("the voice channel's frames");
+            let received = frames.clean + frames.corrected + frames.repeated + frames.muted;
+            assert_eq!(received, FRAMES as u64, "the twin heard the whole call");
+            continue;
+        }
+        let tsbks = tsbk_lines(&json);
+        assert!(tsbks > 0);
+        // The last inspect may precede the last TSBKs by up to its 250 ms.
+        let twin = last.tsbks.expect("the control channel's TSBKs");
+        assert!(
+            twin <= tsbks && tsbks - twin <= 12,
+            "twin {twin}, decoded {tsbks}"
+        );
+        let row = tuning
+            .with_signal
+            .outputs
+            .iter()
+            .rev()
+            .find_map(|output| match output {
+                SignalOutput::Table(table) => table
+                    .rows
+                    .iter()
+                    .find(|row| row.frequency_hz == CONTROL_HZ)
+                    .cloned(),
+                _ => None,
+            })
+            .expect("the control channel's row");
+        assert!(
+            row.tsbks
+                .is_some_and(|counted| counted > 0 && counted <= tsbks)
+        );
+    }
+}
+
+/// A session opened on a channel with no receiver says so, and one on
+/// the control channel starts acquiring (design §5, test 5).
+#[test]
+fn a_session_without_a_receiver_says_so() {
+    let signal = wideband_signal(&imbe_frames());
+    let control = signal_control();
+    let idle_hz = VOICE_HZ + 2 * CHANNEL_SPACING_HZ;
+    let changes = [(0, Change::Tune("costas.alpha", 0.02))];
+    let (tuning, _) = decode_tuning(&signal, &control, idle_hz, &changes);
+    let shadows = tuning.shadows(idle_hz);
+    assert!(!shadows.is_empty());
+    assert!(
+        shadows
+            .iter()
+            .all(|shadow| shadow.state == ShadowState::NoReceiver
+                && shadow.compare.is_none()
+                && shadow.overrides.len() == 1)
+    );
 }

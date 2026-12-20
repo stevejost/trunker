@@ -36,7 +36,7 @@ use crate::pipeline::{self, ChannelPipeline, PipelineConfig};
 use crate::sdr::pacer::Pacer;
 use crate::sdr::passband::Passband;
 use crate::sdr::sample_source::{SampleSource, SdrStatsHandles};
-use crate::signal::{ReceiverView, SignalControl, SignalFeed};
+use crate::signal::{LiveReceiver, ReceiverView, SignalControl, SignalFeed};
 use crate::study::MotorolaBroadcastStudy;
 
 /// Configuration for the wideband trunked decoder.
@@ -168,6 +168,10 @@ struct ControlReceiver {
     /// Hertz the tap adds to the nominal offset to correct the LO error
     /// known when it was tuned; the pipeline's AFC removes the rest.
     lo_correction_hz: f64,
+    /// The configuration and LO error seed `pipeline` was built with, for
+    /// a shadow receiver to start as it did.
+    pipeline_config: PipelineConfig,
+    lo_seed: Option<LoError>,
     /// Keeps the channel's IF for the investigate buffer, if on.
     recorder: Option<ChannelRecorder>,
 }
@@ -208,8 +212,22 @@ impl ControlReceiver {
             frequency,
             tap: channelizer.tap(offset_hz),
             lo_correction_hz,
+            pipeline_config,
+            lo_seed: lo_error,
             recorder,
         })
+    }
+
+    /// The receiver as a shadow receiver beside it reads it.
+    fn live(&self) -> LiveReceiver<'_> {
+        LiveReceiver {
+            pipeline: &self.pipeline,
+            config: self.pipeline_config,
+            profile: trunker_wire::LoopProfile::Control,
+            frequency: self.frequency,
+            lo_seed: self.lo_seed,
+            lo_correction_hz: self.lo_correction_hz,
+        }
     }
 
     /// The offset from the centre the channelizer tap is tuned to, in
@@ -445,10 +463,12 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
         let mut if_samples = std::mem::take(&mut self.cc_if);
         if_samples.clear();
         self.cc.extract(channelizer, &mut if_samples);
+        // IF sample m of the block is at sample count block_start + m·D + 1.
+        let first_sample = channelizer.block_start() + 1;
+        let stride = channelizer.decimation() as u64;
         if let Some(investigate) = &self.config.investigate {
-            // IF sample m of the block is at sample count block_start + m·D + 1.
             if let Some(recorder) = self.cc.recorder.as_mut() {
-                recorder.record_block(channelizer.block_start() + 1, &if_samples);
+                recorder.record_block(first_sample, &if_samples);
             }
             investigate.set_now(self.voice.channel_manager.sample_count());
         }
@@ -457,12 +477,13 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             return Ok(false);
         }
         let tunes = self.cc_tunes;
-        let frequency = self.cc.frequency;
+        let live = self.cc.live();
         let mut probe = self
             .signal
             .as_mut()
-            .and_then(|feed| feed.take_cc_probe(frequency, tunes));
+            .and_then(|feed| feed.take_cc_probe(&live, tunes, first_sample));
         let mut accepting = true;
+        let mut consumed = 0;
         for &sample in &if_samples {
             // The rest of the block is the old channel's once the
             // follower has moved on: a TSBK that rejects the channel asks
@@ -472,8 +493,12 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
             if retuning || self.cc_tunes != tunes {
                 break;
             }
+            consumed += 1;
             let event = match probe.as_mut() {
-                Some(probe) => self.cc.pipeline.process_sample_probed(sample, probe),
+                Some(inspected) => self
+                    .cc
+                    .pipeline
+                    .process_sample_probed(sample, &mut inspected.probe),
                 None => self.cc.pipeline.process_sample(sample),
             };
             if let Some(event) = event
@@ -483,10 +508,10 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
                 break;
             }
         }
-        self.cc_if = if_samples;
         if let (Some(feed), Some(probe)) = (self.signal.as_mut(), probe) {
-            feed.return_cc_probe(tunes, probe);
+            feed.return_cc_probe(probe, &if_samples[..consumed], first_sample, stride);
         }
+        self.cc_if = if_samples;
         Ok(accepting && self.run_signal_feed(sink))
     }
 
@@ -526,6 +551,9 @@ impl<'a, W: Write> TrunkedDecoder<'a, W> {
     ) -> anyhow::Result<bool> {
         let nac = self.cc.pipeline.current_nac();
         if let ReceiverEvent::Tsbk(ref tsbk) = event {
+            if let Some(feed) = self.signal.as_mut() {
+                feed.note_tsbk(self.cc.frequency);
+            }
             if !self.follow_tsbk(nac, tsbk) {
                 return Ok(true);
             }

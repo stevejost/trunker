@@ -9,13 +9,13 @@
 
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_4, TAU};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use num_complex::Complex;
 use trunker_wire::{
     C4FM_LEVEL_UNIT, CONSTELLATION_UNIT, EYE_SAMPLES_PER_TRACE, EYE_UNITS_PER_LEVEL, EyeTrace,
-    LoopReadouts,
+    LoopReadouts, SyncReadout, SyncState,
 };
 
 use crate::debug::probe::stats::Moments;
@@ -28,6 +28,8 @@ use crate::dsp::gardner::{DETECTOR_SLOPE, GardnerTed};
 use crate::dsp::probe::{Probe, SyncTap};
 use crate::p25::types::Dibit;
 use crate::pipeline::Modulation;
+use crate::signal::control::ShadowSpec;
+use crate::signal::shadow::ShadowReport;
 
 /// A constellation point is kept every this many data symbols: coprime
 /// with the 36-symbol status cadence and the 864-symbol LDU.
@@ -55,6 +57,11 @@ const MAGNITUDE_SMOOTHING: f64 = 1.0 / 256.0;
 /// The slicer's outer thresholds sit at ±2 levels while the outer
 /// symbols are at ±3: the deviation is 3/4 of the threshold spread.
 const C4FM_OUTER_PER_SPREAD: f64 = 0.75;
+
+/// A receiver is locked while it decided a data symbol within this many
+/// IF samples (100 ms): well over a control channel's 5 ms sync gaps and
+/// a voice coast (about 7 ms), under a missed LDU (180 ms). #274.
+pub(crate) const LOCK_HOLD_SAMPLES: u64 = 2_400;
 
 /// Running sums of the loops over an interval.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -131,12 +138,15 @@ pub(crate) struct ScopeData {
     pub traces: VecDeque<EyeTrace>,
     /// Loop sums.
     pub loops: LoopSums,
+    /// The probe's lock detector when it last appended (a voice scope's;
+    /// kept across takes).
+    pub sync: Option<SyncReadout>,
 }
 
 impl ScopeData {
     /// Append `other`, keeping the newest [`MAX_POINTS`] and
     /// [`MAX_TRACES`].
-    fn append(&mut self, other: &mut Self) {
+    pub(crate) fn append(&mut self, other: &mut Self) {
         self.points.append(&mut other.points);
         self.traces.append(&mut other.traces);
         self.loops.merge(&other.loops);
@@ -149,11 +159,15 @@ impl ScopeData {
 }
 
 /// A voice channel's inspection switch and what its probe gathered,
-/// shared between its voice thread and the decode thread.
+/// shared between its voice thread and the decode thread; and while a
+/// shadow receiver session is on the channel, the session and what the
+/// shadow gathered.
 #[derive(Debug, Default)]
 pub(crate) struct ChannelScope {
     inspected: AtomicBool,
     data: Mutex<ScopeData>,
+    shadow_spec: Mutex<Option<Arc<ShadowSpec>>>,
+    shadow: Mutex<Option<ShadowReport>>,
 }
 
 impl ChannelScope {
@@ -166,27 +180,67 @@ impl ChannelScope {
     pub(crate) fn set_inspected(&self, inspected: bool) {
         self.inspected.store(inspected, Ordering::Relaxed);
         if !inspected {
-            *self.lock() = ScopeData::default();
+            *lock(&self.data) = ScopeData::default();
+            *lock(&self.shadow) = None;
         }
     }
 
-    /// Move what `probe` gathered into the scope.
+    /// Move what `probe` gathered into the scope, with its lock state.
     pub(crate) fn append(&self, probe: &mut SignalProbe) {
-        self.lock().append(&mut probe.data);
+        let mut data = lock(&self.data);
+        data.append(&mut probe.data);
+        data.sync = Some(probe.lock_state());
     }
 
-    /// Take what was gathered since the last take.
+    /// Take what was gathered since the last take; the lock state stays.
     pub(crate) fn take(&self) -> ScopeData {
-        std::mem::take(&mut *self.lock())
+        let mut data = lock(&self.data);
+        let sync = data.sync;
+        let taken = std::mem::take(&mut *data);
+        data.sync = sync;
+        taken
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ScopeData> {
-        // The data is plain sums; a panicked holder leaves nothing half
-        // written that matters.
-        self.data
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// The shadow receiver session on the channel, if any.
+    pub(crate) fn shadow_spec(&self) -> Option<Arc<ShadowSpec>> {
+        lock(&self.shadow_spec).clone()
     }
+
+    /// Set the shadow receiver session on the channel.
+    pub(crate) fn set_shadow_spec(&self, spec: Option<Arc<ShadowSpec>>) {
+        let mut held = lock(&self.shadow_spec);
+        if spec.is_none() {
+            *lock(&self.shadow) = None;
+        }
+        *held = spec;
+    }
+
+    /// Add a voice thread's latest shadow report: what its shadow
+    /// gathered since, and its totals now.
+    pub(crate) fn report_shadow(&self, report: ShadowReport) {
+        let mut held = lock(&self.shadow);
+        match held.as_mut() {
+            Some(old) if old.is_same_run(&report) => old.update(report),
+            _ => *held = Some(report),
+        }
+    }
+
+    /// The latest shadow report, with what its shadow gathered since the
+    /// last take.
+    pub(crate) fn take_shadow(&self) -> Option<ShadowReport> {
+        lock(&self.shadow).as_mut().map(ShadowReport::take)
+    }
+
+    /// Forget the shadow report: its receiver is gone.
+    pub(crate) fn clear_shadow(&self) {
+        *lock(&self.shadow) = None;
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // The data is plain sums; a panicked holder leaves nothing half
+    // written that matters.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// An eye trace waiting for the samples after its centre.
@@ -226,6 +280,13 @@ pub(crate) struct SignalProbe {
     eye: VecDeque<f32>,
     newest: u64,
     pending: Option<PendingTrace>,
+    /// IF samples seen, and the count at the latest data symbol.
+    if_samples: u64,
+    last_data_symbol: Option<u64>,
+    /// Whether a data symbol came within [`LOCK_HOLD_SAMPLES`], and how
+    /// often that ended.
+    locked: bool,
+    lock_losses: u64,
 }
 
 impl SignalProbe {
@@ -249,6 +310,24 @@ impl SignalProbe {
             eye: VecDeque::with_capacity(EYE_HISTORY + 1),
             newest: 0,
             pending: None,
+            if_samples: 0,
+            last_data_symbol: None,
+            locked: false,
+            lock_losses: 0,
+        }
+    }
+
+    /// The lock detector: locked while the receiver decided a data symbol
+    /// within the last [`LOCK_HOLD_SAMPLES`], and the falls from locked
+    /// to searching since the probe started.
+    pub(crate) fn lock_state(&self) -> SyncReadout {
+        SyncReadout {
+            state: if self.locked {
+                SyncState::Locked
+            } else {
+                SyncState::Searching
+            },
+            losses: self.lock_losses,
         }
     }
 
@@ -355,6 +434,17 @@ fn wrap(radians: f64) -> f64 {
 }
 
 impl Probe for SignalProbe {
+    fn if_sample(&mut self, _sample: Complex<f32>) {
+        self.if_samples += 1;
+        let quiet = self
+            .last_data_symbol
+            .is_none_or(|last| self.if_samples - last > LOCK_HOLD_SAMPLES);
+        if self.locked && quiet {
+            self.locked = false;
+            self.lock_losses += 1;
+        }
+    }
+
     fn agc(&mut self, _output: Complex<f32>, agc: &Agc) {
         self.agc_gain = agc.gain();
     }
@@ -411,6 +501,8 @@ impl Probe for SignalProbe {
     }
 
     fn data_symbol(&mut self) {
+        self.last_data_symbol = Some(self.if_samples);
+        self.locked = true;
         self.data_symbols += 1;
         self.add_loops();
         if self.data_symbols.is_multiple_of(POINT_STRIDE) {
@@ -554,6 +646,39 @@ mod tests {
             let nearest = (2.0 * (level / 2.0).floor() + 1.0).clamp(-3.0, 3.0);
             assert!((level - nearest).abs() < 0.3, "{level}");
         }
+    }
+
+    /// The lock detector: locked from the first data symbol, searching
+    /// once none came for [`LOCK_HOLD_SAMPLES`], each fall one loss; the
+    /// scope's data carries the readout.
+    #[test]
+    fn the_lock_detector_counts_falls() {
+        let mut probe = SignalProbe::new(Modulation::Cqpsk);
+        let searching = |losses| SyncReadout {
+            state: SyncState::Searching,
+            losses,
+        };
+        let idle = |probe: &mut SignalProbe, samples: u64| {
+            for _ in 0..samples {
+                probe.if_sample(Complex::default());
+            }
+        };
+        idle(&mut probe, 10_000);
+        assert_eq!(probe.lock_state(), searching(0), "never locked, never lost");
+        for _ in 0..3 {
+            probe.data_symbol();
+            idle(&mut probe, LOCK_HOLD_SAMPLES);
+            assert_eq!(
+                probe.lock_state().state,
+                SyncState::Locked,
+                "within the hold"
+            );
+            idle(&mut probe, 1);
+        }
+        assert_eq!(probe.lock_state(), searching(3));
+        let scope = ChannelScope::default();
+        scope.append(&mut probe);
+        assert_eq!(scope.take().sync, Some(searching(3)));
     }
 
     #[test]

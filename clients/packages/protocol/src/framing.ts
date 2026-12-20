@@ -92,6 +92,7 @@ const KNOWN_SIGNAL_EVENT_TYPES: Record<SignalEvent["type"], true> = {
   table: true,
   inspect: true,
   log: true,
+  shadow: true,
 };
 
 /** Every call end reason this package knows. tsc checks it against `CallEndReason`. */
@@ -286,7 +287,13 @@ function commandJson(command: Command): string {
     }
     case "subscribe_all":
     case "signal_unsubscribe":
+    case "signal_tune_reset":
       return JSON.stringify({ type: command.type });
+    case "signal_tune": {
+      // A whole value is written 31 here and 31.0 by serde: both parse.
+      const { type, param, value } = command;
+      return JSON.stringify({ type, param, value });
+    }
     case "signal_subscribe": {
       const { type, window, inspect_hz } = command;
       return JSON.stringify(inspect_hz === undefined ? { type, window } : { type, window, inspect_hz });

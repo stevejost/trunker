@@ -1190,7 +1190,7 @@ drops a reply, feed messages of the old subscription can still arrive
 after it.
 
 Messages are kind 6 (`signal_event`, JSON: `info`, `refused`, `table`,
-`inspect`, `log`) and kind 7 (`signal_data`, binary: subtype 1, a
+`inspect`, `log`, `shadow`) and kind 7 (`signal_data`, binary: subtype 1, a
 big-endian u64 stream time in ms, then one byte per spectrum column).
 Clients that do not subscribe never get either. A client whose queue holds
 24 frames or more skips feed frames (the next one supersedes them); it is
@@ -1297,6 +1297,116 @@ The feed carries no unit IDs, no location and nothing from a call's
 content. A voice row and an `encrypted_call` log entry carry the
 talkgroup; an encrypted call is labelled with its algorithm ID and
 nothing more.
+
+## Shadow receiver (#203)
+
+With `--signal-debug`, the client inspecting a channel can tune a
+**shadow receiver** on it: a copy of the channel's receiver built with a
+few receiver parameters changed, run beside it on the same samples. Next
+to it runs a **twin**: the same receiver with no change. The feed compares
+the shadow against the twin. Nothing the two do reaches the decode: their
+events are counted and dropped, their link control (unit IDs) never leaves
+them, and encrypted frames are only classed `encrypted`. Changes last for
+the session, are logged, and are never saved; a value becomes a default
+only through a measured round on the gold recordings, like any other.
+Design: `docs/plans/2026-12-20-shadow-receiver.md`.
+
+```bash
+p25 trunk --input rush1m.wav --serve 127.0.0.1:7355 --signal-debug
+tools/signal_client.py 127.0.0.1:7355 --inspect 853450000 \
+    --tune gardner.gain_mu=0.02 --tune 20000@costas.alpha=0.02 --reset 40000
+```
+
+`--tune [MS@]KEY=VALUE` sends a tune once the stream reaches MS
+milliseconds (at once without `MS@`); `--reset MS` ends the session.
+On the wire (kind 4):
+
+```jsonc
+{"type":"signal_tune","param":"gardner.gain_mu","value":0.02}
+{"type":"signal_tune_reset"}
+```
+
+The reply is `shadow` (`frequency_hz`, `overrides`, `active`) or
+`refused`: `not_enabled` (no flag), `no_inspection` (not subscribed, or
+not inspecting a channel), `unknown_param`, `out_of_range`, `shadow_busy`
+(another client owns the session). One session runs at a time, owned by
+the client that opened it; others inspecting the channel see its
+readouts. It ends on reset, when its owner inspects another channel,
+unsubscribes or disconnects; a window change keeps it. Every tune starts
+the shadow and the twin again (a new epoch).
+
+### The knobs
+
+`info.knobs` lists them per profile (`control`, `voice`) with the live
+value, range, scale (`linear`, `log`) and whether they act only while the
+receiver acquires (`acquisition`). Values are absolute, applied over
+whichever receiver runs on the channel.
+
+| knob | range | notes |
+|---|---|---|
+| `agc.alpha` | 1e-4 to 0.02, log | |
+| `rx_filter.rrc` | 0 or 1 | 1 is the old RRC; the edges below then refused |
+| `rx_filter.passband_edge_hz` | 2,500 to 5,500 | the transition must stay 500 Hz or wider |
+| `rx_filter.stopband_edge_hz` | 4,500 to 7,000 | |
+| `rx_filter.taps` | 21 to 101, odd | 21 taps cannot make the 4 to 6 kHz taper |
+| `gardner.gain_mu` | 0.0015 to 0.05, log | |
+| `gardner.gain_omega` | 0 to 1e-5 | refused if the loop's damping falls below 0.3 |
+| `gardner.acquisition_gain_mu` | 0.01 to 0.3, log | acquisition only |
+| `costas.alpha` | 0.001 to 0.05, log | |
+| `costas.normalize_detector` | 0 or 1 | also scales the loop gain, by about 0.64 |
+| `costas.error_clip` | 0.25 to 4 | |
+| `afc.tracking_gain` | 0 to 0.004 | |
+| `afc.costas_hold_symbols` | 0 to 4,800 | CQPSK voice only; no effect on a control channel |
+| `c4fm.initial_outer_deviation_hz` | 1,200 to 2,400 | C4FM only; acquisition only |
+
+The other CQPSK knobs are the CQPSK receiver's only; a C4FM decode offers
+the last alone. A tune is refused unless the result passes the registry's
+checks and the two above (filter transition, Gardner damping
+ζ = μ·S/(2·√(ω·S)), S the detector slope 0.68) for both profiles.
+
+### What the shadow reports
+
+The inspected channel's `inspect` carries `sync` (the live receiver's
+lock: `locked` while it decided a data symbol in the last 100 ms, and the
+losses) and, during a session, `shadow`:
+
+- `state`: `acquiring` (built, no accepted NID yet), `receiving`, or
+  `no_receiver` (no live receiver on the channel: the session waits and
+  the chains start with the next one).
+- `overrides`, `epoch_ms` (stream time the chains started), the shadow's
+  own `readouts`, `constellation`, `eye` and `sync`.
+- `compare`: `span_s` since the epoch and, for the twin (`reference`)
+  and the shadow, totals since then: `acquired_ms` (to the first NID that
+  passed its integrity check), `symbols`, `mer_db`, `phase_error_deg`,
+  voice `frames` by class, `sync_losses` (voice: missed LDUs; control:
+  lock losses), control `tsbks` and `crc_failures`. Clients derive the
+  rates.
+
+How to read it:
+
+- Compare the shadow with the twin, not with the live receiver. With no
+  effective change the two are identical; a session opened before the
+  receiver started (a voice call yet to come, or `--tune` with no `MS@`)
+  runs the twin in lockstep with it, so the twin then is the live
+  receiver. Started mid-stream, both chains acquire from the same seed
+  (the live LO estimate and carrier), so their difference is the knob's.
+- The shadow's `mer_db` is `null` while any `rx_filter.*` knob is set:
+  the CQPSK MER is calibrated for the default filter. Use
+  `phase_error_deg`. The receive filter also changes the Costas loop's
+  gain; keep an eye on `symbol_level_db`.
+- Acquisition-only knobs show only in `acquired_ms` and the first
+  seconds; a later epoch (another tune) acquires again.
+
+The table's control row also counts `tsbks` and `tsbk_per_s` (#274): the
+TSBKs the control channel's receiver decoded, before the follower filters
+them, and the rate over the seconds it was locked.
+
+Each change is logged at info under the target `trunker::signal`
+(`shadow knob changed param=... old=... new=... frequency_hz=...`), as
+are the session's start and end, and the connection's tunes under the
+server's. Cost: the shadow and the twin are two more receivers on the
+inspected channel's thread, so that thread does about three times the
+work of the channel while a session runs; nothing runs without one.
 
 ## Study logs (#176)
 
