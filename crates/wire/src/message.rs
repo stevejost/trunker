@@ -66,7 +66,6 @@ pub const AUDIO_FRAME_SAMPLES: usize =
 /// Engine-assigned identifier for one call, unique per server run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(transparent)]
 pub struct CallId(pub u64);
 
 /// Something a client can subscribe to: a talkgroup on a named system.
@@ -176,14 +175,14 @@ pub enum CallEndReason {
     Timeout,
     /// A new call replaced this one on the same channel.
     Displaced,
-    /// A reason this version does not know. Servers never send it.
-    #[cfg_attr(test, ts(skip))]
+    /// A reason this version does not know. Servers never send it; a
+    /// client reads a reason newer than itself as this.
     Unknown,
 }
 
 impl CallEndReason {
     /// Every reason with a wire name of its own.
-    const KNOWN: [Self; 3] = [Self::Terminator, Self::Timeout, Self::Displaced];
+    pub(crate) const KNOWN: [Self; 3] = [Self::Terminator, Self::Timeout, Self::Displaced];
 
     /// The reason's name on the wire.
     pub fn as_str(self) -> &'static str {
@@ -246,13 +245,17 @@ pub enum Event {
         /// Whether the call is encrypted. Encrypted calls carry no audio;
         /// trunker never decrypts. Absent (false) from older servers.
         #[serde(default)]
+        #[cfg_attr(test, ts(optional = nullable))]
         encrypted: bool,
         /// Whether the call is an emergency. Absent (false) from older
         /// servers.
         #[serde(default)]
+        #[cfg_attr(test, ts(optional = nullable))]
         emergency: bool,
         /// Service priority, 1 (lowest) to 7 (highest), when known.
+        /// Absent (unknown) from older servers.
         #[serde(default)]
+        #[cfg_attr(test, ts(optional = nullable))]
         priority: Option<u8>,
         /// When `talkgroup` is the supergroup of an active patch, the
         /// patched talkgroups as the call started, ascending (#174).
@@ -340,7 +343,8 @@ pub enum Command {
 pub struct AudioPacket {
     /// Call this packet belongs to.
     pub call_id: CallId,
-    /// Packet index within the call, starting at 0.
+    /// Packet index within the call, starting at 0. A client that joins
+    /// or subscribes mid-call gets its first packet at a later index.
     pub sequence: u32,
     /// Encoded audio in the connection's [`AudioFormat`].
     #[cfg_attr(test, ts(type = "Uint8Array"))]

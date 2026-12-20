@@ -7,4 +7,4 @@
  * revision deserializes as [`CallEndReason::Unknown`], so the call still
  * ends on clients that predate it.
  */
-export type CallEndReason = "terminator" | "timeout" | "displaced";
+export type CallEndReason = "terminator" | "timeout" | "displaced" | "unknown";

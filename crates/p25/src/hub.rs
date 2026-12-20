@@ -572,19 +572,22 @@ fn read_loop(mut stream: TcpStream, filter: &Mutex<AudioFilter>, peer: SocketAdd
 
 /// Apply one client frame to its filter; returns false to disconnect.
 ///
-/// Frames of kinds this version does not know are skipped; other
-/// non-command frames are a protocol violation. A command frame whose JSON
-/// does not parse is ignored and the previous filter is kept. Both wire
-/// transports use it: TCP here, WebSocket in the web server.
+/// Heartbeats (a client's way to say it is alive where it cannot send
+/// WebSocket pings) and frames of kinds this version does not know are
+/// skipped; the server-only kinds are a protocol violation. A command
+/// frame whose JSON does not parse is ignored and the previous filter is
+/// kept. Both wire transports use it: TCP here, WebSocket in the web
+/// server.
 pub fn apply_frame(frame: &Frame, filter: &Mutex<AudioFilter>, peer: SocketAddr) -> bool {
     match frame.kind {
         FrameKind::Command => {}
+        FrameKind::Heartbeat => return true,
         FrameKind::Unknown(byte) => {
             tracing::debug!(%peer, kind = byte, "skipping client frame of unknown kind");
             return true;
         }
         kind => {
-            tracing::warn!(%peer, ?kind, "client sent a non-command frame; disconnecting");
+            tracing::warn!(%peer, ?kind, "client sent a server-only frame; disconnecting");
             return false;
         }
     }
@@ -907,13 +910,28 @@ mod tests {
     }
 
     #[test]
-    fn non_command_frame_disconnects() {
+    fn server_only_frames_disconnect() {
         let filter = Mutex::new(AudioFilter::All);
+        for (kind, payload) in [
+            (FrameKind::Audio, vec![0; 12]),
+            (FrameKind::Event, b"{\"type\":\"call_end\"}".to_vec()),
+            (FrameKind::Hello, b"{}".to_vec()),
+        ] {
+            let frame = Frame { kind, payload };
+            assert!(!apply_frame(&frame, &filter, test_peer()), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_client_heartbeat_is_skipped_and_filter_kept() {
+        let previous = AudioFilter::Targets(vec![target("srrcs", 42)]);
+        let filter = Mutex::new(previous.clone());
         let frame = Frame {
-            kind: FrameKind::Audio,
-            payload: vec![0; 12],
+            kind: FrameKind::Heartbeat,
+            payload: Vec::new(),
         };
-        assert!(!apply_frame(&frame, &filter, test_peer()));
+        assert!(apply_frame(&frame, &filter, test_peer()));
+        assert_eq!(*lock(&filter), previous);
     }
 
     #[test]

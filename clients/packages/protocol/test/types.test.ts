@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { it } from "node:test";
 
-import type { AudioPacket, Command, Event, Hello } from "../src/index.ts";
+import type { AudioPacket, CallEndReason, Command, Event, Hello } from "../src/index.ts";
 
 const TIMESTAMP_MS = 1_700_000_000_000;
 const SYSTEM = "demo";
@@ -26,6 +26,13 @@ const callStart = {
   emergency: false,
   priority: 4,
 } as const;
+const callEnd = (reason: CallEndReason): Event => ({
+  type: "call_end",
+  call_id: 7,
+  reason,
+  frame_count: 50,
+  timestamp_ms: TIMESTAMP_MS + 1_000,
+});
 
 const hello: Hello = {
   protocol: "trunker",
@@ -35,15 +42,12 @@ const hello: Hello = {
 
 const events: Record<string, Event> = {
   "event_call_start.bin": { ...callStart, patched_talkgroups: [200, 210] },
-  "event_call_start_encrypted.bin": { ...callStart, call_id: 8, source: null, encrypted: true },
+  "event_call_start_encrypted.bin": { ...callStart, call_id: 8, source: null, slot: 1, encrypted: true },
   "event_call_update.bin": { type: "call_update", call_id: 7, source: 1002, emergency: true },
-  "event_call_end.bin": {
-    type: "call_end",
-    call_id: 7,
-    reason: "terminator",
-    frame_count: 50,
-    timestamp_ms: TIMESTAMP_MS + 1_000,
-  },
+  "event_call_update_encrypted.bin": { type: "call_update", call_id: 7, encrypted: true },
+  "event_call_end.bin": callEnd("terminator"),
+  "event_call_end_timeout.bin": callEnd("timeout"),
+  "event_call_end_displaced.bin": callEnd("displaced"),
   "event_patch_started.bin": { type: "patch_started", ...patch },
   "event_patch_updated.bin": { type: "patch_updated", ...patch },
   "event_patch_ended.bin": { type: "patch_ended", ...patch },

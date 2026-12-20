@@ -867,15 +867,14 @@ fn run() -> Result<()> {
                     .transpose()?,
             };
             let web = web
-                .zip(wire.as_ref())
-                .map(|(address, wire)| {
-                    let endpoint = wire.endpoint();
+                .map(|address| {
+                    let wire = wire.as_ref().expect("--web always starts the wire feed");
                     web::start(
                         &address,
                         system,
                         &talkgroup_table,
                         investigate.clone(),
-                        endpoint,
+                        wire.endpoint(),
                     )
                 })
                 .transpose()?;

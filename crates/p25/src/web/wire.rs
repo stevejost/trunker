@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use trunker_wire::Frame;
+use trunker_wire::{Frame, FrameKind, write_frame};
 use tungstenite::{Bytes, Message};
 
 use super::client::{Protocol, Reply};
@@ -27,18 +27,22 @@ pub struct WireSession {
     filter: Arc<Mutex<AudioFilter>>,
     /// The peer, for logging.
     peer: SocketAddr,
-    /// The heartbeat frame, and how long the connection idles before it
-    /// is sent.
-    heartbeat: (Duration, Bytes),
+    /// The heartbeat frame sent on an idle connection.
+    heartbeat: Bytes,
 }
 
 impl WireSession {
-    /// A session whose commands set `filter`, idling on `heartbeat`.
-    pub fn new(filter: Arc<Mutex<AudioFilter>>, peer: SocketAddr, heartbeat: SharedFrame) -> Self {
+    /// A session whose commands set `filter`.
+    pub fn new(filter: Arc<Mutex<AudioFilter>>, peer: SocketAddr) -> Self {
+        let mut heartbeat = Vec::new();
+        // An empty payload is within MAX_FRAME_LENGTH, and writing to a
+        // Vec cannot fail.
+        write_frame(&mut heartbeat, FrameKind::Heartbeat, &[])
+            .expect("an empty frame always encodes");
         Self {
             filter,
             peer,
-            heartbeat: (HEARTBEAT_INTERVAL, Bytes::from_owner(heartbeat)),
+            heartbeat: Bytes::from(heartbeat),
         }
     }
 }
@@ -68,14 +72,13 @@ impl Protocol for WireSession {
     }
 
     fn heartbeat(&self) -> Option<(Duration, Message)> {
-        let (interval, frame) = &self.heartbeat;
-        Some((*interval, Message::Binary(frame.clone())))
+        Some((HEARTBEAT_INTERVAL, Message::Binary(self.heartbeat.clone())))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use trunker_wire::{Command, FrameKind, Target, write_frame};
+    use trunker_wire::{Command, Target};
 
     use super::*;
     use crate::lock;
@@ -88,12 +91,8 @@ mod tests {
 
     fn session() -> (WireSession, Arc<Mutex<AudioFilter>>) {
         let filter = Arc::new(Mutex::new(AudioFilter::All));
-        let heartbeat = SharedFrame::from(frame(FrameKind::Heartbeat, &[]));
         let peer = SocketAddr::from(([127, 0, 0, 1], 0));
-        (
-            WireSession::new(Arc::clone(&filter), peer, heartbeat),
-            filter,
-        )
+        (WireSession::new(Arc::clone(&filter), peer), filter)
     }
 
     #[test]
@@ -121,10 +120,12 @@ mod tests {
     }
 
     #[test]
-    fn unknown_kinds_are_skipped_and_anything_else_closes() {
+    fn heartbeats_and_unknown_kinds_are_skipped_and_anything_else_closes() {
         let (mut session, filter) = session();
         let future = Message::binary(frame(FrameKind::Unknown(0x7F), b"x"));
         assert!(matches!(session.receive(future), Reply::Nothing));
+        let heartbeat = Message::binary(frame(FrameKind::Heartbeat, &[]));
+        assert!(matches!(session.receive(heartbeat), Reply::Nothing));
         let mut two = frame(FrameKind::Command, br#"{"type":"subscribe_all"}"#);
         two.extend(frame(FrameKind::Heartbeat, &[]));
         for message in [

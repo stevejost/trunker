@@ -15,9 +15,11 @@
 //! `JSON.parse` returns: 64-bit integers are `number` (the values the
 //! engine sends, call ids, hertz and Unix milliseconds, are far below
 //! 2^53), and fields the server leaves out when empty or `None` are
-//! optional. Variants servers never send ([`Event::Unknown`],
-//! [`CallEndReason::Unknown`]) are left out; a client still meets event
-//! types and end reasons newer than itself, and must ignore them.
+//! optional, as are the `serde(default)` fields older servers left out.
+//! [`Event::Unknown`] is left out: the TypeScript codec hands an event type
+//! newer than the client to the caller as an `unknown_event` message
+//! instead. [`CallEndReason::Unknown`] stays in, as `"unknown"`, which is
+//! what the codec turns an end reason newer than the client into.
 //!
 //! [`Event::Unknown`]: crate::Event::Unknown
 //! [`CallEndReason::Unknown`]: crate::CallEndReason::Unknown
@@ -29,8 +31,9 @@ use std::path::{Path, PathBuf};
 use ts_rs::{Config, TS, TypeVisitor};
 
 use crate::{
-    AUDIO_CHANNELS, AUDIO_CODEC, AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE_HZ, AudioPacket, Command, Event,
-    FrameKind, HEARTBEAT_INTERVAL_MS, Hello, MAX_FRAME_LENGTH, PROTOCOL_NAME, PROTOCOL_VERSION,
+    AUDIO_CHANNELS, AUDIO_CODEC, AUDIO_FRAME_MS, AUDIO_SAMPLE_RATE_HZ, AudioPacket, CallEndReason,
+    Command, Event, FrameKind, HEARTBEAT_INTERVAL_MS, Hello, MAX_FRAME_LENGTH, PROTOCOL_NAME,
+    PROTOCOL_VERSION,
 };
 
 pub(crate) use names::{Frequency, TalkgroupId, TimestampMs, UnitId};
@@ -228,4 +231,20 @@ fn every_message_type_has_a_binding() {
             files.keys()
         );
     }
+}
+
+#[test]
+fn the_end_reason_union_is_the_wire_names() {
+    // The union comes from the variant names; the wire strings from
+    // `as_str`. A reason whose wire name is not its variant name would
+    // pass every fixture test and still never match on the client.
+    let names: Vec<String> = CallEndReason::KNOWN
+        .iter()
+        .chain(&[CallEndReason::Unknown])
+        .map(|reason| format!("{:?}", reason.as_str()))
+        .collect();
+    assert_eq!(
+        CallEndReason::decl(&config()),
+        format!("type CallEndReason = {};", names.join(" | "))
+    );
 }

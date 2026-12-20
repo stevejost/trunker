@@ -48,16 +48,17 @@ timestamp_ms: TimestampMs,
  * Whether the call is encrypted. Encrypted calls carry no audio;
  * trunker never decrypts. Absent (false) from older servers.
  */
-encrypted: boolean, 
+encrypted?: boolean, 
 /**
  * Whether the call is an emergency. Absent (false) from older
  * servers.
  */
-emergency: boolean, 
+emergency?: boolean, 
 /**
  * Service priority, 1 (lowest) to 7 (highest), when known.
+ * Absent (unknown) from older servers.
  */
-priority: number | null, 
+priority?: number | null, 
 /**
  * When `talkgroup` is the supergroup of an active patch, the
  * patched talkgroups as the call started, ascending (#174).

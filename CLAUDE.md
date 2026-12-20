@@ -8,7 +8,7 @@ trunker is a clean-room Rust decoder for APCO Project 25 (P25) trunked radio. It
 
 ```
 SDR or IQ file → channelizer (per-channel NCO + decimation) → CQPSK/C4FM demod → P25 protocol
-  → CallStream (calls, events, IMBE audio) → JSON lines / wire server (--serve) / recorder
+  → CallStream (calls, events, IMBE audio) → JSON lines / wire feed (--serve TCP, --web /wire) / recorder
   → clients: p25 listen (audio), p25 monitor (TUI), the --web page; later a public gateway
     with web, Capacitor mobile and Tauri desktop clients (docs/plans/2026-12-20-scanner-clients-design.md)
 ```

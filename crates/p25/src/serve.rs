@@ -87,24 +87,20 @@ pub fn feed(system: String) -> Result<WireSink> {
         book: CallBook::new(system),
         hub: Arc::new(Mutex::new(Hub::default())),
         hello: hello_frame().context("cannot encode the wire hello frame")?,
-        heartbeat: raw_frame(FrameKind::Heartbeat, &[])
-            .context("cannot encode the wire heartbeat frame")?,
         tcp: None,
         encoders: HashMap::new(),
         packet: vec![0; MAX_PACKET_BYTES],
     })
 }
 
-/// What a wire client joins: the feed's hub, and the frames the
-/// connection starts with and idles on. Cheap to clone.
+/// What a wire client joins: the feed's hub, and the frame the
+/// connection starts with. Cheap to clone.
 #[derive(Clone)]
 pub struct WireEndpoint {
     /// The hub every wire client registers in, whatever its transport.
     pub hub: Arc<Mutex<Hub>>,
     /// The hello frame every connection starts with.
     pub hello: SharedFrame,
-    /// The heartbeat frame sent on an idle connection.
-    pub heartbeat: SharedFrame,
 }
 
 /// `--serve`'s TCP listener and the thread accepting from it.
@@ -123,8 +119,6 @@ pub struct WireSink {
     hub: Arc<Mutex<Hub>>,
     /// The hello frame every connection starts with.
     hello: SharedFrame,
-    /// The heartbeat frame, for WebSocket clients' threads.
-    heartbeat: SharedFrame,
     /// The TCP server, with `--serve`.
     tcp: Option<TcpServer>,
     /// Each open call's Opus encoder, created on its first audio; `None`
@@ -140,7 +134,6 @@ impl WireSink {
         WireEndpoint {
             hub: Arc::clone(&self.hub),
             hello: self.hello.clone(),
-            heartbeat: self.heartbeat.clone(),
         }
     }
 
@@ -239,6 +232,8 @@ impl WireSink {
 /// Encode one leveled block of a call's audio and send it to every client
 /// subscribed to the call. With no such client the block is not encoded:
 /// `--web` alone runs the feed for `/wire` clients that may never come.
+/// The call's encoder is dropped too, so a client that subscribes later
+/// gets a fresh Opus stream, not one whose state predates the gap.
 fn send_block(
     hub: &Mutex<Hub>,
     encoders: &mut HashMap<CallId, Option<opus::Encoder>>,
@@ -246,6 +241,7 @@ fn send_block(
     block: &AudioBlock,
 ) {
     if !lock(hub).wants_audio(block.system, block.talkgroups) {
+        encoders.remove(&block.call_id);
         return;
     }
     if let Some(frame) = audio_frame(encoders, packet, block) {
@@ -512,6 +508,29 @@ mod tests {
     }
 
     #[test]
+    fn the_client_audio_fixture_decodes_to_20_ms_of_tone() {
+        // The golden audio frame the TypeScript client tests use
+        // (crates/wire/tests/fixtures.rs): length, kind, call id and
+        // sequence, then one Opus packet of a 400 Hz tone at 8000.
+        const FIXTURE: &[u8] =
+            include_bytes!("../../../clients/packages/protocol/fixtures/audio.bin");
+        let frame = read_frame(&mut &FIXTURE[..]).unwrap();
+        assert_eq!(frame.kind, FrameKind::Audio);
+        let packet = AudioPacket::from_payload(&frame.payload).unwrap();
+        let mut decoder = opus::Decoder::new(AUDIO_SAMPLE_RATE_HZ, opus::Channels::Mono).unwrap();
+        let mut pcm = [0_i16; AUDIO_FRAME_SAMPLES];
+        let samples = decoder.decode(&packet.data, &mut pcm, false).unwrap();
+        assert_eq!(samples, AUDIO_FRAME_SAMPLES);
+        let peak = pcm
+            .iter()
+            .map(|sample| sample.unsigned_abs())
+            .max()
+            .unwrap();
+        // A fresh decoder ramps up over the first packet.
+        assert!(peak > 1_000, "decoded peak {peak}");
+    }
+
+    #[test]
     fn one_vocoder_block_is_one_wire_packet() {
         assert_eq!(AUDIO_FRAME_SAMPLES, trunker::vocoder::SAMPLES_PER_FRAME);
     }
@@ -594,6 +613,55 @@ mod tests {
             [&CallId(2)],
             "only the subscribed call"
         );
+        sink.shutdown();
+    }
+
+    #[test]
+    fn a_subscriber_after_a_gap_gets_a_fresh_opus_stream() {
+        let (mut sink, address) = start_server();
+        let mut client = connect(address);
+        let only = |talkgroup| Command::Subscribe {
+            targets: vec![Target {
+                system: SYSTEM.into(),
+                talkgroup,
+            }],
+        };
+        sink.handle(started(1, 200, None));
+        for sequence in 0..3 {
+            sink.handle(audio(1, sequence));
+        }
+        assert_eq!(sink.encoders.len(), 1, "encoding while subscribed");
+
+        send_command(&mut client, &only(300));
+        wait_for_filter(&sink, &hub::AudioFilter::from(only(300)));
+        for sequence in 3..6 {
+            sink.handle(audio(1, sequence));
+        }
+        assert!(sink.encoders.is_empty(), "nobody listens: encoder dropped");
+
+        send_command(&mut client, &only(200));
+        wait_for_filter(&sink, &hub::AudioFilter::from(only(200)));
+        for sequence in 6..9 {
+            sink.handle(audio(1, sequence));
+        }
+        assert_eq!(sink.encoders.len(), 1, "a fresh encoder");
+
+        expect_start(&mut client, 1);
+        // Leveled one block behind: blocks 0 and 1 before the gap, 2 to 4
+        // skipped, then 5 to 7 from the fresh encoder, which a fresh
+        // decoder takes from the start.
+        let mut decoder = opus::Decoder::new(AUDIO_SAMPLE_RATE_HZ, opus::Channels::Mono).unwrap();
+        let mut pcm = [0_i16; AUDIO_FRAME_SAMPLES];
+        let mut sequences = Vec::new();
+        for _ in 0..5 {
+            let packet = read_audio(&mut client);
+            sequences.push(packet.sequence);
+            if packet.sequence >= 5 {
+                let decoded = decoder.decode(&packet.data, &mut pcm, false).unwrap();
+                assert_eq!(decoded, AUDIO_FRAME_SAMPLES);
+            }
+        }
+        assert_eq!(sequences, [0, 1, 5, 6, 7]);
         sink.shutdown();
     }
 

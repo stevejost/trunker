@@ -21,9 +21,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{Value, json};
 use trunker_wire::{
-    AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ, AudioFormat, AudioPacket, CallEndReason, CallId,
-    ClearTheAir, Command, Event, FrameKind, HEARTBEAT_INTERVAL_MS, Hello, PROTOCOL_NAME,
-    PROTOCOL_VERSION, Patch, Target, write_frame,
+    AudioFormat, AudioPacket, CallEndReason, CallId, ClearTheAir, Command, Event, FrameKind,
+    HEARTBEAT_INTERVAL_MS, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, Patch, Target, write_frame,
 };
 
 /// Set to regenerate the fixtures instead of checking them.
@@ -40,8 +39,9 @@ const TIMESTAMP_MS: u64 = 1_700_000_000_000;
 /// 400 Hz tone at amplitude 8000, from a fresh encoder.
 ///
 /// Opus encoders are not bit-exact across builds and platforms, so the
-/// packet is kept here rather than encoded at test time; the test checks
-/// that it decodes to 20 ms of tone.
+/// packet is kept here rather than encoded at test time. `p25`'s tests
+/// check that it decodes to 20 ms of tone; this crate stays free of
+/// libopus.
 const TONE_OPUS_PACKET: [u8; 31] = [
     0x08, 0x83, 0x3e, 0xa4, 0x88, 0xb9, 0x4d, 0x68, 0x0c, 0xf2, 0x50, 0x32, 0x57, 0x05, 0x0d, 0x31,
     0x3b, 0xd3, 0x7b, 0xc7, 0xd9, 0x32, 0x01, 0x66, 0x23, 0xf5, 0xd5, 0xef, 0x5e, 0x57, 0x80,
@@ -93,7 +93,7 @@ fn call_start(call_id: u64, encrypted: bool) -> Event {
         talkgroup: 200,
         source: (!encrypted).then_some(1001),
         frequency_hz: 851_012_500,
-        slot: None,
+        slot: encrypted.then_some(1),
         timestamp_ms: TIMESTAMP_MS,
         encrypted,
         emergency: false,
@@ -120,8 +120,17 @@ fn clear_the_air(beeps: u32) -> ClearTheAir {
     }
 }
 
-/// One of every event, and a second `call_start` with the optional fields
-/// the other leaves out.
+fn call_end(reason: CallEndReason) -> Event {
+    Event::CallEnd {
+        call_id: CallId(7),
+        reason,
+        frame_count: 50,
+        timestamp_ms: TIMESTAMP_MS + 1_000,
+    }
+}
+
+/// One of every event; a second `call_start` and `call_update` with the
+/// optional fields the first leaves out, and a `call_end` per reason.
 fn events() -> Vec<Fixture> {
     let event = |name, event: Event| json_fixture(name, FrameKind::Event, &event);
     vec![
@@ -137,13 +146,19 @@ fn events() -> Vec<Fixture> {
             },
         ),
         event(
-            "event_call_end",
-            Event::CallEnd {
+            "event_call_update_encrypted",
+            Event::CallUpdate {
                 call_id: CallId(7),
-                reason: CallEndReason::Terminator,
-                frame_count: 50,
-                timestamp_ms: TIMESTAMP_MS + 1_000,
+                source: None,
+                emergency: None,
+                encrypted: Some(true),
             },
+        ),
+        event("event_call_end", call_end(CallEndReason::Terminator)),
+        event("event_call_end_timeout", call_end(CallEndReason::Timeout)),
+        event(
+            "event_call_end_displaced",
+            call_end(CallEndReason::Displaced),
         ),
         event("event_patch_started", Event::PatchStarted(patch())),
         event("event_patch_updated", Event::PatchUpdated(patch())),
@@ -328,18 +343,6 @@ fn every_frame_decodes_back_to_its_message() {
 }
 
 #[test]
-fn the_audio_fixture_is_20_ms_of_tone_as_p25_encodes_it() {
+fn the_audio_fixture_is_a_silk_narrowband_20_ms_packet() {
     assert_eq!(TONE_OPUS_PACKET[0], SILK_NARROWBAND_20_MS_TOC);
-    let mut decoder = opus::Decoder::new(AUDIO_SAMPLE_RATE_HZ, opus::Channels::Mono).unwrap();
-    let mut pcm = [0_i16; AUDIO_FRAME_SAMPLES];
-    let samples = decoder.decode(&TONE_OPUS_PACKET, &mut pcm, false).unwrap();
-    assert_eq!(samples, AUDIO_FRAME_SAMPLES);
-    let peak = pcm
-        .iter()
-        .map(|sample| sample.unsigned_abs())
-        .max()
-        .unwrap();
-    // A fresh decoder ramps up over the first packet; the tone's peak is
-    // 8000.
-    assert!(peak > 1_000, "decoded peak {peak}");
 }

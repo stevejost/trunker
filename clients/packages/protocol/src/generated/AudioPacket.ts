@@ -10,7 +10,8 @@ export type AudioPacket = {
  */
 call_id: CallId, 
 /**
- * Packet index within the call, starting at 0.
+ * Packet index within the call, starting at 0. A client that joins
+ * or subscribes mid-call gets its first packet at a later index.
  */
 sequence: number, 
 /**

@@ -12,7 +12,7 @@
 //! | 2    | server -> client | [`Event`] as JSON                               |
 //! | 3    | server -> client | [`AudioPacket`]: call id, sequence, Opus packet |
 //! | 4    | client -> server | [`Command`] as JSON                             |
-//! | 5    | server -> client | Heartbeat on an idle connection; empty, ignored |
+//! | 5    | either           | Heartbeat on an idle connection; empty, ignored |
 //!
 //! Receivers skip frames of any other kind ([`FrameKind::Unknown`]), so
 //! later revisions can add kinds without breaking older peers.
@@ -35,6 +35,9 @@
 //! On either transport the server sends a heartbeat after
 //! [`HEARTBEAT_INTERVAL_MS`] with no other frame, so a client that hears
 //! nothing for a few intervals can treat the server as gone and reconnect.
+//! A client may send heartbeats too, where it cannot send WebSocket pings;
+//! servers ignore them. Any other server-to-client kind from a client is a
+//! protocol violation.
 
 mod error;
 mod frame;

@@ -95,8 +95,8 @@ enum Input {
     Quiet,
     /// The peer closed the connection, or it failed.
     Closed,
-    /// The peer broke the protocol.
-    Violation,
+    /// The peer broke the protocol: close with this code and reason.
+    Violation(CloseCode, &'static str),
 }
 
 /// When the connection last did each thing that keeps it alive.
@@ -168,11 +168,11 @@ fn keep_alive<P: Protocol>(
             Input::Heard => clock.heard = now,
             Input::Quiet => {}
             Input::Closed => return false,
-            Input::Violation => {
+            Input::Violation(code, reason) => {
                 // Best effort: say why before going.
                 let _ = socket.close(Some(CloseFrame {
-                    code: CloseCode::Protocol,
-                    reason: Utf8Bytes::from_static("protocol violation"),
+                    code,
+                    reason: Utf8Bytes::from_static(reason),
                 }));
                 let _ = socket.flush();
                 return false;
@@ -229,7 +229,7 @@ fn poll_input<P: Protocol>(
                     Reply::Nothing => {}
                     Reply::Send(reply) => replies.push(reply),
                     Reply::Close => {
-                        input = Input::Violation;
+                        input = Input::Violation(CloseCode::Protocol, "protocol violation");
                         break;
                     }
                 }
@@ -237,6 +237,11 @@ fn poll_input<P: Protocol>(
             // Pongs and pings (answered by tungstenite).
             Ok(_) => input = Input::Heard,
             Err(tungstenite::Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                break;
+            }
+            Err(tungstenite::Error::Capacity(error)) => {
+                tracing::debug!(%error, "web client sent an oversized message");
+                input = Input::Violation(CloseCode::Size, "message too big");
                 break;
             }
             Err(error) => {
@@ -258,7 +263,7 @@ mod tests {
     use std::thread;
 
     use crossbeam_channel::{Sender, bounded};
-    use tungstenite::protocol::Role;
+    use tungstenite::protocol::{Role, WebSocketConfig};
 
     use super::*;
 
@@ -298,6 +303,7 @@ mod tests {
     fn connect_with(
         keepalive: Keepalive,
         heartbeat: Option<Duration>,
+        config: Option<WebSocketConfig>,
     ) -> (WebSocket<TcpStream>, Sender<Message>, Receiver<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -306,7 +312,7 @@ mod tests {
         let (sender, queue) = bounded(8);
         let (done_sender, done) = bounded(1);
         thread::spawn(move || {
-            let socket = WebSocket::from_raw_socket(server, Role::Server, None);
+            let socket = WebSocket::from_raw_socket(server, Role::Server, config);
             run(socket, &queue, "test", keepalive, &mut Echo { heartbeat });
             let _ = done_sender.send(());
         });
@@ -315,7 +321,7 @@ mod tests {
     }
 
     fn connect(keepalive: Keepalive) -> (WebSocket<TcpStream>, Sender<Message>, Receiver<()>) {
-        connect_with(keepalive, None)
+        connect_with(keepalive, None, None)
     }
 
     /// Keepalive that neither pings nor drops within a test.
@@ -377,7 +383,8 @@ mod tests {
 
     #[test]
     fn an_idle_connection_gets_heartbeats_and_a_busy_one_does_not() {
-        let (mut browser, sender, _done) = connect_with(QUIET, Some(Duration::from_millis(150)));
+        let (mut browser, sender, _done) =
+            connect_with(QUIET, Some(Duration::from_millis(150)), None);
         for _ in 0..2 {
             assert_eq!(next_message(&mut browser), Message::text("beat"));
         }
@@ -403,6 +410,25 @@ mod tests {
             panic!("expected a close frame");
         };
         assert_eq!(frame.code, CloseCode::Protocol);
+        done.recv_timeout(TEST_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn an_oversized_message_closes_with_message_too_big() {
+        let limit = WebSocketConfig::default()
+            .max_message_size(Some(16))
+            .max_frame_size(Some(16));
+        let (mut browser, _sender, done) = connect_with(QUIET, None, Some(limit));
+        browser.send(Message::text("x".repeat(16))).unwrap();
+        assert_eq!(
+            next_message(&mut browser),
+            Message::text(format!("echo {}", "x".repeat(16)))
+        );
+        browser.send(Message::text("x".repeat(17))).unwrap();
+        let Message::Close(Some(frame)) = next_message(&mut browser) else {
+            panic!("expected a close frame");
+        };
+        assert_eq!(frame.code, CloseCode::Size);
         done.recv_timeout(TEST_TIMEOUT).unwrap();
     }
 

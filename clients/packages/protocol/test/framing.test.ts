@@ -61,6 +61,7 @@ function described(message: Message): unknown {
     }
     case "heartbeat":
     case "unknown":
+    case "unknown_event":
       return null;
   }
 }
@@ -158,10 +159,58 @@ describe("forward compatibility", () => {
     assert.equal(second.end, stream.length);
   });
 
-  it("passes newer event types through", () => {
+  it("sets newer event types aside for the caller to skip", () => {
     const payload = new TextEncoder().encode('{"type":"call_hold","call_id":1}');
     const message = decodeFrame({ kind: FRAME_KIND.event, payload });
-    assert.deepEqual(message, { kind: "event", event: { type: "call_hold", call_id: 1 } });
+    assert.deepEqual(message, { kind: "unknown_event", eventType: "call_hold" });
+  });
+
+  it("does not take an inherited property name for a known event type", () => {
+    const payload = new TextEncoder().encode('{"type":"toString"}');
+    assert.deepEqual(decodeFrame({ kind: FRAME_KIND.event, payload }), {
+      kind: "unknown_event",
+      eventType: "toString",
+    });
+  });
+
+  it("reads a newer call end reason as unknown, and the call still ends", () => {
+    const encoder = new TextEncoder();
+    for (const reason of ['"preempted"', '"constructor"', "7"]) {
+      const payload = encoder.encode(
+        `{"type":"call_end","call_id":1,"reason":${reason},"frame_count":3,"timestamp_ms":0}`,
+      );
+      const message = decodeFrame({ kind: FRAME_KIND.event, payload });
+      assert.ok(message.kind === "event" && message.event.type === "call_end", reason);
+      assert.equal(message.event.reason, "unknown", reason);
+    }
+  });
+
+  it("lets a client switch exhaustively over events", () => {
+    const labels: string[] = [];
+    for (const fixture of index.frames.filter((frame) => frame.kind === "event")) {
+      const message = decodeFrame(frameFromMessage(fixtureBytes(fixture.file)));
+      assert.equal(message.kind, "event", fixture.file);
+      if (message.kind !== "event") continue;
+      const event = message.event;
+      switch (event.type) {
+        case "call_start":
+        case "call_update":
+        case "call_end":
+        case "patch_started":
+        case "patch_updated":
+        case "patch_ended":
+        case "clear_the_air_started":
+        case "clear_the_air_ended":
+          labels.push(event.type);
+          break;
+        default: {
+          // An event type added in crates/wire fails to typecheck here.
+          const unhandled: never = event;
+          throw new TypeError(`unhandled event ${JSON.stringify(unhandled)}`);
+        }
+      }
+    }
+    assert.ok(labels.length >= 8);
   });
 
   it("ignores unknown event fields", () => {

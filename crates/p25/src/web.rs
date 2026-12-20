@@ -57,6 +57,7 @@ use trunker::investigate::{InvestigateHandle, SaveRefusal};
 use trunker::patch::PatchEvent;
 use trunker_wire::{
     AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ, CallId, Event,
+    MAX_FRAME_LENGTH,
 };
 use tungstenite::protocol::{Role, WebSocketConfig};
 use tungstenite::{Message, WebSocket};
@@ -94,10 +95,15 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 /// costs a thread for up to [`SOCKET_TIMEOUT`].
 const MAX_PENDING_CONNECTIONS: usize = 32;
 
-/// Largest message accepted from a client. Investigate requests and wire
-/// commands are tiny; this bounds what a misbehaving client can make the
-/// server buffer.
-const MAX_CLIENT_MESSAGE_BYTES: usize = 64 * 1024;
+/// Bytes of a wire frame's length prefix.
+const WIRE_LENGTH_PREFIX_BYTES: usize = 4;
+
+/// Largest message accepted from a client: the largest wire frame with
+/// its length prefix, so any command valid on TCP is valid on `/wire`.
+/// Investigate requests and wire commands are tiny; this bounds what a
+/// misbehaving client can make the server buffer. A larger message closes
+/// the connection with 1009 Message Too Big.
+const MAX_CLIENT_MESSAGE_BYTES: usize = WIRE_LENGTH_PREFIX_BYTES + MAX_FRAME_LENGTH as usize;
 
 /// The `hello` message.
 #[derive(Serialize)]
@@ -548,8 +554,7 @@ fn start_session(
         }
         http::Endpoint::Wire => {
             let wire = connection.wire;
-            let session =
-                wire::WireSession::new(Arc::clone(&filter), upgraded.peer, wire.heartbeat);
+            let session = wire::WireSession::new(Arc::clone(&filter), upgraded.peer);
             let greeting = std::slice::from_ref(&wire.hello);
             start_client(upgraded, &wire.hub, greeting, filter, session)
         }
@@ -586,7 +591,11 @@ where
         received,
         peer,
     } = upgraded;
+    // The thread polls for input itself, so reads never time out. Writes
+    // keep SOCKET_TIMEOUT: it is all that stops a peer that has stopped
+    // reading from holding the thread forever.
     stream.set_read_timeout(None)?;
+    stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_CLIENT_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_CLIENT_MESSAGE_BYTES));

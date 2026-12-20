@@ -452,3 +452,34 @@ fn a_text_message_closes_the_wire_connection_and_not_the_others() {
     wire.shutdown();
     web.shutdown();
 }
+
+#[test]
+fn the_largest_wire_frame_fits_a_message_and_a_larger_one_is_too_big() {
+    let (wire, web, address) = start_servers(false);
+    let endpoint = wire.endpoint();
+    let mut client = connect(address);
+    wait_for_clients(&endpoint, 1);
+    // A frame of a kind from a later revision, as long as frames go: it
+    // is skipped, and the connection stays up.
+    let longest_payload = trunker_wire::MAX_FRAME_LENGTH as usize - 1;
+    let mut largest = Vec::new();
+    write_frame(
+        &mut largest,
+        FrameKind::Unknown(0x7F),
+        &vec![0; longest_payload],
+    )
+    .unwrap();
+    client.send(Message::binary(largest.clone())).unwrap();
+    send_command(&mut client, &Command::Subscribe { targets: vec![] });
+    wait_for_filter(&endpoint, &AudioFilter::Targets(vec![]));
+
+    largest.push(0);
+    client.send(Message::binary(largest)).unwrap();
+    let Message::Close(Some(close)) = next_message(&mut client) else {
+        panic!("expected a close frame");
+    };
+    assert_eq!(close.code, CloseCode::Size);
+    wait_for_clients(&endpoint, 0);
+    wire.shutdown();
+    web.shutdown();
+}

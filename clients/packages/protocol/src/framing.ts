@@ -7,7 +7,7 @@
 // a TCP stream carries them back to back (readFrame). The bytes are the
 // same on both transports.
 
-import type { AudioPacket, Command, Event, Hello } from "./generated/index.ts";
+import type { AudioPacket, CallEndReason, Command, Event, Hello } from "./generated/index.ts";
 import { FRAME_KIND, MAX_FRAME_LENGTH } from "./generated/constants.ts";
 
 /** Size of the big-endian length prefix in bytes. */
@@ -54,17 +54,38 @@ export type Frame = {
   payload: Uint8Array;
 };
 
+/** Every event type this package knows. tsc checks it against `Event`. */
+const KNOWN_EVENT_TYPES: Record<Event["type"], true> = {
+  call_start: true,
+  call_update: true,
+  call_end: true,
+  patch_started: true,
+  patch_updated: true,
+  patch_ended: true,
+  clear_the_air_started: true,
+  clear_the_air_ended: true,
+};
+
+/** Every call end reason this package knows. tsc checks it against `CallEndReason`. */
+const KNOWN_END_REASONS: Record<CallEndReason, true> = {
+  terminator: true,
+  timeout: true,
+  displaced: true,
+  unknown: true,
+};
+
 /**
  * A decoded frame. A frame of a kind this version does not know is
- * `unknown`: receivers skip it, as the protocol's forward-compatibility
- * rule requires.
- *
- * Event types and call end reasons newer than this package also arrive,
- * as they are: switch on them with a default that ignores the rest.
+ * `unknown`, and an event of a type it does not know is `unknown_event`:
+ * receivers skip both, as the protocol's forward-compatibility rule
+ * requires. So `event` is always one of the `Event` types, and a
+ * `switch` over them can be exhaustive. A call end reason newer than this
+ * package reads as `"unknown"`; the call still ends.
  */
 export type Message =
   | { kind: "hello"; hello: Hello }
   | { kind: "event"; event: Event }
+  | { kind: "unknown_event"; eventType: string }
   | { kind: "audio"; audio: AudioPacket }
   | { kind: "command"; command: Command }
   | { kind: "heartbeat" }
@@ -134,7 +155,7 @@ export function decodeFrame(frame: Frame): Message {
     case FRAME_KIND.hello:
       return { kind: "hello", hello: parseJson(frame.payload) as Hello };
     case FRAME_KIND.event:
-      return { kind: "event", event: parseTagged(frame.payload) as Event };
+      return decodeEvent(frame.payload);
     case FRAME_KIND.audio:
       return { kind: "audio", audio: decodeAudio(frame.payload) };
     case FRAME_KIND.command:
@@ -144,6 +165,20 @@ export function decodeFrame(frame: Frame): Message {
     default:
       return { kind: "unknown", kindByte: frame.kind };
   }
+}
+
+/** Decode an event payload, setting aside types and end reasons newer than this package. */
+function decodeEvent(payload: Uint8Array): Message {
+  const value = parseTagged(payload);
+  const eventType = value["type"] as string;
+  if (!Object.hasOwn(KNOWN_EVENT_TYPES, eventType)) {
+    return { kind: "unknown_event", eventType };
+  }
+  const reason = value["reason"];
+  if (eventType === "call_end" && !(typeof reason === "string" && Object.hasOwn(KNOWN_END_REASONS, reason))) {
+    value["reason"] = "unknown";
+  }
+  return { kind: "event", event: value as Event };
 }
 
 /** Decode an audio payload: call id (u64), sequence (u32), Opus packet. */

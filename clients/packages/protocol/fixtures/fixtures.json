@@ -44,14 +44,14 @@
       "file": "event_call_start_encrypted.bin",
       "kind": "event",
       "kind_byte": 2,
-      "length": 198,
+      "length": 195,
       "message": {
         "call_id": 8,
         "emergency": false,
         "encrypted": true,
         "frequency_hz": 851012500,
         "priority": 4,
-        "slot": null,
+        "slot": 1,
         "source": null,
         "system": "demo",
         "talkgroup": 200,
@@ -72,6 +72,17 @@
       }
     },
     {
+      "file": "event_call_update_encrypted.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 56,
+      "message": {
+        "call_id": 7,
+        "encrypted": true,
+        "type": "call_update"
+      }
+    },
+    {
       "file": "event_call_end.bin",
       "kind": "event",
       "kind_byte": 2,
@@ -80,6 +91,32 @@
         "call_id": 7,
         "frame_count": 50,
         "reason": "terminator",
+        "timestamp_ms": 1700000001000,
+        "type": "call_end"
+      }
+    },
+    {
+      "file": "event_call_end_timeout.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 101,
+      "message": {
+        "call_id": 7,
+        "frame_count": 50,
+        "reason": "timeout",
+        "timestamp_ms": 1700000001000,
+        "type": "call_end"
+      }
+    },
+    {
+      "file": "event_call_end_displaced.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 103,
+      "message": {
+        "call_id": 7,
+        "frame_count": 50,
+        "reason": "displaced",
         "timestamp_ms": 1700000001000,
         "type": "call_end"
       }
