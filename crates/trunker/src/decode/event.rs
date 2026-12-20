@@ -6,6 +6,7 @@
 
 use std::time::SystemTime;
 
+use crate::call_processor::ClearTheAirEvent;
 use crate::call_stream::CallEvent;
 use crate::decode::cc_follow::{CcAcquired, CcLost};
 use crate::p25::error::P25Error;
@@ -79,6 +80,10 @@ pub enum DecoderEvent {
     /// A supergroup patch started, changed members or ended (#174), from
     /// the trunked decoder.
     Patch(PatchEvent),
+
+    /// A talkgroup's clear-the-air alert started or ended (#176), from the
+    /// trunked decoder.
+    ClearTheAir(ClearTheAirEvent),
 
     /// A periodic heartbeat for health monitoring.
     Heartbeat {

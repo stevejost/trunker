@@ -13,6 +13,7 @@ pub mod find;
 pub mod heartbeat;
 pub mod mos;
 pub mod quality;
+pub mod study;
 pub mod trunked;
 
 pub use control_channel::ControlChannelConfig;

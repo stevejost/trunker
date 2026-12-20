@@ -6,6 +6,7 @@
 
 use serde::Serialize;
 
+use crate::call_processor::ClearTheAirEvent;
 use crate::call_stream::EndedCallQuality;
 use crate::channel_manager::DroppedCall;
 use crate::decode::cc_follow::{CcAcquired, CcLost};
@@ -1619,6 +1620,43 @@ impl From<&PatchEvent> for PatchJson {
 pub fn patch_line(event: &PatchEvent) -> String {
     // Numbers and a static string: serialization cannot fail.
     serde_json::to_string(&PatchJson::from(event)).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Clear-the-air JSON (#176)
+// ---------------------------------------------------------------------------
+
+/// A `clear_the_air_started` or `clear_the_air_ended` line.
+#[derive(Debug, Serialize)]
+pub struct ClearTheAirJson {
+    /// Event type discriminator: the [`ClearTheAirEvent`]'s name.
+    #[serde(rename = "type")]
+    pub event_type: &'static str,
+    /// The talkgroup held clear.
+    pub talkgroup: u16,
+    /// Beeps heard in the alert: 1 when it starts, all of them when it
+    /// ends.
+    pub beeps: u32,
+    /// Seconds of signal since the decode began, to the millisecond.
+    pub stream_seconds: f64,
+}
+
+impl From<&ClearTheAirEvent> for ClearTheAirJson {
+    fn from(event: &ClearTheAirEvent) -> Self {
+        let change = event.change();
+        Self {
+            event_type: event.name(),
+            talkgroup: change.talkgroup.value(),
+            beeps: change.beeps,
+            stream_seconds: change.stream_time.as_millis() as f64 / MILLISECONDS_PER_SECOND,
+        }
+    }
+}
+
+/// Serialize a clear-the-air event to a single JSON line.
+pub fn clear_the_air_line(event: &ClearTheAirEvent) -> String {
+    // Numbers and a static string: serialization cannot fail.
+    serde_json::to_string(&ClearTheAirJson::from(event)).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -3305,6 +3343,29 @@ mod tests {
         );
         let ended = patch_line(&PatchEvent::Ended(change));
         assert!(ended.starts_with(r#"{"type":"patch_ended","#), "{ended}");
+    }
+
+    #[test]
+    fn clear_the_air_lines_have_the_documented_fields() {
+        use crate::call_processor::{ClearTheAirChange, ClearTheAirEvent};
+        use std::time::Duration;
+        let change = ClearTheAirChange {
+            talkgroup: TalkgroupId::new(4101),
+            beeps: 1,
+            stream_time: Duration::from_micros(12_345_678),
+        };
+        assert_eq!(
+            clear_the_air_line(&ClearTheAirEvent::Started(change.clone())),
+            r#"{"type":"clear_the_air_started","talkgroup":4101,"beeps":1,"stream_seconds":12.345}"#
+        );
+        let ended = clear_the_air_line(&ClearTheAirEvent::Ended(ClearTheAirChange {
+            beeps: 7,
+            ..change
+        }));
+        assert!(
+            ended.starts_with(r#"{"type":"clear_the_air_ended","talkgroup":4101,"beeps":7,"#),
+            "{ended}"
+        );
     }
 
     #[test]

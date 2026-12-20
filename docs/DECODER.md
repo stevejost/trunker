@@ -1249,6 +1249,33 @@ Each voice channel:
     (A TDU ends the call in CallStream; the channel may carry the next one.)
 ```
 
+### Call processors (#176)
+
+**Files:** `call_processor/mod.rs` (`CallProcessor`), `call_processor/clear_the_air.rs`
+
+A call processor is a plug-in shown every call event (start, 20 ms audio
+blocks, updates, end) as it is delivered, with the stream time (the
+channel manager's sample count over the sample rate, never the wall
+clock), and ticked at every channelizer block so a state can end when nothing
+arrives. It only observes: it cannot change a call or its audio. What it
+reports is printed as JSON lines and sent to the servers like patch
+events. Encrypted calls carry no audio here either.
+
+The one processor, `ClearTheAirDetector`, runs whenever audio is decoded.
+It recognises the console's clear-the-air beep, measured on SRRCS as a
+call of its own (27 frames, 0.54 s) holding one steady 688.2 Hz tone
+for 470 ms, sent every 10 s while the talkgroup is idle, with nothing in
+the grant to mark it. Each 20 ms block is Hann-windowed and its spectrum
+sampled every 10 Hz around the tone (Goertzel); a block is tone when the
+spectrum's peak is within ±20 Hz of 688.2 Hz and at least 60% of the
+block's energy lies within ±40 Hz of it (a pure tone gives 82.5%). A call
+is a beep when it has at most 60 blocks, at least 18 tone blocks, and
+tone in at least 80% of its non-silent blocks. A talkgroup's first beep
+starts its alert (`clear_the_air_started`); the alert ends
+(`clear_the_air_ended`) after 15 s with no beep and no call in progress
+on the talkgroup, or when the decoder stops. Beep calls stay ordinary
+calls.
+
 ---
 
 ## Control Channel Search (`p25 find`, #134)
