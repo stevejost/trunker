@@ -159,8 +159,9 @@ variant, so older peers skip it):
   and, later, commands such as retune (#25).
 
 **TypeScript types are generated from the Rust types** in `trunker-wire`
-(candidates to evaluate: ts-rs, or JSON Schema via schemars), checked in CI,
-so a protocol change is one PR that updates both sides.
+with ts-rs (decided 2026-12-20: a derive on the wire types, and a test that
+fails when the checked-in TypeScript is stale), so a protocol change is one
+PR that updates both sides.
 
 **Browser Opus decoding** needs a spike: WebCodecs `AudioDecoder` where the
 browser supports Opus in it, else a WASM decoder. The spike must cover
@@ -170,8 +171,9 @@ desktop Chromium, Safari on macOS and iOS, and Android WebView.
 
 ### Repository layout
 
-The clients live in this repository, in a pnpm workspace with Turborepo,
-next to the Cargo workspace:
+The clients live in this repository, in a plain pnpm workspace next to the
+Cargo workspace. Turborepo is left out until build times call for a cache
+(decided 2026-12-20):
 
 ```
 clients/
@@ -332,13 +334,14 @@ them, not just the clients:
 
 ## Toolchain impact
 
-- CLAUDE.md's gates gain `pnpm install`, `pnpm build` and `pnpm test` (Turbo
-  runs them for every package).
-- `--web` embeds the built `scanner-web` bundle. Proposed: a default-on
-  `web-ui` Cargo feature that embeds `clients/apps/scanner-web/dist` and
-  fails the build with a clear message if it is missing, so a Rust-only
-  build can turn the feature off. To decide: build it in CI, or check in
-  the `dist/`.
+- CLAUDE.md's gates gain `pnpm install`, `pnpm -r build` and `pnpm -r test`.
+- `--web` embeds the built `scanner-web` bundle through a `web-ui` Cargo
+  feature that embeds `clients/apps/scanner-web/dist` and fails the build
+  with a clear message if it is missing. Decided 2026-12-20: the feature is
+  **off by default** until scanner-web reaches parity with the vanilla page
+  (#253), so Rust-only, Windows and lab builds never need Node; it turns on
+  by default when the vanilla page retires. `dist/` is built, never checked
+  in.
 - `tools/web_mock.mjs` stays the no-radio development server: it serves
   synthetic calls over the new protocol.
 
@@ -356,6 +359,12 @@ another.
    (#245); TS types generated from wire (#246); wire over WebSocket with Opus
    on `--web` (#250); talkgroups, Investigate and reserved auth and profile
    messages in wire (#251).
+2b. **Signal debugger first (#203, maintainer, 2026-12-20).** The engine's
+   signal feed (below), then the debugger as the first React screen: it
+   needs no scanner logic, library or profiles, exercises the whole new
+   stack (wire over WebSocket, generated types, Vite), and feeds the
+   decoder work (#201). On the LAN it sits behind the hidden debug flag;
+   behind the gateway it is admin only (#258).
 3. **React scanner on the LAN:** `client-core` (#252); scanner-web at parity,
    retiring the vanilla page and web protocol v1 (#253); the `web-ui` Cargo
    feature (#254); the library UI with device storage (#255); the phone
@@ -368,7 +377,37 @@ another.
    profiles (#261); the Capacitor app (#184).
 6. **Desktop fat client** (Tauri, #263).
 7. **Later:** push notifications (#184 step 3), focus model hold-busting
-   (#177), archive (#189), signal page (#203).
+   (#177), archive (#189).
+
+## Signal debugger (#203)
+
+Decided with the maintainer, 2026-12-20, on the approved board
+(`docs/mockups/scanner-clients/SignalDebugger.dc.html`; the board's numbers
+and labels are illustrative, the engine's are the truth):
+
+- **Developer tuning never touches what listeners hear.** The knobs drive a
+  **shadow receiver**: a second receive chain for the inspected channel, fed
+  the same channelizer output, alive only while the panel is open. The page
+  shows live and shadow side by side (constellation, MER, frame classes).
+  Listeners keep the live receiver. Knob changes are session only and
+  logged, and the knobs appear only with the hidden debug flag; a default
+  changes only through a measured round on the gold recordings.
+- **SNR and MER are separate measurements.** SNR comes from the spectrum
+  (carrier against the noise floor around it); MER from the constellation
+  (symbol error vector). On simulcast the gap between them is the
+  diagnosis: high SNR with poor MER is multipath distortion (#201), low SNR
+  is a weak signal.
+- **Knob names and values come from the engine**, for the inspected
+  channel's loop profile (control or voice), not from the client.
+- **Frame classes** come from the decoder's own frame quality: clean,
+  corrected, repeated, fill and encrypted directly; *lost* is frames missed
+  in a sync loss; *muted* is frames the vocoder silenced after too many
+  repeats. Counted only while an admin subscribes (quality stays a debug
+  tool).
+- **The receiver log holds receiver events only**: nothing about a user's
+  library, and no unit IDs.
+- The feed costs nothing when nobody watches: off until subscribed, capped
+  rates, frames dropped for a lagging client.
 
 ## Open questions for the maintainer
 
