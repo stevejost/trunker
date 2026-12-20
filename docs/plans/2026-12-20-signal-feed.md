@@ -81,8 +81,9 @@ Binary only where the volume demands it. The payload is
 | 1 spectrum row | `columns × u8` | dBFS/Hz = `min_dbfs_hz + step_db·q`; −150 and 0.5, so 0 to 255 covers −150 to −22.5 dBFS/Hz; clamped at both ends |
 
 Scales of the inspect arrays, also exported as constants:
-- constellation `[I, Q]` as i8: CQPSK, 64 = the running mean magnitude of
-  the differential product (so the ring sits at 64 whatever the pulse);
+- constellation `[I, Q]` as i8: CQPSK, at the Costas output's phase and a
+  radius of the symbol amplitude `√|y·y*₋₁|`, 64 = its running mean (so
+  the ring sits at 64 whatever the pulse; #278 below);
   C4FM, I = 21 × soft level, Q = 0 (the client draws a level histogram);
 - eye traces: 11 samples as i8, 31 per level (±4 is ±124); `offset` is the
   decision instant's offset from the centre sample, in 1/100 IF sample.
@@ -484,3 +485,49 @@ Where the code departs from the text above:
   9.95 s (+4.3%); one band-only subscriber 9.88 s, so the spectrum is most
   of it. Max RSS 13.0 MB off, 13.6 MB subscribed for 60 s. The hour-long
   ring at RUSH load and a live run were not measured.
+
+## Constellation radius (#278)
+
+The point was `|p|/mean|p| · 64` at the decision's phase, with `p =
+y·y*₋₁` the differential product. `|p| = A₋₁·A`, amplitude squared, so a
+fade of 2 drew a point at 4× (and a 6 dB fade at 12 dB): voice channels,
+whose AGC holds through simulcast nulls on purpose (#201), streaked
+radially to the i8 clamp and the four clusters became an X.
+
+BAAA-B's CQPSK carries its information in the phase change between
+symbols (±45°, ±135°); the differential detector decides on the phase of
+`p` alone. The constellation should show that phase as it is decided, and
+the amplitude as the amplitude it is. Three options:
+
+- phase only (unit radius): exact for the decision, but a deep fade and a
+  clean symbol look alike, and the spread that tells noise from fading is
+  gone;
+- a wider span: still squared, only clipped later;
+- **the square root**, `√|p| = √(A₋₁·A)`: the geometric mean of the two
+  symbols' amplitudes, linear in amplitude. Chosen.
+
+The radius is `√|p|` over its running mean (1/256 per data symbol, about
+53 ms), times 64, at most 127, then projected at the Costas phase, so a
+point past the edge keeps its angle (the old per-axis clamp pulled it to
+a corner). Spread along the ring is phase error, the MER the decisions
+see; spread across it is relative amplitude error, half what the product
+showed. With white noise of rms σ per dimension and symbol, relative to
+the amplitude, the radial spread is about σ/√2 (the mean of two
+amplitudes' errors) and the angular spread about √2·σ radians (the
+difference of two phases' errors): a channel with noise alone draws
+clusters longer along the ring than across it, which is the differential
+detector's noise doubling, not an artefact. Flat fading adds across the ring
+only.
+
+Tests: the radius scales linearly (1.5× amplitude to 96 units, 0.5× to
+32) and a point far past the edge keeps its 22.5°; a CQPSK signal faded
+0.5–1.5 at 40 Hz through the pipeline draws four clusters within 10° of
+the diagonals, none clipped, with a radial spread equal to the symbols'
+amplitude spread (the product's is over 1.7× it); noise-free points sit
+within 2 units rms of the ideal (was 4).
+
+A/B on RUSH1M, paced, inspecting 852.575 MHz for the whole run (10,162
+points each; the same binary but for the mapping): radial spread 23.8 →
+12.4 units rms, 5th–95th percentile 28–105 → 43–84, points at the edge
+1.04% → 0.02%; 95th percentile off the diagonal 6.5° both. On 852.6875
+(busier, cleaner) 8.2 → 4.1 rms, none at the edge either way.

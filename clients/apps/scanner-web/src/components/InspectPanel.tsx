@@ -34,7 +34,7 @@ function Constellation(props: { store: SignalStore; inspect: SignalInspect }) {
       <canvas ref={ref} className="mx-auto block aspect-square w-full max-w-[300px] rounded-[10px]" role="img" aria-label="Symbol constellation of the inspected channel" />
       <p className="m-0 text-center text-xs text-zinc-400">
         {cqpsk
-          ? "π/4-DQPSK after the differential decoder: four points at ±45° and ±135°, on a ring of the running mean magnitude. Spread is noise and distortion."
+          ? "π/4-DQPSK after the differential decoder: four points at ±45° and ±135°, on a ring of the running mean amplitude. Spread along the ring is phase error, across it amplitude (fading, noise)."
           : "C4FM soft levels: a histogram of the decisions; the dashed lines are ±1 and ±3."}
       </p>
     </>

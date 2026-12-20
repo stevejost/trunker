@@ -26,7 +26,7 @@ export const FRAME_KIND = {
 /** Subtype byte of a spectrum row in a signal data payload. Receivers skip other subtypes. */
 export const SIGNAL_DATA_SPECTRUM = 1;
 
-/** CQPSK constellation scale: the running mean magnitude of the differential product. */
+/** CQPSK constellation scale: the running mean of the symbol amplitude √|y·y*₋₁| (linear in amplitude). */
 export const CONSTELLATION_UNIT = 64;
 
 /** C4FM constellation scale: units of I per soft level (Q is 0). */

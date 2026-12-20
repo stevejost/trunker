@@ -40,8 +40,10 @@ const STREAM_MS_BYTES: usize = 8;
 /// Size of the fixed signal data header: subtype + stream time.
 const SIGNAL_DATA_HEADER_BYTES: usize = SUBTYPE_BYTES + STREAM_MS_BYTES;
 
-/// Constellation scale for CQPSK: a point of the running mean magnitude
-/// of the differential product is this far from the origin.
+/// Constellation scale for CQPSK: a point is drawn at the square root of
+/// the differential product's magnitude (the geometric mean of two
+/// symbols' amplitudes, so linear in amplitude), and a point of the
+/// running mean of that root is this far from the origin.
 pub const CONSTELLATION_UNIT: i8 = 64;
 
 /// Constellation scale for C4FM: I is this many units per soft level

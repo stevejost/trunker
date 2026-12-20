@@ -50,9 +50,13 @@ const TRACE_HALF: usize = (EYE_SAMPLES_PER_TRACE as usize - 1) / 2;
 /// IF samples kept for the eye: a trace, its lag and room for the delay.
 const EYE_HISTORY: usize = 24;
 
-/// Weight of the newest magnitude in the running mean the CQPSK
-/// constellation is scaled by.
-const MAGNITUDE_SMOOTHING: f64 = 1.0 / 256.0;
+/// Weight of the newest amplitude in the running mean the CQPSK
+/// constellation is scaled by (about 53 ms of data symbols).
+const AMPLITUDE_SMOOTHING: f64 = 1.0 / 256.0;
+
+/// Farthest a constellation point is drawn from the origin, in units: the
+/// i8 range, so a clipped point keeps its angle.
+const MAX_RADIUS: f64 = i8::MAX as f64;
 
 /// The slicer's outer thresholds sit at ±2 levels while the outer
 /// symbols are at ±3: the deviation is 3/4 of the threshold spread.
@@ -259,8 +263,8 @@ pub(crate) struct SignalProbe {
     data: ScopeData,
     /// Data symbols seen.
     data_symbols: u64,
-    /// Running mean of the CQPSK product magnitude.
-    mean_magnitude: Option<f64>,
+    /// Running mean of the CQPSK symbol amplitude (see [`Self::point`]).
+    mean_amplitude: Option<f64>,
     /// The latest symbol's product (TP6), soft level (TP7) and loops.
     product: Complex<f32>,
     level: f32,
@@ -296,7 +300,7 @@ impl SignalProbe {
             modulation,
             data: ScopeData::default(),
             data_symbols: 0,
-            mean_magnitude: None,
+            mean_amplitude: None,
             product: Complex::default(),
             level: 0.0,
             costas_phase: 0.0,
@@ -380,16 +384,27 @@ impl SignalProbe {
     }
 
     /// The latest decision as a constellation point.
+    ///
+    /// CQPSK (#278): the angle is the soft level's, the Costas output's
+    /// phase. The radius is the symbol amplitude `√|y·y*₋₁|`, the
+    /// geometric mean of the two symbols' amplitudes: the differential
+    /// product's own magnitude is amplitude squared, which doubles every
+    /// fade or noise excursion in dB and drew a fading channel as a radial
+    /// X. Scaled by its running mean, the ring sits at
+    /// [`CONSTELLATION_UNIT`], and the radial spread is the relative
+    /// amplitude error while the angular spread is the phase error the
+    /// decisions see; a point beyond the i8 range is drawn at its edge on
+    /// its own angle.
     fn point(&mut self) -> [i8; 2] {
         match self.modulation {
             Modulation::C4fm => [quantize(self.level * f32::from(C4FM_LEVEL_UNIT)), 0],
             Modulation::Cqpsk => {
-                let magnitude = f64::from(self.product.norm());
-                let mean = self.mean_magnitude.get_or_insert(magnitude);
-                *mean += MAGNITUDE_SMOOTHING * (magnitude - *mean);
-                let scale = if *mean > 0.0 { magnitude / *mean } else { 0.0 };
+                let amplitude = f64::from(self.product.norm()).sqrt();
+                let mean = self.mean_amplitude.get_or_insert(amplitude);
+                *mean += AMPLITUDE_SMOOTHING * (amplitude - *mean);
+                let scale = if *mean > 0.0 { amplitude / *mean } else { 0.0 };
                 let angle = f64::from(self.level) * FRAC_PI_4;
-                let radius = scale * f64::from(CONSTELLATION_UNIT);
+                let radius = (scale * f64::from(CONSTELLATION_UNIT)).min(MAX_RADIUS);
                 [
                     quantize((radius * angle.cos()) as f32),
                     quantize((radius * angle.sin()) as f32),
@@ -551,20 +566,106 @@ mod tests {
             data.traces.len()
         );
         // Noise-free, the points still spread by the intersymbol
-        // interference the receive filter leaves in |product| (about 4
-        // units rms of 64), and the first points by the magnitude mean
+        // interference the receive filter leaves in the amplitude (about
+        // 2 units rms of 64), and the first points by the amplitude mean
         // still settling.
         let distances: Vec<f64> = data.points.iter().map(|&p| ideal_distance(p)).collect();
         let rms = (distances.iter().map(|d| d * d).sum::<f64>() / distances.len() as f64).sqrt();
-        assert!(rms < 5.0, "{rms}");
+        assert!(rms < 3.0, "{rms}");
         let worst = distances.iter().copied().fold(0.0, f64::max);
-        assert!(worst < 10.0, "{worst}");
+        assert!(worst < 6.0, "{worst}");
         for trace in &data.traces {
             assert_eq!(trace.samples.len(), usize::from(EYE_SAMPLES_PER_TRACE));
             let centre = f32::from(trace.samples[TRACE_HALF]) / f32::from(EYE_UNITS_PER_LEVEL);
             let nearest = (2.0 * (centre / 2.0).floor() + 1.0).clamp(-3.0, 3.0);
             assert!((centre - nearest).abs() < 0.2, "{centre}");
         }
+    }
+
+    /// The CQPSK point of a product of `amplitude` squared at soft level
+    /// `level`, from a probe settled on unit amplitude (#278).
+    fn settled_point(probe: &mut SignalProbe, amplitude: f32, level: f32) -> [i8; 2] {
+        probe.product = Complex::from_polar(amplitude * amplitude, level * FRAC_PI_4 as f32);
+        probe.level = level;
+        probe.point()
+    }
+
+    fn radius(point: [i8; 2]) -> f64 {
+        f64::from(point[0]).hypot(f64::from(point[1]))
+    }
+
+    /// #278: the radius is linear in the symbols' amplitude, not in the
+    /// product's magnitude (amplitude squared), and a point beyond the
+    /// i8 range keeps its angle.
+    #[test]
+    fn cqpsk_points_scale_with_amplitude_and_clip_on_their_angle() {
+        let mut probe = SignalProbe::new(Modulation::Cqpsk);
+        for _ in 0..2_000 {
+            settled_point(&mut probe, 1.0, 1.0);
+        }
+        assert_eq!(settled_point(&mut probe, 1.0, 1.0), [45, 45], "on the ring");
+        // 1.5× the amplitude, 2.25× the product: 1.5× the unit (the
+        // running mean moves by 1/256 of the step).
+        let point = settled_point(&mut probe, 1.5, -3.0);
+        assert!((radius(point) - 96.0).abs() < 1.0, "{point:?}");
+        assert!(point[0] < 0 && point[1] < 0, "−135°: {point:?}");
+        let point = settled_point(&mut probe, 0.5, 3.0);
+        assert!((radius(point) - 32.0).abs() < 1.0, "{point:?}");
+        // Far beyond the range, at a level between decisions: on the
+        // edge, on its own angle (22.5°), not squared into a corner.
+        let point = settled_point(&mut probe, 4.0, 0.5);
+        assert!((radius(point) - MAX_RADIUS).abs() < 1.0, "{point:?}");
+        let angle = f64::from(point[1]).atan2(f64::from(point[0])).to_degrees();
+        assert!((angle - 22.5).abs() < 0.5, "{angle}");
+    }
+
+    /// #278: a channel fading faster than its AGC (amplitude 0.5 to 1.5
+    /// at 40 Hz) still draws four clusters on the diagonals. The fade
+    /// spreads the points along the radius as far as the symbols'
+    /// amplitude moves, and the phase stays put; the product's magnitude
+    /// moves twice as far (it spread the points to the i8 edge: the X).
+    #[test]
+    fn a_fading_cqpsk_channel_draws_four_clusters() {
+        // 40 Hz at the pipeline tests' 48 kHz.
+        const FADE_PERIOD_SAMPLES: f64 = 1_200.0;
+        let mut pipeline = cqpsk_pipeline(None);
+        let mut probe = SignalProbe::new(Modulation::Cqpsk);
+        let (mut amplitudes, mut products) = (Moments::default(), Moments::default());
+        for (index, sample) in synthetic_frames().into_iter().enumerate() {
+            let fade = 1.0 + 0.5 * (TAU * index as f64 / FADE_PERIOD_SAMPLES).sin();
+            let before = probe.data_symbols;
+            pipeline.process_sample_probed(sample * fade as f32, &mut probe);
+            if probe.data_symbols > before {
+                let magnitude = f64::from(probe.product.norm());
+                amplitudes.add(magnitude.sqrt());
+                products.add(magnitude);
+            }
+        }
+        let relative = |moments: &Moments| moments.std().unwrap() / moments.mean().unwrap();
+        let points = probe.take().points;
+        assert!(points.len() > 20, "{}", points.len());
+        let mut radii = Moments::default();
+        for &point in &points {
+            let angle = f64::from(point[1]).atan2(f64::from(point[0])).to_degrees();
+            let off_diagonal = (angle.rem_euclid(90.0) - 45.0).abs();
+            assert!(off_diagonal < 10.0, "{point:?} at {angle}°");
+            assert!(radius(point) < 0.9 * MAX_RADIUS, "{point:?} clipped");
+            radii.add(radius(point));
+        }
+        let amplitude_spread = relative(&amplitudes);
+        assert!(
+            amplitude_spread > 0.15,
+            "the fade reaches the symbols: {amplitude_spread}"
+        );
+        let point_spread = relative(&radii);
+        assert!(
+            (point_spread / amplitude_spread - 1.0).abs() < 0.25,
+            "points {point_spread} vs amplitude {amplitude_spread}"
+        );
+        let mean = radii.mean().unwrap() / f64::from(CONSTELLATION_UNIT);
+        assert!((mean - 1.0).abs() < 0.15, "on the ring: {mean}");
+        let product_spread = relative(&products);
+        assert!(product_spread > 1.7 * amplitude_spread, "{product_spread}");
     }
 
     #[test]

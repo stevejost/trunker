@@ -1255,12 +1255,21 @@ the `--quality` reference.
     investigate buffer, the voice channels running.
 - **Inspect** (4 a second per inspected channel), from probe test points
   on the channel's own thread:
-  - constellation: every 19th data symbol, the Costas output `|y|·e^{jθ}`
-    rebuilt from TP6's product and TP7's level, normalised by its own
-    running mean `|y|` (64 units). The median radius is 64 by
+  - constellation: every 19th data symbol, the Costas output's phase θ
+    (TP7's level) at a radius of the symbol amplitude `√|y·y*₋₁|` (TP6's
+    product), normalised by its running mean over about 256 data symbols
+    (64 units). The product's own magnitude is the product of two
+    amplitudes, amplitude squared: it doubled every fade in dB and drew a
+    fading channel as a radial X (#278). The root is linear in amplitude,
+    so the spread along the ring is the phase error the decisions see and
+    the spread across it the amplitude's (fading, noise); a point past the
+    i8 range sits at its edge on its own angle. The ring is 64 by
     construction, so it shows the spread, not the level (the loops'
-    symbol level does). C4FM: the calibrated soft level × 21, outer
-    symbols at ±3.
+    symbol level does). On RUSH1M's 852.575 MHz voice channel the radial
+    spread fell from 23.8 to 12.4 units rms (5th to 95th percentile 28–105
+    to 43–84, 1.04% to 0.02% at the edge), the angular spread unchanged
+    (95th percentile 6.5° off the diagonal). C4FM: the calibrated soft
+    level × 21, outer symbols at ±3.
   - eye: every 49th data symbol, 11 samples of the lag-5 differential
     phase of the receive filter output (TP3) minus the Costas phase,
     centred on the Gardner's on-time sample, 31 units per level; C4FM: the
