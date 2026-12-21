@@ -47,8 +47,8 @@ const TIMESTAMP_MS: u64 = 1_700_000_000_000;
 ///
 /// Opus encoders are not bit-exact across builds and platforms, so the
 /// packet is kept here rather than encoded at test time. `p25`'s tests
-/// check that it decodes to 20 ms of tone; this crate stays free of
-/// libopus.
+/// check that it decodes to 20 ms of tone. (This crate's library stays
+/// free of libopus; only `tests/opus_fixtures.rs` uses it.)
 const TONE_OPUS_PACKET: [u8; 31] = [
     0x08, 0x83, 0x3e, 0xa4, 0x88, 0xb9, 0x4d, 0x68, 0x0c, 0xf2, 0x50, 0x32, 0x57, 0x05, 0x0d, 0x31,
     0x3b, 0xd3, 0x7b, 0xc7, 0xd9, 0x32, 0x01, 0x66, 0x23, 0xf5, 0xd5, 0xef, 0x5e, 0x57, 0x80,
