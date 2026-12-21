@@ -1,15 +1,18 @@
 # scanner-web
 
-trunker's React web client: Vite, React, TypeScript and Tailwind. It will
-hold the scanner (#253); so far it holds the Signal screen (#203) and
-the shared header. Design:
-`docs/plans/2026-12-20-scanner-clients-design.md`; the approved board is
-`docs/mockups/scanner-clients/SignalDebugger.dc.html`. The signal screen
-is documented in `docs/TUNING.md` ("Signal page") only.
+trunker's React web client: Vite, React, TypeScript and Tailwind. It
+holds the scanner (#253), its landing screen at `#/`, and the Signal
+screen (#203, admin only) at `#/signal`, under a shared header. Design:
+`docs/plans/2026-12-20-scanner-clients-design.md`; the approved boards
+are `docs/mockups/scanner-clients/ScannerDesktop.dc.html` and
+`SignalDebugger.dc.html`. The signal screen is documented in
+`docs/TUNING.md` ("Signal page") only.
 
-The page talks trunker-wire over a WebSocket on its own origin
-(`@trunker/client-core`'s connection, `@trunker/protocol`'s codec); the
-endpoint it opens is described in `docs/TUNING.md` too.
+The scanner runs client-core's `ScannerSession` on `/wire` (calls, Opus
+audio, talkgroups, Investigate) for the page's life; the Signal screen
+opens `/wire/signal` while it shows, as `docs/TUNING.md` describes. Both
+speak trunker-wire over a WebSocket on the page's own origin. On the LAN
+there is no login and the page runs as admin (`src/role.ts`).
 
 ## Build
 
@@ -25,6 +28,21 @@ cargo build --release -p p25 --features web-ui         # embeds dist/
 `/`). The `web-ui` feature is off by default, so builds without it never
 need Node; with it and no `dist/`, the build stops and names the command
 above.
+
+## Try it without a radio
+
+`tools/web_mock.mjs` serves the built app at `/app/` beside the vanilla
+page at `/`, with a loop of synthetic calls (an emergency, an encrypted
+call, a patch) on `/wire`:
+
+```bash
+pnpm -C clients --filter @trunker/scanner-web build
+node tools/web_mock.mjs --start-in 5    # http://127.0.0.1:8089/app/
+```
+
+Audio starts on Start audio. On `127.0.0.1` the page is a secure context
+and plays through an AudioWorklet; from another machine on plain http it
+falls back to a ScriptProcessorNode.
 
 ## Develop against a running engine
 
@@ -52,19 +70,27 @@ pnpm -C clients --filter @trunker/scanner-web test
 ```
 
 The tests use `node --test`, like the other packages: Node strips the
-types, so there is no test runner to install or configure. The screen's
-logic lives in plain `.ts` modules under `src/signal/` (message to state,
-waterfall memory, axis and mirror maths, knob grouping and sliders,
-refusals, frame classes, the log), which the tests drive with the
-engine's golden frames; the React components (`.tsx`, which Node cannot
-strip) only render that state. Vitest would add a second toolchain for no
-test that needs it.
+types, so there is no test runner to install or configure. The screens'
+logic lives in plain `.ts` modules: `src/scanner/` (what each panel shows,
+from client-core's Scanner; the store behind React), `src/audio/pull.ts`
+(the worklet's buffer sizes and the meter) and `src/signal/` (message to
+state, waterfall memory, axis and mirror maths, knob grouping and
+sliders, refusals, frame classes, the log). The tests drive them with a
+Scanner fed synthetic events, a fake socket and the engine's golden
+frames; the React components (`.tsx`, which Node cannot strip) only
+render that state. Vitest would add a second toolchain for no test that
+needs it.
 
 ## Layout
 
-- `src/signal/`: the pure logic; `store.ts` turns wire messages into the
-  view state and keeps the canvases' bounded buffers (waterfall tiers,
-  loop series, point trails).
-- `src/components/`: React components. Canvases redraw in an animation
-  frame when their data changes, never through a React render per point
-  (`canvas.ts`).
+- `src/scanner/`: the scanner's view (`view.ts`) and its store
+  (`store.ts`: the session, the output, a version for React).
+- `src/audio/`: the Web Audio output (`output.ts`) and its pure parts
+  (`pull.ts`).
+- `src/platform/`: the localStorage adapter for client-core's settings.
+- `src/signal/`: the signal screen's pure logic; `store.ts` turns wire
+  messages into the view state and keeps the canvases' bounded buffers
+  (waterfall tiers, loop series, point trails).
+- `src/components/`: React components; `scanner/` holds the scanner's.
+  Canvases and the level meter redraw in an animation frame, never
+  through a React render per point (`canvas.ts`).

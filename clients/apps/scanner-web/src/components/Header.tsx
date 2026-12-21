@@ -1,61 +1,74 @@
-// The shared header: logo, the system pill (the engine's system name,
-// the control channel and its NAC), the main navigation. Only the
-// Signal screen exists so far; the scanner's screens (#253, #255) show as
-// "coming soon".
+// The shared header: logo, the system pill, the main navigation and the
+// screen's own controls on the right. Scanner is the landing screen;
+// History jumps to its Recent calls; Library comes with #255; Signal is
+// admin only (#203).
 
-import { controlRow, controlSummary } from "../signal/table.ts";
-import type { SignalState } from "../signal/store.ts";
+import type { MouseEvent, ReactNode } from "react";
 
-const NAVIGATION = ["Scanner", "Library", "History"] as const;
+import { seesSignal } from "../role.ts";
+import type { Role } from "../role.ts";
+import { ROUTE_HREF } from "../routes.ts";
+import type { Route } from "../routes.ts";
 
-function statusWord(state: SignalState): { word: string; dot: string; pulse: boolean } {
-  if (state.connection.state !== "open") {
-    return { word: state.connection.state === "waiting" ? "Reconnecting" : "Connecting", dot: "bg-zinc-400", pulse: false };
-  }
-  if (state.paused) return { word: "Paused", dot: "bg-zinc-400", pulse: false };
-  if (state.feed !== "live") return { word: "Connected", dot: "bg-zinc-400", pulse: false };
-  return { word: "Live", dot: "bg-green-400", pulse: true };
+const LINK = "rounded-lg px-3.5 py-2 no-underline";
+const CURRENT = `${LINK} bg-line font-semibold text-zinc-50`;
+const OTHER = `${LINK} font-medium text-zinc-400 hover:text-zinc-50`;
+
+/** The logo: radio waves and the name. */
+function Logo() {
+  return (
+    <div className="flex items-center gap-2.5">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#F4F4F5" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="2" />
+        <path d="M8.5 8.5a5 5 0 0 0 0 7" />
+        <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+        <path d="M5.6 5.6a9 9 0 0 0 0 12.8" />
+        <path d="M18.4 5.6a9 9 0 0 1 0 12.8" />
+      </svg>
+      <span className="text-lg font-bold tracking-tight">trunker</span>
+    </div>
+  );
 }
 
-export function Header(props: { state: SignalState }) {
-  const { state } = props;
-  const status = statusWord(state);
-  const control = controlRow(state.table);
+/** The rounded pill beside the logo: a status dot, then the screen's content. */
+export function SystemPill(props: { dot: string; pulse: boolean; children: ReactNode }) {
+  return (
+    <div className="flex items-center gap-2 rounded-full border border-line bg-panel px-3 py-[5px]">
+      <span className={`h-2 w-2 flex-none rounded-full ${props.dot} ${props.pulse ? "live-dot" : ""}`} aria-hidden="true" />
+      {props.children}
+    </div>
+  );
+}
+
+export function Header(props: { route: Route; role: Role; pill: ReactNode; onHistory: () => void; children?: ReactNode }) {
+  const { route } = props;
+  const history = (event: MouseEvent<HTMLAnchorElement>) => {
+    event.preventDefault();
+    props.onHistory();
+  };
   return (
     <header className="flex flex-wrap items-center gap-5 border-b border-line bg-header px-6 py-3">
-      <div className="flex items-center gap-2.5">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#F4F4F5" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="2" />
-          <path d="M8.5 8.5a5 5 0 0 0 0 7" />
-          <path d="M15.5 8.5a5 5 0 0 1 0 7" />
-          <path d="M5.6 5.6a9 9 0 0 0 0 12.8" />
-          <path d="M18.4 5.6a9 9 0 0 1 0 12.8" />
-        </svg>
-        <span className="text-lg font-bold tracking-tight">trunker</span>
-      </div>
-      <div className="flex items-center gap-2 rounded-full border border-line bg-panel px-3 py-[5px]">
-        <span className={`h-2 w-2 rounded-full ${status.dot} ${status.pulse ? "live-dot" : ""}`} aria-hidden="true" />
-        {/* The engine's --system name, from info; servers before #280 send none. */}
-        <span className="font-semibold">{state.info?.system ? state.info.system.toUpperCase() : "trunker"}</span>
-        {/* Only the state is announced, not the figures that change every table. */}
-        <span className="text-zinc-400" role="status" aria-live="polite">
-          {status.word}
-        </span>
-        {control !== null && <span className="font-mono text-xs text-zinc-400">· {controlSummary(control)}</span>}
-      </div>
+      <Logo />
+      {props.pill}
       <nav aria-label="Main" className="flex gap-0.5">
-        {NAVIGATION.map((name) => (
-          <span key={name} aria-disabled="true" title="Coming soon" className="cursor-not-allowed rounded-lg px-3.5 py-2 font-medium text-zinc-600">
-            {name}
-            <span className="sr-only"> (coming soon)</span>
-          </span>
-        ))}
-        <a href="./" aria-current="page" className="rounded-lg bg-line px-3.5 py-2 font-semibold text-zinc-50 no-underline">
-          Signal
+        <a href={ROUTE_HREF.scanner} aria-current={route === "scanner" ? "page" : undefined} className={route === "scanner" ? CURRENT : OTHER}>
+          Scanner
         </a>
+        <span aria-disabled="true" title="Coming soon" className={`${LINK} cursor-not-allowed font-medium text-zinc-600`}>
+          Library
+          <span className="sr-only"> (coming soon)</span>
+        </span>
+        <a href={`${ROUTE_HREF.scanner}`} onClick={history} className={OTHER}>
+          History
+        </a>
+        {seesSignal(props.role) && (
+          <a href={ROUTE_HREF.signal} aria-current={route === "signal" ? "page" : undefined} className={route === "signal" ? CURRENT : OTHER}>
+            Signal
+          </a>
+        )}
       </nav>
       <div className="flex-1" />
-      <span className="rounded-md border border-edge px-2.5 py-1 text-xs font-semibold tracking-wider text-zinc-300">ADMIN ONLY</span>
+      {props.children}
     </header>
   );
 }

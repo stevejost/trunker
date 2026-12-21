@@ -55,7 +55,7 @@ The first target system is Sacramento SRRCS: P25 Phase 1, CQPSK simulcast, NAC 0
 - `clients/`: the TypeScript clients, a pnpm workspace (no Turborepo).
   - `packages/protocol`: types generated from `crates/wire` by ts-rs, the frame codec, and golden frames from the Rust side.
   - `packages/client-core`: what every client shares, without React or the DOM; the `/wire` connection and scanner session, the scanner logic ported from `scanner.js`, audio playout with the Opus decoders (libopus in WASM first, WebCodecs as fallback, #249), and settings storage (#252).
-  - `apps/scanner-web`: the React app (Vite, Tailwind); so far the signal debugger (#203). `p25` embeds its `dist/` with the `web-ui` feature.
+  - `apps/scanner-web`: the React app (Vite, Tailwind); the scanner (`#/`, #253) and the signal debugger (`#/signal`, #203). The vanilla page at `/` stays until the maintainer signs off on the React scanner. `p25` embeds its `dist/` with the `web-ui` feature.
 
 ## Build and test
 
