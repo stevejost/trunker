@@ -1,0 +1,260 @@
+// A scanner session: the vanilla page's app.js without the DOM (#252). It
+// joins one WireConnection, the Scanner, the replay AudioStore and the
+// ScannerAudio; loads and saves settings per system; keeps the audio on
+// the scanner's current call; and runs the scanner's clock (expiries once
+// a second, and the end of a Delay to the moment). The app renders from
+// `scanner` and `audio` whenever `onChange` fires, and calls the actions.
+
+import { AUDIO_FRAME_MS } from "@trunker/protocol";
+import type { AudioPacket, Event, Hello, Message } from "@trunker/protocol";
+
+import { ScannerAudio } from "../audio/scanner-audio.ts";
+import type { ScannerAudioOptions } from "../audio/scanner-audio.ts";
+import { WireConnection } from "../connection.ts";
+import type { Backoff, ConnectionStatus, SocketLike, SubscriptionCommand, Timers } from "../connection.ts";
+import type { KeyValueStorage } from "../platform/storage.ts";
+import { AudioStore } from "./audio-store.ts";
+import { UNNAMED_SYSTEM, helloSystem } from "./investigate.ts";
+import { Scanner } from "./scanner.ts";
+import type { ScannerCall } from "./scanner.ts";
+import { loadSettings, saveSettings } from "./settings.ts";
+
+/** How often expiries (avoids, Continue windows, the Delay) are checked, in ms. */
+export const TICK_MS = 1_000;
+
+/** Length of "Replay last 10 s", in blocks. */
+export const REPLAY_TAIL_BLOCKS = 10_000 / AUDIO_FRAME_MS;
+
+/**
+ * The scanner's audio subscription: every call. The scanner may switch to
+ * any call at once (priority, emergency, Listen) and Replay works for any
+ * clear call heard, as on web protocol v1, where every client got all audio.
+ */
+export const SCANNER_SUBSCRIPTION: SubscriptionCommand = { type: "subscribe_all" };
+
+/** What a session needs. */
+export type ScannerSessionOptions = {
+  /** The `/wire` URL. */
+  url: string;
+  /** Where settings are kept, per system. */
+  storage: KeyValueStorage;
+  /** Which of the hello's systems to follow; the first by default. */
+  system?: string;
+  /** Something changed: render. */
+  onChange?: () => void;
+  /** Each change of connection status. */
+  onStatus?: (status: ConnectionStatus) => void;
+  /** The local clock in epoch ms; `Date.now` by default. */
+  now?: () => number;
+  createSocket?: (url: string) => SocketLike;
+  timers?: Timers;
+  backoff?: Backoff;
+  random?: () => number;
+  /** Decoder creation and error reporting for the audio. */
+  audio?: ScannerAudioOptions;
+};
+
+const SYSTEM_TIMERS: Timers = {
+  set: (callback, ms) => setTimeout(callback, ms),
+  clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+/** One scanner on one connection. */
+export class ScannerSession {
+  readonly scanner = new Scanner();
+  readonly store = new AudioStore();
+  readonly audio: ScannerAudio;
+  readonly connection: WireConnection;
+  /** The system followed, as the last hello named it; null before any hello. */
+  systemName: string | null = null;
+  readonly #options: ScannerSessionOptions;
+  readonly #timers: Timers;
+  readonly #now: () => number;
+  /** The system name events must carry: the one followed, or null to take any (an older server). */
+  #eventSystem: string | null = null;
+  #tickTimer: unknown = null;
+  #waitTimer: unknown = null;
+
+  constructor(options: ScannerSessionOptions) {
+    this.#options = options;
+    this.#timers = options.timers ?? SYSTEM_TIMERS;
+    this.#now = options.now ?? Date.now;
+    this.audio = new ScannerAudio(this.store, options.audio);
+    this.audio.onClipEnd = () => this.#changed();
+    this.connection = new WireConnection({
+      url: options.url,
+      onMessage: (message) => this.#message(message),
+      onStatus: (status) => this.#status(status),
+      subscription: SCANNER_SUBSCRIPTION,
+      ...pick(options, ["createSocket", "timers", "backoff", "random"]),
+    });
+    this.scanner.settings = loadSettings(options.storage, null);
+  }
+
+  /** Connect, and start the scanner's clock. */
+  start(): void {
+    this.connection.start();
+    this.#scheduleTick();
+  }
+
+  /** Disconnect, stop the clock and silence the audio. */
+  stop(): void {
+    this.connection.stop();
+    this.#clearTimer(this.#tickTimer);
+    this.#clearTimer(this.#waitTimer);
+    this.#tickTimer = null;
+    this.#waitTimer = null;
+    this.audio.close();
+  }
+
+  /** Run a user action on the scanner (given the local time), then save settings, re-sync audio and render. */
+  act(action: (now: number) => void): void {
+    action(this.#now());
+    this.#save();
+    this.#changed();
+  }
+
+  /** The app's audio output started or stopped (e.g. the AudioContext's state changed). */
+  setAudioRunning(running: boolean): void {
+    this.audio.running = running;
+    this.#changed();
+  }
+
+  /** Ask the server to save `call`'s conversation (#236); the reply updates `scanner.investigation`. */
+  investigate(call: ScannerCall | null): void {
+    if (!call || !this.connection.ready || this.scanner.askInvestigate(call) === null) return;
+    this.connection
+      .investigate(call.id)
+      .then(
+        (reply) => this.scanner.handleInvestigateReply(reply),
+        () => {
+          // The connection closed first; the disconnect forgot the request.
+        },
+      )
+      .finally(() => this.#changed());
+    this.#changed();
+  }
+
+  /** Replay one recent call by key; false when there is nothing to play. */
+  replayCall(key: string): boolean {
+    return this.#replay(this.store.forCall(key));
+  }
+
+  /** Replay the last 10 s heard on a talkgroup; false when there is nothing to play. */
+  replayTalkgroup(talkgroup: number): boolean {
+    return this.#replay(this.store.lastOfTalkgroup(talkgroup, REPLAY_TAIL_BLOCKS));
+  }
+
+  #replay(blocks: Float32Array[]): boolean {
+    const playing = this.audio.playClip(blocks);
+    if (playing) this.#changed();
+    return playing;
+  }
+
+  #message(message: Message): void {
+    if (message.kind === "hello") this.#hello(message.hello);
+    else if (message.kind === "event") this.#event(message.event);
+    else if (message.kind === "audio") this.#audioPacket(message.audio);
+  }
+
+  #hello(hello: Hello): void {
+    const system = helloSystem(hello, this.#options.system);
+    this.#eventSystem = system?.name ?? this.#options.system ?? null;
+    this.scanner.setInvestigate(system);
+    const name = this.#eventSystem || UNNAMED_SYSTEM;
+    if (name !== this.systemName) {
+      this.systemName = name;
+      this.scanner.settings = loadSettings(this.#options.storage, name);
+    }
+    this.#changed();
+  }
+
+  #event(event: Event): void {
+    if (event.type === "talkgroups") {
+      if (!this.#ours(event.system)) return;
+      this.scanner.addTalkgroups(event);
+    } else {
+      // Call events matter; an investigate_reply is answered through
+      // WireConnection.investigate, and the rest are not the scanner's.
+      if (event.type === "call_start" && !this.#ours(event.system)) return;
+      if (!this.scanner.handleEvent(event, this.#now())) return;
+      if (event.type === "call_end") void this.audio.endCall(event.call_id);
+    }
+    this.#changed();
+  }
+
+  /** Whether an event of `system` is for this scanner: any, when the hello named none. */
+  #ours(system: string): boolean {
+    return this.#eventSystem === null || system === this.#eventSystem;
+  }
+
+  #audioPacket(packet: AudioPacket): void {
+    const call = this.scanner.audioCall(packet.call_id);
+    if (call !== null) this.audio.packet(call, packet.data);
+  }
+
+  #status(status: ConnectionStatus): void {
+    if (status.state === "open") {
+      this.scanner.resetCalls(); // the server replays the calls in progress
+    } else if (status.state === "waiting" || status.state === "stopped") {
+      this.scanner.resetCalls();
+      this.scanner.setInvestigate(null);
+      void this.audio.endAll(); // what is queued plays out
+    }
+    this.#options.onStatus?.(status);
+    if (status.state !== "connecting") this.#changed();
+  }
+
+  /** Match the audio's live call to the scanner's current call. */
+  #syncAudio(): void {
+    if (this.audio.clip !== null) return;
+    const want = this.scanner.currentId;
+    const have = this.audio.liveCallId;
+    if (want === have) return;
+    if (have !== null && !this.scanner.calls.has(have)) this.audio.finishLive();
+    else this.audio.stopLive();
+    if (want !== null) this.audio.startLive(want);
+  }
+
+  #changed(): void {
+    this.#syncAudio();
+    this.#scheduleWaitEnd();
+    this.#options.onChange?.();
+  }
+
+  #save(): void {
+    saveSettings(this.#options.storage, this.systemName, this.scanner.settings);
+  }
+
+  #tick(): void {
+    if (this.scanner.tick(this.#now())) this.#save();
+    this.#changed();
+    this.#scheduleTick();
+  }
+
+  #scheduleTick(): void {
+    this.#clearTimer(this.#tickTimer);
+    this.#tickTimer = this.#timers.set(() => this.#tick(), TICK_MS);
+  }
+
+  /** Re-select the moment a Delay runs out, rather than on the next tick. */
+  #scheduleWaitEnd(): void {
+    this.#clearTimer(this.#waitTimer);
+    this.#waitTimer = null;
+    const wait = this.scanner.wait;
+    if (wait === null || this.scanner.current() !== null) return;
+    const delay = Math.max(0, wait.until - this.#now());
+    this.#waitTimer = this.#timers.set(() => this.act((now) => this.scanner.tick(now)), delay);
+  }
+
+  #clearTimer(handle: unknown): void {
+    if (handle !== null) this.#timers.clear(handle);
+  }
+}
+
+/** The entries of `source` named in `keys` that are set: for optional options under exactOptionalPropertyTypes. */
+function pick<T extends object, K extends keyof T>(source: T, keys: readonly K[]): Partial<Pick<T, K>> {
+  const out: Partial<Pick<T, K>> = {};
+  for (const key of keys) if (source[key] !== undefined) out[key] = source[key];
+  return out;
+}

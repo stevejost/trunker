@@ -10,6 +10,7 @@ import { encodeFrame, FRAME_KIND } from "@trunker/protocol";
 import type { Message } from "@trunker/protocol";
 
 import {
+  INVESTIGATE_UNSUPPORTED,
   CLOSE_PROTOCOL_ERROR,
   CLOSE_SERVER_SILENT,
   CONNECT_TIMEOUT_MS,
@@ -20,7 +21,9 @@ import {
   backoffDelay,
   wireUrl,
 } from "../src/index.ts";
-import type { ConnectionStatus, SocketLike, Timers } from "../src/index.ts";
+import type { ConnectionStatus, SubscriptionCommand } from "../src/index.ts";
+
+import { FakeServer, FakeSocket, FakeTimers, sentCommands } from "./fakes.ts";
 
 const FIXTURES = join(import.meta.dirname, "..", "..", "protocol", "fixtures");
 
@@ -28,66 +31,6 @@ const FIXTURES = join(import.meta.dirname, "..", "..", "protocol", "fixtures");
 function fixture(name: string): ArrayBuffer {
   const bytes = readFileSync(join(FIXTURES, name));
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length);
-}
-
-class FakeSocket implements SocketLike {
-  binaryType = "blob";
-  readyState = 0;
-  sent: Uint8Array[] = [];
-  closed: { code: number | undefined; reason: string | undefined } | null = null;
-  onopen: ((event: unknown) => void) | null = null;
-  onmessage: ((event: { data: unknown }) => void) | null = null;
-  onclose: ((event: { code: number; reason: string }) => void) | null = null;
-  onerror: ((event: unknown) => void) | null = null;
-  readonly url: string;
-
-  constructor(url: string) {
-    this.url = url;
-  }
-  send(data: Uint8Array): void {
-    this.sent.push(data);
-  }
-  close(code?: number, reason?: string): void {
-    this.closed = { code, reason };
-    this.readyState = 3;
-  }
-  open(): void {
-    this.readyState = 1;
-    this.onopen?.({});
-  }
-  receive(data: unknown): void {
-    this.onmessage?.({ data });
-  }
-  serverClose(code: number): void {
-    this.readyState = 3;
-    this.onclose?.({ code, reason: "" });
-  }
-}
-
-/** Timers run by hand: `advance` fires what is due, in order. */
-class FakeTimers implements Timers {
-  now = 0;
-  #next = 1;
-  #pending = new Map<number, { at: number; callback: () => void }>();
-  set(callback: () => void, ms: number): unknown {
-    const handle = this.#next++;
-    this.#pending.set(handle, { at: this.now + ms, callback });
-    return handle;
-  }
-  clear(handle: unknown): void {
-    this.#pending.delete(handle as number);
-  }
-  advance(ms: number): void {
-    const until = this.now + ms;
-    for (;;) {
-      const due = [...this.#pending.entries()].filter(([, timer]) => timer.at <= until).sort((a, b) => a[1].at - b[1].at)[0];
-      if (due === undefined) break;
-      this.#pending.delete(due[0]);
-      this.now = due[1].at;
-      due[1].callback();
-    }
-    this.now = until;
-  }
 }
 
 function harness() {
@@ -233,5 +176,101 @@ describe("WireConnection", () => {
     socket(1).serverClose(1000);
     assert.equal(messages.length, 0);
     assert.equal(statuses.at(-1)?.state, "stopped");
+  });
+});
+
+describe("WireConnection subscriptions and investigate (#252)", () => {
+  const SYSTEM = { name: "Synthetic", investigate: { window_s: 60 } };
+
+  function served(subscription?: SubscriptionCommand) {
+    const server = new FakeServer([SYSTEM]);
+    const timers = new FakeTimers();
+    const messages: Message[] = [];
+    const connection = new WireConnection({
+      url: "ws://scanner.lan/wire",
+      onMessage: (message) => messages.push(message),
+      createSocket: server.createSocket,
+      timers,
+      random: () => 0.999_999,
+      ...(subscription === undefined ? {} : { subscription }),
+    });
+    connection.start();
+    return { server, timers, messages, connection };
+  }
+
+  it("sends its subscription after every hello, and nothing without one", () => {
+    const { server, timers, connection } = served({ type: "subscribe_all" });
+    server.socket.open();
+    assert.deepEqual(server.commands(), [], "nothing before the hello");
+    assert.equal(connection.ready, false);
+    server.accept();
+    assert.equal(connection.ready, true);
+    assert.deepEqual(server.commands(), [{ type: "subscribe_all" }]);
+    server.drop();
+    assert.equal(connection.ready, false);
+    timers.advance(DEFAULT_BACKOFF.initialMs);
+    server.accept();
+    assert.equal(server.sockets.length, 2);
+    assert.deepEqual(server.commands(), [{ type: "subscribe_all" }], "resubscribed after the reconnect");
+
+    const quiet = served();
+    quiet.server.accept();
+    assert.deepEqual(quiet.server.commands(), [], "a signal-only client subscribes to nothing");
+  });
+
+  it("subscribe changes the subscription now and for every reconnect", () => {
+    const { server, timers, connection } = served({ type: "subscribe_all" });
+    const targets: SubscriptionCommand = { type: "subscribe", targets: [{ system: "Synthetic", talkgroup: 4101 }] };
+    connection.subscribe(targets);
+    assert.deepEqual(sentCommands(server.socket), [], "not sent before the hello");
+    server.accept();
+    assert.deepEqual(server.commands(), [targets]);
+    connection.subscribe({ type: "subscribe_all" });
+    assert.deepEqual(server.commands(), [targets, { type: "subscribe_all" }]);
+    server.drop();
+    timers.advance(DEFAULT_BACKOFF.initialMs);
+    server.accept();
+    assert.deepEqual(server.commands(), [{ type: "subscribe_all" }]);
+  });
+
+  it("retryNow reconnects at once with the backoff reset, only while waiting", () => {
+    const { server, timers, connection } = served();
+    connection.retryNow();
+    assert.equal(server.sockets.length, 1, "not while connecting");
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      server.drop();
+      timers.advance(backoffDelay(attempt, DEFAULT_BACKOFF, () => 0.999_999));
+    }
+    server.drop();
+    connection.retryNow();
+    assert.equal(server.sockets.length, 6);
+    server.drop();
+    timers.advance(DEFAULT_BACKOFF.initialMs);
+    assert.equal(server.sockets.length, 7, "the next delay starts from the first again");
+  });
+
+  it("investigate resolves with the reply for its own call", async () => {
+    const { server, connection, messages } = served();
+    server.accept();
+    const first = connection.investigate(7);
+    const second = connection.investigate(8);
+    assert.deepEqual(server.commands(), [{ type: "investigate", call_id: 7 }, { type: "investigate", call_id: 8 }]);
+    server.send({ type: "investigate_reply", call_id: 8, accepted: false, reason: "busy" });
+    server.send({ type: "investigate_reply", call_id: 7, accepted: true, bundle: "b7", talkgroup: 4101 });
+    assert.deepEqual(await second, { call_id: 8, accepted: false, reason: "busy" });
+    assert.deepEqual(await first, { call_id: 7, accepted: true, bundle: "b7", talkgroup: 4101 });
+    assert.equal(messages.filter((m) => m.kind === "event").length, 2, "replies still reach onMessage");
+  });
+
+  it("investigate is refused by a server without the command, and fails when the socket goes", async () => {
+    const { server, connection } = served();
+    await assert.rejects(connection.investigate(7), /not connected/);
+    server.accept();
+    const unsupported = connection.investigate(7);
+    server.send({ type: "unsupported", command: "investigate" });
+    assert.deepEqual(await unsupported, { call_id: 7, accepted: false, reason: INVESTIGATE_UNSUPPORTED });
+    const pending = connection.investigate(9);
+    server.drop();
+    await assert.rejects(pending, /closed before the reply/);
   });
 });
