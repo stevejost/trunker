@@ -2,12 +2,13 @@
 // (later the gateway), one trunker-wire frame per binary message, decoded
 // with @trunker/protocol. It reconnects with backoff, and calls a server
 // dead when no frame (not even the 15 s heartbeat) arrives for two
-// heartbeats. What to send after each `hello` is the caller's: a reconnect
-// is a fresh connection, so the caller subscribes again. #252 grows this
-// module (resubscription, audio); keep it free of React and the DOM.
+// heartbeats. A reconnect is a fresh connection, so the audio subscription
+// given (`subscription`, `subscribe`) is sent again after every `hello`.
+// `investigate` pairs a save request with its reply by call id (#252).
+// Keep it free of React and the DOM.
 
 import { HEARTBEAT_INTERVAL_MS, PROTOCOL_NAME, decodeFrame, encodeCommand, frameFromMessage } from "@trunker/protocol";
-import type { Command, Message } from "@trunker/protocol";
+import type { Command, Event, InvestigateReply, Message } from "@trunker/protocol";
 
 /** Close code for a normal close (RFC 6455 §7.4.1). */
 export const CLOSE_NORMAL = 1000;
@@ -79,6 +80,12 @@ export type Timers = {
   clear(handle: unknown): void;
 };
 
+/** The commands that choose which calls' audio a connection gets. */
+export type SubscriptionCommand = Extract<Command, { type: "subscribe" | "subscribe_all" }>;
+
+/** The reason given when a server answers `investigate` with `unsupported`. */
+export const INVESTIGATE_UNSUPPORTED = "this server cannot save conversations";
+
 /** What a connection needs. */
 export type ConnectionOptions = {
   /** The `ws:` or `wss:` URL of `/wire` or `/wire/signal`. */
@@ -93,6 +100,17 @@ export type ConnectionOptions = {
   backoff?: Backoff;
   /** Jitter source in [0, 1). */
   random?: () => number;
+  /**
+   * The audio subscription to send after every `hello`; none by default
+   * (the signal-only endpoint takes none). Change it with `subscribe`.
+   */
+  subscription?: SubscriptionCommand;
+};
+
+/** One `investigate` waiting for its reply. */
+type PendingInvestigate = {
+  resolve: (reply: InvestigateReply) => void;
+  reject: (error: Error) => void;
 };
 
 const SYSTEM_TIMERS: Timers = {
@@ -127,10 +145,20 @@ export class WireConnection {
   #retry: unknown = null;
   #watchdog: unknown = null;
   #stopped = true;
+  #helloSeen = false;
+  #subscription: SubscriptionCommand | null;
+  /** Investigate requests sent on this socket, by call id, oldest first. */
+  #investigations = new Map<number, PendingInvestigate[]>();
 
   constructor(options: ConnectionOptions) {
     this.#options = options;
     this.#timers = options.timers ?? SYSTEM_TIMERS;
+    this.#subscription = options.subscription ?? null;
+  }
+
+  /** Whether the socket is open and its server has said hello. */
+  get ready(): boolean {
+    return this.#helloSeen && this.#socket?.readyState === SOCKET_OPEN;
   }
 
   /** Open the connection; it reconnects by itself until `stop`. */
@@ -148,7 +176,44 @@ export class WireConnection {
     const socket = this.#socket;
     this.#socket = null;
     socket?.close(CLOSE_NORMAL, "client stopped");
+    this.#socketGone();
     this.#status({ state: "stopped" });
+  }
+
+  /**
+   * While waiting to reconnect, try again now with the backoff reset: a
+   * phone that wakes up should not sit out the delay it built up asleep.
+   */
+  retryNow(): void {
+    if (this.#stopped || this.#retry === null) return;
+    this.#clearRetry();
+    this.#failures = 0;
+    this.#open();
+  }
+
+  /**
+   * Choose which calls' audio to get: sent now when the server has said
+   * hello, and again after every reconnect.
+   */
+  subscribe(command: SubscriptionCommand): void {
+    this.#subscription = command;
+    if (this.ready) this.send(command);
+  }
+
+  /**
+   * Ask the server to save the conversation of call `callId` (#236). Resolves
+   * with its `investigate_reply` for that call (also passed to `onMessage`);
+   * rejects when the request cannot be sent or the socket closes first.
+   */
+  investigate(callId: number): Promise<InvestigateReply> {
+    if (!this.ready || !this.send({ type: "investigate", call_id: callId })) {
+      return Promise.reject(new Error("not connected"));
+    }
+    return new Promise((resolve, reject) => {
+      const waiting = this.#investigations.get(callId) ?? [];
+      waiting.push({ resolve, reject });
+      this.#investigations.set(callId, waiting);
+    });
   }
 
   /** Send a command; false (and nothing sent) unless the socket is open. */
@@ -165,6 +230,7 @@ export class WireConnection {
     const socket = (this.#options.createSocket ?? openWebSocket)(this.#options.url);
     socket.binaryType = "arraybuffer";
     this.#socket = socket;
+    this.#helloSeen = false;
     this.#armWatchdog(CONNECT_TIMEOUT_MS, `not open after ${CONNECT_TIMEOUT_MS / 1000} s`);
     socket.onopen = () => {
       if (socket !== this.#socket) return;
@@ -177,6 +243,7 @@ export class WireConnection {
     socket.onclose = (event) => {
       if (socket !== this.#socket) return;
       this.#socket = null;
+      this.#socketGone();
       this.#retryLater(`closed with code ${event.code}${event.reason ? `: ${event.reason}` : ""}`);
     };
     socket.onerror = () => {
@@ -205,8 +272,44 @@ export class WireConnection {
       // Only a server that answers resets the backoff, so one that
       // accepts and hangs up at once is not hammered.
       this.#failures = 0;
+      this.#helloSeen = true;
+      if (this.#subscription !== null) this.send(this.#subscription);
+    } else if (message.kind === "event") {
+      this.#answerInvestigate(message.event);
     }
     this.#options.onMessage(message);
+  }
+
+  /**
+   * Settle the `investigate` an event answers: an `investigate_reply` names
+   * its call; an `unsupported` one answers the oldest request (a server
+   * answers commands in order).
+   */
+  #answerInvestigate(event: Event): void {
+    if (event.type === "investigate_reply") {
+      const { type: _type, ...reply } = event;
+      this.#takeInvestigate(event.call_id)?.resolve(reply);
+    } else if (event.type === "unsupported" && event.command === "investigate") {
+      const [callId] = this.#investigations.keys();
+      if (callId === undefined) return;
+      this.#takeInvestigate(callId)?.resolve({ call_id: callId, accepted: false, reason: INVESTIGATE_UNSUPPORTED });
+    }
+  }
+
+  /** Remove and return the oldest request waiting for call `callId`. */
+  #takeInvestigate(callId: number): PendingInvestigate | undefined {
+    const waiting = this.#investigations.get(callId);
+    const first = waiting?.shift();
+    if (waiting?.length === 0) this.#investigations.delete(callId);
+    return first;
+  }
+
+  /** The socket is gone: no reply to a request sent on it will come. */
+  #socketGone(): void {
+    this.#helloSeen = false;
+    const waiting = [...this.#investigations.values()].flat();
+    this.#investigations.clear();
+    for (const request of waiting) request.reject(new Error("the connection closed before the reply"));
   }
 
   /** Close the current socket ourselves and schedule a retry. */
@@ -214,6 +317,7 @@ export class WireConnection {
     const socket = this.#socket;
     this.#socket = null;
     socket?.close(code, reason.slice(0, 120));
+    this.#socketGone();
     this.#retryLater(reason);
   }
 
