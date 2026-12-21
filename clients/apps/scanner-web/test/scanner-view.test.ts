@@ -16,7 +16,7 @@ import { LAN_ROLE, mayInvestigate, seesSignal } from "../src/role.ts";
 import { routeOf } from "../src/routes.ts";
 import {
   NOT_IN_TABLE,
-  activeRows,
+  activeRow,
   activeSummary,
   avoidRows,
   callStatus,
@@ -181,11 +181,11 @@ describe("Now playing", () => {
 describe("Active now", () => {
   it("labels an encrypted call silent and never offers Listen on it", () => {
     const scanner = scannerWith(start(1, 4101, T0), start(2, 4102, T0, { encrypted: true }));
-    const rows = activeRows(scanner, T0, false);
-    const encrypted = rows.find((row) => row.call.id === 2);
-    assert.deepEqual(encrypted?.status, { text: "Encrypted · no audio", tone: "encrypted" });
-    assert.equal(encrypted?.canListen, false);
-    assert.equal(activeSummary(rows.map((row) => row.call)), "2 calls · 1 encrypted");
+    const encrypted = activeRow(scanner, scanner.calls.get(2)!, T0, false);
+    assert.deepEqual(encrypted.status, { text: "Encrypted · no audio", tone: "encrypted" });
+    assert.equal(encrypted.canListen, false);
+    assert.equal(activeSummary([...scanner.calls.values()]), "2 · 1 encrypted");
+    assert.equal(activeSummary([scanner.calls.get(1)!]), "1 call");
   });
 
   it("says why each other call is not playing", () => {
@@ -208,17 +208,9 @@ describe("Active now", () => {
     assert.equal(status(1), "Skipped");
   });
 
-  it("puts emergencies first, then the playing call, then those waiting, then the rest", () => {
-    const scanner = scannerWith(start(1, 4101, T0), start(2, 5201, T0 + 1), start(3, 4102, T0 + 2, { encrypted: true }), start(4, 6101, T0 + 3));
-    scanner.listen(2, T0);
-    scanner.handleEvent(start(5, 6301, T0 + 4, { emergency: true, encrypted: true }), T0);
-    const order = activeRows(scanner, T0, false).map((row) => row.call.id);
-    assert.deepEqual(order, [5, 2, 1, 4, 3]);
-  });
-
   it("shows units only as the server sent them", () => {
     const scanner = scannerWith(start(1, 4101, T0), start(2, 5201, T0, { source: null }));
-    const subs = activeRows(scanner, T0, false).map((row) => row.sub);
+    const subs = [...scanner.calls.values()].map((call) => activeRow(scanner, call, T0, false).sub);
     assert.deepEqual(subs, ["Sheriff · Law Dispatch · unit 1001", "Fire · Fire Dispatch"]);
   });
 });

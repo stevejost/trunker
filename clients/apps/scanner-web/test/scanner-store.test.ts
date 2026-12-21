@@ -13,6 +13,8 @@ import { FRAME_KIND, encodeFrame } from "@trunker/protocol";
 import type { Event, Hello } from "@trunker/protocol";
 
 import { PeakHold } from "../src/audio/pull.ts";
+import { LAYOUT_KEY } from "../src/scanner/layout.ts";
+import { ENDED_CARD_MS } from "../src/scanner/slots.ts";
 import { ScannerStore } from "../src/scanner/store.ts";
 import type { Output } from "../src/scanner/store.ts";
 
@@ -216,5 +218,43 @@ describe("the scanner store", () => {
     assert.equal(store.status.state, "connecting");
     assert.notDeepEqual(store.status, opened);
     assert.equal(store.retryAt, null);
+  });
+
+  it("keeps every active call's place when another one starts to play or ends, and through a reconnect", () => {
+    const { store, socket, clock } = rig();
+    const places = () => store.slots.slots.map((slot) => (slot.endedAt === null ? slot.call.id : "ended"));
+    const end = (callId: number): Event => ({ type: "call_end", call_id: callId, reason: "terminator", frame_count: 1, timestamp_ms: T0 });
+    socket().open();
+    socket().frame(FRAME_KIND.hello, hello);
+    for (const id of [1, 2, 3]) socket().frame(FRAME_KIND.event, callStart(id, 4100 + id));
+    store.act((now) => store.session.scanner.listen(3, now));
+    assert.deepEqual(places(), [1, 2, 3]);
+    socket().frame(FRAME_KIND.event, end(1));
+    assert.deepEqual(places(), ["ended", 2, 3]);
+    clock.advance(ENDED_CARD_MS);
+    socket().frame(FRAME_KIND.event, callStart(4, 4104));
+    assert.deepEqual(places(), [4, 2, 3]);
+
+    socket().serverClose();
+    clock.advance(10 * ENDED_CARD_MS); // however long the outage, a lost connection ends no call
+    assert.equal(store.connected, false);
+    assert.deepEqual(places(), [4, 2, 3]);
+    store.retryNow();
+    socket().open();
+    socket().frame(FRAME_KIND.hello, hello);
+    // Call 3 ended meanwhile, so the replay leaves it out.
+    for (const id of [2, 4]) socket().frame(FRAME_KIND.event, callStart(id, 4100 + id));
+    assert.deepEqual(places(), [4, 2, "ended"]);
+  });
+
+  it("remembers which panels are collapsed", () => {
+    const { store, storage, renders } = rig();
+    const before = renders();
+    store.setOpen("recent", false);
+    assert.ok(renders() > before);
+    assert.deepEqual(JSON.parse(storage.get(LAYOUT_KEY) ?? "null"), ["timing", "recent"]);
+    const again = rig(storage).store.layout;
+    assert.equal(again.isOpen("recent"), false);
+    assert.equal(again.isOpen("lists"), true);
   });
 });

@@ -176,6 +176,9 @@ function AvoidMenu(props: { name: string | null; onPick: (key: string) => void }
   );
 }
 
+/** Titles longer than this, in characters, do not fit the panel at full size. */
+const LONG_TITLE = 20;
+
 const SELECTED = "border border-zinc-50 bg-zinc-50 text-zinc-950";
 const UNSELECTED = "border border-edge bg-line text-zinc-100 hover:border-zinc-500";
 
@@ -247,13 +250,17 @@ export function NowPlaying(props: { store: ScannerStore; role: Role; toast: stri
         <PriorityMark level={view.priority} boxed />
         {view.emergency && <EmergencyBadge size="large" />}
       </div>
-      <h1 className={`m-0 text-[44px] leading-[1.1] font-bold tracking-[-0.025em] ${view.state === "call" ? "" : "text-zinc-400"}`} title={view.titleDetail || undefined}>
+      {/* One line of fixed height: a long name is set smaller, not wrapped, so nothing below moves. A phone has no room for that and wraps. */}
+      <h1
+        className={`m-0 h-12 w-full truncate leading-[48px] font-bold max-sm:h-auto max-sm:text-[32px] max-sm:leading-tight max-sm:whitespace-normal tracking-[-0.025em] ${view.title.length > LONG_TITLE ? "text-[28px]" : "text-[44px]"} ${view.state === "call" ? "" : "text-zinc-400"}`}
+        title={view.titleDetail || view.title}
+      >
         {view.title}
       </h1>
       <div className="min-h-[1.45em] font-mono text-zinc-400">{view.meta}</div>
 
       <Meter peaks={store.output.peaks} live={(call !== null || store.clipLabel !== null) && running && !muted} />
-      <div className="flex flex-wrap items-center justify-center gap-2.5 text-[13px] text-zinc-400">
+      <div className="flex min-h-7 flex-wrap items-center justify-center gap-2.5 text-[13px] text-zinc-400">
         <span>{view.why}</span>
         {store.clipLabel !== null && (
           <button type="button" onClick={() => store.stopReplay()} className="rounded-lg border border-edge bg-line px-2.5 py-1 text-xs font-semibold text-zinc-100">
@@ -338,8 +345,9 @@ export function NowPlaying(props: { store: ScannerStore; role: Role; toast: stri
         )}
       </div>
 
-      <div role="status" aria-live="polite" className="w-full">
-        {props.toast !== "" && <div className="box-border w-full rounded-[10px] bg-line px-3.5 py-2.5 text-[13px] text-zinc-100">{props.toast}</div>}
+      {/* Room for a message is kept, two lines on a phone and one elsewhere, so it moves nothing below. */}
+      <div role="status" aria-live="polite" className="min-h-[39px] w-full max-sm:min-h-[58px]">
+        {props.toast !== "" && <div className="box-border w-full rounded-[10px] bg-line px-3.5 py-2.5 text-[13px] text-zinc-100"><span className="line-clamp-1 max-sm:line-clamp-2" title={props.toast}>{props.toast}</span></div>}
       </div>
     </section>
   );

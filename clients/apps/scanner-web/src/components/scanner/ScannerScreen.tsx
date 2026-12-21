@@ -43,7 +43,7 @@ export function ScannerScreen(props: { store: ScannerStore; role: Role }) {
           <NowPlaying store={store} role={role} toast={toast} say={say} />
           <RecentCalls store={store} role={role} />
         </main>
-        <aside aria-label="Active now" className="flex max-w-[380px] flex-[1_1_300px] flex-col gap-4">
+        <aside aria-label="Calls on the air" className="sticky top-5 max-w-[380px] min-w-0 flex-[1_1_300px]">
           <ActiveCalls store={store} say={say} />
         </aside>
       </div>

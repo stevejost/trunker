@@ -40,6 +40,9 @@ pnpm -C clients --filter @trunker/scanner-web build
 node tools/web_mock.mjs --start-in 5    # http://127.0.0.1:8089/app/
 ```
 
+`--busy` adds rush-hour traffic (about ten calls at once, some with long
+names), for checking that the layout holds still.
+
 Audio starts on Start audio. On `127.0.0.1` the page is a secure context
 and plays through an AudioWorklet; from another machine on plain http it
 falls back to a ScriptProcessorNode.
@@ -84,7 +87,9 @@ needs it.
 ## Layout
 
 - `src/scanner/`: the scanner's view (`view.ts`) and its store
-  (`store.ts`: the session, the output, a version for React).
+  (`store.ts`: the session, the output, a version for React), each active
+  call's fixed place in Active now (`slots.ts`), and which panels are
+  collapsed, kept in storage (`layout.ts`).
 - `src/audio/`: the Web Audio output (`output.ts`) and its pure parts
   (`pull.ts`).
 - `src/platform/`: the localStorage adapter for client-core's settings.

@@ -192,7 +192,7 @@ export function callStatus(scanner: Scanner, call: ScannerCall, now: number, mut
   return { text: "Waiting", tone: "waiting" };
 }
 
-/** One row of Active now. */
+/** One card of Active now. */
 export type ActiveRow = {
   call: ScannerCall;
   title: string;
@@ -206,39 +206,26 @@ export type ActiveRow = {
   canListen: boolean;
 };
 
-/** Board order: emergencies, the playing call, waiting calls, then those passed over. */
-function statusRank(row: ActiveRow): number {
-  if (row.call.emergency) return 0;
-  if (row.status.tone === "playing") return 1;
-  if (row.status.tone === "waiting") return 2;
-  return 3;
+/** The Active now card of `call`. */
+export function activeRow(scanner: Scanner, call: ScannerCall, now: number, muted: boolean): ActiveRow {
+  return {
+    call,
+    title: scanner.callLabel(call.talkgroups),
+    service: callService(scanner, call.talkgroups),
+    sub: [deptLine(scanner, call.talkgroup), unitText(call.source)].filter((part) => part !== "").join(" · "),
+    patch: patchText(scanner, call),
+    priority: scanner.callPriority(call.talkgroups),
+    status: callStatus(scanner, call, now, muted),
+    duration: formatDuration(scanner.duration(call, now)),
+    canListen: !call.encrypted && call.id !== scanner.currentId,
+  };
 }
 
-/** Active now's rows, in board order and selection order within it. */
-export function activeRows(scanner: Scanner, now: number, muted: boolean): ActiveRow[] {
-  const rows = scanner.activeCalls().map((call): ActiveRow => {
-    const status = callStatus(scanner, call, now, muted);
-    return {
-      call,
-      title: scanner.callLabel(call.talkgroups),
-      service: callService(scanner, call.talkgroups),
-      sub: [deptLine(scanner, call.talkgroup), unitText(call.source)].filter((part) => part !== "").join(" · "),
-      patch: patchText(scanner, call),
-      priority: scanner.callPriority(call.talkgroups),
-      status,
-      duration: formatDuration(scanner.duration(call, now)),
-      canListen: !call.encrypted && call.id !== scanner.currentId,
-    };
-  });
-  // Array.prototype.sort is stable: selection order holds within a rank.
-  return rows.sort((a, b) => statusRank(a) - statusRank(b));
-}
-
-/** "7 calls · 1 encrypted". */
+/** "7 calls", or "7 · 1 encrypted": it shares a line with the heading. */
 export function activeSummary(calls: readonly ScannerCall[]): string {
   const encrypted = calls.filter((call) => call.encrypted).length;
-  const total = `${calls.length} ${calls.length === 1 ? "call" : "calls"}`;
-  return encrypted > 0 ? `${total} · ${encrypted} encrypted` : total;
+  if (encrypted > 0) return `${calls.length} · ${encrypted} encrypted`;
+  return `${calls.length} ${calls.length === 1 ? "call" : "calls"}`;
 }
 
 /** The emergency banner, or null when no emergency waits for a dismissal. */

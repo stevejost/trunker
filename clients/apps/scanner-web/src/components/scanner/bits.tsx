@@ -1,8 +1,11 @@
 // Small pieces of the scanner screen, styled after the desktop v2 board:
 // the service badges, the standard radio colours, icons and buttons.
 
+import { useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
+import type { Section } from "../../scanner/layout.ts";
+import type { ScannerStore } from "../../scanner/store.ts";
 import { SERVICE_LABEL } from "../../scanner/view.ts";
 import type { Service, StatusTone } from "../../scanner/view.ts";
 
@@ -94,23 +97,88 @@ export function RemoveButton(props: { label: string; onClick: () => void }) {
   );
 }
 
-/** A panel of the side columns. */
-export function SidePanel(props: { label?: string; children: ReactNode; id?: string }) {
+/** A chevron: down when open, right when collapsed; `left` for the left column. */
+export function Chevron(props: { to: "down" | "right" | "left" }) {
+  const points = { down: "6 9 12 15 18 9", right: "9 6 15 12 9 18", left: "15 6 9 12 15 18" }[props.to];
   return (
-    <section aria-label={props.label} id={props.id} className="rounded-2xl border border-line bg-panel p-4">
-      {props.children}
-    </section>
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" className="flex-none" aria-hidden="true">
+      <polyline points={points} />
+    </svg>
   );
 }
 
-/** A side panel's heading, with something on the right. */
-export function SideHeading(props: { title: string; children?: ReactNode; level?: 2 | 3 }) {
-  const Tag = props.level === 3 ? "h3" : "h2";
+/** A "?" button that shows an explanation over the panel, until Escape, a click elsewhere or focus moving on. */
+export function Help(props: { about: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const wrap = useRef<HTMLSpanElement>(null);
+  const id = useId();
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: MouseEvent) => {
+      if (!wrap.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("click", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("click", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
   return (
-    <div className="mb-1.5 flex items-baseline justify-between gap-2">
-      <Tag className={`m-0 font-semibold ${props.level === 3 ? "text-[13px]" : "text-[15px]"}`}>{props.title}</Tag>
-      {props.children}
-    </div>
+    <span ref={wrap} onBlur={(event) => event.relatedTarget !== null && !wrap.current?.contains(event.relatedTarget) && setOpen(false)}>
+      <button
+        type="button"
+        aria-label={`About ${props.about}`}
+        aria-expanded={open}
+        aria-controls={id}
+        onClick={() => setOpen(!open)}
+        className="grid h-5 w-5 place-items-center rounded-full border border-edge bg-transparent text-[11px] font-semibold text-zinc-400 hover:border-zinc-500 hover:text-zinc-50"
+      >
+        ?
+      </button>
+      {open && (
+        <div id={id} className="absolute top-full right-0 left-0 z-10 mt-1.5 rounded-xl border border-edge bg-line p-3 text-xs font-normal text-zinc-200 shadow-[0_16px_40px_rgba(0,0,0,0.5)]">
+          {props.children}
+        </div>
+      )}
+    </span>
+  );
+}
+
+/** A panel whose heading opens and collapses it. The choice is remembered; `summary` stands in for the content while collapsed. */
+export function CollapsiblePanel(props: {
+  store: ScannerStore;
+  section: Section;
+  title: string;
+  /** Beside the heading while collapsed. */
+  summary: string;
+  /** Beside the heading while open. */
+  note?: string;
+  help?: ReactNode;
+  id?: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  const { store, section, title } = props;
+  const open = store.layout.isOpen(section);
+  const beside = open ? props.note : props.summary;
+  return (
+    <section aria-label={title} id={props.id} tabIndex={props.id === undefined ? undefined : -1} className={`rounded-2xl border border-line bg-panel px-4 py-3.5 ${props.className ?? ""}`}>
+      <div className="relative flex items-center gap-2">
+        <h2 className="m-0 flex-none text-[15px] font-semibold">
+          <button type="button" aria-expanded={open} onClick={() => store.setOpen(section, !open)} className="-ml-1 flex items-center gap-1.5 rounded-md border-0 bg-transparent px-1 py-0.5 hover:text-white">
+            <Chevron to={open ? "down" : "right"} />
+            {title}
+          </button>
+        </h2>
+        {props.help !== undefined && open && <Help about={title}>{props.help}</Help>}
+        {beside !== undefined && <span className="min-w-0 flex-1 truncate text-right text-xs text-zinc-400">{beside}</span>}
+      </div>
+      {open && props.children}
+    </section>
   );
 }
 
