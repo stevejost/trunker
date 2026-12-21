@@ -3343,6 +3343,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "trunker-gateway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "crossbeam-channel",
+ "httparse",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tracing",
+ "tracing-subscriber",
+ "trunker-wire",
+ "tungstenite 0.30.0",
+]
+
+[[package]]
 name = "trunker-wire"
 version = "0.1.0"
 dependencies = [

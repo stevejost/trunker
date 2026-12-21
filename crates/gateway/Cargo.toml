@@ -1,0 +1,26 @@
+[package]
+name = "trunker-gateway"
+version = "0.1.0"
+edition = "2024"
+description = "The trunker gateway: engines connect out to it, thin clients connect in"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "trunker-gateway"
+path = "src/main.rs"
+
+# No SDR drivers and no DSP: the gateway only relays trunker-wire, which it
+# shares with the engine so the protocol cannot drift.
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossbeam-channel = "0.5"
+httparse = "1"
+serde = "1"
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+trunker-wire = { path = "../wire" }
+# Sync WebSocket on std TcpStream, as p25 --web: no async runtime.
+tungstenite = "0.30"
