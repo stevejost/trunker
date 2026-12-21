@@ -16,6 +16,13 @@
 //! the `call_end` of a call ended by a terminator. A call that times out
 //! or is displaced loses its last block, which would otherwise arrive
 //! after a long silence.
+//!
+//! Every connection starts with the hello, which names the system and
+//! offers the investigate buffer when there is one, then the talkgroup
+//! table when the server has one (#251): what web protocol v1 greets the
+//! page with, so a client can speak trunker-wire alone. The table is
+//! loaded once at startup and never changes while the server runs, so it
+//! is sent only then; it comes in parts, each well inside a frame.
 
 use std::collections::HashMap;
 use std::net::TcpListener;
@@ -28,16 +35,19 @@ use serde::Serialize;
 use trunker::call_processor::ClearTheAirEvent;
 use trunker::call_stream::{CallAudio, CallEnd, CallEvent, CallStart, CallUpdate};
 use trunker::decode::{DecoderEvent, EventSink};
+use trunker::investigate::InvestigateHandle;
 use trunker::patch::PatchEvent;
 use trunker::signal::{SignalControl, SignalOutput};
 use trunker_wire::{
-    AUDIO_SAMPLE_RATE_HZ, AudioFormat, AudioPacket, CallId, FrameKind, Hello, PROTOCOL_NAME,
-    PROTOCOL_VERSION, SignalEvent, write_frame,
+    AUDIO_SAMPLE_RATE_HZ, AudioFormat, AudioPacket, CallId, Event, FrameKind, Hello,
+    InvestigateInfo, MAX_FRAME_LENGTH, PROTOCOL_NAME, PROTOCOL_VERSION, SignalEvent, SystemInfo,
+    TalkgroupInfo, Talkgroups, write_frame,
 };
 
 use crate::feed::{AudioBlock, CallBook};
 use crate::hub::{self, Hub, SharedFrame};
 use crate::lock;
+use crate::talkgroups::TalkgroupTable;
 
 /// Opus bitrate in bits per second; ample for a 4.4 kbps narrowband source.
 const OPUS_BITRATE: i32 = 12_000;
@@ -46,41 +56,62 @@ const OPUS_COMPLEXITY: i32 = 10;
 /// Largest Opus packet we accept from the encoder, in bytes.
 const MAX_PACKET_BYTES: usize = 4000;
 
+/// Most JSON bytes of talkgroups in one `talkgroups` event: half the
+/// largest frame, leaving ample room for the event's other fields.
+const TALKGROUP_PART_BYTES: usize = MAX_FRAME_LENGTH as usize / 2;
+
+/// What the wire feed serves besides the decoder's events.
+#[derive(Default)]
+pub struct FeedSettings {
+    /// The system's name in the hello, in events and in subscriptions.
+    pub system: String,
+    /// The signal feed clients may subscribe to (`--signal-debug`).
+    pub signal: Option<Arc<SignalControl>>,
+    /// The investigate buffer clients may save from, offered in the hello.
+    pub investigate: Option<InvestigateHandle>,
+    /// Talkgroup names (`--talkgroups`), sent after the hello.
+    pub talkgroups: TalkgroupTable,
+}
+
+impl FeedSettings {
+    /// A feed for `system` with no signal feed, investigate buffer or
+    /// talkgroup names.
+    #[cfg(test)]
+    pub fn named(system: &str) -> Self {
+        Self {
+            system: system.into(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Start the wire server on `address` and return the sink that feeds it.
 ///
 /// The listener is bound before returning so a bad address fails before
-/// decoding starts. `system` names this system in events and subscriptions.
-/// Clients may subscribe to `signal`, the signal feed, from the first
-/// connection on.
-pub fn start(
-    address: &str,
-    system: String,
-    signal: Option<Arc<SignalControl>>,
-) -> Result<WireSink> {
+/// decoding starts. `settings` say what clients get besides the decoder's
+/// events, from the first connection on.
+pub fn start(address: &str, settings: FeedSettings) -> Result<WireSink> {
     let listener = TcpListener::bind(address).with_context(|| {
         format!("cannot listen on {address} for --serve; use HOST:PORT such as 127.0.0.1:7355")
     })?;
-    serve(listener, system, signal)
+    serve(listener, settings)
 }
 
 /// Serve TCP clients from an already-bound listener.
-fn serve(
-    listener: TcpListener,
-    system: String,
-    signal: Option<Arc<SignalControl>>,
-) -> Result<WireSink> {
+fn serve(listener: TcpListener, settings: FeedSettings) -> Result<WireSink> {
     let local_addr = listener.local_addr()?;
-    let mut sink = feed(system.clone(), signal)?;
+    let system = settings.system.clone();
+    let mut sink = feed(settings)?;
     let accept_listener = listener
         .try_clone()
         .context("cannot share the wire listener with its accept thread")?;
     let accept_hub = Arc::clone(&sink.hub);
-    let hello = sink.hello.clone();
+    let greeting = Arc::clone(&sink.greeting);
     let accept = thread::Builder::new()
         .name("wire-accept".into())
         .spawn(move || {
             hub::accept_loop(accept_listener, &accept_hub, |stream| {
-                hub::connect_client(stream, &accept_hub, &hello)
+                hub::connect_client(stream, &accept_hub, &greeting)
             });
         })
         .context("cannot spawn the wire accept thread")?;
@@ -91,31 +122,52 @@ fn serve(
 }
 
 /// The wire feed with no TCP server, for `--web`'s `/wire` clients alone
-/// (`--web` without `--serve`). `system` names this system in events and
-/// subscriptions; clients may subscribe to `signal`, the signal feed.
-pub fn feed(system: String, signal: Option<Arc<SignalControl>>) -> Result<WireSink> {
+/// (`--web` without `--serve`), serving what `settings` say.
+pub fn feed(settings: FeedSettings) -> Result<WireSink> {
+    let FeedSettings {
+        system,
+        signal,
+        investigate,
+        talkgroups,
+    } = settings;
+    let hello =
+        hello_frame(&system, investigate.as_ref()).context("cannot encode the wire hello frame")?;
+    let mut greeting = vec![hello];
+    greeting.extend(talkgroup_frames(&system, &talkgroups));
     let mut hub = Hub::default();
     if let Some(signal) = signal {
         hub.set_signal(signal);
     }
+    if let Some(investigate) = investigate {
+        hub.set_investigate(investigate);
+    }
     Ok(WireSink {
         book: CallBook::new(system),
         hub: Arc::new(Mutex::new(hub)),
-        hello: hello_frame().context("cannot encode the wire hello frame")?,
+        greeting: greeting.into(),
         tcp: None,
         encoders: HashMap::new(),
         packet: vec![0; MAX_PACKET_BYTES],
     })
 }
 
-/// What a wire client joins: the feed's hub, and the frame the
+/// What a wire client joins: the feed's hub, and the frames the
 /// connection starts with. Cheap to clone.
 #[derive(Clone)]
 pub struct WireEndpoint {
     /// The hub every wire client registers in, whatever its transport.
     pub hub: Arc<Mutex<Hub>>,
-    /// The hello frame every connection starts with.
-    pub hello: SharedFrame,
+    /// The frames every connection with events starts with: the hello,
+    /// then the talkgroup table's parts. Never empty.
+    pub greeting: Arc<[SharedFrame]>,
+}
+
+impl WireEndpoint {
+    /// The greeting of a connection without events (`/wire/signal`,
+    /// #280): the hello alone.
+    pub fn hello(&self) -> &[SharedFrame] {
+        self.greeting.get(..1).unwrap_or_default()
+    }
 }
 
 /// `--serve`'s TCP listener and the thread accepting from it.
@@ -132,8 +184,8 @@ pub struct WireSink {
     /// The open calls as wire events.
     book: CallBook,
     hub: Arc<Mutex<Hub>>,
-    /// The hello frame every connection starts with.
-    hello: SharedFrame,
+    /// The frames every connection with events starts with.
+    greeting: Arc<[SharedFrame]>,
     /// The TCP server, with `--serve`.
     tcp: Option<TcpServer>,
     /// Each open call's Opus encoder, created on its first audio; `None`
@@ -148,7 +200,7 @@ impl WireSink {
     pub fn endpoint(&self) -> WireEndpoint {
         WireEndpoint {
             hub: Arc::clone(&self.hub),
-            hello: self.hello.clone(),
+            greeting: Arc::clone(&self.greeting),
         }
     }
 
@@ -354,14 +406,72 @@ fn create_call_encoder() -> Result<opus::Encoder, opus::Error> {
     Ok(encoder)
 }
 
-/// The hello frame every connection starts with.
-fn hello_frame() -> Option<SharedFrame> {
+/// The hello frame every connection starts with: it names `system`, and
+/// offers `investigate`'s window when the server has the buffer.
+fn hello_frame(system: &str, investigate: Option<&InvestigateHandle>) -> Option<SharedFrame> {
     let hello = Hello {
         protocol: PROTOCOL_NAME.into(),
         version: PROTOCOL_VERSION,
         audio: AudioFormat::v1(),
+        systems: vec![SystemInfo {
+            name: system.into(),
+            investigate: investigate.map(|investigate| InvestigateInfo {
+                window_s: investigate.window_seconds(),
+            }),
+        }],
     };
     json_frame(FrameKind::Hello, &hello)
+}
+
+/// `table` as `talkgroups` event frames for `system`: none for an empty
+/// table, else as many parts as keep each within
+/// [`TALKGROUP_PART_BYTES`]. A talkgroup too long for a part of its own
+/// is left out, with a warning.
+fn talkgroup_frames(system: &str, table: &TalkgroupTable) -> Vec<SharedFrame> {
+    let parts = talkgroup_parts(table);
+    let count = u32::try_from(parts.len()).unwrap_or(u32::MAX);
+    (0..count)
+        .zip(parts)
+        .filter_map(|(part, talkgroups)| {
+            let event = Event::Talkgroups(Talkgroups {
+                system: system.into(),
+                part,
+                parts: count,
+                talkgroups,
+            });
+            json_frame(FrameKind::Event, &event)
+        })
+        .collect()
+}
+
+/// `table`'s talkgroups split in order into parts of at most
+/// [`TALKGROUP_PART_BYTES`] of JSON each.
+fn talkgroup_parts(table: &TalkgroupTable) -> Vec<Vec<TalkgroupInfo>> {
+    let mut parts: Vec<Vec<TalkgroupInfo>> = Vec::new();
+    let mut part_bytes = 0;
+    for talkgroup in table.talkgroups() {
+        let info = talkgroup.to_wire();
+        let bytes = serde_json::to_vec(&info).map_or(usize::MAX, |json| json.len());
+        if bytes > TALKGROUP_PART_BYTES {
+            tracing::warn!(
+                talkgroup = info.talkgroup,
+                bytes,
+                "talkgroup entry too long to send; left out"
+            );
+            continue;
+        }
+        match parts.last_mut() {
+            Some(part) if part_bytes + bytes <= TALKGROUP_PART_BYTES => {
+                part_bytes += bytes;
+                part.push(info);
+            }
+            _ => {
+                part_bytes = bytes;
+                parts.push(vec![info]);
+            }
+        }
+    }
+    parts
 }
 
 /// Serialize a message as a complete JSON frame, logging on failure.
@@ -407,7 +517,10 @@ mod tests {
     fn start_server() -> (WireSink, SocketAddr) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        (serve(listener, SYSTEM.into(), None).unwrap(), address)
+        (
+            serve(listener, FeedSettings::named(SYSTEM)).unwrap(),
+            address,
+        )
     }
 
     /// Connect and consume the hello, after which the client is registered.
@@ -521,7 +634,7 @@ mod tests {
 
     #[test]
     fn hello_frame_announces_opus_format() {
-        let frame = hello_frame().unwrap();
+        let frame = hello_frame(SYSTEM, None).unwrap();
         let parsed = read_frame(&mut &frame[..]).unwrap();
         let hello: Hello = parsed.json(FrameKind::Hello).unwrap();
         assert_eq!(hello.version, PROTOCOL_VERSION);
@@ -530,6 +643,127 @@ mod tests {
         assert_eq!(hello.audio.channels, 1);
         assert_eq!(hello.audio.frame_ms, 20);
         assert_eq!(hello.audio, AudioFormat::v1());
+        assert_eq!(
+            hello.systems,
+            [SystemInfo {
+                name: SYSTEM.into(),
+                investigate: None
+            }],
+            "names the system; no investigate buffer offered"
+        );
+    }
+
+    /// A synthetic talkgroup table of `count` talkgroups from 1, each
+    /// with a description `description_bytes` long.
+    fn table(count: u16, description_bytes: usize) -> TalkgroupTable {
+        let mut csv = String::from("Decimal,Alpha Tag,Description,Category\n");
+        for talkgroup in 1..=count {
+            let description = "d".repeat(description_bytes);
+            csv.push_str(&format!(
+                "{talkgroup},TG {talkgroup},{description},Synthetic\n"
+            ));
+        }
+        TalkgroupTable::parse(&csv, std::path::Path::new("test.csv")).unwrap()
+    }
+
+    /// The `talkgroups` events in `frames`, decoded.
+    fn talkgroup_events(frames: &[SharedFrame]) -> Vec<Talkgroups> {
+        frames
+            .iter()
+            .map(
+                |frame| match read_frame(&mut &frame[..]).unwrap().json(FrameKind::Event) {
+                    Ok(Event::Talkgroups(part)) => part,
+                    other => panic!("not a talkgroups event: {other:?}"),
+                },
+            )
+            .collect()
+    }
+
+    #[test]
+    fn no_table_sends_no_talkgroups() {
+        assert!(talkgroup_frames(SYSTEM, &TalkgroupTable::default()).is_empty());
+    }
+
+    #[test]
+    fn a_small_table_is_one_part() {
+        let parts = talkgroup_events(&talkgroup_frames(SYSTEM, &table(3, 10)));
+        let [part] = &parts[..] else {
+            panic!("{parts:?}");
+        };
+        assert_eq!(
+            (part.system.as_str(), part.part, part.parts),
+            (SYSTEM, 0, 1)
+        );
+        let numbers: Vec<u32> = part.talkgroups.iter().map(|tg| tg.talkgroup).collect();
+        assert_eq!(numbers, [1, 2, 3]);
+        assert_eq!(part.talkgroups[0].alpha_tag, "TG 1");
+        assert_eq!(part.talkgroups[0].category, "Synthetic");
+    }
+
+    #[test]
+    fn a_large_table_comes_in_parts_that_each_fit_a_frame() {
+        // About 1.3 MB of descriptions: dozens of parts.
+        let frames = talkgroup_frames(SYSTEM, &table(2_000, 600));
+        for frame in &frames {
+            assert!(frame.len() <= MAX_FRAME_LENGTH as usize, "{}", frame.len());
+        }
+        let parts = talkgroup_events(&frames);
+        assert!(parts.len() > 20, "{} parts", parts.len());
+        let count = parts.len() as u32;
+        let mut numbers = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            assert_eq!((part.part, part.parts), (index as u32, count));
+            numbers.extend(part.talkgroups.iter().map(|tg| tg.talkgroup));
+        }
+        assert_eq!(numbers, (1..=2_000).collect::<Vec<u32>>(), "all, in order");
+    }
+
+    #[test]
+    fn a_talkgroup_too_long_for_a_frame_is_left_out() {
+        let mut csv = String::from("Decimal,Alpha Tag,Description\n1,One,short\n");
+        csv.push_str(&format!(
+            "2,Two,{}\n3,Three,short\n",
+            "d".repeat(TALKGROUP_PART_BYTES)
+        ));
+        let table = TalkgroupTable::parse(&csv, std::path::Path::new("test.csv")).unwrap();
+        let parts = talkgroup_events(&talkgroup_frames(SYSTEM, &table));
+        let numbers: Vec<u32> = parts
+            .iter()
+            .flat_map(|part| part.talkgroups.iter().map(|tg| tg.talkgroup))
+            .collect();
+        assert_eq!(numbers, [1, 3]);
+    }
+
+    /// A TCP client gets the hello, then the talkgroup table, then the
+    /// open calls; its `investigate` with no buffer is refused to it.
+    #[test]
+    fn a_tcp_client_gets_the_table_and_its_investigate_answered() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let settings = FeedSettings {
+            talkgroups: table(2, 10),
+            ..FeedSettings::named(SYSTEM)
+        };
+        let mut sink = serve(listener, settings).unwrap();
+        sink.handle(started(1, 200, None));
+        let mut stream = connect(address);
+        let Event::Talkgroups(part) = read_event(&mut stream) else {
+            panic!("expected the talkgroup table");
+        };
+        assert_eq!(part.talkgroups.len(), 2);
+        expect_start(&mut stream, 1);
+
+        send_command(&mut stream, &Command::Investigate { call_id: CallId(1) });
+        let Event::InvestigateReply(reply) = read_event(&mut stream) else {
+            panic!("expected an investigate reply");
+        };
+        assert_eq!(reply.call_id, CallId(1));
+        assert!(!reply.accepted);
+        assert_eq!(
+            reply.reason.as_deref(),
+            Some("the investigate buffer is off")
+        );
+        sink.shutdown();
     }
 
     #[test]
@@ -619,7 +853,7 @@ mod tests {
     #[test]
     fn audio_nobody_subscribes_to_is_not_encoded() {
         // --web alone: the feed runs for /wire clients that never come.
-        let mut sink = feed(SYSTEM.into(), None).unwrap();
+        let mut sink = feed(FeedSettings::named(SYSTEM)).unwrap();
         sink.handle(started(1, 100, None));
         for sequence in 0..3 {
             sink.handle(audio(1, sequence));
@@ -1182,7 +1416,9 @@ mod tests {
 
     #[test]
     fn bind_failure_is_actionable() {
-        let error = start("not-an-address", SYSTEM.into(), None).err().unwrap();
+        let error = start("not-an-address", FeedSettings::named(SYSTEM))
+            .err()
+            .unwrap();
         assert!(format!("{error}").contains("HOST:PORT"), "{error}");
     }
 
@@ -1245,7 +1481,11 @@ mod tests {
         let feed = Arc::new(feed);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let mut sink = serve(listener, SYSTEM.into(), Some(Arc::clone(&feed))).unwrap();
+        let settings = FeedSettings {
+            signal: Some(Arc::clone(&feed)),
+            ..FeedSettings::named(SYSTEM)
+        };
+        let mut sink = serve(listener, settings).unwrap();
         let mut subscriber = connect(address);
         let mut bystander = connect(address);
         send_command(&mut subscriber, &signal_subscribe());

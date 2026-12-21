@@ -40,6 +40,17 @@ pub const PROTOCOL_NAME: &str = "trunker";
 /// audio), as a server on a quiet system would; and `info`'s `system`
 /// and the control row's `nac` are optional fields, which old clients
 /// ignore and new ones default.
+///
+/// Still 1 after the convergence with web protocol v1 (#251). `Hello`'s
+/// `systems` is an optional field: old clients ignore it, and new ones
+/// read its absence as an older server's, with no system named and no
+/// investigate buffer. The `talkgroups`, `investigate_reply`,
+/// `unsupported` and reserved auth and profile events are new event
+/// types, which old clients skip; the `investigate`, `authenticate` and
+/// profile commands are new commands, which an old server ignores, as it
+/// ignores any command it does not know. A client that asks an old server
+/// to investigate gets no reply, as from a server whose hello offers no
+/// investigate buffer, which is why a client asks only when it does.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// How long a server lets a connection go without a frame before it sends
@@ -171,6 +182,10 @@ pub struct Hello {
     pub version: u32,
     /// Encoding of all audio packets on this connection.
     pub audio: AudioFormat,
+    /// The systems the server decodes (#251). An engine decodes one; a
+    /// gateway may serve several. Absent (empty) from older servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub systems: Vec<crate::SystemInfo>,
 }
 
 /// Why a call ended.
@@ -225,9 +240,11 @@ impl<'de> Deserialize<'de> for CallEndReason {
     }
 }
 
-/// A server-to-client event. Sent to every client regardless of
-/// subscriptions, so user interfaces can show all activity; never on a
-/// signal-only connection (`/wire/signal`, #280).
+/// A server-to-client event. Call, patch and clear-the-air events go to
+/// every client regardless of subscriptions, so user interfaces can show
+/// all activity; replies (`investigate_reply`, `unsupported`, `profile`)
+/// go only to the client whose command they answer. No event is ever sent
+/// on a signal-only connection (`/wire/signal`, #280).
 ///
 /// An event type added by a later protocol revision deserializes as
 /// [`Event::Unknown`], which clients ignore.
@@ -329,6 +346,31 @@ pub enum Event {
     /// A clear-the-air alert ended: the talkgroup went 25 s with no beep
     /// and no call, or the server is stopping.
     ClearTheAirEnded(ClearTheAir),
+    /// One part of a system's talkgroup table (#251), sent after the
+    /// hello to every client when the server has a table.
+    Talkgroups(crate::Talkgroups),
+    /// The answer to an `investigate` command, to its sender alone.
+    InvestigateReply(crate::InvestigateReply),
+    /// The server does not implement a command this client sent, such as
+    /// `authenticate` on an engine; to its sender alone.
+    Unsupported {
+        /// The command's `type`.
+        command: String,
+    },
+    /// Reserved for the gateway (#204); no server sends it yet. The token
+    /// of an `authenticate` was refused; the server closes the connection
+    /// after it.
+    AuthFailed {
+        /// Why, in words for the user.
+        reason: String,
+    },
+    /// Reserved for the gateway (#204); no server sends it yet. The
+    /// connection's token expired with no fresh `authenticate`; the
+    /// server closes the connection after it.
+    AuthExpired,
+    /// Reserved for the gateway (#260); no server sends it yet. The
+    /// user's profile, in reply to `profile_get` or `profile_put`.
+    Profile(crate::Profile),
     /// An event type this version does not know; its fields are dropped.
     /// Servers never send it.
     #[serde(other)]
@@ -377,6 +419,35 @@ pub enum Command {
     /// back to live, the shadow stopped. The reply is `shadow` with
     /// `active` false.
     SignalTuneReset,
+    /// Save the conversation of a call's talkgroup for investigation
+    /// (#236): every call of that talkgroup in the server's investigate
+    /// buffer, and what follows until the conversation ends. The reply is
+    /// `investigate_reply`, to this client alone. Ask only of a system
+    /// whose hello entry offers `investigate`.
+    Investigate {
+        /// A call from a `call_start` on this connection.
+        call_id: CallId,
+    },
+    /// Reserved for the gateway (#204): present an access token, first
+    /// after the hello and again before it expires. An engine replies
+    /// `unsupported`.
+    Authenticate {
+        /// The OAuth access token.
+        token: String,
+    },
+    /// Reserved for the gateway (#260): ask for the user's profile. An
+    /// engine replies `unsupported`.
+    ProfileGet,
+    /// Reserved for the gateway (#260): replace the user's profile. An
+    /// engine replies `unsupported`.
+    ProfilePut {
+        /// The profile version these settings were edited from, for
+        /// conflict detection.
+        base_version: u64,
+        /// The new settings.
+        #[cfg_attr(test, ts(type = "unknown"))]
+        settings: serde_json::Value,
+    },
     /// A command this version does not know; servers ignore it. Clients
     /// never send it.
     #[serde(other)]
@@ -782,6 +853,7 @@ mod tests {
             protocol: PROTOCOL_NAME.into(),
             version: PROTOCOL_VERSION,
             audio: AudioFormat::v1(),
+            systems: Vec::new(),
         };
         let frame = Frame {
             kind: FrameKind::Hello,

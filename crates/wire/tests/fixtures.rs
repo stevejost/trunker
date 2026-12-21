@@ -23,12 +23,13 @@ use serde_json::{Value, json};
 use trunker_wire::{
     AudioFormat, AudioPacket, CallEndReason, CallId, ChannelRole, ChannelRow, ClearTheAir, Command,
     CompareSide, Event, EyeTrace, FrameCell, FrameCounts, FrameKind, FrameStrip,
-    HEARTBEAT_INTERVAL_MS, Hello, InspectState, InvestigateBuffer, Knob, KnobKind, KnobScale,
-    KnobSet, KnobValue, LogEntry, LogKind, LoopProfile, LoopReadouts, PROTOCOL_NAME,
-    PROTOCOL_VERSION, Patch, ReceiverStrip, ShadowCompare, ShadowInspect, ShadowSession,
-    ShadowState, SignalData, SignalEvent, SignalInfo, SignalInspect, SignalModulation,
-    SignalRefusal, SignalTable, SignalWindow, SpectrumAxis, SpectrumRow, SyncReadout, SyncState,
-    Target, write_frame,
+    HEARTBEAT_INTERVAL_MS, Hello, InspectState, InvestigateBuffer, InvestigateInfo,
+    InvestigateReply, Knob, KnobKind, KnobScale, KnobSet, KnobValue, LogEntry, LogKind,
+    LoopProfile, LoopReadouts, PROTOCOL_NAME, PROTOCOL_VERSION, Patch, Profile, ReceiverStrip,
+    ShadowCompare, ShadowInspect, ShadowSession, ShadowState, SignalData, SignalEvent, SignalInfo,
+    SignalInspect, SignalModulation, SignalRefusal, SignalTable, SignalWindow, SpectrumAxis,
+    SpectrumRow, SyncReadout, SyncState, SystemInfo, TalkgroupInfo, Talkgroups, Target,
+    write_frame,
 };
 
 /// Set to regenerate the fixtures instead of checking them.
@@ -88,6 +89,10 @@ fn hello() -> Fixture {
         protocol: PROTOCOL_NAME.into(),
         version: PROTOCOL_VERSION,
         audio: AudioFormat::v1(),
+        systems: vec![SystemInfo {
+            name: SYSTEM.into(),
+            investigate: Some(InvestigateInfo { window_s: 120 }),
+        }],
     };
     json_fixture("hello", FrameKind::Hello, &hello)
 }
@@ -124,6 +129,28 @@ fn clear_the_air(beeps: u32) -> ClearTheAir {
         beeps,
         timestamp_ms: TIMESTAMP_MS,
     }
+}
+
+/// A talkgroup table entry; `mode` is RadioReference's.
+fn talkgroup(talkgroup: u32, alpha_tag: &str, category: &str, mode: &str) -> TalkgroupInfo {
+    TalkgroupInfo {
+        talkgroup,
+        alpha_tag: alpha_tag.into(),
+        description: format!("{alpha_tag} (synthetic)"),
+        tag: String::new(),
+        category: category.into(),
+        mode: mode.into(),
+    }
+}
+
+fn investigate_reply(accepted: bool) -> Event {
+    Event::InvestigateReply(InvestigateReply {
+        call_id: CallId(7),
+        accepted,
+        bundle: accepted.then(|| "20231114-221320-tg200".into()),
+        talkgroup: accepted.then_some(200),
+        reason: (!accepted).then(|| "a save of talkgroup 200 is already in progress".into()),
+    })
 }
 
 fn call_end(reason: CallEndReason) -> Event {
@@ -176,6 +203,41 @@ fn events() -> Vec<Fixture> {
         event(
             "event_clear_the_air_ended",
             Event::ClearTheAirEnded(clear_the_air(3)),
+        ),
+        event(
+            "event_talkgroups",
+            Event::Talkgroups(Talkgroups {
+                system: SYSTEM.into(),
+                part: 0,
+                parts: 1,
+                talkgroups: vec![
+                    talkgroup(200, "Dispatch", "County", "D"),
+                    talkgroup(210, "Tac 1", "County", "D"),
+                    talkgroup(300, "Ops", "", "DE"),
+                ],
+            }),
+        ),
+        event("event_investigate_reply", investigate_reply(true)),
+        event("event_investigate_reply_refused", investigate_reply(false)),
+        event(
+            "event_unsupported",
+            Event::Unsupported {
+                command: "authenticate".into(),
+            },
+        ),
+        event(
+            "event_auth_failed",
+            Event::AuthFailed {
+                reason: "token signature does not verify".into(),
+            },
+        ),
+        event("event_auth_expired", Event::AuthExpired),
+        event(
+            "event_profile",
+            Event::Profile(Profile {
+                version: 3,
+                settings: json!({"scan_lists": ["County"], "volume": 0.8}),
+            }),
         ),
     ]
 }
@@ -233,6 +295,31 @@ fn commands() -> Vec<Fixture> {
             "command_signal_tune_reset",
             FrameKind::Command,
             &Command::SignalTuneReset,
+        ),
+        json_fixture(
+            "command_investigate",
+            FrameKind::Command,
+            &Command::Investigate { call_id: CallId(7) },
+        ),
+        json_fixture(
+            "command_authenticate",
+            FrameKind::Command,
+            &Command::Authenticate {
+                token: "synthetic.access.token".into(),
+            },
+        ),
+        json_fixture(
+            "command_profile_get",
+            FrameKind::Command,
+            &Command::ProfileGet,
+        ),
+        json_fixture(
+            "command_profile_put",
+            FrameKind::Command,
+            &Command::ProfilePut {
+                base_version: 3,
+                settings: json!({"scan_lists": ["County"], "volume": 0.8}),
+            },
         ),
     ]
 }

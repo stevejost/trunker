@@ -438,8 +438,9 @@ fn handle_event(
             lock(mixer).end_call(call_id);
         }
         // Logged above; the mixer does not need the talker, labels,
-        // patches (a call carries its patch in its `call_start`) or
-        // clear-the-air alerts (the beeps are ordinary calls).
+        // patches (a call carries its patch in its `call_start`),
+        // clear-the-air alerts (the beeps are ordinary calls), talkgroup
+        // names, or replies to commands it never sends.
         Ok(
             Event::CallUpdate { .. }
             | Event::PatchStarted(_)
@@ -447,6 +448,12 @@ fn handle_event(
             | Event::PatchEnded(_)
             | Event::ClearTheAirStarted(_)
             | Event::ClearTheAirEnded(_)
+            | Event::Talkgroups(_)
+            | Event::InvestigateReply(_)
+            | Event::Unsupported { .. }
+            | Event::AuthFailed { .. }
+            | Event::AuthExpired
+            | Event::Profile(_)
             | Event::Unknown,
         ) => {}
         Err(error) => tracing::warn!(%error, "ignoring malformed event"),
@@ -932,6 +939,7 @@ mod tests {
             protocol: PROTOCOL_NAME.into(),
             version: PROTOCOL_VERSION,
             audio: AudioFormat::v1(),
+            systems: Vec::new(),
         }
     }
 

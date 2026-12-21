@@ -15,6 +15,12 @@
 //! live here; the WebSocket thread is the web server's, and applies client
 //! commands with the same [`apply_frame`].
 //!
+//! Most commands change a client's subscriptions; some are requests whose
+//! replies go to that client alone ([`ClientReply`]): the signal feed's,
+//! `investigate` (answered from the investigate buffer, #236, as web
+//! protocol v1's request is), and the gateway's reserved commands, which
+//! an engine answers `unsupported` (#251).
+//!
 //! Resource limits: at most [`MAX_CLIENTS`] clients are registered; a
 //! client is removed as soon as its reader thread sees the connection end,
 //! and idle connections get a heartbeat so a peer that vanished without
@@ -32,9 +38,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
+use trunker::investigate::{InvestigateHandle, SaveRefusal};
 use trunker::signal::{SignalControl, SignalOutput, SignalSubscription};
 use trunker_wire::{
-    CallId, Command, Frame, FrameKind, SignalEvent, SignalRefusal, read_frame, write_frame,
+    CallId, Command, Event, Frame, FrameKind, InvestigateReply, SignalEvent, SignalRefusal,
+    read_frame, write_frame,
 };
 
 use crate::lock;
@@ -131,6 +139,22 @@ pub struct Subscriptions {
     signal: Mutex<Option<SignalSubscription>>,
     /// The signal feed, when the server runs one (`--signal-debug`).
     feed: Option<Arc<SignalControl>>,
+    /// The investigate buffer `investigate` commands save from, when the
+    /// server has one.
+    investigate: Option<InvestigateHandle>,
+}
+
+/// A reply to one client's command, sent to that client alone.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a reply lives only until it is encoded, a few per command"
+)]
+pub enum ClientReply {
+    /// An event (kind 2): `investigate_reply` or `unsupported`.
+    Event(Event),
+    /// A signal feed event (kind 6).
+    Signal(SignalEvent),
 }
 
 impl Subscriptions {
@@ -142,6 +166,7 @@ impl Subscriptions {
             audio: Mutex::new(AudioFilter::All),
             signal: Mutex::new(None),
             feed,
+            investigate: None,
         }
     }
 
@@ -170,33 +195,66 @@ impl Subscriptions {
             .is_some_and(|subscription| output.is_for(subscription))
     }
 
-    /// Apply a command; returns the signal events to reply with.
-    fn apply(&self, command: Command, peer: SocketAddr) -> Vec<SignalEvent> {
+    /// Apply a command; returns the replies to send the client.
+    fn apply(&self, command: Command, peer: SocketAddr) -> Vec<ClientReply> {
+        let signal =
+            |events: Vec<SignalEvent>| events.into_iter().map(ClientReply::Signal).collect();
         match command {
             Command::Subscribe { targets } => self.set_audio(AudioFilter::Targets(targets), peer),
             Command::SubscribeAll => self.set_audio(AudioFilter::All, peer),
             Command::SignalSubscribe { window, inspect_hz } => {
-                return self.subscribe_signal(window, inspect_hz, peer);
+                return signal(self.subscribe_signal(window, inspect_hz, peer));
             }
             Command::SignalUnsubscribe => {
                 tracing::info!(%peer, "client left the signal feed");
                 *lock(&self.signal) = None;
             }
             Command::SignalTune { param, value } => {
-                return vec![self.tune_shadow(
+                return signal(vec![self.tune_shadow(
                     "tune",
                     |subscription| subscription.tune(&param, value),
                     peer,
-                )];
+                )]);
             }
             Command::SignalTuneReset => {
-                return vec![self.tune_shadow("reset", SignalSubscription::tune_reset, peer)];
+                return signal(vec![self.tune_shadow(
+                    "reset",
+                    SignalSubscription::tune_reset,
+                    peer,
+                )]);
             }
+            Command::Investigate { call_id } => {
+                return self.event_reply(peer, || {
+                    Event::InvestigateReply(investigate_reply(self.investigate.as_ref(), call_id))
+                });
+            }
+            Command::Authenticate { .. } => return self.unsupported("authenticate", peer),
+            Command::ProfileGet => return self.unsupported("profile_get", peer),
+            Command::ProfilePut { .. } => return self.unsupported("profile_put", peer),
             Command::Unknown => {
                 tracing::debug!(%peer, "ignoring a command this version does not know")
             }
         }
         Vec::new()
+    }
+
+    /// The reply `event` makes, unless this is a signal-only connection,
+    /// which never gets an event (#280): it is ignored there.
+    fn event_reply(&self, peer: SocketAddr, event: impl FnOnce() -> Event) -> Vec<ClientReply> {
+        if self.signal_only {
+            tracing::debug!(%peer, "ignoring a request for an event on a signal-only connection");
+            return Vec::new();
+        }
+        vec![ClientReply::Event(event())]
+    }
+
+    /// The reply to a command this server does not implement: `command`,
+    /// one the gateway will (#204, #260).
+    fn unsupported(&self, command: &str, peer: SocketAddr) -> Vec<ClientReply> {
+        tracing::info!(%peer, command, "client sent a command only a gateway implements");
+        self.event_reply(peer, || Event::Unsupported {
+            command: command.into(),
+        })
     }
 
     fn set_audio(&self, filter: AudioFilter, peer: SocketAddr) {
@@ -357,6 +415,8 @@ pub struct Hub<F = SharedFrame> {
     closed: bool,
     /// The signal feed new clients may subscribe to (`--signal-debug`).
     signal: Option<Arc<SignalControl>>,
+    /// The investigate buffer new clients may save from.
+    investigate: Option<InvestigateHandle>,
 }
 
 impl<F> Default for Hub<F> {
@@ -369,6 +429,7 @@ impl<F> Default for Hub<F> {
             open_alerts: BTreeMap::new(),
             closed: false,
             signal: None,
+            investigate: None,
         }
     }
 }
@@ -388,7 +449,7 @@ impl Hub {
         let Applied::Continue(events) = apply_frame(frame, subscriptions, peer) else {
             return false;
         };
-        for reply in events.iter().filter_map(signal_event_frame) {
+        for reply in events.iter().filter_map(reply_frame) {
             self.reply(id, reply);
         }
         true
@@ -401,9 +462,18 @@ impl<F> Hub<F> {
         self.signal = Some(signal);
     }
 
+    /// Let clients save conversations from the investigate buffer
+    /// `investigate` (#236).
+    pub fn set_investigate(&mut self, investigate: InvestigateHandle) {
+        self.investigate = Some(investigate);
+    }
+
     /// A new connection's subscriptions.
     pub fn new_subscriptions(&self) -> Arc<Subscriptions> {
-        Arc::new(Subscriptions::new(self.signal.clone()))
+        Arc::new(Subscriptions {
+            investigate: self.investigate.clone(),
+            ..Subscriptions::new(self.signal.clone())
+        })
     }
 
     /// A new signal-only connection's subscriptions (#280).
@@ -733,7 +803,7 @@ fn wake_address(mut address: SocketAddr) -> SocketAddr {
 pub fn connect_client(
     stream: TcpStream,
     hub: &Arc<Mutex<Hub>>,
-    hello: &SharedFrame,
+    greeting: &[SharedFrame],
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
@@ -754,7 +824,7 @@ pub fn connect_client(
         stream,
         writer,
     );
-    let Some(id) = lock(hub).add_client(client, std::slice::from_ref(hello)) else {
+    let Some(id) = lock(hub).add_client(client, greeting) else {
         return Ok(());
     };
     let reader_hub = Arc::clone(hub);
@@ -811,7 +881,7 @@ fn read_loop(mut stream: TcpStream, peer: SocketAddr, mut apply: impl FnMut(&Fra
 #[derive(Debug, PartialEq)]
 pub enum Applied {
     /// Keep the connection, and send the client these replies.
-    Continue(Vec<SignalEvent>),
+    Continue(Vec<ClientReply>),
     /// The client broke the protocol: disconnect it.
     Disconnect,
 }
@@ -849,15 +919,62 @@ pub fn apply_frame(frame: &Frame, subscriptions: &Subscriptions, peer: SocketAdd
 /// A signal feed event as a complete frame, or `None` (logged) if it
 /// cannot be encoded.
 pub fn signal_event_frame(event: &SignalEvent) -> Option<SharedFrame> {
+    encode_json(FrameKind::SignalEvent, event)
+}
+
+/// A reply as a complete frame of its kind, or `None` (logged) if it
+/// cannot be encoded.
+pub fn reply_frame(reply: &ClientReply) -> Option<SharedFrame> {
+    match reply {
+        ClientReply::Event(event) => encode_json(FrameKind::Event, event),
+        ClientReply::Signal(event) => signal_event_frame(event),
+    }
+}
+
+/// A JSON message as a complete frame of `kind`, or `None` (logged) if it
+/// cannot be encoded.
+fn encode_json(kind: FrameKind, message: &impl serde::Serialize) -> Option<SharedFrame> {
     let mut bytes = Vec::new();
-    let written = serde_json::to_vec(event)
+    let written = serde_json::to_vec(message)
         .map_err(trunker_wire::WireError::from)
-        .and_then(|payload| write_frame(&mut bytes, FrameKind::SignalEvent, &payload));
+        .and_then(|payload| write_frame(&mut bytes, kind, &payload));
     match written {
         Ok(()) => Some(Arc::from(bytes)),
         Err(error) => {
-            tracing::warn!(%error, "cannot encode a signal feed event");
+            tracing::warn!(?kind, %error, "cannot encode a reply to a client");
             None
+        }
+    }
+}
+
+/// Ask `investigate`, the investigate buffer if the server has one, to
+/// save the conversation of call `call_id`'s talkgroup (#236), and say
+/// how it went. Both protocols' requests come here: trunker-wire's
+/// `investigate` command and web protocol v1's request.
+pub fn investigate_reply(
+    investigate: Option<&InvestigateHandle>,
+    call_id: CallId,
+) -> InvestigateReply {
+    let result = investigate.ok_or(SaveRefusal::Off).and_then(|investigate| {
+        investigate.request_save(trunker::call_tracker::CallId::new(call_id.0))
+    });
+    match result {
+        Ok(accepted) => InvestigateReply {
+            call_id,
+            accepted: true,
+            bundle: Some(accepted.bundle),
+            talkgroup: Some(u32::from(accepted.talkgroup.value())),
+            reason: None,
+        },
+        Err(refusal) => {
+            tracing::info!(call_id = call_id.0, reason = %refusal, "investigation refused");
+            InvestigateReply {
+                call_id,
+                accepted: false,
+                bundle: None,
+                talkgroup: None,
+                reason: Some(refusal.to_string()),
+            }
         }
     }
 }
@@ -1319,7 +1436,7 @@ mod tests {
         let thread = thread::spawn(move || {
             let hello = frame(1);
             accept_loop(listener, &accept_hub.clone(), |stream| {
-                connect_client(stream, &accept_hub, &hello)
+                connect_client(stream, &accept_hub, std::slice::from_ref(&hello))
             });
         });
 
@@ -1342,7 +1459,7 @@ mod tests {
         let thread = thread::spawn(move || {
             let hello = frame(1);
             accept_loop(listener, &accept_hub.clone(), |stream| {
-                connect_client(stream, &accept_hub, &hello)
+                connect_client(stream, &accept_hub, std::slice::from_ref(&hello))
             });
         });
 
@@ -1363,7 +1480,7 @@ mod tests {
     fn socket_client(hub: &Arc<Mutex<Hub>>, listener: &TcpListener) -> TcpStream {
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server_side, _) = listener.accept().unwrap();
-        connect_client(server_side, hub, &frame(1)).unwrap();
+        connect_client(server_side, hub, &[frame(1)]).unwrap();
         peer
     }
 
@@ -1524,7 +1641,7 @@ mod tests {
         let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server_side, _) = listener.accept().unwrap();
         let server_probe = server_side.try_clone().unwrap();
-        connect_client(server_side, &hub, &frame(1)).unwrap();
+        connect_client(server_side, &hub, &[frame(1)]).unwrap();
         assert_eq!(lock(&hub).client_count(), 1);
 
         server_probe.shutdown(Shutdown::Write).unwrap();
@@ -1567,15 +1684,16 @@ mod tests {
     }
 
     /// The `type` of each reply.
-    fn reply_types(replies: &[SignalEvent]) -> Vec<String> {
+    fn reply_types(replies: &[ClientReply]) -> Vec<String> {
+        let type_of = |json: serde_json::Value| json["type"].as_str().unwrap().to_owned();
         replies
             .iter()
-            .map(|event| match event {
-                SignalEvent::Refused { reason } => format!("refused {reason:?}"),
-                other => serde_json::to_value(other).unwrap()["type"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned(),
+            .map(|reply| match reply {
+                ClientReply::Signal(SignalEvent::Refused { reason }) => {
+                    format!("refused {reason:?}")
+                }
+                ClientReply::Signal(other) => type_of(serde_json::to_value(other).unwrap()),
+                ClientReply::Event(event) => type_of(serde_json::to_value(event).unwrap()),
             })
             .collect()
     }
@@ -1919,7 +2037,8 @@ mod tests {
         let reset = owner.apply(Command::SignalTuneReset, test_peer());
         assert!(matches!(
             &reset[..],
-            [SignalEvent::Shadow(session)] if !session.active && session.overrides.is_empty()
+            [ClientReply::Signal(SignalEvent::Shadow(session))]
+                if !session.active && session.overrides.is_empty()
         ));
         assert_eq!(reply_types(&other.apply(tune(), test_peer())), ["shadow"]);
         other.apply(Command::SignalUnsubscribe, test_peer());
@@ -1940,10 +2059,80 @@ mod tests {
             panic!("kept");
         };
         assert_eq!(reply_types(&replies), ["info", "log"]);
-        let frame = signal_event_frame(&replies[0]).unwrap();
+        let frame = reply_frame(&replies[0]).unwrap();
         let decoded = read_frame(&mut &frame[..]).unwrap();
         assert_eq!(decoded.kind, FrameKind::SignalEvent);
         let event: SignalEvent = decoded.json(FrameKind::SignalEvent).unwrap();
-        assert_eq!(event, replies[0]);
+        assert_eq!(ClientReply::Signal(event), replies[0]);
+    }
+
+    /// The one event a command's reply is, decoded from its frame.
+    fn reply_event(subscriptions: &Subscriptions, json: &str) -> Event {
+        let Applied::Continue(replies) =
+            apply_frame(&command_frame(json), subscriptions, test_peer())
+        else {
+            panic!("kept");
+        };
+        let [reply] = &replies[..] else {
+            panic!("one reply: {replies:?}");
+        };
+        let frame = reply_frame(reply).unwrap();
+        let decoded = read_frame(&mut &frame[..]).unwrap();
+        decoded.json(FrameKind::Event).unwrap()
+    }
+
+    #[test]
+    fn an_investigate_without_the_buffer_is_refused_to_its_sender() {
+        let subscriptions = subscriptions(AudioFilter::All);
+        let reply = reply_event(&subscriptions, r#"{"type":"investigate","call_id":7}"#);
+        assert_eq!(
+            reply,
+            Event::InvestigateReply(InvestigateReply {
+                call_id: CallId(7),
+                accepted: false,
+                bundle: None,
+                talkgroup: None,
+                reason: Some(SaveRefusal::Off.to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn the_gateways_commands_are_unsupported() {
+        let subscriptions = subscriptions(AudioFilter::All);
+        for (json, command) in [
+            (r#"{"type":"authenticate","token":"t"}"#, "authenticate"),
+            (r#"{"type":"profile_get"}"#, "profile_get"),
+            (
+                r#"{"type":"profile_put","base_version":0,"settings":{}}"#,
+                "profile_put",
+            ),
+        ] {
+            assert_eq!(
+                reply_event(&subscriptions, json),
+                Event::Unsupported {
+                    command: command.into()
+                },
+                "{json}"
+            );
+        }
+        assert_eq!(*lock(&subscriptions.audio), AudioFilter::All, "kept");
+    }
+
+    #[test]
+    fn a_signal_only_connection_gets_no_event_replies() {
+        let hub: Hub<SharedFrame> = Hub::default();
+        let only = hub.new_signal_only_subscriptions();
+        for json in [
+            r#"{"type":"investigate","call_id":7}"#,
+            r#"{"type":"authenticate","token":"t"}"#,
+            r#"{"type":"profile_get"}"#,
+        ] {
+            assert_eq!(
+                apply_frame(&command_frame(json), &only, test_peer()),
+                Applied::Continue(Vec::new()),
+                "{json}"
+            );
+        }
     }
 }

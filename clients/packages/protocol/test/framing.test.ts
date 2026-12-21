@@ -229,6 +229,12 @@ describe("forward compatibility", () => {
         case "patch_ended":
         case "clear_the_air_started":
         case "clear_the_air_ended":
+        case "talkgroups":
+        case "investigate_reply":
+        case "unsupported":
+        case "auth_failed":
+        case "auth_expired":
+        case "profile":
           labels.push(event.type);
           break;
         default: {
@@ -238,7 +244,7 @@ describe("forward compatibility", () => {
         }
       }
     }
-    assert.ok(labels.length >= 8);
+    assert.ok(labels.length >= 14);
   });
 
   it("sets newer signal event types and data subtypes aside for the caller to skip", () => {

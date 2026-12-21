@@ -14,7 +14,8 @@ use trunker::p25::types::{Frequency, SourceId, TalkgroupId};
 use trunker::patch::{PatchChange, PatchEvent};
 use trunker_wire::{
     AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ, AudioFormat, AudioPacket, CallId, Command, Event,
-    Frame, FrameKind, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, Target, write_frame,
+    Frame, FrameKind, Hello, InvestigateInfo, PROTOCOL_NAME, PROTOCOL_VERSION, SystemInfo, Target,
+    write_frame,
 };
 use tungstenite::Message;
 use tungstenite::protocol::frame::coding::CloseCode;
@@ -22,7 +23,7 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use super::serve;
 use crate::hub::{AudioFilter, SharedFrame};
 use crate::lock;
-use crate::serve::{WireEndpoint, WireSink};
+use crate::serve::{FeedSettings, WireEndpoint, WireSink};
 use crate::talkgroups::TalkgroupTable;
 
 const SYSTEM: &str = "srrcs";
@@ -36,9 +37,9 @@ type Client = tungstenite::WebSocket<TcpStream>;
 /// feed also has `--serve`'s TCP server.
 fn start_servers(tcp: bool) -> (WireSink, super::WebSink, SocketAddr) {
     let wire = if tcp {
-        crate::serve::start("127.0.0.1:0", SYSTEM.into(), None).unwrap()
+        crate::serve::start("127.0.0.1:0", FeedSettings::named(SYSTEM)).unwrap()
     } else {
-        crate::serve::feed(SYSTEM.into(), None).unwrap()
+        crate::serve::feed(FeedSettings::named(SYSTEM)).unwrap()
     };
     start_web(wire)
 }
@@ -67,6 +68,10 @@ fn connect_to(address: SocketAddr, path: &str) -> Client {
             protocol: PROTOCOL_NAME.into(),
             version: PROTOCOL_VERSION,
             audio: AudioFormat::v1(),
+            systems: vec![SystemInfo {
+                name: SYSTEM.into(),
+                investigate: None,
+            }],
         }
     );
     client
@@ -517,7 +522,11 @@ fn a_signal_only_wire_client_gets_the_feed_and_no_events_or_audio() {
         modulation: trunker::pipeline::Modulation::Cqpsk,
     })
     .unwrap();
-    let wire = crate::serve::feed(SYSTEM.into(), Some(Arc::new(feed))).unwrap();
+    let wire = crate::serve::feed(FeedSettings {
+        signal: Some(Arc::new(feed)),
+        ..FeedSettings::named(SYSTEM)
+    })
+    .unwrap();
     let (mut wire, web, address) = start_web(wire);
     let endpoint = wire.endpoint();
     wire.handle_call(&start(1, 100));
@@ -589,5 +598,98 @@ fn a_signal_only_wire_client_gets_the_feed_and_no_events_or_audio() {
         panic!("expected a close frame: nothing else was queued");
     };
     assert_eq!(close.code, CloseCode::Away);
+    web.shutdown();
+}
+
+/// A `/wire` client gets what web protocol v1's hello and `talkgroups`
+/// give the page (#251): the system and its investigate buffer in the
+/// hello, then the talkgroup table; and its `investigate` is answered to
+/// it alone, from the same buffer. A `/wire/signal` client gets the
+/// hello alone.
+#[test]
+fn a_wire_client_gets_the_table_and_can_investigate() {
+    let root = tempfile::tempdir().unwrap();
+    let investigation = super::tests::start_investigation(root.path());
+    let investigate = investigation.handle();
+    let csv = "Decimal,Alpha Tag,Category\n4101,Sheriff Dispatch,Sheriff\n";
+    let wire = crate::serve::feed(FeedSettings {
+        investigate: Some(investigate.clone()),
+        talkgroups: TalkgroupTable::parse(csv, std::path::Path::new("test.csv")).unwrap(),
+        ..FeedSettings::named(SYSTEM)
+    })
+    .unwrap();
+    let (mut wire, web, address) = start_web(wire);
+    let endpoint = wire.endpoint();
+
+    let mut asker = connect_raw(address);
+    let hello: Hello = next_frame(&mut asker).json(FrameKind::Hello).unwrap();
+    assert_eq!(
+        hello.systems,
+        [SystemInfo {
+            name: SYSTEM.into(),
+            investigate: Some(InvestigateInfo { window_s: 10 }),
+        }]
+    );
+    let Event::Talkgroups(table) = next_event(&mut asker) else {
+        panic!("expected the talkgroup table");
+    };
+    assert_eq!((table.part, table.parts), (0, 1));
+    assert_eq!(table.talkgroups[0].talkgroup, 4101);
+    assert_eq!(table.talkgroups[0].alpha_tag, "Sheriff Dispatch");
+    let mut signal = connect_raw_to(address, "/wire/signal");
+    assert_eq!(
+        next_frame(&mut signal)
+            .json::<Hello>(FrameKind::Hello)
+            .unwrap(),
+        hello
+    );
+    let mut other = connect_raw(address);
+    next_frame(&mut other);
+    assert!(matches!(next_event(&mut other), Event::Talkgroups(_)));
+    wait_for_clients(&endpoint, 3);
+
+    let call = start(7, 4101);
+    super::tests::record_call(&investigate, &call);
+    wire.handle_call(&call);
+    expect_call_start(&mut asker, 7);
+    expect_call_start(&mut other, 7);
+    let investigate_reply = |client: &mut Client, call_id| {
+        send_command(
+            client,
+            &Command::Investigate {
+                call_id: CallId(call_id),
+            },
+        );
+        match next_event(client) {
+            Event::InvestigateReply(reply) => reply,
+            other => panic!("expected an investigate reply, got {other:?}"),
+        }
+    };
+    let reply = investigate_reply(&mut asker, 7);
+    assert!(reply.accepted, "{reply:?}");
+    assert_eq!(reply.talkgroup, Some(4101));
+    let bundle = reply.bundle.unwrap();
+    assert!(bundle.ends_with("-tg4101"), "{bundle}");
+    let again = investigate_reply(&mut asker, 7);
+    assert_eq!(
+        again.reason.as_deref(),
+        Some("a save of talkgroup 4101 is already in progress")
+    );
+    assert_eq!(
+        investigate_reply(&mut asker, 99).reason.as_deref(),
+        Some("call 99 is not in the investigate buffer")
+    );
+
+    // The replies went to the asker alone, and the signal-only client
+    // got nothing but its hello, not even the table.
+    wire.handle_call(&end(7));
+    expect_call_end(&mut other, 7);
+    send_command(&mut signal, &Command::Investigate { call_id: CallId(7) });
+    wire.shutdown();
+    let Message::Close(Some(close)) = next_message(&mut signal) else {
+        panic!("expected a close frame: nothing else was queued");
+    };
+    assert_eq!(close.code, CloseCode::Away);
+    investigation.finish();
     web.shutdown();
 }

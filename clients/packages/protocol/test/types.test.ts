@@ -38,7 +38,17 @@ const hello: Hello = {
   protocol: "trunker",
   version: 1,
   audio: { codec: "opus", sample_rate: 8000, channels: 1, frame_ms: 20 },
+  systems: [{ name: SYSTEM, investigate: { window_s: 120 } }],
 };
+const talkgroup = (talkgroup: number, alpha_tag: string, category: string, mode: string) => ({
+  talkgroup,
+  alpha_tag,
+  description: `${alpha_tag} (synthetic)`,
+  tag: "",
+  category,
+  mode,
+});
+const settings = { scan_lists: ["County"], volume: 0.8 };
 
 const events: Record<string, Event> = {
   "event_call_start.bin": { ...callStart, patched_talkgroups: [200, 210] },
@@ -65,6 +75,30 @@ const events: Record<string, Event> = {
     beeps: 3,
     timestamp_ms: TIMESTAMP_MS,
   },
+  "event_talkgroups.bin": {
+    type: "talkgroups",
+    system: SYSTEM,
+    part: 0,
+    parts: 1,
+    talkgroups: [talkgroup(200, "Dispatch", "County", "D"), talkgroup(210, "Tac 1", "County", "D"), talkgroup(300, "Ops", "", "DE")],
+  },
+  "event_investigate_reply.bin": {
+    type: "investigate_reply",
+    call_id: 7,
+    accepted: true,
+    bundle: "20231114-221320-tg200",
+    talkgroup: 200,
+  },
+  "event_investigate_reply_refused.bin": {
+    type: "investigate_reply",
+    call_id: 7,
+    accepted: false,
+    reason: "a save of talkgroup 200 is already in progress",
+  },
+  "event_unsupported.bin": { type: "unsupported", command: "authenticate" },
+  "event_auth_failed.bin": { type: "auth_failed", reason: "token signature does not verify" },
+  "event_auth_expired.bin": { type: "auth_expired" },
+  "event_profile.bin": { type: "profile", version: 3, settings },
 };
 
 const commands: Record<string, Command> = {
@@ -81,6 +115,10 @@ const commands: Record<string, Command> = {
   "command_signal_unsubscribe.bin": { type: "signal_unsubscribe" },
   "command_signal_tune.bin": { type: "signal_tune", param: "gardner.gain_mu", value: 0.006 },
   "command_signal_tune_reset.bin": { type: "signal_tune_reset" },
+  "command_investigate.bin": { type: "investigate", call_id: 7 },
+  "command_authenticate.bin": { type: "authenticate", token: "synthetic.access.token" },
+  "command_profile_get.bin": { type: "profile_get" },
+  "command_profile_put.bin": { type: "profile_put", base_version: 3, settings },
 };
 
 const STREAM_MS = 61_250;

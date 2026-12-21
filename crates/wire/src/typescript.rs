@@ -257,6 +257,12 @@ fn every_message_type_has_a_binding() {
         "ChannelRow.ts",
         "LogEntry.ts",
         "SpectrumRow.ts",
+        "SystemInfo.ts",
+        "InvestigateInfo.ts",
+        "Talkgroups.ts",
+        "TalkgroupInfo.ts",
+        "InvestigateReply.ts",
+        "Profile.ts",
     ] {
         assert!(
             files.contains_key(name),
