@@ -41,6 +41,10 @@
 //!   sees a unit ID. `subscribe` and `subscribe_all` are ignored there.
 //!   The choice is made by the path because it must be made before the
 //!   server registers the connection, which is when that replay is sent.
+//! - **Engine link** (`p25 trunk --gateway`, the gateway's `/engine`,
+//!   #257): the engine connects out to a gateway and is the server on that
+//!   connection, as on `/wire`; only the upgrade differs, carrying the
+//!   engine's credential (see [`engine_link`]).
 //!
 //! On either transport the server sends a heartbeat after
 //! [`HEARTBEAT_INTERVAL_MS`] with no other frame, so a client that hears
@@ -49,6 +53,7 @@
 //! servers ignore them. Any other server-to-client kind from a client is a
 //! protocol violation.
 
+pub mod engine_link;
 mod error;
 mod frame;
 mod message;

@@ -51,6 +51,11 @@ pub const PROTOCOL_NAME: &str = "trunker";
 /// ignores any command it does not know. A client that asks an old server
 /// to investigate gets no reply, as from a server whose hello offers no
 /// investigate buffer, which is why a client asks only when it does.
+///
+/// Still 1 after the engine link (#257): an engine connecting out to a
+/// gateway speaks this protocol unchanged, as the server of a `/wire`
+/// connection; the link adds only a WebSocket path and the credential in
+/// the upgrade's `Authorization` header ([`crate::engine_link`]).
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// How long a server lets a connection go without a frame before it sends
