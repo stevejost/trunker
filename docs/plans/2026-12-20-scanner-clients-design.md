@@ -234,9 +234,139 @@ The wire JSON did not change. Bare integers in Rust get TypeScript names (`Talkg
 `UnitId`, `Frequency`, `TimestampMs`; `CallId` is already a Rust newtype)
 through `#[ts(as = ...)]`, so the Rust API is unchanged too.
 
-**Browser Opus decoding** needs a spike: WebCodecs `AudioDecoder` where the
-browser supports Opus in it, else a WASM decoder. The spike must cover
-desktop Chromium, Safari on macOS and iOS, and Android WebView.
+### Browser Opus decoding (#249, spike done)
+
+**Decision: libopus in WASM everywhere, WebCodecs only as a fallback.**
+The spike set out to prefer WebCodecs `AudioDecoder` and fall back to
+WASM; the measurements reversed that order. The module is
+`clients/packages/client-core/src/audio/` (`createOpusDecoder`), one
+decoder per call, fed that call's packets in order:
+
+- **WASM** (default): the `opus-decoder` package (wasm-audio-decoders,
+  0.7.12), libopus compiled to WebAssembly and inlined in its JavaScript,
+  so it loads over plain http with no extra fetch. It is imported on first
+  use, so Vite puts it in its own chunk: 87 KB, 66 KB gzipped. It decodes
+  straight to 8 kHz, bit for bit as native libopus (`p25 listen`) does.
+- **WebCodecs** (fallback): used only when WASM will not load (a CSP
+  without `'wasm-unsafe-eval'`, iOS Lockdown Mode, which blocks
+  WebAssembly) and WebCodecs supports Opus. It also needs a secure
+  context. Chromium and Firefox output Opus at 48 kHz whatever rate is
+  configured, so this path decimates to 8 kHz with a stateful 180-tap
+  Kaiser FIR (`Decimator`) that carries its state across packets.
+
+Why WASM first: WebCodecs costs 10–25 times the CPU of WASM for this
+stream. Chromium spends about 131 µs per packet, Firefox about 290 µs, and
+the WASM decoder 8–15 µs. About 35 µs of the WebCodecs cost is the
+decimation, and the rest is per-chunk overhead (AudioData objects, thread
+hops). WASM is also the only backend that works on `p25 trunk --web`,
+because a LAN IP over http is not a secure context and WebCodecs and
+AudioWorklet need one. It is one code path whose output matches the
+native client exactly. Only the fallback depends on a secure context.
+
+Both backends present one interface: `decode(packet)`, `onPcm(samples)`
+with 160 Float32 samples at 8 kHz per packet in packet order, `flush()`
+and `close()`. A packet that will not decode gives 20 ms of silence and
+`onError`, so the cadence holds. A WebCodecs decoder that fails closes and
+reports once. Packets never go missing on the wire (TCP, WebSocket), so
+there is no loss concealment. A client that joins mid-call starts a fresh
+decoder at whatever packet comes first, and libopus converges within a
+packet or two.
+
+**Test packets come from the Rust encoder.**
+`crates/wire/tests/opus_fixtures.rs` encodes 3 s of synthetic signal with
+`p25 trunk`'s encoder settings:
+
+| Time | Segment |
+|------|---------|
+| 0–1 s | Chirp from 300 Hz to 3.4 kHz |
+| 1–2.4 s | IMBE-like harmonic voice with formants |
+| 2.4–2.6 s | Silence |
+| 2.6–3 s | 1 kHz tone |
+
+The packets are written as wire audio frames to
+`clients/packages/client-core/test/fixtures/opus/`, with the source PCM
+and native libopus's decode beside them. Encoders are not bit-exact
+across platforms, so the packets are checked in and re-encoded only with
+`TRUNKER_REGENERATE=1 cargo test -p trunker-wire --test opus_fixtures`.
+The Rust test checks that this build's libopus still decodes them to the
+reference. `trunker-wire` has libopus as a dev-dependency only.
+
+**Measured** (2026-12-21) with the fixture packets, headless Playwright
+browsers on Linux (WSL2, 32 threads), `opus-decoder` 0.7.12. CPU is the
+whole browser process tree while it decodes 30,000 packets (600 s of
+audio). Latency is the time from one packet's `decode()` to its `onPcm`.
+
+| Browser, context | Backend | CPU per packet | One live call | Latency (median / p95 / max) | Output vs native libopus 8 kHz |
+|---|---|---|---|---|---|
+| Chromium 156, localhost (secure) | WASM | 9.7 µs | 0.05% of a core | <0.1 / 0.1 / 2 ms | bit-identical |
+| Chromium 156, localhost (secure) | WebCodecs | 131 µs | 0.66% | 0.1 / 0.2 / 4.9 ms | same spectrum (54–65 dB), different phase |
+| Chromium 156, LAN IP over http | WASM (WebCodecs absent) | 8.3 µs | 0.04% | <0.1 / 0.1 / 0.8 ms | bit-identical |
+| Firefox 157, localhost (secure) | WASM | 12.0 µs | 0.06% | 0 / 0 / 1 ms (1 ms timer) | bit-identical |
+| Firefox 157, localhost (secure) | WebCodecs | 290 µs | 1.45% | 0 / 1 / 16 ms | same as Chromium |
+| Firefox 157, LAN IP over http | WASM (WebCodecs absent) | 14.7 µs | 0.07% | 0 / 0 / 1 ms | bit-identical |
+
+- **Raw WebCodecs output.** At 48 kHz, both browsers' WebCodecs output
+  is bit-identical to libopus's own 48 kHz decode: they run libopus too.
+  Its phase differs from the 8 kHz decode because libopus's upsampler
+  does not have linear phase. That is inaudible, so the comparison uses
+  magnitude spectra.
+- **Packet edges.** No packet boundary has a sample step larger than the
+  steps inside packets, on either backend. The largest edge step is 0.83
+  to 0.99 times the largest inner step on the chirp, voice and tone.
+- **Decoder creation.** Creating a WASM decoder takes 4–13 ms cold
+  (compiling the module) and 0.1 ms warm (the module is cached). The
+  first call pays the cold cost.
+
+Phones are slower than this desktop. Even at 10 to 20 times slower, the
+WASM path stays well under 1% of a core per call. Measure on the
+maintainer's Android phone during #252, on the LAN page, which uses WASM.
+
+**Support** ("measured" rows are the table above; the rest are from
+documentation, with sources below the table):
+
+| Target | WASM decoder | WebCodecs `AudioDecoder` (secure context only) | AudioWorklet (secure context only) | Status |
+|---|---|---|---|---|
+| Chrome / Edge desktop | yes | yes, Opus, 48 kHz out | yes | measured (Chromium 156) |
+| Firefox desktop | yes | yes since 130, Opus, 48 kHz out | yes | measured (Firefox 157) |
+| Safari macOS | yes | since 26; Opus not documented | yes since 14.1 | documented, not measured |
+| Safari iOS / iPadOS | yes, except in Lockdown Mode | since 26; Opus not documented | yes since 14.5 | documented, not measured |
+| Android Chrome | yes | yes since 94 | yes | documented, not measured |
+| Android WebView (Capacitor) | yes | yes since 94, follows Chrome | yes | documented, not measured |
+| Firefox Android | yes | no | yes | documented, not measured |
+| WebView2 (Tauri, Windows) | yes | yes, follows Chromium Edge | yes | documented, not measured |
+| WKWebView (Tauri macOS, Capacitor iOS) | yes, except in Lockdown Mode | follows Safari 26; Opus not documented | yes | documented, not measured |
+
+Sources:
+[MDN browser-compat-data, `api/AudioDecoder.json`](https://github.com/mdn/browser-compat-data/blob/main/api/AudioDecoder.json)
+and `api/AudioWorklet.json`;
+[WebKit, Safari 26.0 features](https://webkit.org/blog/17333/webkit-features-in-safari-26-0/),
+which adds AudioDecoder but names no codecs;
+[WebKit bug 273824](https://bugs.webkit.org/show_bug.cgi?id=273824),
+WebAssembly blocked in Lockdown Mode.
+
+Every target runs the WASM path, so Safari's unclear Opus support in
+WebCodecs matters only for the fallback. A Capacitor or Tauri app serves
+its page from a secure origin (`https://localhost`, `capacitor://`,
+`tauri://`), so it would get AudioWorklet too.
+
+**Playout** stays as `crates/p25/web/audio.js` does it today: one
+continuous stream that pulls samples from a per-call queue (jitter buffer,
+fades, a stateful resampler when the context will not run at 8 kHz). It
+never plays one AudioBuffer per packet, because the browser resamples each
+buffer on its own and every 20 ms edge clicks. Where AudioWorklet exists
+(a secure context), the stream is an AudioWorkletNode. On plain http it is
+a ScriptProcessorNode, which is deprecated but still in every engine. The
+decoder runs on the main thread either way: about 10 µs a packet does not
+need a worker. #252 builds this playout in `client-core`.
+
+**Licences.** `opus-decoder` and `@wasm-audio-decoders/common` are MIT,
+`simple-yenc` is MIT, `@eshaz/web-worker` is Apache-2.0, and libopus,
+compiled into the WASM, is BSD-3-Clause. The inflate code (puff) is under
+the zlib licence. All of these are compatible with MIT OR Apache-2.0, and
+no GPL code is involved. BSD-3-Clause requires that binary redistribution
+carry libopus's copyright notice, and the npm tarball ships no LICENSE
+file. The built web app therefore needs a third-party notice before it
+ships beyond the LAN.
 
 ## Clients
 

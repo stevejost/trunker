@@ -16,3 +16,6 @@ thiserror = "2"
 # Generates clients/packages/protocol/src/generated/ (src/typescript.rs). Used
 # only in test builds, so the crate's users never compile it.
 ts-rs = "12.0.1"
+# Encodes and decodes the Opus fixtures for the client decoders
+# (tests/opus_fixtures.rs), as p25 does. Test builds only.
+opus = "0.3"

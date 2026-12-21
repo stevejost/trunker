@@ -2,7 +2,7 @@
   "name": "@trunker/client-core",
   "version": "0.1.0",
   "private": true,
-  "description": "What every trunker client shares, without React or the DOM: so far the /wire connection",
+  "description": "What every trunker client shares, without React or the DOM: so far the /wire connection and the Opus decoders",
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "exports": {
@@ -13,7 +13,8 @@
     "test": "node --test \"test/**/*.test.ts\""
   },
   "dependencies": {
-    "@trunker/protocol": "workspace:*"
+    "@trunker/protocol": "workspace:*",
+    "opus-decoder": "0.7.12"
   },
   "devDependencies": {
     "@types/node": "26.6.12",
