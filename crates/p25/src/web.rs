@@ -42,9 +42,9 @@
 //! `/wire/signal` is the same feed without events or audio (#280), for
 //! the signal debugger page, whose socket then never carries a unit ID.
 
-mod client;
+pub(crate) mod client;
 mod http;
-mod wire;
+pub(crate) mod wire;
 
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -108,7 +108,8 @@ const WIRE_LENGTH_PREFIX_BYTES: usize = 4;
 /// Investigate requests and wire commands are tiny; this bounds what a
 /// misbehaving client can make the server buffer. A larger message closes
 /// the connection with 1009 Message Too Big.
-const MAX_CLIENT_MESSAGE_BYTES: usize = WIRE_LENGTH_PREFIX_BYTES + MAX_FRAME_LENGTH as usize;
+pub(crate) const MAX_CLIENT_MESSAGE_BYTES: usize =
+    WIRE_LENGTH_PREFIX_BYTES + MAX_FRAME_LENGTH as usize;
 
 /// The `hello` message.
 #[derive(Serialize)]
