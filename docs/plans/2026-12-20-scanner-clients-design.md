@@ -405,6 +405,45 @@ without touching the rest.
   work while the app is closed: deciding which emergency or priority events
   deserve a push notification.
 
+### Scanner core in client-core (#252, done)
+
+`scanner.js` and the DOM-free half of `audio.js` and `app.js` are ported to
+TypeScript in `clients/packages/client-core`, behaviour unchanged, with every
+test of `scanner.test.mjs` and `audio.test.mjs` ported one for one. The
+vanilla page keeps its own copies until #253 replaces it.
+
+- `src/scanner/`: `Scanner` (scan, hold, Hold dept., priority, Continue,
+  Delay, avoid, emergency alerts, Recent, investigate state), `AudioStore`
+  (decoded PCM per call for Replay), settings (`parseSettings`, stored under
+  `trunker.scanner.v1.<system>` as before, so a browser's settings carry
+  over), and `ScannerSession`, which joins them to a connection and runs the
+  scanner's clock.
+- `src/audio/`: `Stream`, `Mixer8k` and `Resampler` (`playout.ts`), and
+  `ScannerAudio`: one Opus decoder per call (closed at call end, after a
+  flush), every clear call's PCM kept for Replay, the playing call or a
+  replay clip mixed into one 8 kHz stream behind `render(out)`. The
+  AudioWorklet or ScriptProcessor, the volume and the anti-image lowpass
+  stay in the app (#253).
+- `src/platform/storage.ts`: a `KeyValueStorage` (get and set a string by
+  key) with an in-memory implementation.
+- `WireConnection` sends a given audio subscription after every hello (so a
+  reconnect resubscribes), changes it with `subscribe`, retries at once with
+  `retryNow` (a phone waking up), and pairs `investigate(callId)` with its
+  `investigate_reply` by call id. The scanner subscribes to every call, as
+  v1 sent every client all audio: it may switch to any call at once, and
+  Replay covers every clear call heard.
+
+The inputs changed with the protocol, not the selection: call events are
+trunker-wire's (the same JSON as v1); the system name and investigate window
+come from `hello.systems` (the first system, or one named); `talkgroups`
+parts build one table, part 0 starting it afresh; a scanner following one
+system ignores another system's calls and tables; audio is Opus, decoded
+per call, where v1 sent PCM.
+
+Still open: the per-client queue size for WebSocket clients (measure a
+phone on Wi-Fi at peak) and the Android and Safari decoder numbers, both on
+the maintainer's phone with #253's page.
+
 ### Auth in each client
 
 Every client is a public OIDC client using the authorization-code flow with

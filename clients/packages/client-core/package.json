@@ -2,7 +2,7 @@
   "name": "@trunker/client-core",
   "version": "0.1.0",
   "private": true,
-  "description": "What every trunker client shares, without React or the DOM: so far the /wire connection and the Opus decoders",
+  "description": "What every trunker client shares, without React or the DOM: the /wire connection, the Opus decoders, and the scanner logic, playout and session",
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "exports": {
