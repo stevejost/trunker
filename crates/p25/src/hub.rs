@@ -6,19 +6,16 @@
 //! threads drain the queues onto the sockets. Nothing in here blocks the
 //! decode thread: a client whose queue is full is dropped.
 //!
-//! The hub is generic over the frame type `F`: complete wire frames
-//! ([`SharedFrame`]) for trunker-wire clients, WebSocket messages for web
-//! protocol v1. Either is cheap to clone, so one encoding is shared by
-//! every client. One wire hub serves both wire transports: TCP clients of
-//! `--serve` and WebSocket clients of `--web`'s `/wire`, which get the same
-//! frame bytes. The TCP client threads ([`connect_client`] and its loops)
-//! live here; the WebSocket thread is the web server's, and applies client
-//! commands with the same [`apply_frame`].
+//! Everything queued is a complete wire frame ([`SharedFrame`]), encoded
+//! once and shared by every client. One hub serves both transports: TCP
+//! clients of `--serve` and WebSocket clients of `--web`'s `/wire`, which
+//! get the same frame bytes. The TCP client threads ([`connect_client`] and
+//! its loops) live here; the WebSocket thread is the web server's, and
+//! applies client commands with the same [`apply_frame`].
 //!
 //! Most commands change a client's subscriptions; some are requests whose
 //! replies go to that client alone ([`ClientReply`]): the signal feed's,
-//! `investigate` (answered from the investigate buffer, #236, as web
-//! protocol v1's request is), and the gateway's reserved commands, which
+//! `investigate` (answered from the investigate buffer, #236), and the gateway's reserved commands, which
 //! an engine answers `unsupported` (#251).
 //!
 //! Resource limits: at most [`MAX_CLIENTS`] clients are registered; a
@@ -315,11 +312,11 @@ impl Subscriptions {
 }
 
 /// One connected client as seen by the hub.
-pub struct Client<F> {
+pub struct Client {
     /// Peer address, for logging.
     peer: String,
     /// Outgoing frame queue, drained by the writer thread.
-    sender: Sender<F>,
+    sender: Sender<SharedFrame>,
     /// Subscriptions, updated by the thread applying its commands.
     subscriptions: Arc<Subscriptions>,
     /// Signal feed frames skipped because its queue was past the
@@ -331,13 +328,13 @@ pub struct Client<F> {
     writer: JoinHandle<()>,
 }
 
-impl<F> Client<F> {
+impl Client {
     /// A client whose writer thread drains `sender`'s queue onto `socket`,
     /// receiving what `subscriptions` let through. They are shared with
     /// whichever thread applies the client's commands.
     pub fn new(
         peer: String,
-        sender: Sender<F>,
+        sender: Sender<SharedFrame>,
         subscriptions: Arc<Subscriptions>,
         socket: TcpStream,
         writer: JoinHandle<()>,
@@ -353,7 +350,7 @@ impl<F> Client<F> {
     }
 
     /// Tear the client down after a failed send.
-    fn disconnect(&self, error: &TrySendError<F>) {
+    fn disconnect(&self, error: &TrySendError<SharedFrame>) {
         match error {
             TrySendError::Full(_) => tracing::warn!(
                 peer = %self.peer,
@@ -398,40 +395,26 @@ fn shut_down(socket: &TcpStream) {
 
 /// Connected clients and the calls currently in progress. Every event
 /// goes to every client except signal-only ones (#280).
-pub struct Hub<F = SharedFrame> {
-    clients: BTreeMap<ClientId, Client<F>>,
+#[derive(Default)]
+pub struct Hub {
+    clients: BTreeMap<ClientId, Client>,
     /// Identifier for the next registered client.
     next_client_id: u64,
     /// Call id to its encoded `call_start` frame, replayed to late joiners.
-    open_calls: BTreeMap<CallId, F>,
+    open_calls: BTreeMap<CallId, SharedFrame>,
     /// Supergroup to its patch's encoded `patch_started` frame, replayed
     /// to late joiners before the calls.
-    open_patches: BTreeMap<u32, F>,
+    open_patches: BTreeMap<u32, SharedFrame>,
     /// Talkgroup to its clear-the-air alert's encoded
     /// `clear_the_air_started` frame, replayed to late joiners after the
     /// patches and before the calls.
-    open_alerts: BTreeMap<u32, F>,
+    open_alerts: BTreeMap<u32, SharedFrame>,
     /// Set by [`Hub::close`]; a closed hub registers no new clients.
     closed: bool,
     /// The signal feed new clients may subscribe to (`--signal-debug`).
     signal: Option<Arc<SignalControl>>,
     /// The investigate buffer new clients may save from.
     investigate: Option<InvestigateHandle>,
-}
-
-impl<F> Default for Hub<F> {
-    fn default() -> Self {
-        Self {
-            clients: BTreeMap::new(),
-            next_client_id: 0,
-            open_calls: BTreeMap::new(),
-            open_patches: BTreeMap::new(),
-            open_alerts: BTreeMap::new(),
-            closed: false,
-            signal: None,
-            investigate: None,
-        }
-    }
 }
 
 impl Hub {
@@ -456,7 +439,7 @@ impl Hub {
     }
 }
 
-impl<F> Hub<F> {
+impl Hub {
     /// Let clients subscribe to the signal feed `signal`.
     pub fn set_signal(&mut self, signal: Arc<SignalControl>) {
         self.signal = Some(signal);
@@ -482,7 +465,7 @@ impl<F> Hub<F> {
     }
 }
 
-impl<F: Clone> Hub<F> {
+impl Hub {
     /// Register a client: queue the greeting (the hello and anything else
     /// every connection starts with), the active patches, alerts and the
     /// in-progress calls (none for a signal-only client), then add it.
@@ -493,7 +476,7 @@ impl<F: Clone> Hub<F> {
     /// After [`Hub::close`], or with [`MAX_CLIENTS`] already registered,
     /// the client is refused: its socket is shut down and nothing is
     /// queued. Returns the new client's id, or `None` if it was refused.
-    pub fn add_client(&mut self, client: Client<F>, greeting: &[F]) -> Option<ClientId> {
+    pub fn add_client(&mut self, client: Client, greeting: &[SharedFrame]) -> Option<ClientId> {
         if self.closed {
             tracing::info!(peer = %client.peer, "server shutting down; refusing client");
             shut_down(&client.socket);
@@ -540,7 +523,7 @@ impl<F: Clone> Hub<F> {
     }
 
     /// Record a started call and send its start event to every client.
-    pub fn call_started(&mut self, call_id: CallId, frame: F) {
+    pub fn call_started(&mut self, call_id: CallId, frame: SharedFrame) {
         self.open_calls.insert(call_id, frame.clone());
         self.broadcast(&frame);
     }
@@ -548,7 +531,7 @@ impl<F: Clone> Hub<F> {
     /// Send an open call's update event to every client, and replay
     /// `start` (the call's start event with the update applied) to clients
     /// that join later. Updates for calls that are not open are dropped.
-    pub fn call_updated(&mut self, call_id: CallId, start: F, frame: F) {
+    pub fn call_updated(&mut self, call_id: CallId, start: SharedFrame, frame: SharedFrame) {
         let Some(replay) = self.open_calls.get_mut(&call_id) else {
             return;
         };
@@ -557,7 +540,7 @@ impl<F: Clone> Hub<F> {
     }
 
     /// Forget an ended call and send its end event to every client.
-    pub fn call_ended(&mut self, call_id: CallId, frame: F) {
+    pub fn call_ended(&mut self, call_id: CallId, frame: SharedFrame) {
         self.open_calls.remove(&call_id);
         self.broadcast(&frame);
     }
@@ -565,7 +548,12 @@ impl<F: Clone> Hub<F> {
     /// Send a patch change of `supergroup` to every client, and replay
     /// `replay` (the patch's `patch_started` with its current members) to
     /// clients that join later, or nothing once the patch has ended.
-    pub fn patch_changed(&mut self, supergroup: u32, replay: Option<F>, frame: F) {
+    pub fn patch_changed(
+        &mut self,
+        supergroup: u32,
+        replay: Option<SharedFrame>,
+        frame: SharedFrame,
+    ) {
         set_replay(&mut self.open_patches, supergroup, replay);
         self.broadcast(&frame);
     }
@@ -573,7 +561,12 @@ impl<F: Clone> Hub<F> {
     /// Send a clear-the-air change of `talkgroup` to every client, and
     /// replay `replay` (the alert's `clear_the_air_started`) to clients
     /// that join later, or nothing once the alert has ended.
-    pub fn clear_the_air_changed(&mut self, talkgroup: u32, replay: Option<F>, frame: F) {
+    pub fn clear_the_air_changed(
+        &mut self,
+        talkgroup: u32,
+        replay: Option<SharedFrame>,
+        frame: SharedFrame,
+    ) {
         set_replay(&mut self.open_alerts, talkgroup, replay);
         self.broadcast(&frame);
     }
@@ -588,7 +581,7 @@ impl<F: Clone> Hub<F> {
 
     /// Send an audio frame of a call to clients subscribed to `system` and
     /// any of `talkgroups`: the call's own and its patch's members.
-    pub fn send_audio(&mut self, system: &str, talkgroups: &[u32], frame: &F) {
+    pub fn send_audio(&mut self, system: &str, talkgroups: &[u32], frame: &SharedFrame) {
         self.clients.retain(|_, client| {
             if !client.subscriptions.wants_audio(system, talkgroups) {
                 return true;
@@ -601,7 +594,7 @@ impl<F: Clone> Hub<F> {
     /// reply never holds a queue open: a client already removed gets
     /// none. A reply that does not fit is dropped like a skipped feed
     /// frame, and never drops the client; it can ask again.
-    pub fn reply(&mut self, id: ClientId, frame: F) {
+    pub fn reply(&mut self, id: ClientId, frame: SharedFrame) {
         if let Some(client) = self.clients.get(&id) {
             let _ = client.sender.try_send(frame);
         }
@@ -617,7 +610,7 @@ impl<F: Clone> Hub<F> {
     /// Send a signal feed frame (`output`, encoded) to the clients it is
     /// for. A client past [`SIGNAL_QUEUE_WATERMARK`] skips it; none is
     /// ever dropped for it.
-    pub fn send_signal(&mut self, output: &SignalOutput, frame: &F) {
+    pub fn send_signal(&mut self, output: &SignalOutput, frame: &SharedFrame) {
         for client in self.clients.values_mut() {
             if !client.subscriptions.wants_signal(output) {
                 continue;
@@ -643,7 +636,7 @@ impl<F: Clone> Hub<F> {
         self.open_alerts.clear();
         std::mem::take(&mut self.clients)
             .into_values()
-            .map(Client::<F>::into_closing_writer)
+            .map(Client::into_closing_writer)
             .collect()
     }
 
@@ -669,7 +662,7 @@ impl<F: Clone> Hub<F> {
 
     /// Send an event frame to every client but the signal-only ones,
     /// dropping any that cannot take it.
-    fn broadcast(&mut self, frame: &F) {
+    fn broadcast(&mut self, frame: &SharedFrame) {
         self.clients
             .retain(|_, client| client.subscriptions.signal_only || try_send(client, frame));
     }
@@ -677,15 +670,12 @@ impl<F: Clone> Hub<F> {
 
 /// Queue `frames` for one client; on the first failure disconnect it and
 /// return false.
-fn send_all<'a, F: Clone + 'a>(
-    client: &Client<F>,
-    frames: impl IntoIterator<Item = &'a F>,
-) -> bool {
+fn send_all<'a>(client: &Client, frames: impl IntoIterator<Item = &'a SharedFrame>) -> bool {
     frames.into_iter().all(|frame| try_send(client, frame))
 }
 
 /// Queue a frame for one client; on failure disconnect it and return false.
-fn try_send<F: Clone>(client: &Client<F>, frame: &F) -> bool {
+fn try_send(client: &Client, frame: &SharedFrame) -> bool {
     match client.sender.try_send(frame.clone()) {
         Ok(()) => true,
         Err(error) => {
@@ -725,9 +715,9 @@ pub fn join_writers(writers: Vec<ClosingWriter>, flush_timeout: Duration) {
 /// The loop checks the closed flag on each connection, so it notices the
 /// close on its next one; [`stop_accept_loop`] makes that connection.
 /// `connect` runs on the accept thread, so it must not wait on the peer.
-pub fn accept_loop<F: Clone>(
+pub fn accept_loop(
     listener: TcpListener,
-    hub: &Mutex<Hub<F>>,
+    hub: &Mutex<Hub>,
     mut connect: impl FnMut(TcpStream) -> io::Result<()>,
 ) {
     for stream in listener.incoming() {
@@ -981,7 +971,7 @@ pub fn investigate_reply(
 
 /// Keep `replay` as `key`'s frame for late joiners, or forget `key` when
 /// there is none.
-fn set_replay<F>(replays: &mut BTreeMap<u32, F>, key: u32, replay: Option<F>) {
+fn set_replay(replays: &mut BTreeMap<u32, SharedFrame>, key: u32, replay: Option<SharedFrame>) {
     match replay {
         Some(replay) => replays.insert(key, replay),
         None => replays.remove(&key),
@@ -999,13 +989,7 @@ mod tests {
 
     /// A client on a loopback socket whose peer has already gone, with a
     /// writer thread that does nothing; the test holds its receiver.
-    fn test_client(
-        filter: AudioFilter,
-    ) -> (
-        Client<SharedFrame>,
-        Receiver<SharedFrame>,
-        Arc<Subscriptions>,
-    ) {
+    fn test_client(filter: AudioFilter) -> (Client, Receiver<SharedFrame>, Arc<Subscriptions>) {
         test_client_of(filter, None)
     }
 
@@ -1013,11 +997,7 @@ mod tests {
     fn test_client_of(
         filter: AudioFilter,
         feed: Option<Arc<SignalControl>>,
-    ) -> (
-        Client<SharedFrame>,
-        Receiver<SharedFrame>,
-        Arc<Subscriptions>,
-    ) {
+    ) -> (Client, Receiver<SharedFrame>, Arc<Subscriptions>) {
         let subscriptions = Arc::new(Subscriptions::new(feed));
         *lock(&subscriptions.audio) = filter;
         test_client_with(subscriptions)
@@ -1026,11 +1006,7 @@ mod tests {
     /// [`test_client`] with `subscriptions`.
     fn test_client_with(
         subscriptions: Arc<Subscriptions>,
-    ) -> (
-        Client<SharedFrame>,
-        Receiver<SharedFrame>,
-        Arc<Subscriptions>,
-    ) {
+    ) -> (Client, Receiver<SharedFrame>, Arc<Subscriptions>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (socket, _) = listener.accept().unwrap();
@@ -1844,7 +1820,7 @@ mod tests {
     /// any other, and gets no audio even if its filter were opened.
     #[test]
     fn a_signal_only_client_without_the_feed_is_refused_and_never_gets_audio() {
-        let hub: Hub<SharedFrame> = Hub::default();
+        let hub: Hub = Hub::default();
         let only = hub.new_signal_only_subscriptions();
         let replies = only.apply(
             signal_subscribe(SignalWindow::ThirtySeconds, None),
@@ -2121,7 +2097,7 @@ mod tests {
 
     #[test]
     fn a_signal_only_connection_gets_no_event_replies() {
-        let hub: Hub<SharedFrame> = Hub::default();
+        let hub: Hub = Hub::default();
         let only = hub.new_signal_only_subscriptions();
         for json in [
             r#"{"type":"investigate","call_id":7}"#,

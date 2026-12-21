@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 // Mock of `p25 trunk --web` for exercising clients without a radio. Serves
-// the vanilla page (crates/p25/web/) at / and, once built, the React app
-// (clients/apps/scanner-web/dist/) under /app/, and plays a scripted loop
-// of synthetic calls with tone audio, over web protocol v1 at /ws (raw PCM)
-// and trunker-wire at /wire (Opus; one frame per binary message, as
+// the React app (clients/apps/scanner-web/dist/, build it first) under
+// /app/, where / leads, and plays a scripted loop of synthetic calls over
+// trunker-wire at /wire (Opus; one frame per binary message, as
 // crates/p25/src/web/wire.rs). Node stdlib only; synthetic IDs only.
 //
 //   node tools/web_mock.mjs [--host 127.0.0.1] [--port 8089] [--start-in 0] [--busy]
@@ -38,8 +37,6 @@ const { values: args } = parseArgs({
 });
 const HOST = args.host;
 const PORT = Number(args.port);
-const WEB = fileURLToPath(new URL('../crates/p25/web/', import.meta.url));
-const FILES = { '/': 'index.html', '/app.js': 'app.js', '/scanner.js': 'scanner.js', '/audio.js': 'audio.js', '/style.css': 'style.css' };
 const APP = fileURLToPath(new URL('../clients/apps/scanner-web/dist/', import.meta.url));
 const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', wasm: 'application/wasm', svg: 'image/svg+xml' };
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -101,7 +98,6 @@ if (args.busy) {
   for (let i = 0; i < 32; i += 1) SCRIPT.push([500 + 800 * i, 2000 + (i * 3700) % 11000, 8001 + (i * 5) % BUSY_NAMES.length, 2001 + i, { encrypted: i % 7 === 3 }]);
 }
 
-const clients = new Set(); // web protocol v1 at /ws
 const wireClients = new Set(); // trunker-wire at /wire; socket.targets is null (all audio) or a Set of talkgroups
 const active = new Map();
 const signalClients = new Set(); // trunker-wire at /wire/signal: hello and heartbeats only
@@ -118,13 +114,12 @@ function frame(opcode, payload) {
   return Buffer.concat([head, payload]);
 }
 
-function forget(socket) { clients.delete(socket); wireClients.delete(socket); signalClients.delete(socket); }
+function forget(socket) { wireClients.delete(socket); signalClients.delete(socket); }
 
 function send(socket, opcode, payload) {
   if (socket.writableLength > MAX_QUEUE_BYTES) { socket.destroy(); forget(socket); return; }
   socket.write(frame(opcode, payload));
 }
-const sendJson = (socket, value) => send(socket, 1, Buffer.from(JSON.stringify(value)));
 
 function wireFrame(kind, payload) {
   const out = Buffer.alloc(WIRE_HEADER_BYTES + payload.length);
@@ -136,9 +131,8 @@ function wireFrame(kind, payload) {
 const sendWire = (socket, bytes) => send(socket, 2, bytes);
 const wireEvent = (value) => wireFrame(WIRE.event, Buffer.from(JSON.stringify(value)));
 
-// Events go to every client; the v1 and wire events have the same JSON.
+// Events go to every /wire client.
 function broadcast(value) {
-  for (const s of clients) sendJson(s, value);
   const event = wireEvent(value);
   for (const s of wireClients) sendWire(s, event);
 }
@@ -151,8 +145,8 @@ function closeWith(socket, code) {
   forget(socket);
 }
 
-// Minimal client frame parser: answers ping, close and investigate requests
-// (#236), ignores everything else.
+// Minimal WebSocket frame parser: answers pings and closes, and passes
+// wire messages on.
 function onClientData(socket, chunk) {
   socket.buf = Buffer.concat([socket.buf, chunk]);
   for (;;) {
@@ -171,8 +165,7 @@ function onClientData(socket, chunk) {
     const opcode = b[0] & 0x0f;
     if (opcode === 8) { send(socket, 8, payload.subarray(0, 2)); socket.end(); forget(socket); return; }
     if (opcode === 9) send(socket, 10, payload);
-    if (socket.wire && (opcode === 1 || opcode === 2)) { if (!onWireMessage(socket, opcode, payload)) return; }
-    else if (opcode === 1) onClientText(socket, payload.toString());
+    if (opcode === 1 || opcode === 2) { if (!onWireMessage(socket, opcode, payload)) return; }
   }
 }
 
@@ -212,8 +205,8 @@ function wireAudio(call, sequence) {
   return wireFrame(WIRE.audio, payload);
 }
 
-// Saves are not written anywhere: every second request (over /ws and
-// /wire together) is refused, so the page's refusal and retry show too.
+// Saves are not written anywhere: every second request
+// is refused, so the page's refusal and retry show too.
 const INVESTIGATE_DELAY_MS = 300;
 let investigateCount = 0;
 function investigateReply(callId) {
@@ -226,17 +219,10 @@ function investigateReply(callId) {
   return reply;
 }
 
-function onClientText(socket, text) {
-  let message;
-  try { message = JSON.parse(text); } catch { return; }
-  if (message?.type !== 'investigate' || !Number.isInteger(message.call_id)) return;
-  setTimeout(() => sendJson(socket, investigateReply(message.call_id)), INVESTIGATE_DELAY_MS);
-}
-
 // The React app's build under /app/, as `p25 --web` with the web-ui
-// feature serves it; /app answers like /app/. Nothing outside dist/.
+// feature serves it. Nothing outside dist/.
 function appFile(path) {
-  if (path === '/app' || path === '/app/') return 'index.html';
+  if (path === '/app/') return 'index.html';
   if (!path.startsWith('/app/')) return undefined;
   const name = normalize(path.slice('/app/'.length));
   return name.startsWith('..') || isAbsolute(name) ? undefined : name;
@@ -244,9 +230,9 @@ function appFile(path) {
 
 const server = createServer((req, res) => {
   const path = req.url.split('?')[0];
-  const page = req.method === 'GET' ? FILES[path] : undefined;
-  const app = req.method === 'GET' && !page ? appFile(path) : undefined;
-  const full = page ? WEB + page : app ? APP + app : null;
+  if (req.method === 'GET' && (path === '/' || path === '/app')) { res.writeHead(302, { location: '/app/' }).end(); return; }
+  const app = req.method === 'GET' ? appFile(path) : undefined;
+  const full = app ? APP + app : null;
   if (full === null || !existsSync(full) || !statSync(full).isFile()) { res.writeHead(404, { 'content-type': 'text/plain' }).end('not found\n'); return; }
   res.writeHead(200, { 'content-type': TYPES[full.split('.').pop()] ?? 'application/octet-stream', 'cache-control': 'no-store' });
   res.end(readFileSync(full));
@@ -255,7 +241,7 @@ const server = createServer((req, res) => {
 server.on('upgrade', (req, socket) => {
   const key = req.headers['sec-websocket-key'];
   const path = req.url.split('?')[0];
-  if (!['/ws', '/wire', '/wire/signal'].includes(path) || !key || (req.headers.upgrade ?? '').toLowerCase() !== 'websocket') { socket.destroy(); return; }
+  if (!['/wire', '/wire/signal'].includes(path) || !key || (req.headers.upgrade ?? '').toLowerCase() !== 'websocket') { socket.destroy(); return; }
   const accept = createHash('sha1').update(key + WS_GUID).digest('base64');
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   socket.setNoDelay(true);
@@ -265,45 +251,19 @@ server.on('upgrade', (req, socket) => {
   socket.on('error', () => forget(socket));
   if (path === '/wire/signal') {
     // The signal-only endpoint (#280): the hello, then no event and no audio.
-    socket.wire = true;
     socket.signal = true;
     sendWire(socket, wireFrame(WIRE.hello, Buffer.from(JSON.stringify(HELLO))));
     signalClients.add(socket);
     return;
   }
-  if (path === '/wire') {
-    // Hello, the talkgroup table, then the replay of open patches and calls, as the engine does.
-    socket.wire = true;
-    socket.targets = null;
-    sendWire(socket, wireFrame(WIRE.hello, Buffer.from(JSON.stringify(HELLO))));
-    for (const part of TALKGROUP_PARTS) sendWire(socket, wireEvent(part));
-    sendWire(socket, wireEvent(PATCH));
-    for (const call of active.values()) sendWire(socket, wireEvent(call.start));
-    wireClients.add(socket);
-    return;
-  }
-  sendJson(socket, { type: 'hello', protocol: 'trunker-web', version: 1, system: SYSTEM,
-    audio: { codec: 'pcm_s16le', sample_rate: 8000, channels: 1, frame_ms: 20 },
-    investigate: { enabled: true, window_s: 120 } });
-  sendJson(socket, { type: 'talkgroups', talkgroups: TALKGROUPS });
-  sendJson(socket, PATCH);
-  for (const call of active.values()) sendJson(socket, call.start);
-  clients.add(socket);
+  // Hello, the talkgroup table, then the replay of open patches and calls, as the engine does.
+  socket.targets = null;
+  sendWire(socket, wireFrame(WIRE.hello, Buffer.from(JSON.stringify(HELLO))));
+  for (const part of TALKGROUP_PARTS) sendWire(socket, wireEvent(part));
+  sendWire(socket, wireEvent(PATCH));
+  for (const call of active.values()) sendWire(socket, wireEvent(call.start));
+  wireClients.add(socket);
 });
-
-function audioBlock(call) {
-  const out = Buffer.alloc(12 + 320);
-  out.writeBigUInt64LE(BigInt(call.start.call_id), 0);
-  out.writeUInt32LE(call.seq, 8);
-  const hz = 300 + (call.start.talkgroup % 7) * 90;
-  for (let i = 0; i < 160; i += 1) {
-    const n = call.seq * 160 + i;
-    const envelope = Math.floor(n / 2000) % 2 === 0 ? 1 : 0.35; // 250 ms pulses
-    out.writeInt16LE(Math.round(6000 * envelope * Math.sin((2 * Math.PI * hz * n) / 8000)), 12 + 2 * i);
-  }
-  call.seq += 1;
-  return out;
-}
 
 const steps = SCRIPT.flatMap(([at, duration, talkgroup, source, flags], index) => {
   const list = [{ at, run: () => {
@@ -334,8 +294,7 @@ setInterval(() => {
     for (const call of active.values()) {
       if (call.start.encrypted) continue; // never any audio for an encrypted call
       const sequence = call.seq;
-      const block = audioBlock(call);
-      for (const s of clients) send(s, 2, block);
+      call.seq += 1;
       const listeners = [...wireClients].filter((s) => wantsAudio(s, call.start));
       if (listeners.length > 0) {
         const audio = wireAudio(call, sequence);
@@ -344,7 +303,7 @@ setInterval(() => {
     }
   }
 }, 5);
-setInterval(() => { for (const s of [...clients, ...wireClients, ...signalClients]) send(s, 9, Buffer.alloc(0)); }, 10_000);
+setInterval(() => { for (const s of [...wireClients, ...signalClients]) send(s, 9, Buffer.alloc(0)); }, 10_000);
 // The engine sends a heartbeat after 15 s idle; the mock is never idle long, so it just sends one every 15 s.
 const WIRE_HEARTBEAT = wireFrame(WIRE.heartbeat, Buffer.alloc(0));
 setInterval(() => { for (const s of [...wireClients, ...signalClients]) sendWire(s, WIRE_HEARTBEAT); }, WIRE_HEARTBEAT_MS);

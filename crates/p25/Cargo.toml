@@ -31,7 +31,7 @@ httparse = "1"
 libc = "0.2"
 
 [features]
-default = ["soapy"]
+default = ["soapy", "web-ui"]
 # Live SDR hardware via SoapySDR (--device, `p25 devices`). Build with
 # --no-default-features for a file-only binary, e.g. on Windows.
 soapy = ["trunker/soapy"]
@@ -39,9 +39,9 @@ soapy = ["trunker/soapy"]
 # on Windows, sdrplay_api.dll must sit next to p25.exe or be on PATH.
 sdrplay = ["trunker/sdrplay"]
 # Serve the React web client (clients/apps/scanner-web) under /app/ on
-# --web, embedded from its dist/ (build.rs). Off by default until it
-# replaces the vanilla page (#253), so Rust-only builds never need Node;
-# build the client first: pnpm -C clients --filter @trunker/scanner-web build
+# --web, embedded from its dist/ (build.rs). Build the client first:
+# pnpm -C clients --filter @trunker/scanner-web build
+# --no-default-features builds never need Node; --web then has no page.
 web-ui = []
 
 [dev-dependencies]

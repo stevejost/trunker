@@ -1,5 +1,0 @@
-{
-  "//": "Tells Node the page scripts are ES modules (for node --test). Not served.",
-  "private": true,
-  "type": "module"
-}

@@ -19,10 +19,12 @@
 //!
 //! Every connection starts with the hello, which names the system and
 //! offers the investigate buffer when there is one, then the talkgroup
-//! table when the server has one (#251): what web protocol v1 greets the
-//! page with, so a client can speak trunker-wire alone. The table is
-//! loaded once at startup and never changes while the server runs, so it
-//! is sent only then; it comes in parts, each well inside a frame.
+//! table when the server has one (#251). The table is loaded once at
+//! startup and never changes while the server runs, so it is sent only
+//! then; it comes in parts, each well inside a frame.
+//!
+//! The leveled audio also goes to the investigate buffer, when there is
+//! one, whether or not a client subscribes: it is what listeners heard.
 
 use std::collections::HashMap;
 use std::net::TcpListener;
@@ -138,14 +140,15 @@ pub fn feed(settings: FeedSettings) -> Result<WireSink> {
     if let Some(signal) = signal {
         hub.set_signal(signal);
     }
-    if let Some(investigate) = investigate {
-        hub.set_investigate(investigate);
+    if let Some(investigate) = &investigate {
+        hub.set_investigate(investigate.clone());
     }
     Ok(WireSink {
         book: CallBook::new(system),
         hub: Arc::new(Mutex::new(hub)),
         greeting: greeting.into(),
         tcp: None,
+        investigate,
         encoders: HashMap::new(),
         packet: vec![0; MAX_PACKET_BYTES],
     })
@@ -188,6 +191,8 @@ pub struct WireSink {
     greeting: Arc<[SharedFrame]>,
     /// The TCP server, with `--serve`.
     tcp: Option<TcpServer>,
+    /// The investigate buffer, which keeps the audio listeners get, if on.
+    investigate: Option<InvestigateHandle>,
     /// Each open call's Opus encoder, created on its first audio; `None`
     /// if it could not be created, in which case the call has no audio.
     encoders: HashMap<CallId, Option<opus::Encoder>>,
@@ -292,6 +297,7 @@ impl WireSink {
 
     fn call_audio(&mut self, audio: &CallAudio) {
         if let Some(block) = self.book.level_audio(audio) {
+            note_heard(self.investigate.as_ref(), &block);
             send_block(&self.hub, &mut self.encoders, &mut self.packet, &block);
         }
     }
@@ -299,12 +305,21 @@ impl WireSink {
     fn call_ended(&mut self, end: &CallEnd) {
         let (call_id, event, last_block) = self.book.end(end);
         if let Some(block) = last_block {
+            note_heard(self.investigate.as_ref(), &block);
             send_block(&self.hub, &mut self.encoders, &mut self.packet, &block);
         }
         self.encoders.remove(&call_id);
         if let Some(frame) = json_frame(FrameKind::Event, &event) {
             lock(&self.hub).call_ended(call_id, frame);
         }
+    }
+}
+
+/// Keep a block listeners get in the investigate buffer, if on.
+fn note_heard(investigate: Option<&InvestigateHandle>, block: &AudioBlock) {
+    if let Some(investigate) = investigate {
+        let call_id = trunker::call_tracker::CallId::new(block.call_id.0);
+        investigate.note_heard(call_id, block.pcm);
     }
 }
 
