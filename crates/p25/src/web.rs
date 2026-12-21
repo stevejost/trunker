@@ -34,8 +34,11 @@
 //!
 //! The same port serves trunker-wire at `/wire` (see [`wire`]): one wire
 //! frame per binary message, byte for byte what `--serve` sends on TCP,
-//! from the same wire feed, so Opus is encoded once for both. Web protocol
-//! v1 and its page stay until the React scanner replaces them (#253).
+//! from the same wire feed, so Opus is encoded once for both. Everything
+//! v1 carries is on `/wire` too (#251): the system name and investigate
+//! buffer in its hello, the talkgroup table, and investigate requests,
+//! answered by the same [`hub::investigate_reply`]. Web protocol v1 and
+//! its page stay until the React scanner replaces them (#253).
 //! `/wire/signal` is the same feed without events or audio (#280), for
 //! the signal debugger page, whose socket then never carries a unit ID.
 
@@ -55,7 +58,7 @@ use crossbeam_channel::bounded;
 use serde::{Deserialize, Serialize};
 use trunker::call_processor::ClearTheAirEvent;
 use trunker::call_stream::{CallAudio, CallEvent};
-use trunker::investigate::{InvestigateHandle, SaveRefusal};
+use trunker::investigate::InvestigateHandle;
 use trunker::patch::PatchEvent;
 use trunker_wire::{
     AUDIO_CHANNELS, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ, CallId, Event,
@@ -65,7 +68,7 @@ use tungstenite::protocol::{Role, WebSocketConfig};
 use tungstenite::{Message, WebSocket};
 
 use crate::feed::{AudioBlock, CallBook};
-use crate::hub::{self, CLIENT_QUEUE_FRAMES, Client, Hub, Subscriptions};
+use crate::hub::{self, CLIENT_QUEUE_FRAMES, Client, Hub, SharedFrame, Subscriptions};
 use crate::lock;
 use crate::serve::WireEndpoint;
 use crate::talkgroups::{Talkgroup, TalkgroupTable};
@@ -145,7 +148,7 @@ struct InvestigateReply {
     #[serde(skip_serializing_if = "Option::is_none")]
     bundle: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    talkgroup: Option<u16>,
+    talkgroup: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
 }
@@ -357,31 +360,28 @@ fn answer_request(text: &str, investigate: Option<&InvestigateHandle>) -> Option
     if request.kind != "investigate" {
         return None;
     }
-    let result = match (request.call_id, investigate) {
-        (_, None) => Err(SaveRefusal::Off.to_string()),
-        (None, Some(_)) => Err("the request names no call_id".to_string()),
-        (Some(call_id), Some(investigate)) => investigate
-            .request_save(trunker::call_tracker::CallId::new(call_id))
-            .map_err(|refusal| refusal.to_string()),
-    };
-    let reply = match result {
-        Ok(accepted) => InvestigateReply {
-            kind: "investigate_reply",
-            call_id: request.call_id,
-            accepted: true,
-            bundle: Some(accepted.bundle),
-            talkgroup: Some(accepted.talkgroup.value()),
-            reason: None,
-        },
-        Err(reason) => {
-            tracing::info!(call_id = ?request.call_id, %reason, "investigation refused");
+    let reply = match (request.call_id, investigate) {
+        (None, Some(_)) => {
+            tracing::info!("investigation refused: the request names no call_id");
             InvestigateReply {
                 kind: "investigate_reply",
-                call_id: request.call_id,
+                call_id: None,
                 accepted: false,
                 bundle: None,
                 talkgroup: None,
-                reason: Some(reason),
+                reason: Some("the request names no call_id".to_string()),
+            }
+        }
+        (call_id, investigate) => {
+            // Without a call id the buffer is off here, which refuses any id.
+            let reply = hub::investigate_reply(investigate, CallId(call_id.unwrap_or_default()));
+            InvestigateReply {
+                kind: "investigate_reply",
+                call_id,
+                accepted: reply.accepted,
+                bundle: reply.bundle,
+                talkgroup: reply.talkgroup,
+                reason: reply.reason,
             }
         }
     };
@@ -557,24 +557,26 @@ fn start_session(
         }
         http::Endpoint::Wire => {
             let subscriptions = lock(&connection.wire.hub).new_subscriptions();
-            start_wire_client(upgraded, &connection.wire, subscriptions)
+            let greeting = &connection.wire.greeting[..];
+            start_wire_client(upgraded, &connection.wire, greeting, subscriptions)
         }
         http::Endpoint::SignalWire => {
             let subscriptions = lock(&connection.wire.hub).new_signal_only_subscriptions();
-            start_wire_client(upgraded, &connection.wire, subscriptions)
+            let greeting = connection.wire.hello();
+            start_wire_client(upgraded, &connection.wire, greeting, subscriptions)
         }
     }
 }
 
 /// Start an upgraded trunker-wire connection's client with
-/// `subscriptions`, greeting it with the hello.
+/// `subscriptions`, greeting it with `greeting`.
 fn start_wire_client(
     upgraded: Upgraded,
     wire: &WireEndpoint,
+    greeting: &[SharedFrame],
     subscriptions: Arc<Subscriptions>,
 ) -> io::Result<()> {
     let session = wire::WireSession::new(Arc::clone(&subscriptions), upgraded.peer);
-    let greeting = std::slice::from_ref(&wire.hello);
     start_client(upgraded, &wire.hub, greeting, subscriptions, session)
 }
 

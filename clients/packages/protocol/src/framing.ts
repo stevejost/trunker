@@ -83,6 +83,12 @@ const KNOWN_EVENT_TYPES: Record<Event["type"], true> = {
   patch_ended: true,
   clear_the_air_started: true,
   clear_the_air_ended: true,
+  talkgroups: true,
+  investigate_reply: true,
+  unsupported: true,
+  auth_failed: true,
+  auth_expired: true,
+  profile: true,
 };
 
 /** Every signal event type this package knows. tsc checks it against `SignalEvent`. */
@@ -288,7 +294,22 @@ function commandJson(command: Command): string {
     case "subscribe_all":
     case "signal_unsubscribe":
     case "signal_tune_reset":
+    case "profile_get":
       return JSON.stringify({ type: command.type });
+    case "investigate": {
+      const { type, call_id } = command;
+      return JSON.stringify({ type, call_id });
+    }
+    case "authenticate": {
+      const { type, token } = command;
+      return JSON.stringify({ type, token });
+    }
+    case "profile_put": {
+      // serde_json writes the settings' keys sorted; JSON.stringify keeps
+      // their order, so the bytes match when the client's keys are sorted.
+      const { type, base_version, settings } = command;
+      return JSON.stringify({ type, base_version, settings });
+    }
     case "signal_tune": {
       // A whole value is written 31 here and 31.0 by serde: both parse.
       const { type, param, value } = command;

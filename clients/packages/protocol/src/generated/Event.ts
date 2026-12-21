@@ -3,15 +3,20 @@ import type { CallEndReason } from "./CallEndReason.ts";
 import type { CallId } from "./CallId.ts";
 import type { ClearTheAir } from "./ClearTheAir.ts";
 import type { Frequency } from "./Frequency.ts";
+import type { InvestigateReply } from "./InvestigateReply.ts";
 import type { Patch } from "./Patch.ts";
+import type { Profile } from "./Profile.ts";
 import type { TalkgroupId } from "./TalkgroupId.ts";
+import type { Talkgroups } from "./Talkgroups.ts";
 import type { TimestampMs } from "./TimestampMs.ts";
 import type { UnitId } from "./UnitId.ts";
 
 /**
- * A server-to-client event. Sent to every client regardless of
- * subscriptions, so user interfaces can show all activity; never on a
- * signal-only connection (`/wire/signal`, #280).
+ * A server-to-client event. Call, patch and clear-the-air events go to
+ * every client regardless of subscriptions, so user interfaces can show
+ * all activity; replies (`investigate_reply`, `unsupported`, `profile`)
+ * go only to the client whose command they answer. No event is ever sent
+ * on a signal-only connection (`/wire/signal`, #280).
  *
  * An event type added by a later protocol revision deserializes as
  * [`Event::Unknown`], which clients ignore.
@@ -99,4 +104,12 @@ frame_count: number,
 /**
  * Wall-clock end time in milliseconds since the Unix epoch.
  */
-timestamp_ms: TimestampMs, } | { "type": "patch_started" } & Patch | { "type": "patch_updated" } & Patch | { "type": "patch_ended" } & Patch | { "type": "clear_the_air_started" } & ClearTheAir | { "type": "clear_the_air_ended" } & ClearTheAir;
+timestamp_ms: TimestampMs, } | { "type": "patch_started" } & Patch | { "type": "patch_updated" } & Patch | { "type": "patch_ended" } & Patch | { "type": "clear_the_air_started" } & ClearTheAir | { "type": "clear_the_air_ended" } & ClearTheAir | { "type": "talkgroups" } & Talkgroups | { "type": "investigate_reply" } & InvestigateReply | { "type": "unsupported", 
+/**
+ * The command's `type`.
+ */
+command: string, } | { "type": "auth_failed", 
+/**
+ * Why, in words for the user.
+ */
+reason: string, } | { "type": "auth_expired" } | { "type": "profile" } & Profile;

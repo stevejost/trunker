@@ -172,17 +172,36 @@ SRRCS's peak) was sized for wired TCP clients. A phone on Wi-Fi that
 stalls longer is dropped and reconnects. Measure it with a phone before
 #252 settles on a size (time-based, or larger for WebSocket clients).
 
-Additions the protocol needs (each a new frame kind or `Command`/`Event`
-variant, so older peers skip it):
+**Convergence with web protocol v1 (#251, done).** Everything the vanilla
+page reads from `/ws` is on trunker-wire too, so the React app can speak
+wire alone. Each addition is an optional field or a new `Command`/`Event`
+variant, which older peers skip, so the protocol version stays 1:
 
-- **Auth:** an `authenticate { token }` command, first after `Hello` and again
-  on refresh; an `auth_failed` / `auth_expired` event before close.
-- **Systems:** a gateway serves several systems, so `Hello` lists them.
-  Calls already name theirs (`CallStart.system`, an operator-assigned name
-  such as `srrcs`); the gateway must keep those names unique across engines.
-- **Talkgroup table:** web protocol v1's `talkgroups` message moves into wire.
-- **Investigate (#236):** the request and reply move into wire.
-- **Profile sync:** get and put of the user's profile.
+- **Systems:** `Hello.systems` lists the systems a server decodes, each
+  with its name (as in `CallStart.system` and subscription targets) and,
+  when it has an investigate buffer, `investigate.window_s`. An engine
+  lists one; a gateway serving several must keep the names unique across
+  engines. v1's hello `system` and `investigate` map onto it.
+- **Talkgroup table:** a `talkgroups` event after the hello (`--talkgroups`,
+  now allowed with `--serve` alone too), in parts of at most 32 KiB of
+  JSON so a large table fits the 64 KiB frame limit: part 0 starts a new
+  table for its system, and the table is whole at part `parts - 1`. The
+  table is loaded at startup and never changes while the engine runs, so
+  it is sent on connect only. `/wire/signal` gets the hello alone.
+- **Investigate (#236):** the `investigate { call_id }` command; the reply
+  is an `investigate_reply` event (v1's JSON) to the asking client alone,
+  from the same engine path as v1's request. Without the buffer it is
+  refused, as on v1.
+- **Reserved, not implemented:** `authenticate { token }` (#204),
+  `profile_get` and `profile_put { base_version, settings }` (#260); an
+  engine answers each with an `unsupported { command }` event to the
+  sender. The gateway's `auth_failed { reason }`, `auth_expired` and
+  `profile { version, settings }` events are defined but never sent yet.
+  Replies (`investigate_reply`, `unsupported`, `profile`) go to one client;
+  every other event still goes to every client.
+
+Still to come:
+
 - **Engine link:** the same framing, with an engine-credential handshake;
   engines send events and audio, the gateway sends nothing but heartbeats
   and, later, commands such as retune (#25).

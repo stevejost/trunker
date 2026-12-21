@@ -459,10 +459,10 @@ enum Command {
         #[arg(long, value_name = "ADDR")]
         web: Option<String>,
 
-        /// Talkgroup names for the web page: a RadioReference talkgroup
-        /// CSV export (columns Decimal, Alpha Tag, Description, Tag,
-        /// Category, Mode).
-        #[arg(long, value_name = "FILE", requires = "web")]
+        /// Talkgroup names for the web page and wire clients: a
+        /// RadioReference talkgroup CSV export (columns Decimal, Alpha
+        /// Tag, Description, Tag, Category, Mode). Needs --serve or --web.
+        #[arg(long, value_name = "FILE", requires = "server")]
         talkgroups: Option<String>,
 
         /// Seconds of recent signal kept so the web page can save a
@@ -878,11 +878,17 @@ fn run() -> Result<()> {
                 .transpose()?;
             // --web serves the wire protocol at /wire, so it needs the
             // wire feed even without --serve.
+            let feed_settings = || serve::FeedSettings {
+                system: system.clone(),
+                signal: signal.clone(),
+                investigate: investigate.clone(),
+                talkgroups: talkgroup_table.clone(),
+            };
             let wire = match &serve {
-                Some(address) => Some(serve::start(address, system.clone(), signal.clone())?),
+                Some(address) => Some(serve::start(address, feed_settings())?),
                 None => web
                     .is_some()
-                    .then(|| serve::feed(system.clone(), signal.clone()))
+                    .then(|| serve::feed(feed_settings()))
                     .transpose()?,
             };
             let web = web
@@ -3036,11 +3042,14 @@ mod tests {
     }
 
     #[test]
-    fn cli_trunk_talkgroups_requires_web() {
+    fn cli_trunk_talkgroups_requires_a_server() {
         let args = trunk_file_args(&["--talkgroups", "talkgroups.csv"]);
         assert!(Cli::try_parse_from(args).is_err());
         let serve_only = trunk_file_args(&["--serve", "127.0.0.1:0", "--talkgroups", "t.csv"]);
-        assert!(Cli::try_parse_from(serve_only).is_err());
+        assert!(
+            Cli::try_parse_from(serve_only).is_ok(),
+            "wire clients get it"
+        );
     }
 
     #[test]

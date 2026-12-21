@@ -81,6 +81,20 @@ pub struct Talkgroup {
     pub mode: String,
 }
 
+impl Talkgroup {
+    /// This entry as trunker-wire carries it (#251).
+    pub fn to_wire(&self) -> trunker_wire::TalkgroupInfo {
+        trunker_wire::TalkgroupInfo {
+            talkgroup: u32::from(self.talkgroup.value()),
+            alpha_tag: self.alpha_tag.clone(),
+            description: self.description.clone(),
+            tag: self.tag.clone(),
+            category: self.category.clone(),
+            mode: self.mode.clone(),
+        }
+    }
+}
+
 /// Talkgroup names by talkgroup number.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TalkgroupTable {

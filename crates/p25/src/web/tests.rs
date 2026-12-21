@@ -34,7 +34,9 @@ type Client = tungstenite::WebSocket<TcpStream>;
 
 /// A wire feed for the web server's `/wire`, which these tests leave idle.
 fn idle_wire() -> crate::serve::WireEndpoint {
-    crate::serve::feed(SYSTEM.into(), None).unwrap().endpoint()
+    crate::serve::feed(crate::serve::FeedSettings::named(SYSTEM))
+        .unwrap()
+        .endpoint()
 }
 
 fn start_server() -> (WebSink, SocketAddr) {
@@ -457,9 +459,8 @@ const INVESTIGATE_RATE: u32 = 96_000;
 /// The investigate tests' window, seconds.
 const INVESTIGATE_WINDOW: u32 = 10;
 
-/// An investigate buffer saving under `dir`, and a server whose page can
-/// use it.
-fn start_investigating_server(dir: &Path) -> (WebSink, SocketAddr, Investigation) {
+/// An investigate buffer saving under `dir`.
+pub(super) fn start_investigation(dir: &Path) -> Investigation {
     let settings = RunSettings {
         sample_rate: INVESTIGATE_RATE,
         center_frequency_hz: FREQUENCY_HZ,
@@ -472,7 +473,32 @@ fn start_investigating_server(dir: &Path) -> (WebSink, SocketAddr, Investigation
         git_sha: None,
     };
     let config = InvestigateConfig::new(INVESTIGATE_WINDOW, dir.to_path_buf(), settings);
-    let investigation = Investigation::start(config).unwrap();
+    Investigation::start(config).unwrap()
+}
+
+/// Make the call `call` in `investigate`'s window: noted, with a voice
+/// channel recording 100 blocks of signal from it. Returns the sample
+/// clock after them.
+pub(super) fn record_call(investigate: &InvestigateHandle, call: &CallEvent) -> u64 {
+    let frequency = Frequency::from_hz(FREQUENCY_HZ);
+    let mut recorder = investigate.voice_recorder(frequency, 1, None);
+    let block: Vec<num_complex::Complex<f32>> = (0..100)
+        .map(|n| num_complex::Complex::from_polar(0.2, n as f32))
+        .collect();
+    investigate.note_call(call, 0);
+    let mut now = 0;
+    for _ in 0..100 {
+        recorder.record_block(now + 1, &block);
+        now += 400;
+        investigate.set_now(now);
+    }
+    now
+}
+
+/// An investigate buffer saving under `dir`, and a server whose page can
+/// use it.
+fn start_investigating_server(dir: &Path) -> (WebSink, SocketAddr, Investigation) {
+    let investigation = start_investigation(dir);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let table = TalkgroupTable::parse(TALKGROUPS_CSV, Path::new("test.csv")).unwrap();

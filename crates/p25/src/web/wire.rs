@@ -67,7 +67,7 @@ impl Protocol for WireSession {
                 Applied::Continue(events) => Reply::SendAll(
                     events
                         .iter()
-                        .filter_map(hub::signal_event_frame)
+                        .filter_map(hub::reply_frame)
                         .map(|frame| self.message(frame))
                         .collect(),
                 ),

@@ -52,6 +52,7 @@
 mod error;
 mod frame;
 mod message;
+mod service;
 mod signal;
 #[cfg(test)]
 mod typescript;
@@ -62,6 +63,9 @@ pub use message::{
     AUDIO_CHANNELS, AUDIO_CODEC, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE_HZ,
     AudioFormat, AudioPacket, CallEndReason, CallId, ClearTheAir, Command, Event,
     HEARTBEAT_INTERVAL_MS, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, Patch, Target,
+};
+pub use service::{
+    InvestigateInfo, InvestigateReply, Profile, SystemInfo, TalkgroupInfo, Talkgroups,
 };
 pub use signal::{
     C4FM_LEVEL_UNIT, CONSTELLATION_UNIT, ChannelRole, ChannelRow, CompareSide,

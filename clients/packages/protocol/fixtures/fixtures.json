@@ -5,7 +5,7 @@
       "file": "hello.bin",
       "kind": "hello",
       "kind_byte": 1,
-      "length": 110,
+      "length": 169,
       "message": {
         "audio": {
           "channels": 1,
@@ -14,6 +14,14 @@
           "sample_rate": 8000
         },
         "protocol": "trunker",
+        "systems": [
+          {
+            "investigate": {
+              "window_s": 120
+            },
+            "name": "demo"
+          }
+        ],
         "version": 1
       }
     },
@@ -196,6 +204,114 @@
       }
     },
     {
+      "file": "event_talkgroups.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 409,
+      "message": {
+        "part": 0,
+        "parts": 1,
+        "system": "demo",
+        "talkgroups": [
+          {
+            "alpha_tag": "Dispatch",
+            "category": "County",
+            "description": "Dispatch (synthetic)",
+            "mode": "D",
+            "tag": "",
+            "talkgroup": 200
+          },
+          {
+            "alpha_tag": "Tac 1",
+            "category": "County",
+            "description": "Tac 1 (synthetic)",
+            "mode": "D",
+            "tag": "",
+            "talkgroup": 210
+          },
+          {
+            "alpha_tag": "Ops",
+            "category": "",
+            "description": "Ops (synthetic)",
+            "mode": "DE",
+            "tag": "",
+            "talkgroup": 300
+          }
+        ],
+        "type": "talkgroups"
+      }
+    },
+    {
+      "file": "event_investigate_reply.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 110,
+      "message": {
+        "accepted": true,
+        "bundle": "20231114-221320-tg200",
+        "call_id": 7,
+        "talkgroup": 200,
+        "type": "investigate_reply"
+      }
+    },
+    {
+      "file": "event_investigate_reply_refused.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 120,
+      "message": {
+        "accepted": false,
+        "call_id": 7,
+        "reason": "a save of talkgroup 200 is already in progress",
+        "type": "investigate_reply"
+      }
+    },
+    {
+      "file": "event_unsupported.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 52,
+      "message": {
+        "command": "authenticate",
+        "type": "unsupported"
+      }
+    },
+    {
+      "file": "event_auth_failed.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 70,
+      "message": {
+        "reason": "token signature does not verify",
+        "type": "auth_failed"
+      }
+    },
+    {
+      "file": "event_auth_expired.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 28,
+      "message": {
+        "type": "auth_expired"
+      }
+    },
+    {
+      "file": "event_profile.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 85,
+      "message": {
+        "settings": {
+          "scan_lists": [
+            "County"
+          ],
+          "volume": 0.8
+        },
+        "type": "profile",
+        "version": 3
+      }
+    },
+    {
       "file": "command_subscribe.bin",
       "kind": "command",
       "kind_byte": 4,
@@ -271,6 +387,51 @@
       "length": 33,
       "message": {
         "type": "signal_tune_reset"
+      }
+    },
+    {
+      "file": "command_investigate.bin",
+      "kind": "command",
+      "kind_byte": 4,
+      "length": 39,
+      "message": {
+        "call_id": 7,
+        "type": "investigate"
+      }
+    },
+    {
+      "file": "command_authenticate.bin",
+      "kind": "command",
+      "kind_byte": 4,
+      "length": 61,
+      "message": {
+        "token": "synthetic.access.token",
+        "type": "authenticate"
+      }
+    },
+    {
+      "file": "command_profile_get.bin",
+      "kind": "command",
+      "kind_byte": 4,
+      "length": 27,
+      "message": {
+        "type": "profile_get"
+      }
+    },
+    {
+      "file": "command_profile_put.bin",
+      "kind": "command",
+      "kind_byte": 4,
+      "length": 94,
+      "message": {
+        "base_version": 3,
+        "settings": {
+          "scan_lists": [
+            "County"
+          ],
+          "volume": 0.8
+        },
+        "type": "profile_put"
       }
     },
     {
