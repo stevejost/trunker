@@ -123,6 +123,16 @@ impl CallDirectory {
         self.calls.retain(|_, call| call.reaches(before));
     }
 
+    /// Free the heard PCM of calls that ended before wideband sample
+    /// `before`. Their records stay until [`prune`](Self::prune).
+    pub fn drop_heard(&mut self, before: u64) {
+        for call in self.calls.values_mut() {
+            if !call.reaches(before) {
+                call.heard = Vec::new();
+            }
+        }
+    }
+
     /// Bytes of heard PCM held.
     pub fn heard_bytes(&self) -> usize {
         self.calls
@@ -235,6 +245,24 @@ mod tests {
         assert!(directory.calls_of(TalkgroupId::new(4101), 501).is_empty());
         directory.prune(501);
         assert!(directory.get(CallId::new(1)).is_none());
+    }
+
+    #[test]
+    fn heard_audio_is_freed_once_the_call_ended_before_the_horizon() {
+        let mut directory = CallDirectory::default();
+        directory.note_call(&start(1, 4101), 100);
+        directory.note_call(&start(2, 4101), 200);
+        directory.note_heard(CallId::new(1), &[1; 800]);
+        directory.note_heard(CallId::new(2), &[2; 800]);
+        directory.note_call(&end(1), 500);
+        directory.drop_heard(500);
+        assert_eq!(directory.heard_bytes(), 2 * 1600);
+        directory.drop_heard(501);
+        // The ended call's audio is freed, its record kept; the running
+        // call keeps its audio.
+        assert!(directory.get(CallId::new(1)).unwrap().heard.is_empty());
+        assert_eq!(directory.get(CallId::new(2)).unwrap().heard.len(), 800);
+        assert_eq!(directory.heard_bytes(), 1600);
     }
 
     #[test]

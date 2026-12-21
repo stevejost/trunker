@@ -19,20 +19,29 @@
 //! # The hot path
 //!
 //! A voice thread copies each IF block once into its channel's
-//! [`ChannelLog`](ring::ChannelLog), a ring of recycled blocks, under the
-//! log's own lock, which only a save or the housekeeping takes besides;
-//! the decode thread does the same for the control channel. Neither
-//! allocates in steady state and neither does any I/O. A save request
-//! clones the blocks' shared pointers and returns at once; a writer
-//! thread does every disk write.
+//! [`ChannelLog`](ring::ChannelLog), a ring of blocks recycled through
+//! one shared [`BlockPool`], under the log's own lock, which only a save
+//! or the housekeeping takes besides; the decode thread does the same for
+//! the control channel. Neither allocates in steady state and neither
+//! does any I/O. A save request clones the blocks' shared pointers and
+//! returns at once; a writer thread does every disk write.
 //!
 //! # Memory
 //!
-//! The blocks of every log count against one [`MemoryBudget`]
-//! (256 MB by default). A log that cannot grow under the cap refills its
-//! own oldest block; the writer thread's housekeeping frees the blocks of
-//! channels that have gone quiet first, so a busy channel keeps its full
-//! window as long as possible.
+//! Every log takes its blocks from one [`BlockPool`] and gives them back
+//! as they age out of the window, so a channel that goes quiet keeps no
+//! spare blocks and the next busy one refills them (#282). The blocks in
+//! the logs and in the pool count against one cap (256 MB by default). A
+//! log that finds the pool empty and the cap reached refills its own
+//! oldest block; the writer thread's housekeeping gives the blocks of
+//! channels that have gone quiet back to the pool first, so a busy
+//! channel keeps its full window as long as possible. The pool frees no
+//! block while the cap holds: freeing blocks on one thread that other
+//! threads allocated only grew the allocator's arenas.
+//!
+//! The audio the page heard is kept per call, outside the cap, until a
+//! window and 10 s after the call ends: about 16 KB/s per call, against
+//! about 96 KB/s per channel of IF.
 //!
 //! # A save
 //!
@@ -67,7 +76,7 @@ use crate::p25::types::{Frequency, TalkgroupId};
 
 use bundle::RunSettings;
 use calls::{CallDirectory, SaveBook};
-use ring::{ChannelLog, ChannelRole, FrameRecord, MemoryBudget};
+use ring::{BlockPool, ChannelLog, ChannelRole, FrameRecord};
 use worker::{Command, SaveProgress};
 
 /// Default investigate window, seconds (`--investigate-buffer`).
@@ -230,8 +239,8 @@ struct Shared {
     sample_rate: u32,
     /// The decoder's sample count at the last completed block.
     now: AtomicU64,
-    /// Memory the IF blocks may hold.
-    budget: Arc<MemoryBudget>,
+    /// The IF blocks every log shares, and their cap.
+    pool: Arc<BlockPool>,
     /// Every channel's log.
     logs: Mutex<LogMap>,
     /// The control channel's JSON lines with their sample index, oldest
@@ -263,7 +272,7 @@ impl Shared {
             window_samples: u64::from(config.window_seconds) * u64::from(sample_rate),
             sample_rate,
             now: AtomicU64::new(0),
-            budget: Arc::new(MemoryBudget::new(config.memory_cap_bytes)),
+            pool: Arc::new(BlockPool::new(config.memory_cap_bytes)),
             logs: Mutex::new(BTreeMap::new()),
             cc_lines: Mutex::new(VecDeque::new()),
             calls: Mutex::new(CallDirectory::default()),
@@ -393,9 +402,9 @@ impl InvestigateHandle {
         self.shared.window_seconds
     }
 
-    /// Bytes of IF block memory held now.
+    /// Bytes of IF block memory held now, in the logs and in the pool.
     pub fn memory_bytes(&self) -> usize {
-        self.shared.budget.used()
+        self.shared.pool.used()
     }
 
     /// Advance the buffer's clock to wideband sample `sample` (the
@@ -541,7 +550,7 @@ impl InvestigateHandle {
                     frequency,
                     role,
                     self.shared.window_samples,
-                    Arc::clone(&self.shared.budget),
+                    Arc::clone(&self.shared.pool),
                 )))
             }))
         };
