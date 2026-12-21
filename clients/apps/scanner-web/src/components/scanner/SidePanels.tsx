@@ -167,15 +167,15 @@ export function SidePanels(props: { store: ScannerStore }) {
   const { store } = props;
   if (!store.layout.isOpen("side")) {
     return (
-      <aside aria-label="What you listen to">
+      <aside aria-label="What you listen to" className="max-sm:w-full">
         <button
           type="button"
           aria-expanded={false}
           onClick={() => store.setOpen("side", true)}
-          className="flex w-11 flex-col items-center gap-3 rounded-2xl border border-line bg-panel py-3.5 text-[13px] font-semibold text-zinc-400 hover:text-zinc-50"
+          className="flex w-11 flex-col items-center gap-3 rounded-2xl border border-line bg-panel py-3.5 text-[13px] font-semibold text-zinc-400 hover:text-zinc-50 max-sm:w-full max-sm:flex-row max-sm:px-4"
         >
           <Chevron to="right" />
-          <span className="[writing-mode:vertical-rl]">What you listen to</span>
+          <span className="sm:[writing-mode:vertical-rl]">What you listen to</span>
         </button>
       </aside>
     );

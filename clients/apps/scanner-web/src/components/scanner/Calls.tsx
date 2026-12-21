@@ -6,12 +6,15 @@ import { useEffect, useRef } from "react";
 
 import { mayInvestigate } from "../../role.ts";
 import type { Role } from "../../role.ts";
-import { isFree } from "../../scanner/slots.ts";
+import { emergencies, isFree } from "../../scanner/slots.ts";
 import type { Slot } from "../../scanner/slots.ts";
 import type { ScannerStore } from "../../scanner/store.ts";
 import { activeRow, activeSummary, investigateText, investigateTitle, recentRows } from "../../scanner/view.ts";
 import type { ActiveRow } from "../../scanner/view.ts";
 import { CollapsiblePanel, EmergencyBadge, PriorityMark, SMALL, STATE_COLOUR, STATUS_COLOUR, ServiceBadge } from "./bits.tsx";
+
+/** Active now fills the window below the one-line header (71 px), with the page's 20 px above it and 16 px to spare. */
+const PANEL_HEIGHT = "h-[calc(100dvh-107px)] min-h-[320px]";
 
 /** Every place in Active now has this height, whatever it holds. */
 const CARD = "box-border h-[62px] flex-none rounded-xl border";
@@ -62,13 +65,14 @@ function PatchIcon(props: { patch: string }) {
 }
 
 /**
- * One call: its name, marks and time, then its status, where it belongs and
+ * One call; `past` when it is not known to be active, and why. Its name, marks and time, then its status, where it belongs and
  * Listen. Two lines whatever the call; what does not fit is in the tooltips.
  * A service badge only when it says something: OTHER would cost the name its room.
  */
-function ActiveCard(props: { row: ActiveRow; ended: boolean; onListen: () => void }) {
-  const { row, ended } = props;
-  const status = ended ? "Ended" : row.status.text;
+function ActiveCard(props: { row: ActiveRow; past: "Ended" | "Connection lost" | null; onListen: () => void }) {
+  const { row, past } = props;
+  const ended = past !== null;
+  const status = past ?? row.status.text;
   const colour = ended ? STATUS_COLOUR.dim : STATUS_COLOUR[row.status.tone];
   return (
     <li
@@ -86,7 +90,7 @@ function ActiveCard(props: { row: ActiveRow; ended: boolean; onListen: () => voi
       </div>
       <div className="flex h-6 items-center gap-1.5 text-xs whitespace-nowrap">
         {row.call.emergency && !ended ? <EmergencyBadge /> : <span className="h-[7px] w-[7px] flex-none rounded-full" style={{ background: colour }} aria-hidden="true" />}
-        <span className="flex-none font-semibold" style={{ color: colour }}>
+        <span className="min-w-0 truncate font-semibold" style={{ color: colour }} title={status}>
           {status}
         </span>
         <span className="min-w-0 flex-1 truncate text-zinc-400" title={row.sub || undefined}>
@@ -102,19 +106,25 @@ function ActiveCard(props: { row: ActiveRow; ended: boolean; onListen: () => voi
   );
 }
 
-/** Scroll `list` (never the page) to an emergency when one starts out of sight. */
-function useEmergencyInView(slots: readonly Slot[]) {
+/** Scroll the list (never the page) to each emergency that starts, or is there when the panel opens, out of sight. */
+function useEmergencyInView(slots: readonly Slot[], open: boolean) {
   const list = useRef<HTMLUListElement>(null);
-  const key = slots.find((slot) => slot.endedAt === null && slot.call.emergency)?.call.key;
+  const shown = useRef<ReadonlySet<string>>(new Set());
   useEffect(() => {
     const box = list.current;
-    const card = key === undefined ? undefined : box?.querySelector<HTMLElement>(`[data-call="${key}"]`);
-    if (!box || !card) return;
+    if (!open || box === null) {
+      shown.current = new Set();
+      return;
+    }
+    const { active, unshown } = emergencies(slots, shown.current);
+    shown.current = active;
+    const card = unshown === null ? null : box.querySelector(`[data-call="${unshown}"]`);
+    if (card === null) return;
     const above = card.getBoundingClientRect().top - box.getBoundingClientRect().top;
     const below = card.getBoundingClientRect().bottom - box.getBoundingClientRect().bottom;
     if (above < 0) box.scrollTop += above;
     else if (below > 0) box.scrollTop += below;
-  }, [key]);
+  }); // every render: the slots change in place
   return list;
 }
 
@@ -123,8 +133,8 @@ export function ActiveCalls(props: { store: ScannerStore; say: (text: string) =>
   const scanner = store.session.scanner;
   const now = store.now();
   const slots = store.slots.slots;
-  const list = useEmergencyInView(slots);
-  const summary = activeSummary([...scanner.calls.values()]);
+  const list = useEmergencyInView(slots, store.layout.isOpen("active"));
+  const summary = store.connected ? activeSummary([...scanner.calls.values()]) : "Not connected";
   const listen = (row: ActiveRow) => {
     store.act((t) => scanner.listen(row.call.id, t));
     say(`Listening to ${row.title}. Skip returns you to scanning.`);
@@ -137,14 +147,14 @@ export function ActiveCalls(props: { store: ScannerStore; say: (text: string) =>
       summary={summary}
       note={summary}
       help={<ActiveHelp />}
-      className={store.layout.isOpen("active") ? "box-border flex h-[calc(100dvh-107px)] min-h-[320px] flex-col" : ""}
+      className={store.layout.isOpen("active") ? `box-border flex flex-col ${PANEL_HEIGHT}` : ""}
     >
-      {slots.length === 0 && <p className="m-0 mt-2.5 text-xs text-zinc-400">No active calls.</p>}
-      <ul ref={list} className="m-0 mt-2.5 -mr-3 flex min-h-0 flex-1 list-none flex-col gap-1.5 overflow-y-auto p-0 pr-px [scrollbar-gutter:stable] [scrollbar-width:thin]">
+      {slots.length === 0 && store.connected && <p className="m-0 mt-2.5 text-xs text-zinc-400">No active calls.</p>}
+      <ul ref={list} className="m-0 mt-2.5 -mr-3 flex min-h-0 flex-1 list-none flex-col gap-1.5 overflow-x-hidden overflow-y-auto p-0 pr-px [scrollbar-gutter:stable] [scrollbar-width:thin]">
         {slots.map((slot, index) => {
           if (isFree(slot, now)) return <li key={`free-${index}`} aria-hidden="true" className={`${CARD} border-dashed border-line`} />;
           const row = activeRow(scanner, slot.call, now, scanner.settings.muted);
-          return <ActiveCard key={slot.call.key} row={row} ended={slot.endedAt !== null} onListen={() => listen(row)} />;
+          return <ActiveCard key={slot.call.key} row={row} past={slot.endedAt !== null ? "Ended" : store.connected ? null : "Connection lost"} onListen={() => listen(row)} />;
         })}
       </ul>
     </CollapsiblePanel>

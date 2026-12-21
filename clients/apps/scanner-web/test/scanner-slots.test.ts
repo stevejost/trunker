@@ -8,7 +8,7 @@ import { MemoryStorage } from "@trunker/client-core";
 import type { ScannerCall } from "@trunker/client-core";
 
 import { LAYOUT_KEY, Layout, parseLayout } from "../src/scanner/layout.ts";
-import { CallSlots, ENDED_CARD_MS, isFree } from "../src/scanner/slots.ts";
+import { CallSlots, ENDED_CARD_MS, emergencies, isFree } from "../src/scanner/slots.ts";
 
 const T0 = Date.UTC(2026, 0, 15, 12, 0, 0);
 
@@ -53,6 +53,23 @@ describe("the places of Active now", () => {
     slots.update([], later);
     slots.update([], later + ENDED_CARD_MS);
     assert.deepEqual(show(slots, later + ENDED_CARD_MS), []);
+  });
+});
+
+describe("emergencies to show", () => {
+  it("names a second emergency while the first is active, and each one once", () => {
+    const slots = new CallSlots();
+    const first = { ...call(1), emergency: true };
+    slots.update([first, call(2)], T0);
+    const one = emergencies(slots.slots, new Set());
+    assert.equal(one.unshown, first.key);
+    const third = { ...call(3), emergency: true };
+    slots.update([first, call(2), third], T0);
+    const two = emergencies(slots.slots, one.active);
+    assert.equal(two.unshown, third.key);
+    assert.equal(emergencies(slots.slots, two.active).unshown, null);
+    slots.update([call(2), third], T0);
+    assert.deepEqual([...emergencies(slots.slots, two.active).active], [third.key]);
   });
 });
 

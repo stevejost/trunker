@@ -345,9 +345,9 @@ export function NowPlaying(props: { store: ScannerStore; role: Role; toast: stri
         )}
       </div>
 
-      {/* Room for one line is kept, so a message moves nothing below. */}
-      <div role="status" aria-live="polite" className="min-h-[39px] w-full">
-        {props.toast !== "" && <div className="box-border w-full rounded-[10px] bg-line px-3.5 py-2.5 text-[13px] text-zinc-100">{props.toast}</div>}
+      {/* Room for a message is kept, two lines on a phone and one elsewhere, so it moves nothing below. */}
+      <div role="status" aria-live="polite" className="min-h-[39px] w-full max-sm:min-h-[58px]">
+        {props.toast !== "" && <div className="box-border w-full rounded-[10px] bg-line px-3.5 py-2.5 text-[13px] text-zinc-100"><span className="line-clamp-1 max-sm:line-clamp-2" title={props.toast}>{props.toast}</span></div>}
       </div>
     </section>
   );

@@ -14,6 +14,12 @@ export function isFree(slot: Slot, now: number): boolean {
   return slot.endedAt !== null && now - slot.endedAt >= ENDED_CARD_MS;
 }
 
+/** The active emergencies, by call key, and the last of them that `shown` lacks. */
+export function emergencies(slots: readonly Slot[], shown: ReadonlySet<string>): { active: Set<string>; unshown: string | null } {
+  const keys = slots.filter((slot) => slot.endedAt === null && slot.call.emergency).map((slot) => slot.call.key);
+  return { active: new Set(keys), unshown: keys.findLast((key) => !shown.has(key)) ?? null };
+}
+
 /** The places of Active now, top to bottom. */
 export class CallSlots {
   #slots: Slot[] = [];

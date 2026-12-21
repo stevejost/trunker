@@ -72,6 +72,11 @@ export class ScannerStore {
     return this.#now();
   }
 
+  /** Whether the connection is open, so what the scanner holds is current. */
+  get connected(): boolean {
+    return this.status.state === "open";
+  }
+
   /** React's subscribe: `listener` runs after every change. */
   readonly subscribe = (listener: () => void): (() => void) => {
     this.#listeners.add(listener);
@@ -187,7 +192,9 @@ export class ScannerStore {
     if (this.session.audio.clip === null) this.clipLabel = null;
     // Settings load when the hello names the system: the gain follows them.
     this.#syncGain();
-    this.slots.update(this.session.scanner.activeCalls(), this.#now());
+    // Without a connection the session holds no calls, which does not mean
+    // they ended: the places wait for the replay on reconnect.
+    if (this.connected) this.slots.update(this.session.scanner.activeCalls(), this.#now());
     this.#version += 1;
     for (const listener of this.#listeners) listener();
   }

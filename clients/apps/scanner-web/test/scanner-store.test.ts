@@ -236,12 +236,15 @@ describe("the scanner store", () => {
     assert.deepEqual(places(), [4, 2, 3]);
 
     socket().serverClose();
-    assert.deepEqual(places(), ["ended", "ended", "ended"]);
+    clock.advance(10 * ENDED_CARD_MS); // however long the outage, a lost connection ends no call
+    assert.equal(store.connected, false);
+    assert.deepEqual(places(), [4, 2, 3]);
     store.retryNow();
     socket().open();
     socket().frame(FRAME_KIND.hello, hello);
-    for (const id of [2, 3, 4]) socket().frame(FRAME_KIND.event, callStart(id, 4100 + id));
-    assert.deepEqual(places(), [4, 2, 3]);
+    // Call 3 ended meanwhile, so the replay leaves it out.
+    for (const id of [2, 4]) socket().frame(FRAME_KIND.event, callStart(id, 4100 + id));
+    assert.deepEqual(places(), [4, 2, "ended"]);
   });
 
   it("remembers which panels are collapsed", () => {

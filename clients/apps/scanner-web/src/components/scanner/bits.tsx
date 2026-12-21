@@ -107,7 +107,7 @@ export function Chevron(props: { to: "down" | "right" | "left" }) {
   );
 }
 
-/** A "?" button that shows an explanation over the panel, until Escape, a click elsewhere or focus leaving. */
+/** A "?" button that shows an explanation over the panel, until Escape, a click elsewhere or focus moving on. */
 export function Help(props: { about: string; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLSpanElement>(null);
@@ -128,7 +128,7 @@ export function Help(props: { about: string; children: ReactNode }) {
     };
   }, [open]);
   return (
-    <span ref={wrap} onBlur={(event) => !wrap.current?.contains(event.relatedTarget) && setOpen(false)}>
+    <span ref={wrap} onBlur={(event) => event.relatedTarget !== null && !wrap.current?.contains(event.relatedTarget) && setOpen(false)}>
       <button
         type="button"
         aria-label={`About ${props.about}`}
