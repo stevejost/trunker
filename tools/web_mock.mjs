@@ -1,17 +1,25 @@
 #!/usr/bin/env node
 // Mock of `p25 trunk --web` for exercising clients without a radio. Serves
-// crates/p25/web/ and plays a scripted loop of synthetic calls with tone
-// audio, over web protocol v1 at /ws (raw PCM) and trunker-wire at /wire
-// (Opus; one frame per binary message, as crates/p25/src/web/wire.rs). Node
-// stdlib only; synthetic IDs only.
+// the vanilla page (crates/p25/web/) at / and, once built, the React app
+// (clients/apps/scanner-web/dist/) under /app/, and plays a scripted loop
+// of synthetic calls with tone audio, over web protocol v1 at /ws (raw PCM)
+// and trunker-wire at /wire (Opus; one frame per binary message, as
+// crates/p25/src/web/wire.rs). Node stdlib only; synthetic IDs only.
 //
-//   node tools/web_mock.mjs [--host 127.0.0.1] [--port 8089]
+//   node tools/web_mock.mjs [--host 127.0.0.1] [--port 8089] [--start-in 0]
 //
-// --port 0 picks a free port; the listening line names it.
+// --port 0 picks a free port; the listening line names it. --start-in
+// holds the first loop back that many seconds, so a client sees the
+// system idle first.
 //
-// /wire replays the golden frames in clients/packages/protocol/fixtures/:
-// the hello as is, and the audio fixture's Opus packet for every 20 ms of
-// every call, under the call's id and sequence. No Opus encoder needed.
+// /wire speaks as the engine does since #251: a hello naming the system
+// and its investigate window, the talkgroup table in `talkgroups` parts,
+// then the open patch and calls; `investigate` is answered on the socket
+// that asked. Audio is the golden audio fixture's Opus packet
+// (clients/packages/protocol/fixtures/) for every 20 ms of every call,
+// under the call's id and sequence: no Opus encoder needed. /wire/signal
+// gets the hello and refuses `signal_subscribe` as not enabled, as an
+// engine run without --signal-debug.
 //
 // Mark "Sheriff Dispatch" P1 in the page to see it preempt Fire Dispatch.
 // Sheriff Tac 4 and Fire Tac 5 are patched into a supergroup (#174) for the
@@ -19,29 +27,35 @@
 
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { isAbsolute, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-const { values: args } = parseArgs({ options: { host: { type: 'string', default: '127.0.0.1' }, port: { type: 'string', default: '8089' } } });
+const { values: args } = parseArgs({
+  options: { host: { type: 'string', default: '127.0.0.1' }, port: { type: 'string', default: '8089' }, 'start-in': { type: 'string', default: '0' } },
+});
 const HOST = args.host;
 const PORT = Number(args.port);
 const WEB = fileURLToPath(new URL('../crates/p25/web/', import.meta.url));
 const FILES = { '/': 'index.html', '/app.js': 'app.js', '/scanner.js': 'scanner.js', '/audio.js': 'audio.js', '/style.css': 'style.css' };
-const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8' };
+const APP = fileURLToPath(new URL('../clients/apps/scanner-web/dist/', import.meta.url));
+const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', wasm: 'application/wasm', svg: 'image/svg+xml' };
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const FIXTURES = fileURLToPath(new URL('../clients/packages/protocol/fixtures/', import.meta.url));
 // trunker-wire (crates/wire/src/frame.rs): length:u32 BE (kind + payload) | kind:u8 | payload.
-const WIRE = { hello: 1, event: 2, audio: 3, command: 4, heartbeat: 5 };
+const WIRE = { hello: 1, event: 2, audio: 3, command: 4, heartbeat: 5, signal_event: 6, signal_data: 7 };
 const WIRE_HEADER_BYTES = 5;
 const WIRE_AUDIO_HEADER_BYTES = 12; // call id u64 BE, sequence u32 BE
-const WIRE_HELLO = readFileSync(FIXTURES + 'hello.bin');
 const WIRE_OPUS_PACKET = readFileSync(FIXTURES + 'audio.bin').subarray(WIRE_HEADER_BYTES + WIRE_AUDIO_HEADER_BYTES);
 const WIRE_HEARTBEAT_MS = 15_000;
 const CLOSE_PROTOCOL_ERROR = 1002;
 const MAX_QUEUE_BYTES = 1 << 20;
 const SYSTEM = 'Synthetic County';
 const LOOP_MS = 40_000;
+const INVESTIGATE_WINDOW_S = 120;
+/** Talkgroups per `talkgroups` part: small, so the table comes in several parts as a large one would. */
+const TALKGROUPS_PER_PART = 4;
 
 const TALKGROUPS = [
   [4101, 'Sheriff Dispatch', 'Law Dispatch', 'Sheriff'], [4102, 'Sheriff Tac 2', 'Law Tac', 'Sheriff'],
@@ -49,6 +63,18 @@ const TALKGROUPS = [
   [5201, 'Fire Dispatch', 'Fire Dispatch', 'Fire'], [5205, 'Fire Tac 5', 'Fire-Tac', 'Fire'],
   [6301, 'Public Works 1', 'Public Works', 'County Services'],
 ].map(([talkgroup, alpha_tag, tag, category]) => ({ talkgroup, alpha_tag, description: `${alpha_tag} (synthetic)`, tag, category, mode: 'D' }));
+
+// The golden hello (the protocol and audio format) naming this mock's
+// system and its investigate buffer, as the engine's hello does (#251).
+const GOLDEN_HELLO = JSON.parse(readFileSync(FIXTURES + 'hello.bin').subarray(WIRE_HEADER_BYTES).toString());
+const HELLO = { ...GOLDEN_HELLO, systems: [{ name: SYSTEM, investigate: { window_s: INVESTIGATE_WINDOW_S } }] };
+
+// The table as the engine sends it on /wire: one `talkgroups` event per part, in order.
+const PARTS = Math.ceil(TALKGROUPS.length / TALKGROUPS_PER_PART);
+const TALKGROUP_PARTS = Array.from({ length: PARTS }, (_, part) => ({
+  type: 'talkgroups', system: SYSTEM, part, parts: PARTS,
+  talkgroups: TALKGROUPS.slice(part * TALKGROUPS_PER_PART, (part + 1) * TALKGROUPS_PER_PART),
+}));
 
 // A supergroup patch as `p25 trunk --web` announces it: the supergroup is
 // one of its members, as on SRRCS.
@@ -66,6 +92,9 @@ const SCRIPT = [
 const clients = new Set(); // web protocol v1 at /ws
 const wireClients = new Set(); // trunker-wire at /wire; socket.targets is null (all audio) or a Set of talkgroups
 const active = new Map();
+const signalClients = new Set(); // trunker-wire at /wire/signal: hello and heartbeats only
+const talkgroupOfCall = new Map(); // call id -> talkgroup of recent calls, for investigate replies
+const TALKGROUP_MEMORY = 500;
 let nextCallId = 1;
 
 function frame(opcode, payload) {
@@ -77,7 +106,7 @@ function frame(opcode, payload) {
   return Buffer.concat([head, payload]);
 }
 
-function forget(socket) { clients.delete(socket); wireClients.delete(socket); }
+function forget(socket) { clients.delete(socket); wireClients.delete(socket); signalClients.delete(socket); }
 
 function send(socket, opcode, payload) {
   if (socket.writableLength > MAX_QUEUE_BYTES) { socket.destroy(); forget(socket); return; }
@@ -146,7 +175,14 @@ function onWireMessage(socket, opcode, payload) {
   if (kind !== WIRE.command) { closeWith(socket, CLOSE_PROTOCOL_ERROR); return false; }
   let command;
   try { command = JSON.parse(payload.subarray(WIRE_HEADER_BYTES).toString()); } catch { return true; }
-  if (command?.type === 'subscribe_all') socket.targets = null;
+  if (socket.signal) {
+    // No signal feed here: refuse the subscribe as an engine without --signal-debug does.
+    if (command?.type === 'signal_subscribe') sendWire(socket, wireFrame(WIRE.signal_event, Buffer.from(JSON.stringify({ type: 'refused', reason: 'not_enabled' }))));
+    return true;
+  }
+  if (command?.type === 'investigate' && Number.isInteger(command.call_id)) {
+    setTimeout(() => sendWire(socket, wireEvent(investigateReply(command.call_id))), INVESTIGATE_DELAY_MS);
+  } else if (command?.type === 'subscribe_all') socket.targets = null;
   else if (command?.type === 'subscribe' && Array.isArray(command.targets)) {
     socket.targets = new Set(command.targets.filter((t) => t?.system === SYSTEM).map((t) => t.talkgroup));
   }
@@ -164,31 +200,50 @@ function wireAudio(call, sequence) {
   return wireFrame(WIRE.audio, payload);
 }
 
-// Saves are not written anywhere: every second request is refused, so the
-// page's refusal and retry show too.
+// Saves are not written anywhere: every second request (over /ws and
+// /wire together) is refused, so the page's refusal and retry show too.
+const INVESTIGATE_DELAY_MS = 300;
 let investigateCount = 0;
+function investigateReply(callId) {
+  investigateCount += 1;
+  const reply = { type: 'investigate_reply', call_id: callId };
+  if (investigateCount % 2 === 1) {
+    Object.assign(reply, { accepted: true, bundle: `investigation-mock-${investigateCount}` });
+    if (talkgroupOfCall.has(callId)) reply.talkgroup = talkgroupOfCall.get(callId);
+  } else Object.assign(reply, { accepted: false, reason: 'mock: every second save is refused' });
+  return reply;
+}
+
 function onClientText(socket, text) {
   let message;
   try { message = JSON.parse(text); } catch { return; }
   if (message?.type !== 'investigate' || !Number.isInteger(message.call_id)) return;
-  investigateCount += 1;
-  const reply = { type: 'investigate_reply', call_id: message.call_id };
-  if (investigateCount % 2 === 1) Object.assign(reply, { accepted: true, bundle: `investigation-mock-${investigateCount}` });
-  else Object.assign(reply, { accepted: false, reason: 'mock: every second save is refused' });
-  setTimeout(() => sendJson(socket, reply), 300);
+  setTimeout(() => sendJson(socket, investigateReply(message.call_id)), INVESTIGATE_DELAY_MS);
+}
+
+// The React app's build under /app/, as `p25 --web` with the web-ui
+// feature serves it; /app answers like /app/. Nothing outside dist/.
+function appFile(path) {
+  if (path === '/app' || path === '/app/') return 'index.html';
+  if (!path.startsWith('/app/')) return undefined;
+  const name = normalize(path.slice('/app/'.length));
+  return name.startsWith('..') || isAbsolute(name) ? undefined : name;
 }
 
 const server = createServer((req, res) => {
-  const file = req.method === 'GET' ? FILES[req.url.split('?')[0]] : undefined;
-  if (!file) { res.writeHead(404, { 'content-type': 'text/plain' }).end('not found\n'); return; }
-  res.writeHead(200, { 'content-type': TYPES[file.split('.').pop()], 'cache-control': 'no-store' });
-  res.end(readFileSync(WEB + file));
+  const path = req.url.split('?')[0];
+  const page = req.method === 'GET' ? FILES[path] : undefined;
+  const app = req.method === 'GET' && !page ? appFile(path) : undefined;
+  const full = page ? WEB + page : app ? APP + app : null;
+  if (full === null || !existsSync(full) || !statSync(full).isFile()) { res.writeHead(404, { 'content-type': 'text/plain' }).end('not found\n'); return; }
+  res.writeHead(200, { 'content-type': TYPES[full.split('.').pop()] ?? 'application/octet-stream', 'cache-control': 'no-store' });
+  res.end(readFileSync(full));
 });
 
 server.on('upgrade', (req, socket) => {
   const key = req.headers['sec-websocket-key'];
   const path = req.url.split('?')[0];
-  if (!['/ws', '/wire'].includes(path) || !key || (req.headers.upgrade ?? '').toLowerCase() !== 'websocket') { socket.destroy(); return; }
+  if (!['/ws', '/wire', '/wire/signal'].includes(path) || !key || (req.headers.upgrade ?? '').toLowerCase() !== 'websocket') { socket.destroy(); return; }
   const accept = createHash('sha1').update(key + WS_GUID).digest('base64');
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   socket.setNoDelay(true);
@@ -196,11 +251,20 @@ server.on('upgrade', (req, socket) => {
   socket.on('data', (chunk) => onClientData(socket, chunk));
   socket.on('close', () => forget(socket));
   socket.on('error', () => forget(socket));
+  if (path === '/wire/signal') {
+    // The signal-only endpoint (#280): the hello, then no event and no audio.
+    socket.wire = true;
+    socket.signal = true;
+    sendWire(socket, wireFrame(WIRE.hello, Buffer.from(JSON.stringify(HELLO))));
+    signalClients.add(socket);
+    return;
+  }
   if (path === '/wire') {
-    // Hello, then the replay of open patches and calls, as the engine does.
+    // Hello, the talkgroup table, then the replay of open patches and calls, as the engine does.
     socket.wire = true;
     socket.targets = null;
-    sendWire(socket, WIRE_HELLO);
+    sendWire(socket, wireFrame(WIRE.hello, Buffer.from(JSON.stringify(HELLO))));
+    for (const part of TALKGROUP_PARTS) sendWire(socket, wireEvent(part));
     sendWire(socket, wireEvent(PATCH));
     for (const call of active.values()) sendWire(socket, wireEvent(call.start));
     wireClients.add(socket);
@@ -235,6 +299,8 @@ const steps = SCRIPT.flatMap(([at, duration, talkgroup, source, flags], index) =
       slot: null, timestamp_ms: Date.now(), emergency: !!flags.emergency, encrypted: !!flags.encrypted, priority: null };
     if (flags.patched) start.patched_talkgroups = flags.patched;
     active.set(index, { start, seq: 0, frames: 0 });
+    talkgroupOfCall.set(start.call_id, talkgroup);
+    if (talkgroupOfCall.size > TALKGROUP_MEMORY) talkgroupOfCall.delete(talkgroupOfCall.keys().next().value);
     broadcast(start);
   } }, { at: at + duration, run: () => {
     const call = active.get(index);
@@ -245,7 +311,7 @@ const steps = SCRIPT.flatMap(([at, duration, talkgroup, source, flags], index) =
   return list;
 }).sort((a, b) => a.at - b.at);
 
-let loopStart = Date.now();
+let loopStart = Date.now() + 1000 * Number(args['start-in']);
 let nextStep = 0;
 let nextBlockAt = Date.now();
 setInterval(() => {
@@ -266,12 +332,13 @@ setInterval(() => {
     }
   }
 }, 5);
-setInterval(() => { for (const s of [...clients, ...wireClients]) send(s, 9, Buffer.alloc(0)); }, 10_000);
+setInterval(() => { for (const s of [...clients, ...wireClients, ...signalClients]) send(s, 9, Buffer.alloc(0)); }, 10_000);
 // The engine sends a heartbeat after 15 s idle; the mock is never idle long, so it just sends one every 15 s.
 const WIRE_HEARTBEAT = wireFrame(WIRE.heartbeat, Buffer.alloc(0));
-setInterval(() => { for (const s of wireClients) sendWire(s, WIRE_HEARTBEAT); }, WIRE_HEARTBEAT_MS);
+setInterval(() => { for (const s of [...wireClients, ...signalClients]) sendWire(s, WIRE_HEARTBEAT); }, WIRE_HEARTBEAT_MS);
 
 server.listen(PORT, HOST, () => {
   const { port } = server.address();
-  console.log(`web mock: http://${HOST}:${port}/ (${SYSTEM}, ${LOOP_MS / 1000} s loop; trunker-wire at /wire)`);
+  const app = existsSync(APP + 'index.html') ? `, React app at /app/` : ', no React app (build it to serve /app/)';
+  console.log(`web mock: http://${HOST}:${port}/ (${SYSTEM}, ${LOOP_MS / 1000} s loop; trunker-wire at /wire${app})`);
 });

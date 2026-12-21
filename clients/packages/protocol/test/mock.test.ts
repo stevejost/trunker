@@ -41,9 +41,9 @@ function startMock(): Promise<{ child: ChildProcess; port: number }> {
   });
 }
 
-/** A /wire connection and a reader of its decoded messages, in order. */
-async function connect(port: number): Promise<{ socket: WebSocket; next: () => Promise<Message> }> {
-  const socket = new WebSocket(`ws://127.0.0.1:${port}/wire`);
+/** A connection to `path` and a reader of its decoded messages, in order. */
+async function connect(port: number, path = "/wire"): Promise<{ socket: WebSocket; next: () => Promise<Message> }> {
+  const socket = new WebSocket(`ws://127.0.0.1:${port}${path}`);
   socket.binaryType = "arraybuffer";
   const queue: Message[] = [];
   const waiting: ((message: Message) => void)[] = [];
@@ -72,12 +72,53 @@ describe("the mock's /wire", { timeout: TIMEOUT_MS }, () => {
     mock.child.kill();
   });
 
-  it("starts with the golden hello, then replays the open patch", async () => {
+  it("says hello as the engine does: its system and investigate window, then the table in parts, then the open patch", async () => {
     const { socket, next } = await connect(mock.port);
-    const hello = decodeFrame(frameFromMessage(new Uint8Array(readFileSync(join(FIXTURES, "hello.bin")))));
-    assert.deepEqual(await next(), hello);
+    const golden = decodeFrame(frameFromMessage(new Uint8Array(readFileSync(join(FIXTURES, "hello.bin")))));
+    assert.ok(golden.kind === "hello");
+    assert.deepEqual(await next(), {
+      kind: "hello",
+      hello: { ...golden.hello, systems: [{ name: "Synthetic County", investigate: { window_s: 120 } }] },
+    });
+    const talkgroups: number[] = [];
+    for (let part = 0; ; part += 1) {
+      const message = await next();
+      assert.ok(message.kind === "event" && message.event.type === "talkgroups", JSON.stringify(message));
+      assert.equal(message.event.system, "Synthetic County");
+      assert.equal(message.event.part, part);
+      talkgroups.push(...message.event.talkgroups.map((info) => info.talkgroup));
+      if (part === message.event.parts - 1) break;
+    }
+    assert.ok(talkgroups.length > 0 && talkgroups.includes(4101), `table: ${talkgroups.join(",")}`);
     const patch = await next();
     assert.ok(patch.kind === "event" && patch.event.type === "patch_started", JSON.stringify(patch));
+    socket.close();
+  });
+
+  it("answers investigate on the socket that asked", async () => {
+    const { socket, next } = await connect(mock.port);
+    let callId: number | null = null;
+    while (callId === null) {
+      const message = await next();
+      if (message.kind === "event" && message.event.type === "call_start") callId = message.event.call_id;
+    }
+    socket.send(encodeCommand({ type: "investigate", call_id: callId }));
+    for (;;) {
+      const message = await next();
+      if (message.kind !== "event" || message.event.type !== "investigate_reply") continue;
+      assert.equal(message.event.call_id, callId);
+      assert.equal(typeof message.event.accepted, "boolean");
+      break;
+    }
+    socket.close();
+  });
+
+  it("refuses the signal feed on /wire/signal, after a hello", async () => {
+    const { socket, next } = await connect(mock.port, "/wire/signal");
+    assert.equal((await next()).kind, "hello");
+    socket.send(encodeCommand({ type: "signal_subscribe", window: "30s" }));
+    const refusal = await next();
+    assert.deepEqual(refusal, { kind: "signal_event", event: { type: "refused", reason: "not_enabled" } });
     socket.close();
   });
 
