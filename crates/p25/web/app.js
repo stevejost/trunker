@@ -18,14 +18,7 @@ const now = () => Date.now();
 
 const scanner = new Scanner();
 const store = new AudioStore();
-/**
- * `?background` (trial, #247): play through an <audio> element with a Media
- * Session, so Android keeps the page running with the screen off.
- */
-const backgroundPlay = new URLSearchParams(location.search).has('background');
-const player = new AudioPlayer(backgroundPlay ? new Audio() : null);
-/** What the Media Session shows now, so it is only set when it changes. */
-let mediaTitle = null;
+const player = new AudioPlayer();
 let systemName = null;
 let retryMs = RETRY_MIN_MS;
 let retryTimer = null;
@@ -459,7 +452,6 @@ function renderSidebar(t) {
 function update() {
   syncAudio();
   const t = now();
-  renderMediaSession();
   renderHeader();
   renderEmergency();
   renderNowPlaying(t);
@@ -467,30 +459,6 @@ function update() {
   renderRecent();
   renderSidebar(t);
   scheduleWaitEnd(t);
-}
-
-/** The lock screen and notification show the playing talkgroup; Play and Pause unmute and mute. */
-function renderMediaSession() {
-  // Only once audio plays through the element (it is cleared when the browser refuses it).
-  if (!player.mediaElement || !player.running || !('mediaSession' in navigator)) return;
-  const call = scanner.current();
-  const title = call ? scanner.callLabel(call.talkgroups) : 'Scanning';
-  if (title !== mediaTitle && typeof MediaMetadata === 'function') {
-    mediaTitle = title;
-    navigator.mediaSession.metadata = new MediaMetadata({ title, artist: systemName ?? 'trunker scanner' });
-  }
-  navigator.mediaSession.playbackState = scanner.settings.muted ? 'paused' : 'playing';
-}
-
-/** Lock-screen Play and Pause mute rather than stop: a stopped element lets Android freeze the page. */
-function bindMediaSession() {
-  if (!backgroundPlay || !('mediaSession' in navigator)) return;
-  const setMuted = (muted) => act(() => {
-    scanner.settings.muted = muted;
-    player.setMuted(muted);
-  });
-  navigator.mediaSession.setActionHandler('play', () => setMuted(false));
-  navigator.mediaSession.setActionHandler('pause', () => setMuted(true));
 }
 
 let waitTimer = null;
@@ -585,7 +553,6 @@ function bindControls() {
   $('continue-seconds').addEventListener('change', () => act(() => scanner.setContinueSeconds($('continue-seconds').value)));
   $('delay-seconds').addEventListener('change', () => act((x) => scanner.setDelaySeconds($('delay-seconds').value, x)));
   buildAvoidMenu();
-  bindMediaSession();
   // A phone that wakes up reconnects at once, not after the backoff it built up while asleep.
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible' || socket !== null) return;

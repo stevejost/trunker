@@ -7,12 +7,6 @@
 // resampling here; the browser resamples the one stream continuously), else a
 // stateful resampler converts. AudioWorklet would be the modern choice, but it
 // needs a secure context and this page is served over plain http on the LAN.
-//
-// Android freezes a background tab that is not playing media, and Web Audio
-// alone does not count: only an <audio> element does. Given one, the player
-// sends its output into the element through a MediaStream instead of straight
-// to the speakers, so the phone treats the page as a media player and keeps it
-// running with the screen off (#247).
 
 import { SAMPLE_RATE } from './scanner.js';
 
@@ -235,9 +229,7 @@ export class Resampler {
 
 /** Plays one live call at a time, or one replay clip instead of it. */
 export class AudioPlayer {
-  /** `mediaElement`: an <audio> element to play through, or null for the speakers. */
-  constructor(mediaElement = null) {
-    this.mediaElement = mediaElement;
+  constructor() {
     this.ctx = null;
     this.master = null;
     this.node = null;
@@ -264,23 +256,7 @@ export class AudioPlayer {
   async start() {
     if (!this.ctx) this.ctx = this.createContext();
     await this.ctx.resume();
-    await this.playElement();
     return this.running;
-  }
-
-  /**
-   * Start the media element (it needs the same click). If the browser refuses,
-   * play to the speakers directly rather than stay silent.
-   */
-  async playElement() {
-    if (!this.mediaElement) return;
-    try {
-      await this.mediaElement.play();
-    } catch {
-      this.mediaElement = null;
-      this.master.disconnect();
-      this.master.connect(this.ctx.destination);
-    }
   }
 
   createContext() {
@@ -331,13 +307,7 @@ export class AudioPlayer {
       }
     }
     tail.connect(this.master);
-    if (this.mediaElement) {
-      const output = ctx.createMediaStreamDestination();
-      this.master.connect(output);
-      this.mediaElement.srcObject = output.stream;
-    } else {
-      this.master.connect(ctx.destination);
-    }
+    this.master.connect(ctx.destination);
   }
 
   setVolume(volume) {
