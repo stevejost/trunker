@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/trunker", "crates/p25", "crates/p25-server", "crates/wire"]
-default-members = ["crates/trunker", "crates/p25", "crates/wire"]
+members = ["crates/trunker", "crates/p25", "crates/p25-server", "crates/wire", "crates/gateway"]
+default-members = ["crates/trunker", "crates/p25", "crates/wire", "crates/gateway"]
 resolver = "3"
 
 [profile.release]

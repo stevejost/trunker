@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::io::{IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -31,8 +31,10 @@ use trunker::sdr::soapy_source::{self, SoapySource};
 use trunker::sdr::u8_reader::U8Reader;
 use trunker::sdr::wav_reader::{self, WavIqReader};
 use trunker::signal::{SignalControl, SignalSetup};
+use trunker_wire::engine_link::EngineCredential;
 
 mod feed;
+mod gateway_link;
 mod hub;
 mod listen;
 mod mixer;
@@ -309,7 +311,10 @@ enum Command {
     },
 
     /// Decode a wideband P25 trunked system (control + voice channels).
-    #[command(group(ArgGroup::new("server").args(["serve", "web"]).multiple(true)))]
+    #[command(
+        group(ArgGroup::new("server").args(["serve", "web", "gateway"]).multiple(true)),
+        group(ArgGroup::new("investigator").args(["web", "gateway"]).multiple(true))
+    )]
     Trunk {
         #[command(flatten)]
         source: InputSource,
@@ -439,7 +444,7 @@ enum Command {
         #[arg(long, conflicts_with_all = ["device", "no_realtime"])]
         realtime: bool,
 
-        /// With --serve or --web and --input, read the file as fast as
+        /// With --serve, --web or --gateway and --input, read the file as fast as
         /// possible instead of at real time. For tests and benchmarks
         /// only: live listeners cannot keep up and are disconnected.
         #[arg(long, requires = "server", conflicts_with = "device")]
@@ -459,9 +464,26 @@ enum Command {
         #[arg(long, value_name = "ADDR")]
         web: Option<String>,
 
+        /// Link to a trunker gateway at URL (ws://HOST:PORT/engine), which
+        /// relays calls to web clients: the engine connects out, and
+        /// reconnects whenever the link drops. The engine credential comes
+        /// from --engine-credential-file or the TRUNKER_ENGINE_CREDENTIAL
+        /// environment variable, never the command line. Plain WebSocket,
+        /// so the gateway must be at a LAN address. Implies
+        /// --decode-audio, and --realtime for file input unless
+        /// --no-realtime is given.
+        #[arg(long, value_name = "URL")]
+        gateway: Option<String>,
+
+        /// File holding the engine credential for --gateway; without it,
+        /// the TRUNKER_ENGINE_CREDENTIAL environment variable.
+        #[arg(long, value_name = "FILE", requires = "gateway")]
+        engine_credential_file: Option<PathBuf>,
+
         /// Talkgroup names for the web page and wire clients: a
         /// RadioReference talkgroup CSV export (columns Decimal, Alpha
-        /// Tag, Description, Tag, Category, Mode). Needs --serve or --web.
+        /// Tag, Description, Tag, Category, Mode). Needs --serve, --web or
+        /// --gateway.
         #[arg(long, value_name = "FILE", requires = "server")]
         talkgroups: Option<String>,
 
@@ -469,11 +491,12 @@ enum Command {
         /// conversation for investigation; 0 turns the buffer off and the
         /// page disables the feature. Saves go to
         /// $XDG_DATA_HOME/trunker/investigations (Windows:
-        /// %LOCALAPPDATA%\trunker\investigations). Needs --web.
+        /// %LOCALAPPDATA%\trunker\investigations). Needs --web or
+        /// --gateway.
         #[arg(
             long,
             value_name = "SECONDS",
-            requires = "web",
+            requires = "investigator",
             default_value_t = investigate::DEFAULT_WINDOW_SECONDS,
             value_parser = clap::value_parser!(u32).range(0..=i64::from(MAX_INVESTIGATE_SECONDS)),
         )]
@@ -640,9 +663,10 @@ fn run() -> Result<()> {
         Command::Trunk {
             serve,
             web,
+            gateway,
             json_output,
             ..
-        } => serve.is_some() || web.is_some() || !json_output,
+        } => serve.is_some() || web.is_some() || gateway.is_some() || !json_output,
         // `p25 find` logs its screen, its cap and what it skipped there.
         Command::Listen { .. } | Command::Debug { .. } | Command::Find { .. } => true,
         _ => false,
@@ -798,6 +822,8 @@ fn run() -> Result<()> {
             no_realtime,
             serve,
             web,
+            gateway,
+            engine_credential_file,
             talkgroups,
             investigate_buffer,
             system,
@@ -835,8 +861,8 @@ fn run() -> Result<()> {
             )?;
             apply_recorded_passband(&mut sample_source, capture.passband);
 
-            // --output-dir, --serve and --web imply --decode-audio.
-            let serving = serve.is_some() || web.is_some();
+            // --output-dir, --serve, --web and --gateway imply --decode-audio.
+            let serving = serve.is_some() || web.is_some() || gateway.is_some();
             let decode_audio = decode_audio || output_dir.is_some() || serving;
             let is_sdr = sample_source.is_live();
             let paced = pace_file_input(realtime, no_realtime, serving, is_sdr);
@@ -849,7 +875,11 @@ fn run() -> Result<()> {
                 .map(|path| talkgroups::TalkgroupTable::load(Path::new(&path)))
                 .transpose()?
                 .unwrap_or_default();
-            let investigation = if web.is_some() {
+            let gateway_credential = gateway
+                .as_ref()
+                .map(|_| EngineCredential::load(engine_credential_file.as_deref()))
+                .transpose()?;
+            let investigation = if web.is_some() || gateway.is_some() {
                 start_investigation(RunSettings {
                     sample_rate,
                     center_frequency_hz: center_freq,
@@ -876,8 +906,8 @@ fn run() -> Result<()> {
                     )
                 })
                 .transpose()?;
-            // --web serves the wire protocol at /wire, so it needs the
-            // wire feed even without --serve.
+            // --web serves the wire protocol at /wire, and --gateway
+            // relays it, so both need the wire feed even without --serve.
             let feed_settings = || serve::FeedSettings {
                 system: system.clone(),
                 signal: signal.clone(),
@@ -886,11 +916,14 @@ fn run() -> Result<()> {
             };
             let wire = match &serve {
                 Some(address) => Some(serve::start(address, feed_settings())?),
-                None => web
-                    .is_some()
+                None => (web.is_some() || gateway.is_some())
                     .then(|| serve::feed(feed_settings()))
                     .transpose()?,
             };
+            if let (Some(url), Some(credential), Some(wire)) = (&gateway, gateway_credential, &wire)
+            {
+                gateway_link::start(url, credential, wire.endpoint())?;
+            }
             let web = web
                 .map(|address| {
                     let wire = wire.as_ref().expect("--web always starts the wire feed");
@@ -2997,6 +3030,48 @@ mod tests {
         assert_eq!(
             without_web.unwrap_err().kind(),
             clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn cli_trunk_gateway_is_a_server_with_an_investigate_buffer() {
+        let gateway = ["--gateway", "ws://127.0.0.1:7360/engine"];
+        let with_buffer = [&gateway[..], &["--investigate-buffer", "60"]].concat();
+        assert_eq!(investigate_buffer(&with_buffer).unwrap(), 60);
+        let args = trunk_file_args(
+            &[
+                &gateway[..],
+                &[
+                    "--system",
+                    "srrcs",
+                    "--engine-credential-file",
+                    "engine.key",
+                ],
+            ]
+            .concat(),
+        );
+        match Cli::try_parse_from(args).unwrap().command {
+            Command::Trunk {
+                gateway,
+                engine_credential_file,
+                system,
+                serve,
+                web,
+                ..
+            } => {
+                assert_eq!(gateway.as_deref(), Some("ws://127.0.0.1:7360/engine"));
+                assert_eq!(engine_credential_file, Some(PathBuf::from("engine.key")));
+                assert_eq!(system, "srrcs");
+                assert!(serve.is_none() && web.is_none());
+            }
+            _ => panic!("expected trunk command"),
+        }
+        let file_alone = trunk_file_args(&["--engine-credential-file", "engine.key"]);
+        assert_eq!(
+            Cli::try_parse_from(file_alone)
+                .err()
+                .map(|error| error.kind()),
+            Some(clap::error::ErrorKind::MissingRequiredArgument)
         );
     }
 

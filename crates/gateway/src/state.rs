@@ -1,0 +1,502 @@
+//! The gateway's state: the engine link, what the engine has said, and
+//! the connected clients, all behind one lock.
+//!
+//! Every connection's thread calls in here with what its peer sent; the
+//! state decides who gets what and queues it. Queues are bounded and
+//! nothing in here waits on a socket: a client whose queue is full is
+//! dropped, so a slow client never holds up the engine link or the other
+//! clients.
+//!
+//! One engine at a time (one system per gateway). An engine that connects
+//! while another is linked replaces it. When the engine goes away, every
+//! open call, patch and alert is ended for the clients, who stay
+//! connected; a reconnecting engine replays what is still open, and its
+//! hello must match the one clients were greeted with, or they are closed
+//! to reconnect and be greeted anew.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::net::{Shutdown, TcpStream};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crossbeam_channel::{Sender, TrySendError};
+use trunker_wire::{
+    AudioFormat, AudioPacket, CallId, Command, Event, Frame, FrameKind, Hello, InvestigateReply,
+    PROTOCOL_NAME, PROTOCOL_VERSION, SignalEvent, SignalRefusal, Target,
+};
+
+use crate::book::Book;
+use crate::{SharedFrame, encode, event_frame};
+
+/// Most clients connected at once; more are refused with 503.
+pub const MAX_CLIENTS: usize = 64;
+
+/// Frames a client's queue holds before the client is dropped: the
+/// engine's own per-client queue, about 0.45 s of every call's audio at
+/// SRRCS's peak.
+pub const CLIENT_QUEUE_FRAMES: usize = 240;
+
+/// Commands queued for the engine at most; past it a command is refused.
+pub const ENGINE_QUEUE_FRAMES: usize = 16;
+
+/// Investigate requests waiting for the engine's reply at most; past it
+/// one is refused at once.
+const MAX_PENDING_INVESTIGATIONS: usize = 64;
+
+/// Identifier of one client connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ClientId(u64);
+
+/// Identifier of one engine connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineId(u64);
+
+/// Which calls' audio a client receives. Events are never filtered by it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AudioFilter {
+    /// Every call's (the default for new connections).
+    All,
+    /// Only calls on these targets.
+    Targets(Vec<Target>),
+}
+
+impl AudioFilter {
+    /// Whether a call on `system` with `talkgroups` (its own and its
+    /// patch's members) passes.
+    fn wants(&self, system: &str, talkgroups: &[u32]) -> bool {
+        match self {
+            Self::All => true,
+            Self::Targets(targets) => targets
+                .iter()
+                .any(|target| target.system == system && talkgroups.contains(&target.talkgroup)),
+        }
+    }
+}
+
+/// A connection's outgoing side: its queue, and its socket to cut it off.
+pub struct Outlet {
+    /// Peer address, for logging.
+    pub peer: String,
+    /// Frames for the connection's thread to write.
+    pub sender: Sender<SharedFrame>,
+    /// The socket, shut down when the connection is dropped for lagging
+    /// or replaced.
+    pub socket: TcpStream,
+}
+
+impl Outlet {
+    /// Queue `frame`; false if the queue is full or gone.
+    fn send(&self, frame: &SharedFrame) -> bool {
+        match self.sender.try_send(frame.clone()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                tracing::warn!(peer = %self.peer, queue_frames = self.sender.capacity(),
+                    "connection too slow, its queue is full; disconnecting");
+                self.cut();
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    /// Shut the socket down, waking the connection's thread.
+    fn cut(&self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
+/// A connected client.
+struct Client {
+    outlet: Outlet,
+    audio: AudioFilter,
+}
+
+/// The linked engine.
+struct Engine {
+    id: EngineId,
+    outlet: Outlet,
+    /// Whether its hello has arrived.
+    greeted: bool,
+}
+
+/// Why a client cannot connect now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientRefusal {
+    /// No engine has said hello yet, so there is nothing to greet with.
+    NoEngine,
+    /// [`MAX_CLIENTS`] are connected.
+    Full,
+    /// The gateway is stopping.
+    Closed,
+}
+
+/// The gateway's state.
+#[derive(Default)]
+pub struct Gateway {
+    engine: Option<Engine>,
+    next_engine_id: u64,
+    /// The engine's hello, as clients are greeted with it.
+    hello: Option<Hello>,
+    /// The hello frame, then the talkgroup table's parts.
+    greeting: Vec<SharedFrame>,
+    book: Book,
+    clients: BTreeMap<ClientId, Client>,
+    next_client_id: u64,
+    /// Investigations sent to the engine, oldest first, with who asked.
+    pending: VecDeque<(CallId, ClientId)>,
+    closed: bool,
+}
+
+impl Gateway {
+    /// Link a new engine, replacing any linked one. Its frames go to
+    /// [`Gateway::engine_frame`] under the returned id.
+    pub fn engine_connected(&mut self, outlet: Outlet) -> EngineId {
+        if let Some(old) = self.engine.take() {
+            tracing::warn!(old = %old.outlet.peer, new = %outlet.peer,
+                "another engine connected with the credential; replacing the linked one");
+            old.outlet.cut();
+            self.engine_lost();
+        }
+        let id = EngineId(self.next_engine_id);
+        self.next_engine_id += 1;
+        tracing::info!(peer = %outlet.peer, "engine linked");
+        self.engine = Some(Engine {
+            id,
+            outlet,
+            greeted: false,
+        });
+        id
+    }
+
+    /// The connection of engine `id` ended. Ignored if another engine has
+    /// replaced it.
+    pub fn engine_gone(&mut self, id: EngineId) {
+        if self.engine.as_ref().is_some_and(|engine| engine.id == id) {
+            if let Some(engine) = self.engine.take() {
+                tracing::warn!(peer = %engine.outlet.peer, "engine link lost");
+            }
+            self.engine_lost();
+        }
+    }
+
+    /// Handle one frame from engine `id` (`bytes` is the whole frame).
+    /// Returns false if the engine broke the protocol or is no longer
+    /// the linked one, to close its connection.
+    pub fn engine_frame(&mut self, id: EngineId, frame: &Frame, bytes: SharedFrame) -> bool {
+        let Some(engine) = self.engine.as_mut().filter(|engine| engine.id == id) else {
+            return false;
+        };
+        let greeted = engine.greeted;
+        match frame.kind {
+            FrameKind::Hello if !greeted => self.engine_hello(frame, bytes),
+            FrameKind::Event if greeted => {
+                match frame.json::<Event>(FrameKind::Event) {
+                    Ok(event) => self.engine_event(&event, bytes),
+                    Err(error) => tracing::warn!(%error, "skipping a malformed engine event"),
+                }
+                true
+            }
+            FrameKind::Audio if greeted => {
+                self.engine_audio(&frame.payload, &bytes);
+                true
+            }
+            // Heartbeats, the signal feed (never asked for) and kinds
+            // newer than this gateway, whose content it cannot vet.
+            FrameKind::Heartbeat
+            | FrameKind::SignalEvent
+            | FrameKind::SignalData
+            | FrameKind::Unknown(_) => true,
+            kind => {
+                tracing::warn!(
+                    ?kind,
+                    greeted,
+                    "engine broke the protocol; disconnecting it"
+                );
+                false
+            }
+        }
+    }
+
+    /// Whether a client could connect now, or why not.
+    pub fn client_refusal(&self) -> Option<ClientRefusal> {
+        if self.closed {
+            Some(ClientRefusal::Closed)
+        } else if self.greeting.is_empty() {
+            Some(ClientRefusal::NoEngine)
+        } else if self.clients.len() >= MAX_CLIENTS {
+            Some(ClientRefusal::Full)
+        } else {
+            None
+        }
+    }
+
+    /// An id for a client about to connect.
+    pub fn reserve_client_id(&mut self) -> ClientId {
+        let id = ClientId(self.next_client_id);
+        self.next_client_id += 1;
+        id
+    }
+
+    /// Register client `id`: queue its greeting and the replay of what is
+    /// open, then send it every later event. Returns false, cutting it
+    /// off, when it cannot connect after all.
+    pub fn add_client(&mut self, id: ClientId, outlet: Outlet) -> bool {
+        if let Some(refusal) = self.client_refusal() {
+            tracing::info!(peer = %outlet.peer, ?refusal, "client refused");
+            outlet.cut();
+            return false;
+        }
+        let greeted = self
+            .greeting
+            .iter()
+            .chain(self.book.replay())
+            .all(|frame| outlet.send(frame));
+        if !greeted {
+            return false;
+        }
+        tracing::info!(peer = %outlet.peer, open_calls = self.book.call_count(), "client connected");
+        let client = Client {
+            outlet,
+            audio: AudioFilter::All,
+        };
+        self.clients.insert(id, client);
+        true
+    }
+
+    /// Forget a client whose connection ended.
+    pub fn remove_client(&mut self, id: ClientId) {
+        if let Some(client) = self.clients.remove(&id) {
+            tracing::info!(peer = %client.outlet.peer, "client disconnected");
+        }
+    }
+
+    /// Apply a command from client `id`. Replies go to its queue alone.
+    pub fn client_command(&mut self, id: ClientId, command: Command) {
+        match command {
+            Command::Subscribe { targets } => self.set_audio(id, AudioFilter::Targets(targets)),
+            Command::SubscribeAll => self.set_audio(id, AudioFilter::All),
+            Command::Investigate { call_id } => self.investigate(id, call_id),
+            Command::SignalSubscribe { .. }
+            | Command::SignalTune { .. }
+            | Command::SignalTuneReset => {
+                let refused = SignalEvent::Refused {
+                    reason: SignalRefusal::NotEnabled,
+                };
+                self.reply(id, encode(FrameKind::SignalEvent, &refused));
+            }
+            Command::Authenticate { .. } => self.unsupported(id, "authenticate"),
+            Command::ProfileGet => self.unsupported(id, "profile_get"),
+            Command::ProfilePut { .. } => self.unsupported(id, "profile_put"),
+            Command::SignalUnsubscribe | Command::Unknown => {}
+        }
+    }
+
+    /// Stop: refuse new clients, and close every connection after what it
+    /// has queued.
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.clients.clear();
+        self.engine = None;
+    }
+
+    /// Number of connected clients.
+    pub fn client_count(&self) -> usize {
+        self.clients.len()
+    }
+
+    /// Whether an engine is linked and has said hello.
+    pub fn engine_ready(&self) -> bool {
+        self.engine.as_ref().is_some_and(|engine| engine.greeted)
+    }
+
+    /// The engine's hello: check it, and greet clients with it from now
+    /// on. A hello unlike the one clients were greeted with closes them,
+    /// so they reconnect to the new one.
+    fn engine_hello(&mut self, frame: &Frame, bytes: SharedFrame) -> bool {
+        let hello = match frame.json::<Hello>(FrameKind::Hello) {
+            Ok(hello) if compatible(&hello) => hello,
+            Ok(hello) => {
+                tracing::warn!(protocol = %hello.protocol, version = hello.version,
+                    audio = ?hello.audio, "engine speaks another protocol; disconnecting it");
+                return false;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "engine sent a malformed hello; disconnecting it");
+                return false;
+            }
+        };
+        if self.hello.as_ref().is_some_and(|old| *old != hello) && !self.clients.is_empty() {
+            tracing::info!(
+                clients = self.clients.len(),
+                "the engine's hello changed; closing clients so they reconnect"
+            );
+            self.clients.clear();
+        }
+        let systems: Vec<&str> = hello
+            .systems
+            .iter()
+            .map(|system| system.name.as_str())
+            .collect();
+        tracing::info!(?systems, "engine said hello");
+        self.hello = Some(hello);
+        self.greeting = vec![bytes];
+        if let Some(engine) = self.engine.as_mut() {
+            engine.greeted = true;
+        }
+        true
+    }
+
+    /// Pass an engine event on: call, patch and alert events to every
+    /// client, the talkgroup table to every client (and to later ones),
+    /// a reply to the client that asked. Anything else is dropped: the
+    /// gateway relays only what it knows.
+    fn engine_event(&mut self, event: &Event, bytes: SharedFrame) {
+        match event {
+            Event::Talkgroups(table) => {
+                if table.part == 0 {
+                    self.greeting.truncate(1);
+                }
+                self.greeting.push(bytes.clone());
+                self.broadcast(&bytes);
+            }
+            Event::InvestigateReply(reply) => self.investigate_answered(reply.call_id, bytes),
+            Event::Unsupported { command } if command == "investigate" => {
+                if let Some((_, client)) = self.pending.pop_front() {
+                    self.reply(client, Some(bytes));
+                }
+            }
+            _ if self.book.record(event, &bytes) => self.broadcast(&bytes),
+            _ => tracing::debug!("dropping an engine event the gateway does not relay"),
+        }
+    }
+
+    /// Send an audio packet to the clients subscribed to its call.
+    fn engine_audio(&mut self, payload: &[u8], bytes: &SharedFrame) {
+        let packet = match AudioPacket::from_payload(payload) {
+            Ok(packet) => packet,
+            Err(error) => {
+                tracing::warn!(%error, "skipping a malformed audio packet");
+                return;
+            }
+        };
+        let Some(route) = self.book.audio(packet.call_id) else {
+            return;
+        };
+        self.clients.retain(|_, client| {
+            !client.audio.wants(route.system, route.talkgroups) || client.outlet.send(bytes)
+        });
+    }
+
+    /// The engine went away: end what it left open, and refuse the
+    /// investigations it will never answer.
+    fn engine_lost(&mut self) {
+        for frame in self.book.end_all(unix_millis()) {
+            self.broadcast(&frame);
+        }
+        for (call_id, client) in std::mem::take(&mut self.pending) {
+            self.refuse_investigation(client, call_id, "the receiver disconnected");
+        }
+    }
+
+    /// Forward client `id`'s investigate request to the engine, or refuse
+    /// it at once.
+    fn investigate(&mut self, id: ClientId, call_id: CallId) {
+        let offered = self.hello.as_ref().is_some_and(|hello| {
+            hello
+                .systems
+                .iter()
+                .any(|system| system.investigate.is_some())
+        });
+        let refusal = if self.engine.is_none() {
+            "no receiver is connected"
+        } else if !offered {
+            "this server cannot save conversations"
+        } else if self.pending.len() >= MAX_PENDING_INVESTIGATIONS {
+            "too many requests; try again"
+        } else if self.send_to_engine(&Command::Investigate { call_id }) {
+            self.pending.push_back((call_id, id));
+            return;
+        } else {
+            "the receiver is busy; try again"
+        };
+        self.refuse_investigation(id, call_id, refusal);
+    }
+
+    /// Queue a command for the engine; false if there is none or its
+    /// queue is full.
+    fn send_to_engine(&self, command: &Command) -> bool {
+        let frame = encode(FrameKind::Command, command);
+        match (&self.engine, frame) {
+            (Some(engine), Some(frame)) => engine.outlet.sender.try_send(frame).is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Route the engine's reply about `call_id` to the oldest client
+    /// waiting for it.
+    fn investigate_answered(&mut self, call_id: CallId, bytes: SharedFrame) {
+        let waiting = self
+            .pending
+            .iter()
+            .position(|(pending, _)| *pending == call_id);
+        match waiting.and_then(|index| self.pending.remove(index)) {
+            Some((_, client)) => self.reply(client, Some(bytes)),
+            None => tracing::debug!(call_id = call_id.0, "an investigate reply nobody waits for"),
+        }
+    }
+
+    fn refuse_investigation(&mut self, id: ClientId, call_id: CallId, reason: &str) {
+        tracing::info!(call_id = call_id.0, reason, "investigation refused");
+        let reply = Event::InvestigateReply(InvestigateReply {
+            call_id,
+            accepted: false,
+            bundle: None,
+            talkgroup: None,
+            reason: Some(reason.into()),
+        });
+        self.reply(id, event_frame(&reply));
+    }
+
+    fn unsupported(&mut self, id: ClientId, command: &str) {
+        let event = Event::Unsupported {
+            command: command.into(),
+        };
+        self.reply(id, event_frame(&event));
+    }
+
+    fn set_audio(&mut self, id: ClientId, filter: AudioFilter) {
+        if let Some(client) = self.clients.get_mut(&id) {
+            tracing::info!(peer = %client.outlet.peer, ?filter, "client changed audio subscription");
+            client.audio = filter;
+        }
+    }
+
+    /// Queue a reply for one client. A reply that does not fit is dropped
+    /// and never drops the client: it can ask again.
+    fn reply(&mut self, id: ClientId, frame: Option<SharedFrame>) {
+        if let (Some(client), Some(frame)) = (self.clients.get(&id), frame) {
+            let _ = client.outlet.sender.try_send(frame);
+        }
+    }
+
+    /// Send a frame to every client, dropping any that cannot take it.
+    fn broadcast(&mut self, frame: &SharedFrame) {
+        self.clients.retain(|_, client| client.outlet.send(frame));
+    }
+}
+
+/// Whether an engine's hello is one this gateway relays: trunker-wire of
+/// this version, with v1 audio.
+fn compatible(hello: &Hello) -> bool {
+    hello.protocol == PROTOCOL_NAME
+        && hello.version == PROTOCOL_VERSION
+        && hello.audio == AudioFormat::v1()
+}
+
+/// Now, in milliseconds since the Unix epoch.
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
