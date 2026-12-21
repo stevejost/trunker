@@ -74,8 +74,19 @@ const SETTLE_SECONDS: f64 = 2.0;
 pub(super) const FINISH_RESERVE_BYTES: u64 = 64 * 1024;
 
 /// A log idle this long, seconds, belongs to a call that has ended; its
-/// blocks are freed first under memory pressure.
+/// blocks go back to the pool first under memory pressure.
 const IDLE_LOG_SECONDS: f64 = 1.0;
+
+/// How long past the window a call's heard audio is kept once the call
+/// has ended, seconds. A save takes new audio every [`TICK`], and a save
+/// asked for takes the calls that reach back into the window, so any
+/// margin past a tick would do; this one also covers audio the page
+/// receives after the call's end.
+const HEARD_MARGIN_SECONDS: f64 = 10.0;
+
+/// How often the memory the buffer holds is logged (at debug level),
+/// seconds of signal.
+const MEMORY_REPORT_SECONDS: f64 = 60.0;
 
 /// Memory pressure starts at this share of the cap...
 const PRESSURE_START: f64 = 15.0 / 16.0;
@@ -317,10 +328,12 @@ fn gather_calls(
             heard_taken: 0,
         });
         progress.end_sample = call.end_sample;
+        // Audio freed out of the window (`HEARD_MARGIN_SECONDS`) was
+        // taken already; the count stands.
         if let Some(new) = call.heard.get(progress.heard_taken..) {
             chunk.heard.extend_from_slice(new);
+            progress.heard_taken = call.heard.len();
         }
-        progress.heard_taken = call.heard.len();
     }
     calls.encrypted_spans()
 }
@@ -505,6 +518,7 @@ struct ActiveSave {
 pub(super) fn run(shared: &Shared, commands: &Receiver<Command>) {
     let mut saves: Vec<ActiveSave> = Vec::new();
     let mut last_retention = Instant::now();
+    let mut last_report = 0;
     loop {
         match commands.recv_timeout(TICK) {
             Ok(Command::Start(start)) => {
@@ -522,6 +536,10 @@ pub(super) fn run(shared: &Shared, commands: &Receiver<Command>) {
             .filter_map(|save| step(shared, save, now))
             .collect();
         tidy(shared, now);
+        if now >= last_report + samples(shared, MEMORY_REPORT_SECONDS) {
+            last_report = now;
+            report_memory(shared);
+        }
         if last_retention.elapsed() >= RETENTION_INTERVAL {
             last_retention = Instant::now();
             remove_expired(shared);
@@ -809,24 +827,28 @@ fn manifest_calls(save: &SaveProgress) -> Vec<ManifestCall> {
         .collect()
 }
 
-/// Keep the logs inside the window and the memory cap, and forget calls
-/// long out of the window.
+/// Keep the logs inside the window and the memory cap, free the heard
+/// audio of calls out of the window, and forget calls long out of it.
 fn tidy(shared: &Shared, now: u64) {
     let logs: Vec<_> = lock(&shared.logs).values().cloned().collect();
     for log in &logs {
         lock(log).age_out(now);
     }
     relieve_memory_pressure(shared, &logs, now);
-    lock(&shared.calls).prune(now.saturating_sub(2 * shared.window_samples));
+    let out_of_window = now.saturating_sub(shared.window_samples);
+    let mut calls = lock(&shared.calls);
+    calls.drop_heard(out_of_window.saturating_sub(samples(shared, HEARD_MARGIN_SECONDS)));
+    calls.prune(now.saturating_sub(2 * shared.window_samples));
 }
 
-/// Over [`PRESSURE_START`] of the cap (blocks plus heard audio), free the
-/// blocks of idle logs, least recently written first, down to
-/// [`PRESSURE_TARGET`].
+/// When the logs hold over [`PRESSURE_START`] of the cap, give the blocks
+/// of idle logs, least recently written first, back to the pool until the
+/// logs hold [`PRESSURE_TARGET`], so busy logs take them instead of
+/// recycling their own.
 fn relieve_memory_pressure(shared: &Shared, logs: &[Arc<std::sync::Mutex<ChannelLog>>], now: u64) {
-    let cap = shared.budget.cap() as f64;
-    let used = || (shared.budget.used() + lock(&shared.calls).heard_bytes()) as f64;
-    if used() < cap * PRESSURE_START {
+    let cap = shared.pool.cap() as f64;
+    let held = || shared.pool.held_bytes() as f64;
+    if held() < cap * PRESSURE_START {
         return;
     }
     let idle = samples(shared, IDLE_LOG_SECONDS);
@@ -837,12 +859,23 @@ fn relieve_memory_pressure(shared: &Shared, logs: &[Arc<std::sync::Mutex<Channel
         .collect();
     idle_logs.sort_by_key(|(newest, _)| *newest);
     for (_, log) in idle_logs {
-        let excess = used() - cap * PRESSURE_TARGET;
+        let excess = held() - cap * PRESSURE_TARGET;
         if excess <= 0.0 {
             break;
         }
         lock(log).shed(excess as usize);
     }
+}
+
+/// Log the memory the buffer holds: blocks in the logs and in the pool,
+/// and heard audio.
+fn report_memory(shared: &Shared) {
+    tracing::debug!(
+        used_bytes = shared.pool.used(),
+        free_bytes = shared.pool.free_bytes(),
+        heard_bytes = lock(&shared.calls).heard_bytes(),
+        "investigate memory"
+    );
 }
 
 /// Delete expired saves and bring the save folder's count up to date.

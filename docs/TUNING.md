@@ -1088,14 +1088,18 @@ press and the talkgroup:
 | `if/<hz>.cs16` | a channel's IF: little-endian i16 I/Q, block floating point |
 | `if/<hz>.json` | its sidecar (compact JSON): `sample_rate` 24000, `stride` (wideband samples per IF sample), `start_sample`, the receiver runs (`epochs`: start sample, LO error seed in ppm) and one `[first_sample, samples, exponent, epoch]` per block; a sample is `(i, q) × 2^exponent` |
 
-The buffer holds at most 256 MB of IF (quiet channels are freed
-first); the folder is capped at 2 GB (further saves are refused, none
-is deleted to make room; each save in progress holds 64 KB back for its
-final manifest and sidecars) and saves older than 14 days (by their
-manifest's time) are deleted. At the cap, a request counts the folder
-again first, so bundles deleted by hand free room. A bundle name taken
-already (a second save of the talkgroup in the same second, as a fast
-file decode can make) gets a `-2`, `-3`, ... suffix.
+The buffer holds at most 256 MB of IF, in blocks every channel shares:
+a block that ages out of one channel's window is refilled by the next
+busy one, and under the cap quiet channels give theirs up first (#282).
+The audio the page heard is kept besides, per call, until 10 s past the
+window after the call ends (about 16 KB/s per call). The folder is
+capped at 2 GB (further saves are refused, none is deleted to make
+room; each save in progress holds 64 KB back for its final manifest
+and sidecars) and saves older than 14 days (by their manifest's time)
+are deleted. At the cap, a request counts the folder again first, so
+bundles deleted by hand free room. A bundle name taken already (a
+second save of the talkgroup in the same second, as a fast file decode
+can make) gets a `-2`, `-3`, ... suffix.
 
 The writer takes data 2 s behind the decoder. Every encrypted call on a
 saved channel, of any talkgroup, is cut out of that channel's IF and

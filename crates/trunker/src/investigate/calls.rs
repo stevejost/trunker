@@ -27,6 +27,9 @@ pub struct CallRecord {
     pub encrypted: bool,
     /// The 8 kHz 16-bit PCM the web page received for the call, in order.
     pub heard: Vec<i16>,
+    /// Whether `heard` was freed out of the window: audio arriving later
+    /// is not kept, so a save's count of audio taken stays aligned.
+    heard_freed: bool,
 }
 
 impl CallRecord {
@@ -59,6 +62,7 @@ impl CallDirectory {
                         end_sample: None,
                         encrypted: start.encrypted,
                         heard: Vec::new(),
+                        heard_freed: false,
                     },
                 );
             }
@@ -81,10 +85,11 @@ impl CallDirectory {
     }
 
     /// Append PCM the web page received for call `call_id`. Encrypted
-    /// and unknown calls keep none.
+    /// and unknown calls keep none, nor calls whose audio was freed.
     pub fn note_heard(&mut self, call_id: CallId, pcm: &[i16]) {
         if let Some(call) = self.calls.get_mut(&call_id)
             && !call.encrypted
+            && !call.heard_freed
         {
             call.heard.extend_from_slice(pcm);
         }
@@ -121,6 +126,18 @@ impl CallDirectory {
     /// Forget calls that ended before wideband sample `before`.
     pub fn prune(&mut self, before: u64) {
         self.calls.retain(|_, call| call.reaches(before));
+    }
+
+    /// Free the heard PCM of calls that ended before wideband sample
+    /// `before`; they keep no audio that arrives later. Their records stay
+    /// until [`prune`](Self::prune).
+    pub fn drop_heard(&mut self, before: u64) {
+        for call in self.calls.values_mut() {
+            if !call.reaches(before) && !call.heard_freed {
+                call.heard = Vec::new();
+                call.heard_freed = true;
+            }
+        }
     }
 
     /// Bytes of heard PCM held.
@@ -235,6 +252,28 @@ mod tests {
         assert!(directory.calls_of(TalkgroupId::new(4101), 501).is_empty());
         directory.prune(501);
         assert!(directory.get(CallId::new(1)).is_none());
+    }
+
+    #[test]
+    fn heard_audio_is_freed_once_the_call_ended_before_the_horizon() {
+        let mut directory = CallDirectory::default();
+        directory.note_call(&start(1, 4101), 100);
+        directory.note_call(&start(2, 4101), 200);
+        directory.note_heard(CallId::new(1), &[1; 800]);
+        directory.note_heard(CallId::new(2), &[2; 800]);
+        directory.note_call(&end(1), 500);
+        directory.drop_heard(500);
+        assert_eq!(directory.heard_bytes(), 2 * 1600);
+        directory.drop_heard(501);
+        // The ended call's audio is freed, its record kept; the running
+        // call keeps its audio.
+        assert!(directory.get(CallId::new(1)).unwrap().heard.is_empty());
+        assert_eq!(directory.get(CallId::new(2)).unwrap().heard.len(), 800);
+        assert_eq!(directory.heard_bytes(), 1600);
+        // Audio arriving after the free is not kept: a save's count of
+        // audio taken would no longer match.
+        directory.note_heard(CallId::new(1), &[1; 800]);
+        assert!(directory.get(CallId::new(1)).unwrap().heard.is_empty());
     }
 
     #[test]

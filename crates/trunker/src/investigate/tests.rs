@@ -341,6 +341,61 @@ fn a_conversation_is_gathered_across_channels_and_past_the_window() {
 }
 
 #[test]
+fn heard_audio_is_freed_past_the_window_and_a_save_keeps_its_count() {
+    let root = tempfile::tempdir().unwrap();
+    // A window of 30 s: audio is freed 40 s after a call ends, the call
+    // forgotten after 60 s.
+    let window = 30;
+    let config = InvestigateConfig::new(window, root.path().join("investigations"), settings());
+    let mut radio = Radio::new(config);
+    radio.spawn(VOICE);
+    radio.call(&started(1, TALKGROUP, VOICE));
+    radio.run(1.0);
+    radio.handle.note_heard(id(1), &[7; 160]);
+    let accepted = radio.handle.request_save(id(1)).unwrap();
+    radio.handle.note_heard(id(1), &[8; 160]);
+    radio.call(&ended(1));
+    // The talkgroup answers within the idle time and talks on, so the
+    // save is still going when the first call's audio is freed.
+    radio.run(5.0);
+    radio.call(&started(2, TALKGROUP, VOICE));
+    let handle = radio.handle.clone();
+    let heard = |call_id: u64| {
+        lock(&handle.shared.calls)
+            .get(id(call_id))
+            .map(|call| call.heard.len())
+    };
+    for _ in 0..9 {
+        radio.handle.note_heard(id(2), &[9; 160]);
+        radio.run(5.0);
+        // Time for the writer to gather and tidy.
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    // 50 s after its end: the call is still known (a save of it is
+    // refused as out of window), its audio is gone.
+    assert_eq!(heard(1), Some(0));
+    assert_eq!(
+        radio.handle.request_save(id(1)),
+        Err(SaveRefusal::OutOfWindow(id(1), window))
+    );
+    assert_eq!(heard(2), Some(9 * 160));
+    radio.call(&ended(2));
+    radio.stop(VOICE);
+    radio.run(12.0);
+    let dir = radio.save_dir();
+    let manifest = finished_manifest(&dir, &accepted.bundle);
+    radio.finish();
+
+    let counts: Vec<(u64, u64)> = manifest
+        .calls
+        .iter()
+        .map(|call| (call.call_id, call.heard_samples))
+        .collect();
+    assert_eq!(counts, [(1, 320), (2, 9 * 160)]);
+    assert_eq!(manifest.heard_samples, 320 + 9 * 160);
+}
+
+#[test]
 fn a_channel_run_is_saved_whole_between_the_talkgroups_calls() {
     let root = tempfile::tempdir().unwrap();
     let config = InvestigateConfig::new(30, root.path().join("investigations"), settings());
@@ -541,7 +596,7 @@ fn the_shutdown_finishes_a_save_in_progress() {
 }
 
 #[test]
-fn memory_stays_under_the_cap_with_quiet_channels_freed_first() {
+fn memory_stays_under_the_cap_with_quiet_channels_given_up_first() {
     let root = tempfile::tempdir().unwrap();
     let mut config = config(root.path());
     let block_bytes = block::block_memory_bytes(BLOCK);
