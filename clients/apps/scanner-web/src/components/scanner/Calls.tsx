@@ -1,21 +1,30 @@
-// The two call lists: Active now (right column) with the colour key, and
-// Recent calls (under Now playing) with per-call replay.
+// The two call lists: Active now (right column), where each call keeps its
+// place and the panel its height, and Recent calls (under Now playing) with
+// per-call replay.
+
+import { useEffect, useRef } from "react";
 
 import { mayInvestigate } from "../../role.ts";
 import type { Role } from "../../role.ts";
+import { isFree } from "../../scanner/slots.ts";
+import type { Slot } from "../../scanner/slots.ts";
 import type { ScannerStore } from "../../scanner/store.ts";
-import { activeRows, activeSummary, investigateText, investigateTitle, recentRows } from "../../scanner/view.ts";
+import { activeRow, activeSummary, investigateText, investigateTitle, recentRows } from "../../scanner/view.ts";
 import type { ActiveRow } from "../../scanner/view.ts";
-import { EmergencyBadge, PriorityMark, SMALL, STATE_COLOUR, STATUS_COLOUR, ServiceBadge, SidePanel } from "./bits.tsx";
+import { CollapsiblePanel, EmergencyBadge, PriorityMark, SMALL, STATE_COLOUR, STATUS_COLOUR, ServiceBadge } from "./bits.tsx";
 
-function rowStyle(row: ActiveRow): string {
+/** Every place in Active now has this height, whatever it holds. */
+const CARD = "box-border h-[62px] flex-none rounded-xl border";
+
+function cardStyle(row: ActiveRow): string {
+  if (row.call.emergency) return "border-[#B91C1C] bg-[#3B0F12] shadow-[inset_3px_0_0_#DC2626]";
   if (row.status.tone === "playing") return "border-[#166534] bg-[#1F2A22]";
   if (row.status.tone === "dim") return "border-[#1F1F23] bg-[#141417] opacity-75";
   return "border-line bg-[#1F1F23]";
 }
 
-/** The colour key: what each standard radio colour means. */
-function ColourKey() {
+/** What Active now shows and what each standard radio colour means. */
+function ActiveHelp() {
   const dot = (colour: string, label: string) => (
     <li className="flex items-center gap-1.5">
       <span className="h-2 w-2 rounded-full" style={{ background: colour }} aria-hidden="true" />
@@ -23,9 +32,9 @@ function ColourKey() {
     </li>
   );
   return (
-    <div className="mt-3 border-t border-line pt-2.5">
-      <h3 className="m-0 mb-1.5 text-xs font-semibold text-zinc-400">Colour key</h3>
-      <ul className="m-0 flex list-none flex-wrap gap-x-3.5 gap-y-1 p-0 text-xs text-zinc-300">
+    <>
+      <p className="m-0 mb-2">A call keeps its place until it ends; the next new call takes the gap.</p>
+      <ul className="m-0 flex list-none flex-wrap gap-x-3.5 gap-y-1 p-0">
         {dot(STATE_COLOUR.emergency, "Emergency")}
         {dot(STATE_COLOUR.encrypted, "Encrypted, no audio")}
         <li className="flex items-center gap-1.5">
@@ -36,63 +45,109 @@ function ColourKey() {
         </li>
         {dot(STATE_COLOUR.playing, "Playing")}
       </ul>
-    </div>
+    </>
   );
+}
+
+/** A patched call's mark; the members are in its tooltip. */
+function PatchIcon(props: { patch: string }) {
+  return (
+    <span role="img" aria-label={props.patch} title={props.patch} className="flex-none text-zinc-300">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+        <path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7" />
+        <path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7" />
+      </svg>
+    </span>
+  );
+}
+
+/**
+ * One call: its name, marks and time, then its status, where it belongs and
+ * Listen. Two lines whatever the call; what does not fit is in the tooltips.
+ * A service badge only when it says something: OTHER would cost the name its room.
+ */
+function ActiveCard(props: { row: ActiveRow; ended: boolean; onListen: () => void }) {
+  const { row, ended } = props;
+  const status = ended ? "Ended" : row.status.text;
+  const colour = ended ? STATUS_COLOUR.dim : STATUS_COLOUR[row.status.tone];
+  return (
+    <li
+      data-call={row.call.key}
+      className={`${CARD} flex flex-col justify-center gap-0.5 px-2.5 transition-opacity duration-500 motion-reduce:transition-none ${ended ? "border-line bg-[#141417] opacity-40" : cardStyle(row)}`}
+    >
+      <div className="flex items-center gap-1.5 whitespace-nowrap">
+        {row.service !== "other" && row.service !== "unknown" && <ServiceBadge service={row.service} />}
+        <span className="min-w-0 truncate font-semibold" title={row.title}>
+          {row.title}
+        </span>
+        <PriorityMark level={row.priority} />
+        {row.patch !== null && <PatchIcon patch={row.patch} />}
+        {!ended && <span className="ml-auto pl-1 font-mono text-xs text-zinc-300">{row.duration}</span>}
+      </div>
+      <div className="flex h-6 items-center gap-1.5 text-xs whitespace-nowrap">
+        {row.call.emergency && !ended ? <EmergencyBadge /> : <span className="h-[7px] w-[7px] flex-none rounded-full" style={{ background: colour }} aria-hidden="true" />}
+        <span className="flex-none font-semibold" style={{ color: colour }}>
+          {status}
+        </span>
+        <span className="min-w-0 flex-1 truncate text-zinc-400" title={row.sub || undefined}>
+          {row.sub !== "" && `· ${row.sub}`}
+        </span>
+        {!ended && row.canListen && (
+          <button type="button" onClick={props.onListen} aria-label={`Listen to ${row.title}`} className={`${SMALL} flex-none py-[2px]`}>
+            Listen
+          </button>
+        )}
+      </div>
+    </li>
+  );
+}
+
+/** Scroll `list` (never the page) to an emergency when one starts out of sight. */
+function useEmergencyInView(slots: readonly Slot[]) {
+  const list = useRef<HTMLUListElement>(null);
+  const key = slots.find((slot) => slot.endedAt === null && slot.call.emergency)?.call.key;
+  useEffect(() => {
+    const box = list.current;
+    const card = key === undefined ? undefined : box?.querySelector<HTMLElement>(`[data-call="${key}"]`);
+    if (!box || !card) return;
+    const above = card.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    const below = card.getBoundingClientRect().bottom - box.getBoundingClientRect().bottom;
+    if (above < 0) box.scrollTop += above;
+    else if (below > 0) box.scrollTop += below;
+  }, [key]);
+  return list;
 }
 
 export function ActiveCalls(props: { store: ScannerStore; say: (text: string) => void }) {
   const { store, say } = props;
   const scanner = store.session.scanner;
-  const rows = activeRows(scanner, store.now(), scanner.settings.muted);
+  const now = store.now();
+  const slots = store.slots.slots;
+  const list = useEmergencyInView(slots);
+  const summary = activeSummary([...scanner.calls.values()]);
   const listen = (row: ActiveRow) => {
     store.act((t) => scanner.listen(row.call.id, t));
     say(`Listening to ${row.title}. Skip returns you to scanning.`);
   };
   return (
-    <SidePanel>
-      <div className="mb-2 flex items-baseline justify-between gap-2">
-        <h2 className="m-0 text-[15px] font-semibold">Active now</h2>
-        <span className="text-xs text-zinc-400">{activeSummary(rows.map((row) => row.call))}</span>
-      </div>
-      {rows.length === 0 && <p className="m-0 text-xs text-zinc-400">No active calls.</p>}
-      <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
-        {rows.map((row) => (
-          <li key={row.call.key} className={`flex items-start gap-2.5 rounded-xl border p-2.5 ${rowStyle(row)} ${row.call.emergency ? "shadow-[inset_3px_0_0_#DC2626]" : ""}`}>
-            <div className="flex min-w-0 flex-1 flex-col gap-[3px]">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <ServiceBadge service={row.service} />
-                <span className="font-semibold">{row.title}</span>
-                {row.call.emergency && <EmergencyBadge />}
-                <PriorityMark level={row.priority} />
-              </div>
-              {row.sub !== "" && <div className="text-xs text-zinc-400">{row.sub}</div>}
-              {row.patch !== null && (
-                <div className="flex items-center gap-1.5 text-xs text-zinc-300">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
-                    <path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7" />
-                    <path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7" />
-                  </svg>
-                  {row.patch}
-                </div>
-              )}
-              <div className="flex items-center gap-1.5 text-xs font-semibold" style={{ color: STATUS_COLOUR[row.status.tone] }}>
-                <span className="h-[7px] w-[7px] rounded-full" style={{ background: STATUS_COLOUR[row.status.tone] }} aria-hidden="true" />
-                {row.status.text}
-              </div>
-            </div>
-            <div className="flex flex-col items-end gap-1.5">
-              <span className="font-mono text-xs text-zinc-300">{row.duration}</span>
-              {row.canListen && (
-                <button type="button" onClick={() => listen(row)} aria-label={`Listen to ${row.title}`} className={SMALL}>
-                  Listen
-                </button>
-              )}
-            </div>
-          </li>
-        ))}
+    <CollapsiblePanel
+      store={store}
+      section="active"
+      title="Active now"
+      summary={summary}
+      note={summary}
+      help={<ActiveHelp />}
+      className={store.layout.isOpen("active") ? "box-border flex h-[calc(100dvh-107px)] min-h-[320px] flex-col" : ""}
+    >
+      {slots.length === 0 && <p className="m-0 mt-2.5 text-xs text-zinc-400">No active calls.</p>}
+      <ul ref={list} className="m-0 mt-2.5 -mr-3 flex min-h-0 flex-1 list-none flex-col gap-1.5 overflow-y-auto p-0 pr-px [scrollbar-gutter:stable] [scrollbar-width:thin]">
+        {slots.map((slot, index) => {
+          if (isFree(slot, now)) return <li key={`free-${index}`} aria-hidden="true" className={`${CARD} border-dashed border-line`} />;
+          const row = activeRow(scanner, slot.call, now, scanner.settings.muted);
+          return <ActiveCard key={slot.call.key} row={row} ended={slot.endedAt !== null} onListen={() => listen(row)} />;
+        })}
       </ul>
-      <ColourKey />
-    </SidePanel>
+    </CollapsiblePanel>
   );
 }
 
@@ -102,15 +157,16 @@ export function RecentCalls(props: { store: ScannerStore; role: Role }) {
   const rows = recentRows(scanner);
   const investigate = mayInvestigate(props.role) && scanner.investigateAvailable();
   return (
-    <section id="recent" aria-labelledby="recent-heading" tabIndex={-1} className="rounded-2xl border border-line bg-panel px-[18px] py-4">
-      <div className="mb-1 flex flex-wrap items-baseline justify-between gap-2">
-        <h2 id="recent-heading" className="m-0 text-[15px] font-semibold">
-          Recent calls
-        </h2>
-        <span className="text-xs text-zinc-400">Last 50 calls of this visit · replay any call from its start</span>
-      </div>
-      {rows.length === 0 && <p className="m-0 border-t border-line pt-2.5 text-xs text-zinc-400">No calls yet.</p>}
-      <ul className="m-0 list-none p-0">
+    <CollapsiblePanel
+      store={store}
+      section="recent"
+      id="recent"
+      title="Recent calls"
+      summary={`${rows.length} ${rows.length === 1 ? "call" : "calls"}`}
+      help="The last 50 calls of this visit. Play replays a call from its start."
+    >
+      {rows.length === 0 && <p className="m-0 mt-2.5 border-t border-line pt-2.5 text-xs text-zinc-400">No calls yet.</p>}
+      <ul className="m-0 mt-2.5 list-none p-0">
         {rows.map((row) => (
           <li key={row.call.key} className="flex flex-wrap items-center gap-3 border-t border-line py-2.5">
             <span className="min-w-[66px] font-mono whitespace-nowrap text-zinc-400">{row.at}</span>
@@ -162,6 +218,6 @@ export function RecentCalls(props: { store: ScannerStore; role: Role }) {
           </li>
         ))}
       </ul>
-    </section>
+    </CollapsiblePanel>
   );
 }

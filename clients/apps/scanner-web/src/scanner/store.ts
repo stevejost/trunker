@@ -8,6 +8,9 @@ import { ScannerSession } from "@trunker/client-core";
 import type { ConnectionStatus, KeyValueStorage, ScannerCall, ScannerSessionOptions } from "@trunker/client-core";
 
 import type { PeakHold } from "../audio/pull.ts";
+import { Layout } from "./layout.ts";
+import type { Section } from "./layout.ts";
+import { CallSlots } from "./slots.ts";
 
 /** What the store needs from the sound card (AudioOutput in the browser). */
 export interface Output {
@@ -33,6 +36,10 @@ export type ScannerStoreOptions = {
 export class ScannerStore {
   readonly session: ScannerSession;
   readonly output: Output;
+  /** Which panels are collapsed. */
+  readonly layout: Layout;
+  /** Each active call's place in Active now. */
+  readonly slots = new CallSlots();
   /** The connection's latest status. */
   status: ConnectionStatus = { state: "stopped" };
   /** When a waiting connection retries, in epoch ms; null unless waiting. */
@@ -47,6 +54,7 @@ export class ScannerStore {
 
   constructor(options: ScannerStoreOptions) {
     this.#now = options.now ?? Date.now;
+    this.layout = new Layout(options.storage);
     this.session = new ScannerSession({
       url: options.url,
       storage: options.storage,
@@ -118,6 +126,12 @@ export class ScannerStore {
     });
   }
 
+  /** Open or collapse a panel, or the left column. */
+  setOpen(section: Section, open: boolean): void {
+    this.layout.setOpen(section, open);
+    this.#changed();
+  }
+
   /** Replay the last 10 s of the talkgroup Hold would take; false when there is nothing to play. */
   replayLast(): boolean {
     const talkgroup = this.session.scanner.holdCandidate();
@@ -173,6 +187,7 @@ export class ScannerStore {
     if (this.session.audio.clip === null) this.clipLabel = null;
     // Settings load when the hello names the system: the gain follows them.
     this.#syncGain();
+    this.slots.update(this.session.scanner.activeCalls(), this.#now());
     this.#version += 1;
     for (const listener of this.#listeners) listener();
   }

@@ -45,6 +45,7 @@ export function App(props: { scanner: ScannerStore; signal: () => SignalFeed; ro
   }, [name, route]);
 
   const showHistory = () => {
+    scanner.setOpen("recent", true);
     if (route !== "scanner") window.location.hash = ROUTE_HREF.scanner;
     requestAnimationFrame(() => {
       const recent = document.getElementById("recent");

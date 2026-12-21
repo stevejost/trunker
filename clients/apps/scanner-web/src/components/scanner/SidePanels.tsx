@@ -1,5 +1,6 @@
 // The left column, "What you listen to": scan lists, priority, avoided and
-// never-listen talkgroups, and the scanner's two timings.
+// never-listen talkgroups, and the scanner's two timings. Each panel
+// collapses, and so does the whole column, to a strip.
 
 import { useState } from "react";
 
@@ -7,16 +8,21 @@ import { MAX_CONTINUE_SECONDS, MAX_DELAY_SECONDS, MIN_CONTINUE_SECONDS } from "@
 
 import type { ScannerStore } from "../../scanner/store.ts";
 import { avoidRows, scanListRows } from "../../scanner/view.ts";
-import { NoEntry, RemoveButton, SideHeading, SidePanel, Star } from "./bits.tsx";
+import { Chevron, CollapsiblePanel, NoEntry, RemoveButton, Star } from "./bits.tsx";
 
 function ScanLists(props: { store: ScannerStore }) {
   const { store } = props;
   const scanner = store.session.scanner;
+  const rows = scanListRows(scanner);
   return (
-    <SidePanel label="Scan lists">
-      <SideHeading title="Scan lists" />
-      <p className="m-0 mb-2 text-xs text-zinc-400">What you want to hear: the departments of the talkgroup table. Turn several on at once.</p>
-      {scanListRows(scanner).map((row) => (
+    <CollapsiblePanel
+      store={store}
+      section="lists"
+      title="Scan lists"
+      summary={`${rows.filter((row) => row.enabled).length} of ${rows.length} on`}
+      help="What you want to hear: the departments of the talkgroup table. Turn several on at once."
+    >
+      {rows.map((row) => (
         <button
           key={row.name}
           type="button"
@@ -34,7 +40,7 @@ function ScanLists(props: { store: ScannerStore }) {
           <span className="mt-0.5 font-mono text-xs text-zinc-400">{row.count}</span>
         </button>
       ))}
-    </SidePanel>
+    </CollapsiblePanel>
   );
 }
 
@@ -43,10 +49,8 @@ function Priority(props: { store: ScannerStore }) {
   const scanner = store.session.scanner;
   const entries = scanner.priorityList();
   return (
-    <SidePanel label="Priority">
-      <SideHeading title="Priority" />
-      <p className="m-0 mb-1.5 text-xs text-zinc-400">Priority calls play first. P1 cuts into a call with no priority.</p>
-      {entries.length === 0 && <p className="m-0 text-xs text-zinc-400">Make a talkgroup priority from Now playing.</p>}
+    <CollapsiblePanel store={store} section="priority" title="Priority" summary={entries.length === 0 ? "None" : String(entries.length)} help="Priority calls play first. P1 cuts into a call with no priority.">
+      {entries.length === 0 && <p className="m-0 mt-2 text-xs text-zinc-400">Make a talkgroup priority from Now playing.</p>}
       {entries.map((entry) => {
         const name = scanner.label(entry.talkgroup);
         const next = entry.level === 1 ? 2 : 1;
@@ -66,7 +70,7 @@ function Priority(props: { store: ScannerStore }) {
           </div>
         );
       })}
-    </SidePanel>
+    </CollapsiblePanel>
   );
 }
 
@@ -76,8 +80,14 @@ function Avoided(props: { store: ScannerStore }) {
   const { timed, never } = avoidRows(scanner, store.now());
   const unavoid = (talkgroup: number) => store.act((t) => scanner.unavoid(talkgroup, t));
   return (
-    <SidePanel label="Avoided">
-      <SideHeading title="Avoided for now" />
+    <CollapsiblePanel
+      store={store}
+      section="avoided"
+      title="Avoided"
+      summary={never.length === 0 ? `${timed.length} for now` : `${timed.length} for now · ${never.length} never`}
+      help="Avoided talkgroups come back when their time is up. Never listen leaves a talkgroup out of every scan list."
+    >
+      <h3 className="m-0 mt-2 mb-1.5 text-[13px] font-semibold">For now</h3>
       {timed.map((row) => (
         <div key={row.talkgroup} className="flex items-center gap-2.5 border-t border-line py-[7px]">
           <span className="min-w-0 flex-1">{row.name}</span>
@@ -86,10 +96,8 @@ function Avoided(props: { store: ScannerStore }) {
         </div>
       ))}
       {timed.length === 0 && <p className="m-0 text-xs text-zinc-400">Nothing avoided.</p>}
-      <div className="mt-3.5">
-        <SideHeading title="Never listen" level={3} />
-      </div>
-      <p className="m-0 mb-1 text-xs text-zinc-400">Left out of every scan list.</p>
+      <h3 className="m-0 mt-3.5 mb-1.5 text-[13px] font-semibold">Never listen</h3>
+      {never.length === 0 && <p className="m-0 text-xs text-zinc-400">None.</p>}
       {never.map((row) => (
         <div key={row.talkgroup} className="flex items-center gap-2.5 border-t border-line py-[7px]">
           <NoEntry size={14} colour="#A1A1AA" />
@@ -97,7 +105,7 @@ function Avoided(props: { store: ScannerStore }) {
           <RemoveButton label={`Listen to ${row.name} again`} onClick={() => unavoid(row.talkgroup)} />
         </div>
       ))}
-    </SidePanel>
+    </CollapsiblePanel>
   );
 }
 
@@ -130,9 +138,14 @@ function Timings(props: { store: ScannerStore }) {
   const { store } = props;
   const scanner = store.session.scanner;
   return (
-    <SidePanel label="Timing">
-      <SideHeading title="Timing" />
-      <label htmlFor="continue-seconds" className="block text-xs text-zinc-400">
+    <CollapsiblePanel
+      store={store}
+      section="timing"
+      title="Timing"
+      summary={`Skip ${scanner.settings.continueSeconds} s · delay ${scanner.settings.delaySeconds} s`}
+      help="A delay of 0 turns it off. Emergencies always cut in; a P1 talkgroup cuts in unless the one being waited on has a priority too."
+    >
+      <label htmlFor="continue-seconds" className="mt-2 block text-xs text-zinc-400">
         Skip passes a talkgroup over for
         <span className="mt-1.5 flex items-center gap-1.5 text-sm text-zinc-100">
           <SecondsField id="continue-seconds" value={scanner.settings.continueSeconds} min={MIN_CONTINUE_SECONDS} max={MAX_CONTINUE_SECONDS} onCommit={(value) => store.act(() => scanner.setContinueSeconds(value))} />
@@ -146,18 +159,42 @@ function Timings(props: { store: ScannerStore }) {
           seconds
         </span>
       </label>
-      <p className="m-0 mt-2 text-xs text-zinc-400">0 turns the delay off. Emergencies always cut in; a P1 talkgroup cuts in unless the one being waited on has a priority too.</p>
-    </SidePanel>
+    </CollapsiblePanel>
   );
 }
 
 export function SidePanels(props: { store: ScannerStore }) {
+  const { store } = props;
+  if (!store.layout.isOpen("side")) {
+    return (
+      <aside aria-label="What you listen to">
+        <button
+          type="button"
+          aria-expanded={false}
+          onClick={() => store.setOpen("side", true)}
+          className="flex w-11 flex-col items-center gap-3 rounded-2xl border border-line bg-panel py-3.5 text-[13px] font-semibold text-zinc-400 hover:text-zinc-50"
+        >
+          <Chevron to="right" />
+          <span className="[writing-mode:vertical-rl]">What you listen to</span>
+        </button>
+      </aside>
+    );
+  }
   return (
-    <aside aria-label="What you listen to" className="flex max-w-[300px] flex-[1_1_260px] flex-col gap-4">
-      <ScanLists store={props.store} />
-      <Priority store={props.store} />
-      <Avoided store={props.store} />
-      <Timings store={props.store} />
+    <aside aria-label="What you listen to" className="flex max-w-[300px] flex-[1_1_260px] flex-col gap-3">
+      <button
+        type="button"
+        aria-expanded={true}
+        onClick={() => store.setOpen("side", false)}
+        className="flex items-center justify-between rounded-md border-0 bg-transparent px-1 text-xs font-semibold text-zinc-400 hover:text-zinc-50"
+      >
+        What you listen to
+        <Chevron to="left" />
+      </button>
+      <ScanLists store={store} />
+      <Priority store={store} />
+      <Avoided store={store} />
+      <Timings store={store} />
     </aside>
   );
 }

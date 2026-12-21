@@ -6,11 +6,12 @@
 // and trunker-wire at /wire (Opus; one frame per binary message, as
 // crates/p25/src/web/wire.rs). Node stdlib only; synthetic IDs only.
 //
-//   node tools/web_mock.mjs [--host 127.0.0.1] [--port 8089] [--start-in 0]
+//   node tools/web_mock.mjs [--host 127.0.0.1] [--port 8089] [--start-in 0] [--busy]
 //
 // --port 0 picks a free port; the listening line names it. --start-in
 // holds the first loop back that many seconds, so a client sees the
-// system idle first.
+// system idle first. --busy adds rush-hour traffic: many short calls at
+// once, some with long names, to see how a layout copes.
 //
 // /wire speaks as the engine does since #251: a hello naming the system
 // and its investigate window, the talkgroup table in `talkgroups` parts,
@@ -33,7 +34,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const { values: args } = parseArgs({
-  options: { host: { type: 'string', default: '127.0.0.1' }, port: { type: 'string', default: '8089' }, 'start-in': { type: 'string', default: '0' } },
+  options: { host: { type: 'string', default: '127.0.0.1' }, port: { type: 'string', default: '8089' }, 'start-in': { type: 'string', default: '0' }, busy: { type: 'boolean', default: false } },
 });
 const HOST = args.host;
 const PORT = Number(args.port);
@@ -64,6 +65,12 @@ const TALKGROUPS = [
   [6301, 'Public Works 1', 'Public Works', 'County Services'],
 ].map(([talkgroup, alpha_tag, tag, category]) => ({ talkgroup, alpha_tag, description: `${alpha_tag} (synthetic)`, tag, category, mode: 'D' }));
 
+// --busy: talkgroups of its own, some with long names.
+const BUSY_NAMES = ['Metro PD North Dispatch', 'Metro PD South Dispatch', 'County Emergency Medical Coordination', 'Transit Ops', 'Airport Operations Ground Support', 'Parks', 'Hospital Notification Network East', 'Fire Mutual Aid 2'];
+if (args.busy) {
+  BUSY_NAMES.forEach((alpha_tag, i) => TALKGROUPS.push({ talkgroup: 8001 + i, alpha_tag, description: `${alpha_tag} (synthetic)`, tag: 'Multi-Dispatch', category: i % 2 === 0 ? 'Metro' : 'Regional', mode: 'D' }));
+}
+
 // The golden hello (the protocol and audio format) naming this mock's
 // system and its investigate buffer, as the engine's hello does (#251).
 const GOLDEN_HELLO = JSON.parse(readFileSync(FIXTURES + 'hello.bin').subarray(WIRE_HEADER_BYTES).toString());
@@ -88,6 +95,11 @@ const SCRIPT = [
   [30000, 6000, 4101, 1104, {}], [31000, 5000, 6301, 1401, {}],
   [33000, 6000, PATCH.supergroup, 1303, { patched: PATCH.members }],
 ];
+
+if (args.busy) {
+  // A call every 0.8 s, each 2 to 13 s long.
+  for (let i = 0; i < 32; i += 1) SCRIPT.push([500 + 800 * i, 2000 + (i * 3700) % 11000, 8001 + (i * 5) % BUSY_NAMES.length, 2001 + i, { encrypted: i % 7 === 3 }]);
+}
 
 const clients = new Set(); // web protocol v1 at /ws
 const wireClients = new Set(); // trunker-wire at /wire; socket.targets is null (all audio) or a Set of talkgroups
