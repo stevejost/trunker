@@ -8,8 +8,8 @@
 //! goes to this client alone. Reading lets tungstenite answer the peer's
 //! pings and close handshake.
 //!
-//! Both protocols on `--web` run on this thread: web protocol v1 at `/ws`
-//! and trunker-wire at `/wire`. The [`Protocol`] says how a queued item
+//! `--web`'s `/wire` clients and the gateway link run on this thread. The
+//! [`Protocol`] says how a queued item
 //! becomes a message, what to do with the peer's messages, and whether
 //! the connection gets a heartbeat when idle.
 //!
@@ -63,8 +63,6 @@ impl Keepalive {
 pub enum Reply {
     /// Nothing to send.
     Nothing,
-    /// Send this message to the peer alone.
-    Send(Message),
     /// Send these messages to the peer alone, in order.
     SendAll(Vec<Message>),
     /// The peer broke the protocol: close the connection.
@@ -229,7 +227,6 @@ fn poll_input<P: Protocol>(
                 input = Input::Heard;
                 match protocol.receive(message) {
                     Reply::Nothing => {}
-                    Reply::Send(reply) => replies.push(reply),
                     Reply::SendAll(all) => replies.extend(all),
                     Reply::Close => {
                         input = Input::Violation(CloseCode::Protocol, "protocol violation");
@@ -289,7 +286,7 @@ mod tests {
 
         fn receive(&mut self, message: Message) -> Reply {
             match message {
-                Message::Text(text) => Reply::Send(Message::text(format!("echo {text}"))),
+                Message::Text(text) => Reply::SendAll(vec![Message::text(format!("echo {text}"))]),
                 Message::Binary(bytes) if bytes[..] == [0] => Reply::Close,
                 _ => Reply::Nothing,
             }

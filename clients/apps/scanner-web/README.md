@@ -21,18 +21,16 @@ From the repository root:
 ```bash
 pnpm -C clients install --frozen-lockfile
 pnpm -C clients --filter @trunker/scanner-web build    # writes dist/
-cargo build --release -p p25 --features web-ui         # embeds dist/
+cargo build --release -p p25                           # embeds dist/
 ```
 
-`p25 --web` then serves the app under `/app/` (the vanilla page stays at
-`/`). The `web-ui` feature is off by default, so builds without it never
-need Node; with it and no `dist/`, the build stops and names the command
-above.
+`p25 --web` then serves the app under `/app/`, and `/` redirects there. The
+`web-ui` feature is on by default; without `dist/` the build stops and
+names the command above. Builds without the feature never need Node.
 
 ## Try it without a radio
 
-`tools/web_mock.mjs` serves the built app at `/app/` beside the vanilla
-page at `/`, with a loop of synthetic calls (an emergency, an encrypted
+`tools/web_mock.mjs` serves the built app at `/app/`, with a loop of synthetic calls (an emergency, an encrypted
 call, a patch) on `/wire`:
 
 ```bash

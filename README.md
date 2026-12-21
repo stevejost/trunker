@@ -307,7 +307,7 @@ and produce no audio.
 
 ### `p25 trunk --web` — Scanner in the Browser
 
-`--web HOST:PORT` serves a scanner page and its live call feed to a browser
+`--web HOST:PORT` serves the scanner and its live call feed to a browser
 on your LAN. It runs alongside or instead of `--serve`. Like `--serve`, it
 is plain HTTP with no authentication: keep it on your LAN.
 
@@ -377,10 +377,17 @@ listening address, warnings and errors), so run it under systemd or with
 ## Building
 
 ```bash
+pnpm -C clients install --frozen-lockfile
+pnpm -C clients -r build          # the scanner page, embedded in p25
 cargo build --release -p p25      # binary at target/release/p25
 cargo test
-node --test crates/p25/web/test/  # the web scanner page's tests (Node 18+)
+pnpm -C clients -r test           # the scanner page's tests
 ```
+
+The scanner page needs Node 22.18+ and pnpm 12 to build. To build without
+them, leave it out: `cargo build --release -p p25 --no-default-features
+--features soapy`. `--web` then serves only the `/wire` feed. (The
+`web-ui` feature is the page.)
 
 To work on the scanner page without a radio, `node tools/web_mock.mjs`
 serves it with a scripted loop of synthetic calls.

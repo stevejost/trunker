@@ -35,7 +35,7 @@ type Client = tungstenite::WebSocket<TcpStream>;
 
 /// The wire feed and a web server whose `/wire` serves it. With `tcp`, the
 /// feed also has `--serve`'s TCP server.
-fn start_servers(tcp: bool) -> (WireSink, super::WebSink, SocketAddr) {
+fn start_servers(tcp: bool) -> (WireSink, super::WebServer, SocketAddr) {
     let wire = if tcp {
         crate::serve::start("127.0.0.1:0", FeedSettings::named(SYSTEM)).unwrap()
     } else {
@@ -45,11 +45,10 @@ fn start_servers(tcp: bool) -> (WireSink, super::WebSink, SocketAddr) {
 }
 
 /// A web server whose `/wire` serves `wire`.
-fn start_web(wire: WireSink) -> (WireSink, super::WebSink, SocketAddr) {
+fn start_web(wire: WireSink) -> (WireSink, super::WebServer, SocketAddr) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let table = TalkgroupTable::default();
-    let web = serve(listener, SYSTEM.into(), &table, None, wire.endpoint()).unwrap();
+    let web = serve(listener, wire.endpoint()).unwrap();
     (wire, web, address)
 }
 
@@ -601,11 +600,19 @@ fn a_signal_only_wire_client_gets_the_feed_and_no_events_or_audio() {
     web.shutdown();
 }
 
-/// A `/wire` client gets what web protocol v1's hello and `talkgroups`
-/// give the page (#251): the system and its investigate buffer in the
-/// hello, then the talkgroup table; and its `investigate` is answered to
-/// it alone, from the same buffer. A `/wire/signal` client gets the
-/// hello alone.
+/// Wait until no client is subscribed to any call's audio.
+fn wait_for_no_audio(endpoint: &WireEndpoint) {
+    let deadline = Instant::now() + READ_TIMEOUT;
+    while lock(&endpoint.hub).wants_audio(SYSTEM, &[4101]) {
+        assert!(Instant::now() < deadline, "still subscribed");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A `/wire` client gets the system and its investigate buffer in the
+/// hello, then the talkgroup table (#251); its `investigate` is answered to
+/// it alone, and the bundle keeps the audio the feed sent, whoever
+/// subscribed. A `/wire/signal` client gets the hello alone.
 #[test]
 fn a_wire_client_gets_the_table_and_can_investigate() {
     let root = tempfile::tempdir().unwrap();
@@ -649,7 +656,7 @@ fn a_wire_client_gets_the_table_and_can_investigate() {
     wait_for_clients(&endpoint, 3);
 
     let call = start(7, 4101);
-    super::tests::record_call(&investigate, &call);
+    let now = super::tests::record_call(&investigate, &call);
     wire.handle_call(&call);
     expect_call_start(&mut asker, 7);
     expect_call_start(&mut other, 7);
@@ -682,7 +689,16 @@ fn a_wire_client_gets_the_table_and_can_investigate() {
 
     // The replies went to the asker alone, and the signal-only client
     // got nothing but its hello, not even the table.
-    wire.handle_call(&end(7));
+    for client in [&mut asker, &mut other] {
+        send_command(client, &Command::Subscribe { targets: vec![] });
+    }
+    wait_for_no_audio(&endpoint);
+    for sequence in 0..3 {
+        wire.handle_call(&audio(7, sequence));
+    }
+    let ended = end(7);
+    investigate.note_call(&ended, now);
+    wire.handle_call(&ended);
     expect_call_end(&mut other, 7);
     send_command(&mut signal, &Command::Investigate { call_id: CallId(7) });
     wire.shutdown();
@@ -691,5 +707,8 @@ fn a_wire_client_gets_the_table_and_can_investigate() {
     };
     assert_eq!(close.code, CloseCode::Away);
     investigation.finish();
+    let manifest = trunker::investigate::bundle::read_manifest(&root.path().join(&bundle)).unwrap();
+    // All three blocks, the last at the call's end, with nobody subscribed.
+    assert_eq!(manifest.heard_samples, 3 * AUDIO_FRAME_SAMPLES as u64);
     web.shutdown();
 }

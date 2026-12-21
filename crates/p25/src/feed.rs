@@ -1,15 +1,14 @@
 //! The call feed shared by `p25 trunk --serve` and `--web`.
 //!
-//! Both servers publish the engine's call events as trunker-wire
-//! [`Event`]s and replay the calls in progress to clients that join late.
-//! [`CallBook`] does that bookkeeping once for each server: it maps engine
+//! The wire feed publishes the engine's call events as trunker-wire
+//! [`Event`]s and replays the calls in progress to clients that join late.
+//! [`CallBook`] does that bookkeeping: it maps engine
 //! events to wire events, keeps each open call's `call_start` current with
 //! its updates, decides which calls may carry audio, and levels each
 //! call's audio with its own [`Leveler`]. It does the same for supergroup
 //! patches (#174), keeping each active patch's `patch_started` current for
 //! late joiners, and maps clear-the-air alerts (#176) the same way.
-//! [`Servers`] hands the decoder's call, patch and clear-the-air events to
-//! whichever servers are running.
+//! [`Servers`] is the wire feed and the web server, run and stopped as one.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::SystemTime;
@@ -24,7 +23,7 @@ use trunker::patch::PatchEvent;
 use trunker_wire::{AUDIO_FRAME_SAMPLES, CallEndReason, CallId, ClearTheAir, Event, Patch};
 
 use crate::serve::WireSink;
-use crate::web::WebSink;
+use crate::web::WebServer;
 
 /// An open call as its clients know it.
 struct OpenCall {
@@ -300,8 +299,8 @@ pub struct Servers {
     /// The wire feed: with `--serve` its TCP server, and with `--web` the
     /// feed of the web server's `/wire` clients. Shut down before `web`.
     pub wire: Option<WireSink>,
-    /// The web server (`--web`).
-    pub web: Option<WebSink>,
+    /// The web server (`--web`), whose clients the wire feed serves.
+    pub web: Option<WebServer>,
 }
 
 impl Servers {
@@ -323,40 +322,7 @@ impl Servers {
 
 impl EventSink for Servers {
     fn handle(&mut self, event: DecoderEvent) -> bool {
-        match &event {
-            DecoderEvent::Call(call) => {
-                if let Some(wire) = self.wire.as_mut() {
-                    wire.handle_call(call);
-                }
-                if let Some(web) = self.web.as_mut() {
-                    web.handle_call(call);
-                }
-            }
-            DecoderEvent::Patch(patch) => {
-                if let Some(wire) = self.wire.as_mut() {
-                    wire.handle_patch(patch);
-                }
-                if let Some(web) = self.web.as_mut() {
-                    web.handle_patch(patch);
-                }
-            }
-            DecoderEvent::ClearTheAir(alert) => {
-                if let Some(wire) = self.wire.as_mut() {
-                    wire.handle_clear_the_air(alert);
-                }
-                if let Some(web) = self.web.as_mut() {
-                    web.handle_clear_the_air(alert);
-                }
-            }
-            // The signal feed is a wire-protocol diagnostic alone.
-            DecoderEvent::Signal(output) => {
-                if let Some(wire) = self.wire.as_mut() {
-                    wire.handle_signal(output);
-                }
-            }
-            _ => {}
-        }
-        true
+        self.wire.as_mut().is_none_or(|wire| wire.handle(event))
     }
 }
 

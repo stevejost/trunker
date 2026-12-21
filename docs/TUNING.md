@@ -1150,8 +1150,7 @@ flagged, then compare its `frames.jsonl` with the bundle's.
 clients a live view of the receiver: a spectrum of the band, a per-channel
 table, one or more inspected channels' loops, constellation and eye, and a
 receiver log. It is an admin diagnostic, not a user feature: it is in no
-help text, and the vanilla web page does not use it; the React signal
-page does ("Signal page" below). Without the flag nothing
+help text; the signal page uses it ("Signal page" below). Without the flag nothing
 is built, and a client that asks gets `refused` / `not_enabled`. With the
 flag and no subscriber the feed keeps only its clock and the receiver log;
 the spectrum, the per-second records and the probes run only while someone

@@ -927,13 +927,7 @@ fn run() -> Result<()> {
             let web = web
                 .map(|address| {
                     let wire = wire.as_ref().expect("--web always starts the wire feed");
-                    web::start(
-                        &address,
-                        system,
-                        &talkgroup_table,
-                        investigate.clone(),
-                        wire.endpoint(),
-                    )
+                    web::start(&address, wire.endpoint())
                 })
                 .transpose()?;
             let mut servers = feed::Servers { wire, web };

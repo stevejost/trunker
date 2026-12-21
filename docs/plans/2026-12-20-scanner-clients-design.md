@@ -174,8 +174,8 @@ same container with their own provider or the local mode.
 ## Protocol
 
 One client protocol: **trunker-wire over WebSocket, one binary message per
-frame**, Opus audio. Web protocol v1 (raw PCM to every client) retires once
-the React app plays Opus.
+frame**, Opus audio. Web protocol v1 (raw PCM to every client) retired
+with the vanilla page (#253).
 
 **Framing on WebSocket (#250, done).** `--web` serves it at `/wire`. Each
 binary message is one whole wire frame, length prefix and kind byte
@@ -443,7 +443,7 @@ without touching the rest.
 `scanner.js` and the DOM-free half of `audio.js` and `app.js` are ported to
 TypeScript in `clients/packages/client-core`, behaviour unchanged, with every
 test of `scanner.test.mjs` and `audio.test.mjs` ported one for one. The
-vanilla page keeps its own copies until #253 replaces it.
+vanilla page kept its own copies until #253 removed it.
 
 - `src/scanner/`: `Scanner` (scan, hold, Hold dept., priority, Continue,
   Delay, avoid, emergency alerts, Recent, investigate state), `AudioStore`
@@ -479,11 +479,10 @@ the maintainer's phone with #253's page.
 
 ### The React scanner (#253)
 
-Step 1 is done: `clients/apps/scanner-web` has the scanner screen of the
-desktop v2 board on client-core's `ScannerSession`, at parity with the
-vanilla page, which stays at `/` with web protocol v1 until the maintainer
-has tried the new page (step 2 removes them). `p25 --web` with the
-`web-ui` feature serves it at `/app/`, the landing screen; the signal
+Done: `clients/apps/scanner-web` has the scanner screen of the desktop v2
+board on client-core's `ScannerSession`. The maintainer signed it off on
+2026-12-21, and the vanilla page, web protocol v1 and `/ws` are gone.
+`p25 --web` serves it at `/app/`, where `/` redirects; the signal
 debugger moved to `/app/#/signal` (hash routes, so the server serves one
 `index.html`). `tools/web_mock.mjs` serves the build at `/app/` and speaks
 #251's `/wire`.
@@ -657,13 +656,12 @@ them, not just the clients:
 - `--web` embeds the built `scanner-web` bundle through a `web-ui` Cargo
   feature that embeds `clients/apps/scanner-web/dist` and fails the build
   with a clear message if it is missing. Decided 2026-12-20: the feature is
-  **off by default** until scanner-web reaches parity with the vanilla page
-  (#253), so Rust-only, Windows and lab builds never need Node; it turns on
-  by default when the vanilla page retires. `dist/` is built, never checked
+  **on by default** since the vanilla page retired (#253);
+  `--no-default-features` builds (Windows among them) never need Node and
+  have no page unless they add it. `dist/` is built, never checked
   in.
 - `tools/web_mock.mjs` stays the no-radio development server: it serves
-  synthetic calls over web protocol v1 at `/ws` and trunker-wire at
-  `/wire`, replaying the golden fixtures' hello and Opus packet, so it
+  synthetic calls over trunker-wire at `/wire`, replaying the golden fixtures' hello and Opus packet, so it
   needs no Opus encoder.
 
 ## Phases
