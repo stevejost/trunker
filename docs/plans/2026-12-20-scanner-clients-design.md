@@ -444,6 +444,32 @@ Still open: the per-client queue size for WebSocket clients (measure a
 phone on Wi-Fi at peak) and the Android and Safari decoder numbers, both on
 the maintainer's phone with #253's page.
 
+### The React scanner (#253)
+
+Step 1 is done: `clients/apps/scanner-web` has the scanner screen of the
+desktop v2 board on client-core's `ScannerSession`, at parity with the
+vanilla page, which stays at `/` with web protocol v1 until the maintainer
+has tried the new page (step 2 removes them). `p25 --web` with the
+`web-ui` feature serves it at `/app/`, the landing screen; the signal
+debugger moved to `/app/#/signal` (hash routes, so the server serves one
+`index.html`). `tools/web_mock.mjs` serves the build at `/app/` and speaks
+#251's `/wire`.
+
+- **Role.** No login on the LAN: the page runs as admin (`LAN_ROLE`); the
+  role decides panels and controls (Signal and Investigate are admin
+  only), never data. Behind the gateway the role comes from the profile
+  (#204). Unit IDs show wherever the server sent them.
+- **Audio.** One AudioContext pulls `ScannerAudio.render`: an AudioWorklet
+  in a secure context (the worklet keeps about 100 ms queued and asks the
+  page for 25 ms chunks), a ScriptProcessorNode on plain http; 8 kHz when
+  the browser allows, else client-core's `Resampler` and two 3.6 kHz
+  lowpasses, as `audio.js`. Started by a click on Start audio.
+- **Settings** go to localStorage through a `KeyValueStorage` adapter under
+  the vanilla page's keys, so they carry over between the two pages.
+- The screen's logic is plain `.ts` (`src/scanner/view.ts`, `store.ts`)
+  that the tests drive with a Scanner and a fake socket; the components
+  only render it.
+
 ### Auth in each client
 
 Every client is a public OIDC client using the authorization-code flow with

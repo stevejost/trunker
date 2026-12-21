@@ -1328,16 +1328,18 @@ nothing more.
 The React client (`clients/apps/scanner-web`) renders the feed and the
 shadow receiver: receiver strip, band spectrum and waterfall, channel
 table, the inspected channel's constellation, eye and loop trends, its
-voice frames, the receiver log and the tuning panel. `p25` serves it at
-`/app/` on `--web` when built with the `web-ui` feature (off by default;
-build the client first, see its README):
+voice frames, the receiver log and the tuning panel. `p25` serves the
+client at `/app/` on `--web` when built with the `web-ui` feature (off by
+default; build the client first, see its README); the scanner is its
+landing screen and the signal page is `/app/#/signal`, the header's
+Signal link:
 
 ```bash
 pnpm -C clients install --frozen-lockfile
 pnpm -C clients --filter @trunker/scanner-web build
 cargo build --release -p p25 --features web-ui
 p25 trunk --input rush.wav --web 127.0.0.1:8080 --signal-debug
-# open http://127.0.0.1:8080/app/
+# open http://127.0.0.1:8080/app/#/signal
 ```
 
 The page opens `/wire/signal`, so its socket carries no events, no
