@@ -124,6 +124,40 @@ Responsibilities, in build order:
 7. **Later:** push notifications through APNs/FCM (#184 step 3), the call
    archive (#189), the signal page feed (#203).
 
+**Engine link and fan-out (#257, done; LAN only until #204 and #259).**
+`crates/gateway` builds the `trunker-gateway` binary, with no SDR or DSP
+code. Its README has the details; the decisions:
+
+- The engine (`p25 trunk --gateway ws://HOST:PORT/engine`) opens a
+  WebSocket to `/engine` with its credential as
+  `Authorization: Bearer` in the upgrade, read from
+  `--engine-credential-file` or `TRUNKER_ENGINE_CREDENTIAL` on both ends
+  and compared in constant time; a wrong one gets `401`. After the upgrade
+  the engine is the server of an ordinary `/wire` connection (it joins its
+  own hub as one more client), so the link adds no message and the
+  protocol version stays 1. The engine reconnects with backoff (0.5 s
+  doubling to 15 s), refuses `wss://` until #259, and sends the
+  credential only to LAN addresses.
+- The gateway relays the engine's frames byte for byte and keeps what a
+  late joiner needs: the hello, the talkgroup table, and the open calls
+  (updates applied), patches and alerts. Audio goes by subscription
+  through bounded per-client queues (240 frames); a client that fills its
+  queue is dropped.
+- **Engine gone:** the gateway ends every open call (`call_end` with
+  reason `timeout`), patch and alert for its clients, who stay connected.
+  A returning engine's replay starts what is still open; if its hello
+  differs, clients are closed so they reconnect to the new one. Before any
+  engine has said hello, `/wire` answers `503`.
+- `investigate` is forwarded and the reply routed to the asking client
+  alone; the reserved `authenticate` and profile commands get
+  `unsupported`. The signal feed is not relayed yet (`/wire/signal` is
+  `404`, `signal_subscribe` is refused), nor are event types or frame
+  kinds newer than the gateway, whose content it cannot vet.
+- With `--app-dir` the gateway serves the built scanner-web under `/app/`,
+  read at start-up; scanner-web needed no change.
+- It listens only on loopback or LAN addresses (`0.0.0.0`, `::` and
+  public addresses are refused) and says at start-up that it is LAN only.
+
 **TLS** terminates at a reverse proxy (Caddy or similar) in front of the
 gateway, which handles certificates. The gateway itself speaks plain WS on
 localhost. The container image (#205) ships both.
@@ -200,11 +234,10 @@ variant, which older peers skip, so the protocol version stays 1:
   Replies (`investigate_reply`, `unsupported`, `profile`) go to one client;
   every other event still goes to every client.
 
-Still to come:
-
-- **Engine link:** the same framing, with an engine-credential handshake;
-  engines send events and audio, the gateway sends nothing but heartbeats
-  and, later, commands such as retune (#25).
+**Engine link (#257, done):** the same framing, with the engine's
+credential in the WebSocket upgrade (see Gateway); engines send events and
+audio, the gateway sends heartbeats and the commands it forwards
+(`investigate`, later others such as retune, #25).
 
 **TypeScript types are generated from the Rust types** in `trunker-wire`
 with ts-rs (decided 2026-12-20; #246, done), so a protocol change is one PR
