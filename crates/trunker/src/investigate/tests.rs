@@ -596,7 +596,7 @@ fn the_shutdown_finishes_a_save_in_progress() {
 }
 
 #[test]
-fn memory_stays_under_the_cap_with_quiet_channels_freed_first() {
+fn memory_stays_under_the_cap_with_quiet_channels_given_up_first() {
     let root = tempfile::tempdir().unwrap();
     let mut config = config(root.path());
     let block_bytes = block::block_memory_bytes(BLOCK);

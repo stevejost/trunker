@@ -63,25 +63,29 @@ impl BlockPool {
     /// or a new one if it fits under the cap; `None` when neither. A free
     /// block too small for `samples` (a block size the decoder no longer
     /// uses) is freed, never refilled past its room.
-    pub fn take(&self, samples: usize) -> Option<Arc<IfBlock>> {
-        {
-            let mut free = self.lock_free();
-            while let Some(block) = free.blocks.pop() {
-                let bytes = block.memory_bytes();
-                free.bytes -= bytes;
-                if fits(&block, samples) {
-                    return Some(block);
-                }
-                self.release(bytes);
+    fn take(&self, samples: usize) -> Option<Arc<IfBlock>> {
+        while let Some(block) = self.pop_free() {
+            if fits(&block, samples) {
+                return Some(block);
             }
+            // Dropped here, outside the free list's lock.
+            self.release(block.memory_bytes());
         }
         self.try_reserve(block_memory_bytes(samples))
             .then(|| Arc::new(IfBlock::with_capacity(samples)))
     }
 
+    /// The free block returned last, taken off the free list.
+    fn pop_free(&self) -> Option<Arc<IfBlock>> {
+        let mut free = self.lock_free();
+        let block = free.blocks.pop()?;
+        free.bytes -= block.memory_bytes();
+        Some(block)
+    }
+
     /// A new block with room for `samples`, whatever the cap: for a log
     /// that has no block it may recycle.
-    pub fn take_new(&self, samples: usize) -> Arc<IfBlock> {
+    fn take_new(&self, samples: usize) -> Arc<IfBlock> {
         self.used
             .fetch_add(block_memory_bytes(samples), Ordering::Relaxed);
         Arc::new(IfBlock::with_capacity(samples))
@@ -91,7 +95,7 @@ impl BlockPool {
     /// if a save still holds it (the save frees it) or the blocks are
     /// over the cap (logs that had none to recycle took new ones), no
     /// longer counted.
-    pub fn give_back(&self, mut block: Arc<IfBlock>) {
+    fn give_back(&self, mut block: Arc<IfBlock>) {
         let bytes = block.memory_bytes();
         if Arc::get_mut(&mut block).is_some() && self.used() <= self.cap {
             let mut free = self.lock_free();
@@ -103,7 +107,7 @@ impl BlockPool {
     }
 
     /// Stop counting `bytes` of a block that is dropped.
-    pub fn release(&self, bytes: usize) {
+    fn release(&self, bytes: usize) {
         // Never below zero, whatever a caller does.
         let _ = self
             .used
@@ -278,8 +282,9 @@ impl ChannelLog {
     }
 
     /// Store a block of IF from run `epoch` whose first sample is wideband
-    /// sample `first_sample`, in a block from the pool, or in the log's
-    /// own oldest block when the pool has none and the cap is reached. A
+    /// sample `first_sample`, in the first of: a free block from the pool;
+    /// a new block, under the cap; the log's own oldest block; a new block
+    /// past the cap (when a save holds the oldest, or the log has none). A
     /// block older than the newest one is refused and counted.
     pub fn push_block(&mut self, first_sample: u64, epoch: u32, samples: &[Complex<f32>]) {
         if self
@@ -405,9 +410,9 @@ impl ChannelLog {
         self.epochs.iter().copied().collect()
     }
 
-    /// A block with room for `samples`, not shared: one from the pool,
-    /// else the log's oldest block, else (a log with no block it may
-    /// recycle) a new one past the cap.
+    /// A block with room for `samples`, not shared: one from the pool
+    /// (free, or new under the cap), else the log's oldest block, else (a
+    /// log with no block it may recycle) a new one past the cap.
     fn take_block(&mut self, samples: usize) -> Arc<IfBlock> {
         if let Some(block) = self.pool.take(samples) {
             return block;

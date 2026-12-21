@@ -1096,10 +1096,10 @@ window after the call ends (about 16 KB/s per call). The folder is
 capped at 2 GB (further saves are refused, none is deleted to make
 room; each save in progress holds 64 KB back for its final manifest
 and sidecars) and saves older than 14 days (by their manifest's time)
-are deleted. At the cap, a request counts the folder
-again first, so bundles deleted by hand free room. A bundle name taken
-already (a second save of the talkgroup in the same second, as a fast
-file decode can make) gets a `-2`, `-3`, ... suffix.
+are deleted. At the cap, a request counts the folder again first, so
+bundles deleted by hand free room. A bundle name taken already (a
+second save of the talkgroup in the same second, as a fast file decode
+can make) gets a `-2`, `-3`, ... suffix.
 
 The writer takes data 2 s behind the decoder. Every encrypted call on a
 saved channel, of any talkgroup, is cut out of that channel's IF and
