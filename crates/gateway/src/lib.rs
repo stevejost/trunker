@@ -24,12 +24,16 @@
 //! bounded queue and polling its socket ([`socket`]).
 
 pub mod app;
+pub mod auth;
 pub mod book;
 pub mod http;
 pub mod server;
 pub mod session;
 pub mod socket;
 pub mod state;
+#[cfg(test)]
+#[path = "../tests/support/tokens.rs"]
+mod tokens;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
