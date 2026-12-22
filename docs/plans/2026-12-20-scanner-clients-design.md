@@ -149,8 +149,7 @@ code. Its README has the details; the decisions:
   differs, clients are closed so they reconnect to the new one. Before any
   engine has said hello, `/wire` answers `503`.
 - `investigate` is forwarded and the reply routed to the asking client
-  alone; the reserved `authenticate` and profile commands get
-  `unsupported`. The signal feed is not relayed yet (`/wire/signal` is
+  alone. The signal feed is not relayed yet (`/wire/signal` is
   `404`, `signal_subscribe` is refused), nor are event types or frame
   kinds newer than the gateway, whose content it cannot vet.
 - With `--app-dir` the gateway serves the built scanner-web under `/app/`,
@@ -165,9 +164,27 @@ localhost. The container image (#205) ships both.
 **Storage:** PostgreSQL (maintainer, 2026-12-21), for users' roles and
 profiles (#260): the subject, a role, and the settings with a version, so a
 save based on an older version is refused with the stored profile instead of
-overwriting it. The gateway migrates its own schema at start; backups are
-`pg_dump`'s job. The engine credential stays in configuration. Calls and
-audio stay in memory until the archive exists.
+overwriting it. The gateway migrates its own schema when it connects;
+backups are `pg_dump`'s job. The engine credential stays in configuration.
+Calls and audio stay in memory until the archive exists.
+
+**Profiles and stored roles (#260, gateway side done; the clients are not).**
+The README of `crates/gateway` has the details; the decisions:
+
+- The database is optional and needs signing in. Its URL comes from
+  `--database-url-file` or `TRUNKER_DATABASE_URL`.
+- Calls and audio never depend on it. The gateway starts while the database
+  is down and connects later, since after a power cut the two may come up
+  in any order. Each signed-in client's store calls run on a thread of
+  their own, so a slow database never holds up the client's audio.
+- Signing in waits at most 2 s for the stored role. Without it a user is a
+  listener, or an admin if `--admin-subject` names them, until their next
+  token.
+- `--admin-subject` always wins over the stored role, and is not itself
+  stored. Others are recorded as listeners when they first sign in; roles
+  are changed in the database until there is a screen for it.
+- One client's answers keep the order of its commands, as `profile_failed`
+  does not name the one that failed.
 
 **Hosted first.** Because the first deployment is one public instance for
 other people, the MVP also needs: sign-up through the OIDC provider (no
@@ -230,12 +247,10 @@ variant, which older peers skip, so the protocol version stays 1:
   is an `investigate_reply` event (v1's JSON) to the asking client alone,
   from the same engine path as v1's request. Without the buffer it is
   refused, as on v1.
-- **Reserved, not implemented:** `authenticate { token }` (#204),
-  `profile_get` and `profile_put { base_version, settings }` (#260); an
-  engine answers each with an `unsupported { command }` event to the
-  sender. The gateway's `signed_in { role }`, `auth_failed { reason }`,
-  `auth_expired` and `profile { version, settings }` events are defined but
-  never sent yet.
+- **For the gateway only:** `authenticate { token }` (#204), `profile_get`
+  and `profile_put { base_version, settings }` (#260); an engine answers
+  each with an `unsupported { command }` event to the sender. What the
+  gateway answers is in the two contracts below.
 - **Signing in to a gateway (#204, the contract):**
   - `GET /auth/config` answers `{ "issuer", "client_id", "resource" }` when
     the server needs signing in, readable from any origin; `404` means it
@@ -254,6 +269,8 @@ variant, which older peers skip, so the protocol version stays 1:
     `auth_failed` always means the token was refused. A connection closed
     with neither says nothing about the token: the client keeps it and
     tries again with backoff.
+  - The access token is in the wire message only: never in a URL, a
+    cookie or a log.
 - **Profiles over the wire (#260, the contract):** only once signed in, and
   only the user's own. A gateway without a profile store answers
   `unsupported`.
@@ -268,10 +285,11 @@ variant, which older peers skip, so the protocol version stays 1:
     ignores the rest, so the order of replies and pushes does not matter.
   - `profile_failed { reason, retry }`: it could not be done.
   - The settings are the clients' JSON; the gateway checks only their size.
-  - The access token is in the wire message only: never in a URL, a
-    cookie or a log.
-  Replies (`investigate_reply`, `unsupported`, `profile`) go to one client;
-  every other event still goes to every client.
+- **Who gets an event:** `investigate_reply`, `unsupported`, `signed_in`,
+  `auth_failed`, `auth_expired`, `profile_saved` and `profile_failed` go to
+  the one client they are about. `profile` goes to the client that asked
+  and, after a save, to the same user's other connections. Every other
+  event goes to every client.
 
 **Engine link (#257, done):** the same framing, with the engine's
 credential in the WebSocket upgrade (see Gateway); engines send events and
