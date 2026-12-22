@@ -148,7 +148,8 @@ pub enum Refusal {
 pub struct User {
     /// The provider's subject identifier.
     pub subject: String,
-    /// What the user may do.
+    /// What the user may do, as far as the configuration says: admin or
+    /// listener. The profile store may hold another role ([`crate::store`]).
     pub role: Role,
     /// When the token stops counting, in seconds since the Unix epoch:
     /// its `exp` plus [`LEEWAY_S`].
@@ -269,8 +270,8 @@ impl Verifier {
         })
     }
 
-    /// The role of the user `subject`: admin when configured, otherwise
-    /// listener. Stored roles come with #260.
+    /// The configured role of the user `subject`: admin when named,
+    /// otherwise listener.
     fn role(&self, subject: &str) -> Role {
         if self.config.admin_subjects.iter().any(|it| it == subject) {
             Role::Admin

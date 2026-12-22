@@ -115,6 +115,9 @@ struct Client {
     /// What the user may do; `None` until signed in, and until then the
     /// client gets nothing but the hello.
     role: Option<Role>,
+    /// The provider's subject for the signed-in user, for profiles (#260);
+    /// `None` where there is no signing in. Never logged.
+    subject: Option<String>,
 }
 
 impl Client {
@@ -273,20 +276,22 @@ impl Gateway {
             outlet,
             audio: AudioFilter::All,
             role,
+            subject: None,
         };
         self.clients.insert(id, client);
         Some(id)
     }
 
-    /// Client `id`'s token was accepted: tell it so, and the first time
-    /// send the rest of its greeting, the replay of what is open, and from
+    /// Client `id`'s token for `subject` was accepted: tell it so, and the
+    /// first time send the rest of its greeting, the replay of what is open, and from
     /// then on every event. All under one lock, so it misses nothing and
     /// gets nothing twice.
-    pub fn sign_in(&mut self, id: ClientId, role: Role) {
+    pub fn sign_in(&mut self, id: ClientId, subject: &str, role: Role) {
         let Some(client) = self.clients.get_mut(&id) else {
             return;
         };
         let first = client.role.replace(role).is_none();
+        client.subject = Some(subject.to_owned());
         let rest = self.greeting.iter().skip(1).chain(self.book.replay());
         let sent = event_frame(&Event::SignedIn { role })
             .is_some_and(|signed_in| client.outlet.send(&signed_in))
@@ -295,6 +300,23 @@ impl Gateway {
         if !sent {
             self.clients.remove(&id);
         }
+    }
+
+    /// Queue a profile reply for client `id`, if it is still connected.
+    /// One that cannot take it is dropped, as it would wait for the reply
+    /// for ever; it asks again when it reconnects.
+    pub fn profile_reply(&mut self, id: ClientId, frame: &SharedFrame) {
+        self.clients
+            .retain(|client_id, client| *client_id != id || client.outlet.send(frame));
+    }
+
+    /// Queue `frame`, the profile client `saver` saved, for the other
+    /// connections of its user, `subject`. One that cannot take it is
+    /// dropped, and reads the profile when it reconnects.
+    pub fn push_profile(&mut self, saver: ClientId, subject: &str, frame: &SharedFrame) {
+        self.clients.retain(|id, client| {
+            *id == saver || client.subject.as_deref() != Some(subject) || client.outlet.send(frame)
+        });
     }
 
     /// Forget a client whose connection ended.
@@ -306,7 +328,8 @@ impl Gateway {
 
     /// Apply a command from client `id`, ignored until it has signed in.
     /// Replies go to its queue alone. `authenticate` only gets here when
-    /// there is no signing in.
+    /// there is no signing in, and a profile command when there is no
+    /// profile store: see [`crate::profiles`].
     pub fn client_command(&mut self, id: ClientId, command: Command) {
         let Some(role) = self.clients.get(&id).and_then(|client| client.role) else {
             return;
@@ -336,6 +359,11 @@ impl Gateway {
         self.closed = true;
         self.clients.clear();
         self.engine = None;
+    }
+
+    /// Whether client `id` is still connected.
+    pub fn is_connected(&self, id: ClientId) -> bool {
+        self.clients.contains_key(&id)
     }
 
     /// Number of connected clients.
