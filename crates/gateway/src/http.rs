@@ -4,6 +4,7 @@
 //! - `GET /engine` with a WebSocket upgrade and the engine credential in
 //!   `Authorization` links an engine; without the credential it is `401`.
 //! - `GET /wire` with a WebSocket upgrade connects a client.
+//! - `GET /auth/config` says how to sign in (#204), when that is needed.
 //! - `GET /app/...` serves the web app, when the gateway has one, and
 //!   `GET /` redirects there.
 //!
@@ -30,6 +31,9 @@ const READ_CHUNK_BYTES: usize = 1024;
 
 /// The clients' WebSocket endpoint: trunker-wire, one frame per message.
 const WIRE_PATH: &str = "/wire";
+
+/// How to sign in, for pages of any origin.
+const AUTH_CONFIG_PATH: &str = "/auth/config";
 
 /// The only WebSocket version there is (RFC 6455 §4.1).
 const WEBSOCKET_VERSION: &str = "13";
@@ -148,6 +152,8 @@ pub enum Peer {
 pub enum Route<'a> {
     /// `200` with a file of the app.
     File(&'a AppFile),
+    /// `200` with how to sign in, as JSON.
+    AuthConfig(&'a str),
     /// `101`, then the WebSocket connection.
     Upgrade {
         /// Who connects.
@@ -208,14 +214,25 @@ fn parse_head(buffer: &[u8]) -> Result<Option<Request>, RequestError> {
 }
 
 /// Decide how to answer a request: `credential` admits the engine, and
-/// `app` holds the web app's files.
-pub fn route<'a>(request: &Request, credential: &EngineCredential, app: &'a AppFiles) -> Route<'a> {
+/// `app` holds the web app's files. `auth_config` says how to sign in, as
+/// JSON, where clients must.
+pub fn route<'a>(
+    request: &Request,
+    credential: &EngineCredential,
+    app: &'a AppFiles,
+    auth_config: Option<&'a str>,
+) -> Route<'a> {
     if request.method != "GET" {
         return Route::Status(Status::NotFound);
     }
     match request.path.as_str() {
         ENGINE_LINK_PATH => engine_route(request, credential),
-        WIRE_PATH => upgrade_route(request, Peer::Client),
+        // A client that must sign in does so in a message, not with
+        // anything a browser adds by itself, so a page of another origin
+        // gains nothing; and the mobile app has its own origin.
+        WIRE_PATH if auth_config.is_some() => upgrade_route(request, Peer::Client),
+        WIRE_PATH => same_origin_upgrade_route(request, Peer::Client),
+        AUTH_CONFIG_PATH => auth_config.map_or(Route::Status(Status::NotFound), Route::AuthConfig),
         "/" if app.get(APP_INDEX).is_some() => Route::Status(Status::Found),
         path => app
             .get(path)
@@ -232,16 +249,27 @@ fn engine_route<'a>(request: &Request, credential: &EngineCredential) -> Route<'
     if !authorized {
         return Route::Status(Status::Unauthorized);
     }
-    upgrade_route(request, Peer::Engine)
+    same_origin_upgrade_route(request, Peer::Engine)
 }
 
-/// Check a WebSocket upgrade request (RFC 6455 §4.2.1) and its origin.
+/// Check a WebSocket upgrade request and its origin.
 ///
-/// Clients are not authenticated yet, so a page from another site must
-/// not read the feed through the user's browser: a request with an
-/// `Origin` header is accepted only when the origin's host is the `Host`
-/// it was sent to. Peers that send no `Origin` (not browsers) are
-/// accepted.
+/// Without signing in, a page from another site must not read the feed
+/// through the user's browser: a request with an `Origin` header is
+/// accepted only when the origin's host is the `Host` it was sent to.
+/// Peers that send no `Origin` (not browsers) are accepted.
+fn same_origin_upgrade_route<'a>(request: &Request, peer: Peer) -> Route<'a> {
+    let route = upgrade_route(request, peer);
+    if matches!(route, Route::Upgrade { .. })
+        && let Some(origin) = request.header("Origin")
+        && !same_host(origin, request.header("Host"))
+    {
+        return Route::Status(Status::Forbidden);
+    }
+    route
+}
+
+/// Check a WebSocket upgrade request (RFC 6455 §4.2.1).
 fn upgrade_route<'a>(request: &Request, peer: Peer) -> Route<'a> {
     let valid = request.header_has_token("Upgrade", "websocket")
         && request.header_has_token("Connection", "upgrade")
@@ -249,11 +277,6 @@ fn upgrade_route<'a>(request: &Request, peer: Peer) -> Route<'a> {
     let Some(key) = request.header("Sec-WebSocket-Key").filter(|_| valid) else {
         return Route::Status(Status::BadRequest);
     };
-    if let Some(origin) = request.header("Origin")
-        && !same_host(origin, request.header("Host"))
-    {
-        return Route::Status(Status::Forbidden);
-    }
     Route::Upgrade {
         peer,
         accept_key: derive_accept_key(key.as_bytes()),
@@ -270,6 +293,17 @@ fn same_host(origin: &str, host: Option<&str>) -> bool {
 /// Answer `200` with a file of the app and close.
 pub fn write_file(stream: &mut impl Write, file: &AppFile) -> io::Result<()> {
     write_response(stream, "200 OK", file.content_type, "", &file.body)
+}
+
+/// Answer `200` with how to sign in, readable from any origin, and close.
+pub fn write_auth_config(stream: &mut impl Write, config: &str) -> io::Result<()> {
+    write_response(
+        stream,
+        "200 OK",
+        "application/json",
+        "Access-Control-Allow-Origin: *\r\n",
+        config.as_bytes(),
+    )
 }
 
 /// Answer with an error status, or the redirect to the app, and close.
@@ -346,7 +380,8 @@ mod tests {
 
     fn routed(request: &Request) -> Route<'static> {
         static EMPTY: std::sync::OnceLock<AppFiles> = std::sync::OnceLock::new();
-        route(request, &credential(), EMPTY.get_or_init(AppFiles::default))
+        let app = EMPTY.get_or_init(AppFiles::default);
+        route(request, &credential(), app, None)
     }
 
     #[test]
@@ -389,6 +424,37 @@ mod tests {
         assert_eq!(routed(&same), expected);
         let other = upgrade("/wire", "Origin: http://evil.example\r\n");
         assert_eq!(routed(&other), Route::Status(Status::Forbidden));
+    }
+
+    #[test]
+    fn with_signing_in_clients_come_from_any_origin_and_engines_do_not() {
+        let app = AppFiles::default();
+        let route = |request: &Request| match route(request, &credential(), &app, Some("{}")) {
+            Route::Upgrade { peer, .. } => Ok(peer),
+            Route::Status(status) => Err(status),
+            other => panic!("{other:?}"),
+        };
+        let origin = "Origin: https://app.example\r\n";
+        assert_eq!(route(&upgrade("/wire", origin)), Ok(Peer::Client));
+        let engine = format!(
+            "{origin}Authorization: {}\r\n",
+            credential().authorization()
+        );
+        let engine = upgrade("/engine", &engine);
+        assert_eq!(route(&engine), Err(Status::Forbidden));
+        let not_an_upgrade = request("GET /wire HTTP/1.1\r\n\r\n");
+        assert_eq!(route(&not_an_upgrade), Err(Status::BadRequest));
+    }
+
+    #[test]
+    fn the_auth_config_is_served_only_with_signing_in() {
+        let get = request("GET /auth/config HTTP/1.1\r\n\r\n");
+        assert_eq!(routed(&get), Route::Status(Status::NotFound));
+        let app = AppFiles::default();
+        assert_eq!(
+            route(&get, &credential(), &app, Some("{}")),
+            Route::AuthConfig("{}")
+        );
     }
 
     #[test]

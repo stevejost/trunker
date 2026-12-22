@@ -13,12 +13,16 @@
 //! calls when the engine goes away, is in [`state`]; the open calls,
 //! patches and alerts are its [`book`]. Commands the engine answers
 //! (`investigate`) go to the engine and the reply to the client that
-//! asked; the reserved `authenticate` and profile commands are answered
-//! `unsupported` until #204 and #260; the signal feed is refused.
+//! asked; the reserved profile commands are answered `unsupported` until
+//! #260; the signal feed is refused.
 //!
-//! **LAN only.** There is no client authentication (#204) and no TLS
-//! (#259) yet, so the gateway listens only on loopback or LAN addresses
-//! and says so at start-up.
+//! With an OIDC provider configured, clients sign in with an access token
+//! ([`auth`], #204) and get nothing but the hello before; their role says
+//! what they may do. Without one, everyone on the LAN may do everything.
+//!
+//! **LAN only.** There is no TLS and there are no connection limits yet
+//! (#259), so the gateway listens only on loopback or LAN addresses and
+//! says so at start-up.
 //!
 //! Threads, not async, as in `p25`: one per connection, each writing its
 //! bounded queue and polling its socket ([`socket`]).

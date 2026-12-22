@@ -13,10 +13,11 @@
 //! browsers, which cannot see pings. It ends when the queue closes (the
 //! gateway dropped the connection or is stopping: queued messages are
 //! written first, then a close with 1001 Going Away), when a write fails,
-//! when the peer closes, or when the protocol says the peer broke it
-//! (1002 Protocol Error, or 1009 Message Too Big).
+//! when the peer closes, when the protocol says the peer broke it
+//! (1002 Protocol Error, or 1009 Message Too Big), or when the protocol
+//! ends it with a last frame (1008 Policy Violation).
 
-use std::io;
+use std::io::{self, Read};
 use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,10 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(30);
 /// the wire heartbeat frame.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(HEARTBEAT_INTERVAL_MS);
 
+/// Longest a connection ended with a last frame stays open for the peer
+/// to read it.
+const LINGER: Duration = Duration::from_secs(1);
+
 /// Bytes of a wire frame's length prefix.
 const LENGTH_PREFIX_BYTES: usize = 4;
 
@@ -57,12 +62,21 @@ pub enum Reply {
     Continue,
     /// The peer broke the protocol: close the connection.
     Close,
+    /// Write this frame, whatever is still queued, then close the
+    /// connection.
+    Finish(SharedFrame),
 }
 
 /// The side of the protocol a connection speaks.
 pub trait Protocol {
     /// Handle a text or binary message from the peer.
     fn receive(&mut self, message: Message) -> Reply;
+
+    /// Called every [`POLL_INTERVAL`], after the peer's messages, to end
+    /// the connection when its time is up.
+    fn check(&mut self) -> Reply {
+        Reply::Continue
+    }
 }
 
 /// The WebSocket limits of every connection: one wire frame per message.
@@ -91,6 +105,8 @@ enum Input {
     Closed,
     /// The peer broke the protocol: close with this code and reason.
     Violation(CloseCode, &'static str),
+    /// The protocol ends the connection with this frame.
+    Finished(SharedFrame),
 }
 
 /// When the connection last did each thing that keeps it alive.
@@ -148,6 +164,33 @@ fn close(socket: &mut WebSocket<TcpStream>, code: CloseCode, reason: &'static st
     let _ = socket.flush();
 }
 
+/// Send a last frame and a close, best effort, and give the peer up to
+/// [`LINGER`] to read them. Closing a socket with input unread resets the
+/// connection, which can lose what was just sent, so the input is read
+/// and dropped meanwhile.
+fn finish(socket: &mut WebSocket<TcpStream>, frame: SharedFrame) {
+    if socket
+        .send(Message::Binary(Bytes::from_owner(frame)))
+        .is_err()
+    {
+        return;
+    }
+    close(socket, CloseCode::Policy, "sign in again");
+    let mut stream = socket.get_ref();
+    let _ = stream.shutdown(Shutdown::Write);
+    let deadline = Instant::now() + LINGER;
+    let mut discarded = [0; 1024];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return;
+        }
+        if !matches!(stream.read(&mut discarded), Ok(read) if read > 0) {
+            return;
+        }
+    }
+}
+
 /// Between queued messages: read the peer's input, then ping and send a
 /// heartbeat when due. Returns false once the connection should end.
 fn keep_alive(
@@ -165,6 +208,18 @@ fn keep_alive(
             Input::Closed => return false,
             Input::Violation(code, reason) => {
                 close(socket, code, reason);
+                return false;
+            }
+            Input::Finished(frame) => {
+                finish(socket, frame);
+                return false;
+            }
+        }
+        match protocol.check() {
+            Reply::Continue => {}
+            Reply::Close => return false,
+            Reply::Finish(frame) => {
+                finish(socket, frame);
                 return false;
             }
         }
@@ -207,9 +262,16 @@ fn poll_input(socket: &mut WebSocket<TcpStream>, protocol: &mut impl Protocol) -
             }
             Ok(message @ (Message::Text(_) | Message::Binary(_))) => {
                 input = Input::Heard;
-                if protocol.receive(message) == Reply::Close {
-                    input = Input::Violation(CloseCode::Protocol, "protocol violation");
-                    break;
+                match protocol.receive(message) {
+                    Reply::Continue => {}
+                    Reply::Close => {
+                        input = Input::Violation(CloseCode::Protocol, "protocol violation");
+                        break;
+                    }
+                    Reply::Finish(frame) => {
+                        input = Input::Finished(frame);
+                        break;
+                    }
                 }
             }
             // Pongs and pings (answered by tungstenite).
