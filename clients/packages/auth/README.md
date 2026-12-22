@@ -19,6 +19,20 @@ in to a gateway". No React and no DOM.
   Capacitor app would open the system browser, get the answer by deep link
   and keep the tokens in the system's secure storage.
 
+## Which server gets a token
+
+`/auth/config` is public, so any server can answer with a copy of another
+gateway's. Kept tokens therefore belong to the server they were got for
+(`AuthClient`'s `server`), and another one claiming the same configuration
+finds the user signed out. That does not stop a user from signing in
+again *for* such a server, which would then get a token the real gateway
+accepts. A web page is safe: its configuration, socket and storage share
+one origin. **An app where the user chooses the server must also refuse a
+configuration whose `resource` is not on that server's origin** (as RFC
+9728 §3.3 does) before it offers to sign in. The package does not check
+this itself: the gateway takes any audience, and a page on `localhost` or
+behind the dev server has another origin than its `resource`.
+
 ## Where tokens are kept
 
 On the web, in `sessionStorage` (scanner-web's `platform/browser-auth.ts`):

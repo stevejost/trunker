@@ -57,7 +57,10 @@ export class AuthClient {
   readonly #platform: AuthPlatform;
   readonly #fetch: Fetch;
   readonly #now: () => number;
-  /** Storage keys name the configuration, so tokens never go to another provider or gateway. */
+  /**
+   * Storage keys name the server as well as its configuration: any server
+   * can claim another's configuration, and must not get its tokens.
+   */
   readonly #tokensKey: string;
   readonly #pendingKey: string;
   #provider: Promise<Provider> | null = null;
@@ -65,13 +68,14 @@ export class AuthClient {
   #tokens: Tokens | null = null;
   #refreshing: Promise<Tokens | null> | null = null;
 
-  constructor(options: { config: AuthConfig; platform: AuthPlatform; fetch?: Fetch; now?: () => number }) {
+  /** `server` is the address `config` was read from, where the tokens will be sent. */
+  constructor(options: { server: string; config: AuthConfig; platform: AuthPlatform; fetch?: Fetch; now?: () => number }) {
     this.#config = options.config;
     this.#platform = options.platform;
     this.#fetch = options.fetch ?? ((url, init) => fetch(url, init));
     this.#now = options.now ?? Date.now;
     const { issuer, client_id, resource } = options.config;
-    const suffix = JSON.stringify([issuer, client_id, resource]);
+    const suffix = JSON.stringify([new URL(options.server).origin, issuer, client_id, resource]);
     this.#tokensKey = `trunker.auth.v1.tokens.${suffix}`;
     this.#pendingKey = `trunker.auth.v1.pending.${suffix}`;
   }

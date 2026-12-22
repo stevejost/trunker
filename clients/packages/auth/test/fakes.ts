@@ -104,7 +104,7 @@ export function rig() {
       opened.push(url);
     },
   };
-  const client = (config = CONFIG) => new AuthClient({ config, platform, fetch: provider.fetch, now: () => clock.now });
+  const client = (config = CONFIG, server = SERVER) => new AuthClient({ server, config, platform, fetch: provider.fetch, now: () => clock.now });
   /** The provider's page last opened. */
   const page = (): string => opened.at(-1) ?? "";
   /** A client signed in by the whole flow, its page reloaded on the way back. */

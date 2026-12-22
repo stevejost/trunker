@@ -78,6 +78,7 @@ describe("signing in", () => {
     assert.equal(token?.expiresInMs, LIFETIME_S * 1000);
     assert.deepEqual(await client().token(), token, "a reload keeps it");
     assert.equal(await client({ ...CONFIG, resource: "https://other.example" }).token(), null, "another gateway does not get it");
+    assert.equal(await client(CONFIG, "https://evil.example").token(), null, "nor does a server that claims this one's configuration");
   });
 
   it("does not ask for offline_access of a provider that does not list it", async () => {

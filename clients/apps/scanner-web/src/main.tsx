@@ -26,7 +26,7 @@ const authConfig = await readAuthConfig(
     root.textContent = "The server does not answer. Trying again..."; // until React renders
   },
 );
-const auth = authConfig === null ? null : new AuthClient({ config: authConfig, platform: browserAuth(window) });
+const auth = authConfig === null ? null : new AuthClient({ server: window.location.origin, config: authConfig, platform: browserAuth(window) });
 const signIn = auth === null ? null : new SignIn(auth, () => scanner.reconnect());
 if (signIn !== null && callback !== null) {
   const route = await signIn.complete(callback);
