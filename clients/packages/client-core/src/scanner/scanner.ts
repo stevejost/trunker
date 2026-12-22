@@ -18,6 +18,8 @@ import {
   updateList,
 } from "../library/library.ts";
 import type { Library, ScanList } from "../library/library.ts";
+import { same } from "../profile/settings.ts";
+import type { SystemSettings } from "../profile/settings.ts";
 import { avoidExpiry } from "./avoid.ts";
 import { investigateRequest, parseInvestigate } from "./investigate.ts";
 import type { InvestigateState } from "./investigate.ts";
@@ -213,9 +215,21 @@ export class Scanner {
 
   /** Apply a change to the library (see library.ts), which makes it the user's even with no table. */
   changeLibrary(change: (library: Library) => Library, now: number): void {
-    this.library = change(this.library);
+    const changed = change(this.library);
+    // Never hand out an id twice, not even after an import or an undo.
+    const nextId = Math.max(changed.nextId, this.library.nextId);
+    this.library = nextId === changed.nextId ? changed : { ...changed, nextId };
     this.libraryReady = true;
     if (this.holdDept !== null && !this.library.departments.some((department) => department.id === this.holdDept)) this.setScan();
+    this.reselect(now);
+  }
+
+  /** Take the user's settings as another device or tab left them (#260); `renumbered` are ids that changed on the way. */
+  takeSettings({ library, ...settings }: SystemSettings, renumbered: ReadonlyMap<string, string>, now: number): void {
+    Object.assign(this.settings, structuredClone(settings));
+    if (this.holdDept !== null) this.holdDept = renumbered.get(this.holdDept) ?? this.holdDept;
+    // The table may have categories that library has never seen.
+    if (!same(library, this.library)) this.changeLibrary(() => addCategories(library, this.talkgroups.values()), now);
     this.reselect(now);
   }
 
