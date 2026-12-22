@@ -238,6 +238,14 @@ fn events() -> Vec<Fixture> {
             },
         ),
         event("event_auth_expired", Event::AuthExpired),
+        event("event_profile_saved", Event::ProfileSaved { version: 4 }),
+        event(
+            "event_profile_failed",
+            Event::ProfileFailed {
+                reason: "your settings could not be saved; try again later".into(),
+                retry: true,
+            },
+        ),
         event(
             "event_profile",
             Event::Profile(Profile {

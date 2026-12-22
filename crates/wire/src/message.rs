@@ -381,9 +381,26 @@ pub enum Event {
     /// connection's token expired with no fresh `authenticate`; the
     /// server closes the connection after it.
     AuthExpired,
-    /// Reserved for the gateway (#260); no server sends it yet. The
-    /// user's profile, in reply to `profile_get` or `profile_put`.
+    /// The user's stored profile, from a gateway that keeps profiles
+    /// (#260), to that user's connections alone: in reply to
+    /// `profile_get`, to a `profile_put` whose base version is no longer
+    /// the stored one, and after another connection of the user saved.
     Profile(crate::Profile),
+    /// A `profile_put` was stored (#260); to its sender alone.
+    ProfileSaved {
+        /// The version it is stored as.
+        version: u64,
+    },
+    /// A `profile_get` or `profile_put` could not be carried out (#260);
+    /// to its sender alone. Nothing says whether a `profile_put` was
+    /// stored: the client asks again with `profile_get`.
+    ProfileFailed {
+        /// Why, in words for the user.
+        reason: String,
+        /// Whether trying again later may work; false when the settings
+        /// themselves cannot be stored.
+        retry: bool,
+    },
     /// An event type this version does not know; its fields are dropped.
     /// Servers never send it.
     #[serde(other)]

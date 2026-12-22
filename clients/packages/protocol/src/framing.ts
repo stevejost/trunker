@@ -90,6 +90,8 @@ const KNOWN_EVENT_TYPES: Record<Event["type"], true> = {
   auth_failed: true,
   auth_expired: true,
   profile: true,
+  profile_saved: true,
+  profile_failed: true,
 };
 
 /** Every signal event type this package knows. tsc checks it against `SignalEvent`. */
