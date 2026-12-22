@@ -558,6 +558,22 @@ never by name.
 Until the gateway exists, the library is stored on the device (#255);
 it moves into the profile with #260.
 
+**On the device (#255).** `client-core/src/library/` holds the model as pure
+functions, an overlay on the talkgroup table stored under
+`trunker.library.v1.<system>`; the Library screen is `#/library`. Where it
+goes beyond the terms above:
+
+- Types only narrow a list, and none picked means every type: a table may
+  have an empty Tag column, as RadioReference's web service leaves it.
+- "Not in a department" can be picked like a department.
+- Several lists may be on; a call plays when any of them has it. Turning a
+  list on turns Everything off.
+- The first library keeps what played before: Everything, or one list of
+  the departments the user had left ticked.
+- A category that appears later gets a department in no list.
+- The department editor has a filter and "select all shown", for splitting
+  a category of a hundred talkgroups.
+
 **RadioReference import (maintainer, 2026-12-20):** the web service takes the
 application's API key plus the user's own RadioReference credentials (#206).
 

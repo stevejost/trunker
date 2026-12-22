@@ -7,14 +7,22 @@
 
 import type { Event, InvestigateReply, SystemInfo, TalkgroupInfo, Talkgroups } from "@trunker/protocol";
 
+import {
+  OTHER_DEPARTMENT,
+  addCategories,
+  departmentName,
+  departmentOf,
+  emptyLibrary,
+  firstLibrary,
+  listPlays,
+  updateList,
+} from "../library/library.ts";
+import type { Library, ScanList } from "../library/library.ts";
 import { avoidExpiry } from "./avoid.ts";
 import { investigateRequest, parseInvestigate } from "./investigate.ts";
 import type { InvestigateState } from "./investigate.ts";
 import { clampContinue, clampDelay, defaultSettings } from "./settings.ts";
 import type { ScannerSettings } from "./settings.ts";
-
-/** Scan list for talkgroups that are not in the table or have no category. */
-export const OTHER_LIST = "Other";
 
 /** Number of ended calls kept in Recent calls. */
 export const RECENT_LIMIT = 50;
@@ -105,6 +113,10 @@ export function callKey(id: number, startMs: number): string {
 /** One scanner: active calls, the playing call, and the user's choices. */
 export class Scanner {
   settings: ScannerSettings;
+  /** The user's departments and scan lists; plays everything until one is loaded or made. */
+  library: Library = emptyLibrary();
+  /** Whether `library` is the user's, loaded or made from the table, and so worth storing. */
+  libraryReady = false;
   talkgroups = new Map<number, TalkgroupInfo>();
   calls = new Map<number, ScannerCall>();
   recent: RecentCall[] = [];
@@ -112,7 +124,7 @@ export class Scanner {
   manual = false;
   mode: ScanMode = "scan";
   holdTalkgroup: number | null = null;
-  /** Department (talkgroup category) held in 'dept' mode, else null. */
+  /** Department (its id) held in 'dept' mode, else null. */
   holdDept: string | null = null;
   /** Every talkgroup of the call that last played (see callTalkgroups). */
   lastTalkgroups: number[] = [];
@@ -187,19 +199,45 @@ export class Scanner {
     return true;
   }
 
-  /** Replace the talkgroup table. */
-  setTalkgroups(list: readonly TalkgroupInfo[]): void {
+  /** Use a stored library, or null for a system that has none yet: the whole table makes its first. */
+  setLibrary(library: Library | null): void {
+    this.library = library ?? emptyLibrary();
+    this.libraryReady = library !== null;
+  }
+
+  /** Apply a change to the library (see library.ts). */
+  changeLibrary(change: (library: Library) => Library, now: number): void {
+    this.library = change(this.library);
+    if (this.holdDept !== null && !this.library.departments.some((department) => department.id === this.holdDept)) this.setScan();
+    this.reselect(now);
+  }
+
+  /** Replace the talkgroup table; true when that changed the library. */
+  setTalkgroups(list: readonly TalkgroupInfo[]): boolean {
     this.talkgroups.clear();
     this.#addTalkgroups(list);
+    return this.#tableComplete();
   }
 
   /**
    * Apply one part of a `talkgroups` event for the scanner's system: part 0
    * starts a new table, and every part's talkgroups are added as they come.
+   * True when the last part changed the library.
    */
-  addTalkgroups(part: Talkgroups): void {
+  addTalkgroups(part: Talkgroups): boolean {
     if (part.part === 0) this.talkgroups.clear();
     this.#addTalkgroups(part.talkgroups);
+    return part.part === part.parts - 1 && this.#tableComplete();
+  }
+
+  /** Give every category of the whole table a department, making the first library if there is none. */
+  #tableComplete(): boolean {
+    if (this.talkgroups.size === 0) return false;
+    const table = this.talkgroups.values();
+    const before = this.library;
+    this.library = this.libraryReady ? addCategories(before, table) : firstLibrary(table, this.settings.disabledLists);
+    this.libraryReady = true;
+    return this.library !== before;
   }
 
   #addTalkgroups(list: readonly TalkgroupInfo[]): void {
@@ -233,22 +271,15 @@ export class Scanner {
     return talkgroups.map((talkgroup) => `${this.label(talkgroup)} (TG ${talkgroup})`).join(" + ");
   }
 
-  /** Scan list a talkgroup belongs to. */
-  listOf(talkgroup: number): string {
-    const category = this.talkgroups.get(talkgroup)?.category;
-    return typeof category === "string" && category.trim() ? category : OTHER_LIST;
+  /** The first scan list, in the user's order, that is on and plays a talkgroup; null when none does. */
+  listPlaying(talkgroup: number): ScanList | null {
+    const info = this.talkgroups.get(talkgroup);
+    return this.library.lists.find((list) => list.enabled && listPlays(this.library, list, talkgroup, info)) ?? null;
   }
 
-  /** Scan list names, table categories sorted, then Other. */
-  listNames(): string[] {
-    const names = new Set<string>();
-    for (const talkgroup of this.talkgroups.keys()) names.add(this.listOf(talkgroup));
-    names.delete(OTHER_LIST);
-    return [...[...names].sort((a, b) => a.localeCompare(b)), OTHER_LIST];
-  }
-
-  listEnabled(name: string): boolean {
-    return !this.settings.disabledLists.includes(name);
+  /** Whether the user's scan lists play a talkgroup: Everything, or any list that is on. */
+  isListed(talkgroup: number): boolean {
+    return this.library.everything || this.listPlaying(talkgroup) !== null;
   }
 
   /** User priority of a talkgroup: 1, 2 or 0 (none). */
@@ -385,7 +416,7 @@ export class Scanner {
     if (!this.isCallScannable(call.talkgroups, now)) return false;
     if (call.emergency) return true; // emergencies bust either hold
     if (this.mode === "hold") return this.holdTalkgroup !== null && call.talkgroups.includes(this.holdTalkgroup);
-    if (this.mode === "dept") return call.talkgroups.some((talkgroup) => this.listOf(talkgroup) === this.holdDept);
+    if (this.mode === "dept") return call.talkgroups.some((talkgroup) => this.deptOf(talkgroup) === this.holdDept);
     return true;
   }
 
@@ -394,11 +425,11 @@ export class Scanner {
    * talkgroups (see callTalkgroups). Avoid is a hard no: a patched call
    * is never played when any of its talkgroups is avoided. Continue and
    * the lists are the other way round: a patched call is passed over only
-   * when every one of its talkgroups is skipped or in an unticked list.
+   * when every one of its talkgroups is skipped or in no list that is on.
    */
   isCallScannable(talkgroups: readonly number[], now: number): boolean {
     if (this.isAnyAvoided(talkgroups, now)) return false;
-    return talkgroups.some((talkgroup) => !this.isSkipped(talkgroup, now) && this.listEnabled(this.listOf(talkgroup)));
+    return talkgroups.some((talkgroup) => !this.isSkipped(talkgroup, now) && this.isListed(talkgroup));
   }
 
   /** Delay: after a played call ends, wait on its talkgroup for a reply. */
@@ -546,10 +577,20 @@ export class Scanner {
     return this.current()?.talkgroup ?? this.lastTalkgroups[0] ?? null;
   }
 
-  /** A talkgroup's department (its table category), or null when it has none. */
+  /** The id of a talkgroup's department, or null when it has none. */
   deptOf(talkgroup: number): string | null {
-    const list = this.listOf(talkgroup);
-    return list === OTHER_LIST ? null : list;
+    const id = departmentOf(this.library, talkgroup, this.talkgroups.get(talkgroup));
+    return id === OTHER_DEPARTMENT ? null : id;
+  }
+
+  /** The name of a talkgroup's department; Other when it has none. */
+  deptName(talkgroup: number): string {
+    return departmentName(this.library, this.deptOf(talkgroup) ?? OTHER_DEPARTMENT);
+  }
+
+  /** The name of the department held, or empty. */
+  holdDeptName(): string {
+    return this.holdDept === null ? "" : departmentName(this.library, this.holdDept);
   }
 
   /** The first department among a call's talkgroups, or null when none has one. */
@@ -600,10 +641,17 @@ export class Scanner {
       .sort((a, b) => a.level - b.level || a.talkgroup - b.talkgroup);
   }
 
-  setListEnabled(name: string, enabled: boolean, now: number): void {
-    const others = this.settings.disabledLists.filter((other) => other !== name);
-    this.settings.disabledLists = enabled ? others : [...others, name];
-    this.reselect(now);
+  /**
+   * Turn a scan list on or off; several may be on at once. Turning one on
+   * turns Everything off, which would otherwise hide what the list does.
+   */
+  setListEnabled(id: string, enabled: boolean, now: number): void {
+    this.changeLibrary((library) => ({ ...updateList(library, id, { enabled }), everything: library.everything && !enabled }), now);
+  }
+
+  /** Turn the Everything list on or off. */
+  setEverything(everything: boolean, now: number): void {
+    this.changeLibrary((library) => ({ ...library, everything }), now);
   }
 
   /** Set the Continue window from user input (seconds, clamped). */

@@ -334,8 +334,11 @@ WebSocket binary message, with the same subscriptions. Use it for your own
 tools; `--serve` is not needed for it. It has no authentication either, so it stays on your LAN.
 
 `--talkgroups FILE` is optional. Without it every talkgroup shows as
-`TG <number>` in one scan list, "Other". With it, the page shows each
-talkgroup's Alpha Tag and builds its scan lists from the Category column.
+`TG <number>`. With it, the page shows each talkgroup's Alpha Tag, and the
+Library page starts with a department for each Category. There you can
+rename, split and merge departments, and build scan lists from them: a list
+may cover several departments, and several lists may be on at once. Your
+library is kept in the browser.
 A RadioReference talkgroup CSV export works as is; a hand-written file needs
 only a `Decimal` column, plus `Alpha Tag` and `Category` to name and group
 talkgroups:
@@ -350,7 +353,7 @@ A call on a patched supergroup is shown with all its talkgroups, the
 supergroup first: "Sheriff Tac 2 + Fire Tac 5". The page treats it as a call
 on each of them. Hold on Fire Tac 5, or Hold dept. on Fire, plays it; a
 priority on any of them counts, the best one winning; it is passed over
-when every one of its talkgroups is skipped or in an unticked scan list.
+when every one of its talkgroups is skipped or in no scan list that is on.
 Continue on such a call skips all of its talkgroups. Avoid is a hard no:
 if any of its talkgroups is avoided, the patched call is not played and
 raises no emergency alert. Avoid on a patched call avoids the supergroup

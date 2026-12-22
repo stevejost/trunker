@@ -1,7 +1,8 @@
 # scanner-web
 
 trunker's React web client: Vite, React, TypeScript and Tailwind. It
-holds the scanner (#253), its landing screen at `#/`, and the Signal
+holds the scanner (#253), its landing screen at `#/`, the Library (scan
+lists and departments, #255) at `#/library`, and the Signal
 screen (#203, admin only) at `#/signal`, under a shared header. Design:
 `docs/plans/2026-12-20-scanner-clients-design.md`; the approved boards
 are `docs/mockups/scanner-clients/ScannerDesktop.dc.html` and

@@ -12,6 +12,7 @@ import { ScannerAudio } from "../audio/scanner-audio.ts";
 import type { ScannerAudioOptions } from "../audio/scanner-audio.ts";
 import { WireConnection } from "../connection.ts";
 import type { Backoff, ConnectionStatus, SocketLike, SubscriptionCommand, Timers } from "../connection.ts";
+import { loadLibrary, saveLibrary } from "../library/storage.ts";
 import type { KeyValueStorage } from "../platform/storage.ts";
 import { AudioStore } from "./audio-store.ts";
 import { UNNAMED_SYSTEM, helloSystem } from "./investigate.ts";
@@ -165,6 +166,7 @@ export class ScannerSession {
     if (name !== this.systemName) {
       this.systemName = name;
       this.scanner.settings = loadSettings(this.#options.storage, name);
+      this.scanner.setLibrary(loadLibrary(this.#options.storage, name));
     }
     this.#changed();
   }
@@ -172,7 +174,7 @@ export class ScannerSession {
   #event(event: Event): void {
     if (event.type === "talkgroups") {
       if (!this.#ours(event.system)) return;
-      this.scanner.addTalkgroups(event);
+      if (this.scanner.addTalkgroups(event)) this.#save();
     } else {
       // Call events matter; an investigate_reply is answered through
       // WireConnection.investigate, and the rest are not the scanner's.
@@ -224,6 +226,7 @@ export class ScannerSession {
 
   #save(): void {
     saveSettings(this.#options.storage, this.systemName, this.scanner.settings);
+    if (this.systemName !== null && this.scanner.libraryReady) saveLibrary(this.#options.storage, this.systemName, this.scanner.library);
   }
 
   #tick(): void {

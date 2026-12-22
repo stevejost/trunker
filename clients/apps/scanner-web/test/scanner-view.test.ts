@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { Scanner } from "@trunker/client-core";
+import { Scanner, addList, updateDepartment, updateList } from "@trunker/client-core";
 import type { Event, TalkgroupInfo } from "@trunker/protocol";
 
 import { PeakHold, barHeight, peakOf, pullSizes, METER_MAX_PX, METER_MIN_PX } from "../src/audio/pull.ts";
@@ -31,6 +31,7 @@ import {
   recentRows,
   scanListRows,
   serviceOf,
+  talkgroupService,
   timeLeft,
   whyText,
 } from "../src/scanner/view.ts";
@@ -74,6 +75,13 @@ function scannerWith(...events: Event[]): Scanner {
   return scanner;
 }
 
+/** Replace Everything with one scan list, on. */
+function onlyList(scanner: Scanner, name: string, departments: string[]): string {
+  const { library, id } = addList(scanner.library, name);
+  scanner.changeLibrary(() => ({ ...updateList(library, id, { departments, enabled: true }), everything: false }), T0);
+  return id;
+}
+
 describe("services and labels", () => {
   it("takes the service from the tag, and unknown for a talkgroup not in the table", () => {
     assert.equal(serviceOf(TABLE[0]), "law");
@@ -111,7 +119,7 @@ describe("Now playing", () => {
     assert.equal(view.state, "idle");
     assert.equal(view.title, "Waiting for calls");
     assert.equal(view.why, "Scanning · waiting for a call");
-    assert.deepEqual(modeChip(scanner), { text: "SCANNING · 5 LISTS", held: false });
+    assert.deepEqual(modeChip(scanner), { text: "SCANNING · EVERYTHING", held: false });
   });
 
   it("shows the playing call with its unit, frequency and duration", () => {
@@ -122,7 +130,7 @@ describe("Now playing", () => {
     assert.equal(view.service, "law");
     assert.equal(view.dept, "Sheriff · Law Dispatch");
     assert.equal(view.meta, "TG 4101 · unit 1001 · 851.0125 MHz · 0:07");
-    assert.equal(view.why, "Scanning · scan list Sheriff");
+    assert.equal(view.why, "Scanning · Everything");
   });
 
   it("leaves the unit out when the server sent none", () => {
@@ -134,11 +142,11 @@ describe("Now playing", () => {
     const scanner = scannerWith(start(1, 4101, T0), start(2, 5201, T0));
     scanner.setPriority(5201, 1, T0);
     assert.equal(scanner.currentId, 2);
-    assert.equal(whyText(scanner, T0, null), "Playing first: P1 talkgroup · scan list Fire");
+    assert.equal(whyText(scanner, T0, null), "Playing first: P1 talkgroup · Everything");
     scanner.listen(1, T0);
-    assert.equal(whyText(scanner, T0, null), "You picked this call · scan list Sheriff");
+    assert.equal(whyText(scanner, T0, null), "You picked this call · Everything");
     scanner.handleEvent(start(3, 6101, T0, { emergency: true }), T0);
-    assert.equal(whyText(scanner, T0, null), "Emergency · cuts in over everything · scan list County EMS");
+    assert.equal(whyText(scanner, T0, null), "Emergency · cuts in over everything · Everything");
     assert.equal(whyText(scanner, T0, "the last 10 s of Medic 1"), "Replaying the last 10 s of Medic 1");
   });
 
@@ -193,7 +201,7 @@ describe("Active now", () => {
     assert.equal(scanner.currentId, 1);
     scanner.avoid(5201, "1h", T0);
     scanner.avoid(6301, "always", T0);
-    scanner.setListEnabled("County EMS", false, T0);
+    onlyList(scanner, "Most", ["Sheriff", "Fire", "County Services"]);
     const status = (id: number) => callStatus(scanner, scanner.calls.get(id)!, T0, false).text;
     assert.equal(status(1), "Playing");
     assert.equal(callStatus(scanner, scanner.calls.get(1)!, T0, true).text, "Playing · muted");
@@ -250,14 +258,26 @@ describe("the side panels", () => {
     assert.deepEqual(rows.never, [{ talkgroup: 6301, name: "Public Works 1", left: "Always" }]);
   });
 
-  it("lists the departments with their tags and counts, then Other", () => {
+  it("shows each scan list's rule and what it plays, and names the list a call plays from", () => {
+    const scanner = scannerWith(start(1, 4101, T0));
+    const id = onlyList(scanner, "Local", ["Sheriff", "Fire"]);
+    assert.deepEqual(scanListRows(scanner), [{ id, name: "Local", enabled: true, rule: "Sheriff, Fire", count: "4" }]);
+    assert.deepEqual(modeChip(scanner), { text: "SCANNING · 1 LIST", held: false });
+    assert.equal(whyText(scanner, T0, null), "Scanning · scan list Local");
+    scanner.changeLibrary((library) => updateList(library, id, { departments: ["Sheriff", "Fire", "County EMS"], types: ["Law Tac", "Fire-Tac"] }), T0);
+    scanner.avoid(5205, "always", T0);
+    assert.deepEqual(scanListRows(scanner)[0], { id, name: "Local", enabled: true, rule: "3 departments · Law Tac, Fire-Tac", count: "1" });
+    scanner.setListEnabled(id, false, T0);
+    assert.equal(modeChip(scanner).text, "NO SCAN LIST ON");
+    assert.match(whyText(scanner, T0, null), /turn one on/);
+  });
+
+  it("takes a department's name and service from the library", () => {
     const scanner = scannerWith();
-    scanner.setListEnabled("Fire", false, T0);
-    const rows = scanListRows(scanner);
-    assert.deepEqual(rows.map((row) => row.name), ["County EMS", "County Services", "Fire", "Sheriff", "Other"]);
-    assert.deepEqual(rows[2], { name: "Fire", enabled: false, rule: "Fire Dispatch, Fire-Tac", count: "2" });
-    assert.equal(rows[4]?.count, "");
-    assert.deepEqual(modeChip(scanner), { text: "SCANNING · 4 LISTS", held: false });
+    scanner.changeLibrary((library) => updateDepartment(library, "County Services", { name: "Works", service: "ems" }), T0);
+    assert.equal(deptLine(scanner, 6301), "Works · Public Works");
+    assert.equal(talkgroupService(scanner, 6301), "ems");
+    assert.equal(talkgroupService(scanner, 4101), "law", "others keep the tag's");
   });
 });
 
