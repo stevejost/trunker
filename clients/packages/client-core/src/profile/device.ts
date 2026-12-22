@@ -19,6 +19,11 @@ export function deviceSettings(storage: KeyValueStorage, system: string): System
   return { ...followingSettings(loadSettings(storage, system)), library: loadLibrary(storage, system) ?? emptyLibrary() };
 }
 
+/** Categories unticked before there was a library, while no library was made of them yet. */
+export function untickedBefore(storage: KeyValueStorage, system: string): string[] {
+  return loadLibrary(storage, system) === null ? loadSettings(storage, system).disabledLists : [];
+}
+
 /** Whether the user chose anything in `settings`. */
 export function isChosen(settings: SystemSettings): boolean {
   return !isUntouched(settings.library) || !sameSettings({ ...settings, library: emptyLibrary() }, untouchedSettings());
@@ -41,17 +46,18 @@ export function clearDevice(storage: KeyValueStorage, system: string): void {
 }
 
 /** Settings as `importLibrary` reads them: a copy of the browser's storage entries. */
-export function asideText(system: string, { library, ...settings }: SystemSettings): string {
+export function asideText(system: string, { library, ...settings }: SystemSettings & { disabledLists: string[] }): string {
   return JSON.stringify({ [LIBRARY_PREFIX + system]: JSON.stringify(library), [settingsKey(system)]: JSON.stringify(settings) });
 }
 
-/** Keep `text` under a key of its own, which nothing reads again and nothing deletes. */
-export function putAside(storage: KeyValueStorage, system: string, text: string): void {
+/** Keep `text` under a key of its own, which nothing reads again and nothing deletes; false when storage refused. */
+export function putAside(storage: KeyValueStorage, system: string, text: string): boolean {
   try {
     let key = ASIDE_PREFIX + system;
     for (let copy = 2; storage.get(key) !== null; copy += 1) key = `${ASIDE_PREFIX}${system}.${copy}`;
     storage.set(key, text);
+    return true;
   } catch {
-    // Storage full or blocked: nothing more can be done.
+    return false;
   }
 }

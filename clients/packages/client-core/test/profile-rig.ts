@@ -65,6 +65,12 @@ export class FakeGateway {
     for (const device of this.devices) if (device.user === user && device.signedIn) device.inbox.push({ type: "profile", ...stored });
   }
 
+  /** The database is lost, or `profile` is all a backup had of `user-1`. */
+  lose(profile?: Profile): void {
+    this.profiles.clear();
+    if (profile !== undefined) this.profiles.set("user-1", profile);
+  }
+
   handle(device: Device, command: Command): void {
     if (command.type !== "profile_get" && command.type !== "profile_put") return;
     if (command.type === "profile_put") this.puts.push(command);
@@ -114,6 +120,8 @@ export class Device {
   /** Storage keys other tabs wrote, not heard of yet. */
   heard: string[] = [];
   signedIn = false;
+  /** Whether the page was told that the user signed out in another tab. */
+  signedOutElsewhere = false;
   readonly renumbered: [string, string][] = [];
   readonly #gateway: FakeGateway;
   readonly #browser: Browser;
@@ -135,6 +143,9 @@ export class Device {
       random: options.random ?? seeded((pages += 1)),
       createSocket: this.server.createSocket,
       tokens: { token: async () => (this.#token === null ? null : { token: this.#token, expiresInMs: null, ...subject }) },
+      onSignedOutElsewhere: () => {
+        this.signedOutElsewhere = true;
+      },
       onRenumbered: (ids) => this.renumbered.push(...ids),
     });
     gateway.devices.push(this);

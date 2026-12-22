@@ -38,7 +38,8 @@ export type Merged = {
 export function mergeSettings(base: SystemSettings, mine: SystemSettings, theirs: SystemSettings, now: number, renamed: Renumbered = new Map()): Merged {
   const [b, m, t] = [withoutExpired(base, now), withoutExpired(mine, now), withoutExpired(theirs, now)];
   const made = newNumbers(b.library, m.library, t.library);
-  const renumbered = new Map([...renamed, ...made]);
+  // Those of `mine` first: applied one after the other, no id changes twice.
+  const renumbered = new Map([...made, ...[...renamed].filter(([from]) => !made.has(from))]);
   const own = renumber(m.library, renumbered);
   const saved = { ...t, library: withAutomatic(t.library, own) };
   const settings: SystemSettings = {
@@ -49,6 +50,39 @@ export function mergeSettings(base: SystemSettings, mine: SystemSettings, theirs
     delaySeconds: pick(b.delaySeconds, m.delaySeconds, t.delaySeconds),
   };
   return { settings, saved, renumbered };
+}
+
+/**
+ * `mergeSettings` when `base` and `mine` never came from `theirs`, so that
+ * the same "#n" names different things: those of `mine` all get new ones.
+ */
+export function mergeApart(base: SystemSettings, mine: SystemSettings, theirs: SystemSettings, now: number): Merged {
+  const by = theirs.library.nextId - 1;
+  const ids = new Map<string, string>();
+  // From the last: applied one after the other, no id changes twice.
+  if (by > 0) for (let number = mine.library.nextId - 1; number > 0; number -= 1) ids.set(`#${number}`, `#${number + by}`);
+  const apart = (settings: SystemSettings) => ({ ...settings, library: renumber(settings.library, ids) });
+  return { ...mergeSettings(apart(base), apart(mine), theirs, now), renumbered: ids };
+}
+
+/**
+ * What a profile should hold after the server lost saves: everything in
+ * `kept`, which a device last knew to be stored, and in `theirs`, which the
+ * server has now. What only one has stays; where they differ, `kept` is the
+ * newer. A list or department is the same one when id and name are.
+ */
+export function restoreLost(kept: SystemSettings, theirs: SystemSettings, now: number): Merged {
+  const inBoth = <T>(a: Record<string, T>, b: Record<string, T>) => Object.fromEntries(Object.entries(a).filter(([key]) => Object.hasOwn(b, key)));
+  const alike = <T extends { id: string; name: string }>(a: readonly T[], b: readonly T[]) =>
+    a.filter(({ id, name }) => b.some((other) => other.id === id && (other.name === name || numberOf(id) === null)));
+  const [t, k] = [theirs.library, kept.library];
+  const common: SystemSettings = {
+    ...theirs,
+    priorities: inBoth(theirs.priorities, kept.priorities),
+    avoids: inBoth(theirs.avoids, kept.avoids),
+    library: { ...t, departments: alike(t.departments, k.departments), lists: alike(t.lists, k.lists), moved: inBoth(t.moved, k.moved) },
+  };
+  return mergeSettings(common, kept, theirs, now);
 }
 
 /** `library` with the departments `other` got from its talkgroup table, for categories `library` does not know. */

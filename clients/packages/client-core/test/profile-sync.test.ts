@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
-  ASIDE_PREFIX, OTHER_TAB_DELAY_MS, PROFILE_PREFIX, SAVE_DELAY_MS, addList, departmentName, emptyLibrary, importLibrary,
+  ASIDE_PREFIX, OTHER_TAB_DELAY_MS, PROFILE_PREFIX, SAVE_DELAY_MS, SIGN_OUT_SAVE_MS, TABLE_WAIT_MS, addList, departmentName, emptyLibrary, importLibrary,
   loadLibrary, loadSettings, mergeDepartment, moveTalkgroups, removeList, reorderDepartment, reorderList, sameSettings, saveLibrary, saveSettings,
   splitDepartment, updateDepartment, updateList, defaultSettings,
 } from "../src/index.ts";
@@ -251,6 +251,227 @@ describe("the first sign-in", () => {
   });
 });
 
+describe("what a browser had, at the first sign-in", () => {
+  it("a default library in the profile whose table grew does not win", async () => {
+    const { gateway, online, wait } = rig();
+    const phone = await online();
+    priority(phone, 201, 2);
+    wait();
+    phone.sendTable([...TABLE, { ...TABLE[0]!, talkgroup: 401, category: "EMS" }]);
+    priority(phone, 202, 2);
+    wait();
+    const { departments } = gateway.stored()["library"] as Library;
+    assert.deepEqual(departments.map(({ id }) => id), ["Fire", "Sheriff", "Transit", "EMS"]);
+    const browser = used("Curated");
+    const desk = await online(browser);
+    wait();
+    for (const device of [phone, desk]) {
+      assert.deepEqual(device.lists, ["Curated"]);
+      assert.deepEqual(device.settings.priorities, { 101: 1, 201: 2, 202: 2 });
+    }
+    assert.equal(browser.storage.get(ASIDE_PREFIX + SYSTEM), null);
+  });
+
+  /** A browser from before there was a library, with a category unticked. */
+  const old = () => {
+    const browser = new Browser();
+    saveSettings(browser.storage, SYSTEM, { ...defaultSettings(), disabledLists: ["Fire"] });
+    return browser;
+  };
+  for (const order of ["before", "after"]) {
+    const connect = async (device: Device) => {
+      await device.connect(order === "before" ? TABLE : null);
+      drain([device]);
+      if (order === "after") device.sendTable();
+    };
+
+    it(`unticked categories go aside, with the table ${order} a profile that has a library`, async () => {
+      const { gateway, page, online, wait } = rig();
+      const phone = await online();
+      list(phone, "Prof");
+      wait();
+      const browser = old();
+      const device = page(browser);
+      await connect(device);
+      wait();
+      for (const other of [phone, device]) assert.deepEqual([other.lists, other.scanner.library.everything], [["Prof"], true]);
+      assert.equal(gateway.puts.length, 1);
+      assert.match(browser.storage.get(ASIDE_PREFIX + SYSTEM) ?? "", /My scan list/);
+    });
+
+    it(`unticked categories move up, with the table ${order} an empty profile`, async () => {
+      const { gateway, page, wait } = rig();
+      const browser = old();
+      const device = page(browser);
+      await connect(device);
+      wait();
+      const library = gateway.stored()["library"] as Library;
+      assert.deepEqual([library.lists.map(({ name }) => name), library.everything], [["My scan list"], false]);
+      assert.deepEqual([device.lists, status(device)], [["My scan list"], { state: "saved" }]);
+    });
+  }
+
+  it("the profile does not wait for ever for a table", async () => {
+    const { page, online, wait } = rig();
+    list(await online(), "Prof");
+    wait();
+    const browser = old();
+    const device = page(browser);
+    await device.connect(null);
+    wait(TABLE_WAIT_MS + 1_000);
+    assert.deepEqual(device.lists, ["Prof"]);
+    assert.match(browser.storage.get(ASIDE_PREFIX + SYSTEM) ?? "", /Fire/);
+  });
+
+  it("library edits made before the profile came go into it, and not aside", async () => {
+    const { gateway, page, online, wait } = rig();
+    list(await online(), "Prof");
+    wait();
+    const browser = used();
+    const device = page(browser);
+    await device.connect();
+    list(device, "New");
+    drain([device]);
+    wait();
+    assert.deepEqual(device.lists.toSorted(), ["New", "Prof"]);
+    assert.deepEqual((gateway.stored()["library"] as Library).lists.length, 2);
+    assert.deepEqual(device.renumbered, [["#2", "#3"], ["#1", "#2"]]);
+    assert.doesNotMatch(browser.storage.get(ASIDE_PREFIX + SYSTEM) ?? "", /New/);
+  });
+
+  it("stays where it was when it cannot be put aside", async () => {
+    const { page, online, wait } = rig();
+    list(await online(), "Prof");
+    wait();
+    const browser = used();
+    const { set } = browser.storage;
+    browser.storage.set = (key, value) => {
+      if (key.startsWith(ASIDE_PREFIX)) throw new Error("full");
+      set.call(browser.storage, key, value);
+    };
+    const device = page(browser);
+    await device.connect();
+    drain([device]);
+    assert.deepEqual(device.lists, ["Prof"]);
+    assert.deepEqual(loadLibrary(browser.storage, SYSTEM)?.lists.map(({ name }) => name), ["Before"]);
+  });
+
+  for (const reload of [false, true]) {
+    it(`goes to one user only, when two sign in${reload ? ", one of them again later" : " in two tabs"}`, async () => {
+      const { gateway, page, online, wait } = rig();
+      list(await online(new Browser(), "user-2"), "Theirs");
+      wait();
+      const browser = used("Dev");
+      let second = page(browser, "user-2");
+      await second.connect(); // and hears nothing of a profile yet
+      priority(second, 202, 2);
+      if (reload) second.close();
+      const first = page(browser);
+      await first.connect();
+      drain([first]);
+      if (reload) {
+        second = page(browser, "user-2");
+        await second.connect();
+      }
+      wait();
+      assert.deepEqual([first.lists, second.lists], [["Dev"], ["Theirs"]]);
+      const stored = gateway.stored("user-2");
+      assert.deepEqual([(stored["library"] as Library).lists.length, stored["priorities"]], [1, { 202: 2 }]);
+    });
+  }
+});
+
+describe("signing out", () => {
+  it("waits for a save under way, and then for what came after it", async () => {
+    const { gateway, online, timers, wait } = rig();
+    const device = await online();
+    list(device, "A");
+    timers.advance(SAVE_DELAY_MS);
+    device.take(); // the answer is on its way
+    list(device, "B");
+    const saved = device.session.saveNow();
+    wait(100);
+    assert.equal(await saved, true);
+    device.signOut();
+    assert.deepEqual((gateway.stored()["library"] as Library).lists.map(({ name }) => name), ["A", "B"]);
+  });
+
+  it("merges with what another device just saved", async () => {
+    const { gateway, online, timers, wait } = rig();
+    const [phone, desk] = [await online(), await online()];
+    list(desk, "Desk");
+    timers.advance(SAVE_DELAY_MS);
+    desk.take(); // stored, and the phone has not heard
+    list(phone, "Phone");
+    const saved = phone.session.saveNow();
+    wait(100);
+    assert.equal(await saved, true);
+    phone.signOut();
+    assert.deepEqual((gateway.stored()["library"] as Library).lists.length, 2);
+  });
+
+  it("says at once when edits cannot be saved: offline, or refused", async () => {
+    const { gateway, online, wait } = rig();
+    const [offline, refused] = [await online(), await online(undefined, "user-2")];
+    offline.drop();
+    assert.equal(await offline.session.saveNow(), true, "nothing to save");
+    list(offline, "A");
+    assert.equal(await offline.session.saveNow(), false);
+    gateway.instead = () => ({ type: "profile_failed", reason: "too large", retry: false });
+    list(refused, "B");
+    wait();
+    assert.equal(await refused.session.saveNow(), false);
+  });
+
+  it("gives up when the gateway does not answer, or the connection breaks", async () => {
+    const { online, timers } = rig();
+    const device = await online();
+    list(device, "A");
+    const late = device.session.saveNow();
+    timers.advance(SIGN_OUT_SAVE_MS);
+    assert.equal(await late, false);
+    const broken = device.session.saveNow();
+    device.drop();
+    assert.equal(await broken, false);
+    assert.deepEqual(device.lists, ["A"], "and the user may stay");
+  });
+
+  it("before the profile came, asks only about edits", async () => {
+    const { page } = rig();
+    const device = page(used());
+    await device.connect();
+    assert.equal(await device.session.saveNow(), true);
+    device.drop();
+    list(device, "New");
+    assert.equal(await device.session.saveNow(), false);
+  });
+
+  for (const first of ["the push", "the storage event"]) {
+    it(`in one tab ends the others, which keep nothing, when ${first} comes first`, async () => {
+      const { gateway, online, wait } = rig();
+      const browser = new Browser();
+      const [a, b] = [await online(browser), await online(browser)];
+      list(a, "A");
+      drain([a, b]);
+      a.signOut();
+      assert.equal(gateway.profile("user-1").version, 1);
+      if (first === "the push") while (b.receive());
+      else while (b.hear());
+      assert.equal(b.signedOutElsewhere, true);
+      list(b, "Late");
+      wait(20_000);
+      assert.equal(browser.storage.get(copyKey()), null);
+      // The user is back before this tab has signed out.
+      const again = await online(browser);
+      const copy = browser.storage.get(copyKey());
+      assert.notEqual(copy, null);
+      b.signOut();
+      assert.equal(browser.storage.get(copyKey()), copy);
+      assert.equal(again.signedOutElsewhere, false);
+    });
+  }
+});
+
 describe("one browser", () => {
   it("shows and uploads nothing of the last user, signed out or not", async () => {
     const { gateway, online, wait } = rig();
@@ -430,13 +651,80 @@ describe("a gateway that cannot save", () => {
       list(device, name);
       wait();
     }
-    gateway.profiles.set("user-1", backup);
+    gateway.lose(backup);
     device.drop();
     list(device, "Four");
     await device.connect();
     wait(20_000);
     assert.deepEqual(status(device), { state: "saved" });
-    assert.deepEqual(device.lists, ["One", "Four"], "the backup's, and the unsaved edit");
+    assert.deepEqual(device.lists, ["One", "Two", "Three", "Four"], "what the backup lacks, and the unsaved edit");
+  });
+
+  for (const behind of [false, true]) {
+    it(`gets the settings back from two devices when it lost them all${behind ? ", the first one behind" : ""}`, async () => {
+      const { gateway, online, wait } = rig();
+      const [phone, desk] = [await online(), await online()];
+      list(phone, "Mine");
+      priority(phone, 101, 1);
+      wait();
+      if (behind) phone.drop();
+      list(desk, "Two");
+      edit(desk, (library) => mergeDepartment(library, "Fire", "Sheriff"));
+      desk.session.act((now) => desk.scanner.setDelaySeconds(9, now));
+      wait();
+      if (!behind) phone.drop();
+      desk.drop();
+      gateway.lose();
+      edit(phone, (library) => updateList(library, "#1", { out: [101] }));
+      await phone.connect();
+      wait(20_000);
+      assert.equal(phone.lists[0], "Mine");
+      await desk.connect();
+      wait(20_000);
+      for (const device of [phone, desk]) {
+        assert.deepEqual(device.lists, ["Mine", "Two"]);
+        assert.deepEqual([device.settings.priorities, device.settings.delaySeconds, device.scanner.deptName(101)], [{ 101: 1 }, 9, "Sheriff"]);
+        assert.deepEqual(status(device), { state: "saved" });
+      }
+      if (!behind) assert.deepEqual(desk.scanner.library.lists[0]?.out, [101]);
+      const puts = gateway.puts.length;
+      wait(600_000);
+      assert.equal(gateway.puts.length, puts, "they do not fight");
+    });
+  }
+
+  it("that lost everything gets one copy back from devices that all ask at once", async () => {
+    const { gateway, online, wait } = rig();
+    const devices = [await online(), await online()];
+    list(devices[0]!, "Mine");
+    list(devices[0]!, "Two");
+    wait();
+    for (const device of devices) device.drop();
+    gateway.lose();
+    for (const device of devices) await device.connect();
+    wait(60_000);
+    for (const device of devices) assert.deepEqual([device.lists, status(device)], [["Mine", "Two"], { state: "saved" }]);
+  });
+
+  it("that lost everything keeps what a new device saved since", async () => {
+    const { gateway, online, wait } = rig();
+    const phone = await online();
+    list(phone, "Mine");
+    list(phone, "Two");
+    wait();
+    priority(phone, 101, 1);
+    wait();
+    phone.drop();
+    list(phone, "Unsaved");
+    gateway.lose();
+    list(await online(), "New");
+    wait();
+    await phone.connect();
+    wait(20_000);
+    const { lists } = gateway.stored()["library"] as Library;
+    assert.deepEqual(lists.map(({ name }) => name).toSorted(), ["Mine", "New", "Two", "Unsaved"]);
+    const now = new Map(lists.map(({ name, id }) => [name, id]));
+    assert.deepEqual(new Map(phone.renumbered).get("#1"), now.get("Mine"), "whoever shows a list hears of its new id");
   });
 });
 
@@ -641,12 +929,20 @@ describe("random runs of two devices, one with two tabs", () => {
     }
   });
 
-  it("end the same, whole and settled, when they change the same things", async () => {
+  it("end the same, whole and settled, when they change the same things and the gateway loses its database", async () => {
     for (let seed = 1; seed <= 200; seed += 1) {
       const { world: w, slots } = await world(seed + 1000);
+      let backup = w.gateway.profile("user-1");
       for (let step = 0; step < 120; step += 1) {
         if (w.random() < 0.7) {
           await disturb(w, slots);
+          if (w.random() < 0.02) {
+            // The database is gone, or back at an older state.
+            const now = w.gateway.profile("user-1");
+            w.gateway.lose(w.random() < 0.5 ? backup : undefined);
+            backup = now;
+            for (const device of slots) if (device.signedIn) device.drop();
+          }
           continue;
         }
         const device = slots[chance(w, slots.length)]!;

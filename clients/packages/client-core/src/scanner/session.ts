@@ -33,6 +33,12 @@ import { loadSettings, saveSettings } from "./settings.ts";
 /** How often expiries (avoids, Continue windows, the Delay) are checked, in ms. */
 export const TICK_MS = 1_000;
 
+/** Signing out waits this long for unsaved edits to be saved, in ms. */
+export const SIGN_OUT_SAVE_MS = 5_000;
+
+/** The user's first profile waits this long for the talkgroup table, in ms, when the device's first library needs that. */
+export const TABLE_WAIT_MS = 10_000;
+
 /** Length of "Replay last 10 s", in blocks. */
 export const REPLAY_TAIL_BLOCKS = 10_000 / AUDIO_FRAME_MS;
 
@@ -57,6 +63,8 @@ export type ScannerSessionOptions = {
   onStatus?: (status: ConnectionStatus) => void;
   /** Lists and departments got new ids, by their old ones (another device had taken those). */
   onRenumbered?: (ids: Renumbered) => void;
+  /** The user signed out in another tab of this browser: sign this one out too. */
+  onSignedOutElsewhere?: () => void;
   /** The local clock in epoch ms; `Date.now` by default. */
   now?: () => number;
   createSocket?: (url: string) => SocketLike;
@@ -93,6 +101,10 @@ export class ScannerSession {
   #profile: ProfileSync | null = null;
   /** The user `#profile` is of. */
   #user: string | null = null;
+  /** The user's first profile, until the table has made the device's first library, or `until` (see `#holds`). */
+  #held: { event: Event; until: number } | null = null;
+  /** Looks whether signing out can go on, while it waits (see `saveNow`). */
+  #leaving: (() => void) | null = null;
   #tickTimer: unknown = null;
   #waitTimer: unknown = null;
 
@@ -141,9 +153,34 @@ export class ScannerSession {
   }
 
   /**
+   * Save the edits not in the user's account yet: before signing out, which
+   * deletes them here. False when they cannot be saved, or not in time.
+   */
+  saveNow(): Promise<boolean> {
+    const profile = this.#profile;
+    if (!profile?.active) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const end = (saved: boolean) => {
+        this.#clearTimer(timer);
+        this.#leaving = null;
+        profile.hurry(false);
+        resolve(saved);
+      };
+      const timer = this.#timers.set(() => end(!profile.unsaved), SIGN_OUT_SAVE_MS);
+      this.#leaving = () => {
+        const { state } = profile.status;
+        if (!profile.unsaved) end(true);
+        else if (!this.connection.ready || state === "failed" || state === "device") end(false);
+      };
+      profile.hurry(true);
+      this.#leaving();
+    });
+  }
+
+  /**
    * The user signed out: nothing of theirs stays on the device or the
-   * screen. Edits not saved yet are sent while the connection is open. Then
-   * connect afresh, which ends signed out.
+   * screen (see `saveNow` for edits not saved yet). Then connect afresh,
+   * which ends signed out.
    */
   signedOut(): void {
     this.#profile?.signedOut();
@@ -232,6 +269,7 @@ export class ScannerSession {
   #followUser(name: string, user: string | null): void {
     this.#profile?.disconnected();
     this.#profile = null;
+    this.#held = null;
     this.#user = user;
     if (user === null) return;
     const { storage, url, random } = this.#options;
@@ -244,6 +282,7 @@ export class ScannerSession {
         this.#save(); // the table's categories may have joined
       },
       onChange: () => this.#changed(),
+      onSignedOutElsewhere: () => this.#options.onSignedOutElsewhere?.(),
     });
     this.#profile = profile;
     const { library, ...settings } = profile.settings;
@@ -255,8 +294,17 @@ export class ScannerSession {
   #event(event: Event): void {
     if (event.type === "talkgroups") {
       if (!this.#ours(event.system)) return;
-      if (this.scanner.addTalkgroups(event)) this.#save();
+      const first = !this.scanner.libraryReady;
+      if (this.scanner.addTalkgroups(event)) {
+        if (first) this.#profile?.madeLibrary(this.scanner.library);
+        this.#save();
+      }
+      if (this.scanner.libraryReady) this.#release();
     } else if (event.type === "profile" || event.type === "profile_saved" || event.type === "profile_failed" || event.type === "unsupported") {
+      if (event.type === "profile" && this.#holds()) {
+        this.#held = { event, until: this.#held?.until ?? this.#now() + TABLE_WAIT_MS };
+        return;
+      }
       const active = this.#profile?.active;
       this.#profile?.handleEvent(event);
       if (active && !this.#profile?.active) this.#save(); // the device keeps them, as without signing in
@@ -269,6 +317,22 @@ export class ScannerSession {
     }
     // After a `signed_in` the role may be new.
     this.#changed();
+  }
+
+  /**
+   * Whether the user's first profile must wait: the device has unticked
+   * categories from before there was a library, and only the table makes the
+   * library that is to move up or aside.
+   */
+  #holds(): boolean {
+    return this.#profile?.status.state === "loading" && !this.scanner.libraryReady && this.scanner.settings.disabledLists.length > 0;
+  }
+
+  /** Take the profile that waited. */
+  #release(): void {
+    const held = this.#held;
+    this.#held = null;
+    if (held !== null) this.#profile?.handleEvent(held.event);
   }
 
   /** Whether an event of `system` is for this scanner: any, when the hello named none. */
@@ -289,6 +353,7 @@ export class ScannerSession {
       this.scanner.resetCalls();
       this.scanner.setInvestigate(null);
       this.#profile?.disconnected();
+      this.#held = null;
       void this.audio.endAll(); // what is queued plays out
     }
     this.#options.onStatus?.(status);
@@ -309,6 +374,7 @@ export class ScannerSession {
   #changed(): void {
     this.#syncAudio();
     this.#scheduleWaitEnd();
+    this.#leaving?.();
     this.#options.onChange?.();
   }
 
@@ -327,6 +393,7 @@ export class ScannerSession {
 
   #tick(): void {
     if (this.scanner.tick(this.#now())) this.#save();
+    if (this.#held !== null && this.#held.until <= this.#now()) this.#release();
     this.#changed();
     this.#scheduleTick();
   }

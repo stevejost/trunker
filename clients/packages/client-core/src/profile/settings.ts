@@ -107,14 +107,11 @@ export function isAutomatic(department: Department): boolean {
   return same(department, automaticDepartment(department.id));
 }
 
-/** Whether nobody arranged a library: empty, or as the talkgroup table made it. */
+/**
+ * Whether nobody arranged a library: empty, or as the talkgroup table made
+ * it. The departments' order says nothing: a category that appears later
+ * goes last, and the names sort by the browser's language.
+ */
 export function isUntouched(library: Library): boolean {
-  const names = library.departments.map((department) => department.id);
-  return (
-    library.everything &&
-    library.lists.length === 0 &&
-    Object.keys(library.moved).length === 0 &&
-    library.departments.every(isAutomatic) &&
-    same(names, names.toSorted((a, b) => a.localeCompare(b)))
-  );
+  return library.everything && library.lists.length === 0 && Object.keys(library.moved).length === 0 && library.departments.every(isAutomatic);
 }

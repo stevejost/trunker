@@ -14,13 +14,14 @@ import type { Command, Event } from "@trunker/protocol";
 import { DEFAULT_BACKOFF, backoffDelay } from "../connection.ts";
 import type { Backoff, Timers } from "../connection.ts";
 import { emptyLibrary } from "../library/library.ts";
-import { fields, strings } from "../library/storage.ts";
+import type { Library } from "../library/library.ts";
+import { fields, saveLibrary, strings } from "../library/storage.ts";
 import type { Fields } from "../library/storage.ts";
 import type { KeyValueStorage } from "../platform/storage.ts";
-import { asideText, clearDevice, deviceSettings, isChosen, putAside } from "./device.ts";
-import { mergeSettings, withAutomatic } from "./merge.ts";
-import type { Renumbered } from "./merge.ts";
-import { isUntouched, readProfile, same, sameSettings, systemIn, systemSettingsFrom, untouchedSettings, withoutExpired, writeProfile } from "./settings.ts";
+import { asideText, clearDevice, deviceSettings, isChosen, putAside, untickedBefore } from "./device.ts";
+import { mergeApart, mergeSettings, restoreLost, withAutomatic } from "./merge.ts";
+import type { Merged, Renumbered } from "./merge.ts";
+import { isUntouched, readProfile, same, sameLibrary, sameSettings, systemIn, systemSettingsFrom, untouchedSettings, withoutExpired, writeProfile } from "./settings.ts";
 import type { ProfileDocument, SystemSettings } from "./settings.ts";
 
 /** Prefix of the storage key of a user's copies; the server and the user follow it. */
@@ -62,6 +63,12 @@ type Copy = {
   version: number;
   /** The settings as last known to be stored; null before the first profile. */
   base: SystemSettings | null;
+  /** The id of the save `base` is from, if known. */
+  save: string | null;
+  /** The server lost saves: `base` is what the profile should hold again, not what it holds. */
+  lost: boolean;
+  /** Before the first profile, what the device had of its own: what `mine` has beyond it are the user's edits. */
+  device: SystemSettings | null;
   /** The settings with the edits made here. */
   mine: SystemSettings;
   /** Saves sent whose outcome is not known. */
@@ -88,6 +95,8 @@ export type ProfileSyncOptions = {
   show: (settings: SystemSettings, renumbered: Renumbered) => void;
   /** `status` may have changed. */
   onChange: () => void;
+  /** The user signed out in another tab of this browser; nothing is kept on the device from here on. */
+  onSignedOutElsewhere: () => void;
 };
 
 /** One user's settings of one system, in step with their profile. */
@@ -97,8 +106,8 @@ export class ProfileSync {
   /** The stored text last read or written, and this system's copy in it. */
   #text: string | null = null;
   #copy: Copy;
-  /** What the device had when this began. */
-  readonly #device: SystemSettings;
+  /** The user signed out in another tab: the copy is in memory only. */
+  #ended = false;
   /** The settings the scanner has, and how many of the copy's new ids they include. */
   #shown: SystemSettings;
   #followed: number;
@@ -117,12 +126,14 @@ export class ProfileSync {
   #failure: string | null = null;
   #supported = true;
   #unsaved = false;
+  /** Save edits at once: the user waits to sign out. */
+  #hurried = false;
 
   constructor(options: ProfileSyncOptions) {
     this.#options = options;
     this.#key = PROFILE_PREFIX + JSON.stringify([options.server, options.user]);
-    this.#device = deviceSettings(options.storage, options.system);
-    this.#copy = { version: 0, base: null, mine: this.#device, sent: [], before: null, renumbered: [] };
+    const device = deviceSettings(options.storage, options.system);
+    this.#copy = { version: 0, base: null, save: null, lost: false, device, mine: device, sent: [], before: null, renumbered: [] };
     this.#copy = this.#read();
     this.#shown = this.#copy.mine;
     this.#followed = this.#copy.renumbered.length;
@@ -146,6 +157,19 @@ export class ProfileSync {
     return { state: this.#unsaved ? "unsaved" : "saved" };
   }
 
+  /** Whether the user made edits that are not in their account. */
+  get unsaved(): boolean {
+    const { base, device, mine } = this.#copy;
+    if (base !== null || device === null) return this.#unsaved;
+    return !sameSettings(mine, { ...device, library: withAutomatic(device.library, mine.library) });
+  }
+
+  /** Whether edits are saved at once, rather than a moment after the last one. */
+  hurry(on: boolean): void {
+    this.#hurried = on;
+    this.#saveIn(SAVE_DELAY_MS);
+  }
+
   /** The user is signed in on a new connection. */
   connected(): void {
     this.disconnected();
@@ -162,6 +186,19 @@ export class ProfileSync {
     this.#commands = 0;
     this.#doubt = null;
     this.#saving = null;
+  }
+
+  /**
+   * The talkgroup table made the first library. Before the first profile it
+   * is the device's own, stored as without signing in, and no edit.
+   */
+  madeLibrary(library: Library): void {
+    const copy = this.#read();
+    if (copy.device === null) return;
+    this.#shown = { ...this.#shown, library };
+    if (!sameLibrary(copy.mine.library, emptyLibrary())) return this.#show(copy.mine, this.#newIds()); // another tab's
+    saveLibrary(this.#options.storage, this.#options.system, library);
+    this.#write({ ...copy, device: { ...copy.device, library }, mine: { ...copy.mine, library } });
   }
 
   /** The scanner's settings may have changed. */
@@ -209,14 +246,16 @@ export class ProfileSync {
   signedOut(): void {
     this.#save();
     this.disconnected();
-    for (const [system, value] of Object.entries(this.#readAll())) {
-      const { before } = fields(value);
-      if (typeof before === "string") putAside(this.#options.storage, system, before);
-    }
+    if (this.#ended) return; // a copy there now is of a later sign-in
+    const copies = this.#readAll();
     try {
       this.#options.storage.remove(this.#key);
     } catch {
       // Storage blocked: nothing was kept.
+    }
+    for (const [system, value] of Object.entries(copies)) {
+      const { before } = fields(value);
+      if (typeof before === "string") putAside(this.#options.storage, system, before);
     }
   }
 
@@ -241,17 +280,36 @@ export class ProfileSync {
     }
     if (this.#failure === NEWER) this.#failure = null;
     if (copy.base === null) {
-      this.#claim(copy, theirs, version);
+      this.#claim(copy, theirs, version, this.#profile.saves[0] ?? null);
     } else {
       const known = this.#profile.saves;
       const own = copy.sent.filter(({ id }) => known.includes(id)).sort((a, b) => known.indexOf(a.id) - known.indexOf(b.id))[0];
-      const { settings, saved, renumbered } = mergeSettings(own?.settings ?? copy.base, copy.mine, theirs, this.#options.now());
+      const follows = own !== undefined || (copy.save !== null && known.includes(copy.save));
+      const whole = follows ? null : this.#restored(copy, copy.base, theirs, version, known.length);
+      const { settings, saved, renumbered } = mergeSettings(own?.settings ?? copy.base, copy.mine, whole?.settings ?? theirs, this.#options.now(), whole?.renumbered);
+      const lost = whole !== null && !sameSettings(whole.settings, whole.saved);
       // A new version decides every save sent; the same one says nothing.
       const sent = version === copy.version ? copy.sent : [];
-      this.#write({ version, base: saved, mine: settings, sent, before: own === undefined ? copy.before : null, renumbered: [...copy.renumbered, ...renumbered] });
+      // Restored under new ids, it is not what other devices know that save as.
+      const lostSave = whole?.renumbered.size === 0 ? copy.save : null;
+      const save = lost ? lostSave : (known[0] ?? null);
+      this.#write({ version, base: saved, save, lost, device: null, mine: settings, sent, before: own === undefined ? copy.before : null, renumbered: [...copy.renumbered, ...renumbered] });
       this.#show(settings, this.#newIds());
     }
     this.#saveIn(SAVE_DELAY_MS);
+  }
+
+  /**
+   * For a profile that does not name the save the copy is from: what it
+   * should hold when the server lost that save, its database emptied or
+   * restored from a backup, since this device may have the only copy. Null
+   * when the save is only too long ago to be among the `named` ones.
+   */
+  #restored(copy: Copy, base: SystemSettings, theirs: SystemSettings, version: number, named: number): Merged | null {
+    if (copy.lost && version === copy.version) return { settings: base, saved: theirs, renumbered: new Map() }; // restored already
+    const since = version - copy.version;
+    if (since >= 0 && !copy.lost && (copy.save === null || since >= named)) return null;
+    return restoreLost(base, theirs, this.#options.now());
   }
 
   /**
@@ -275,29 +333,31 @@ export class ProfileSync {
 
   /**
    * The first profile this device sees for the user. What the device had
-   * moves into a profile without a library. A library in the profile wins,
-   * and the device's settings go aside, except for edits made since signing
-   * in, which are the user's like any other.
+   * moves into a profile without a library; a library in the profile wins,
+   * and what the device had goes aside. Edits made since signing in are the
+   * user's like any other, and go into either.
    */
-  #claim(copy: Copy, theirs: SystemSettings, version: number): void {
+  #claim(copy: Copy, theirs: SystemSettings, version: number, save: string | null): void {
     const { storage, system, now } = this.#options;
+    const had = copy.device ?? untouchedSettings();
+    // As stored now: another user of this browser may have taken it since.
     const device = deviceSettings(storage, system);
-    let base = untouchedSettings();
-    let mine = isUntouched(copy.mine.library) ? { ...copy.mine, library: withAutomatic(emptyLibrary(), copy.mine.library) } : copy.mine;
+    const disabledLists = untickedBefore(storage, system);
+    let base = had;
     let before: string | null = null;
-    if (isChosen(device)) {
-      const text = asideText(system, { ...device, library: mine.library });
-      if (isUntouched(theirs.library)) {
+    let kept = true;
+    if (isChosen(device) || disabledLists.length > 0) {
+      const text = asideText(system, { ...device, disabledLists });
+      if (isUntouched(theirs.library) && disabledLists.length === 0 && sameSettings(device, had)) {
         before = text;
+        base = { ...untouchedSettings(), library: isUntouched(had.library) ? had.library : emptyLibrary() };
       } else {
-        putAside(storage, system, text);
-        const keepsLibrary = isUntouched(device.library);
-        base = { ...device, library: keepsLibrary ? base.library : theirs.library };
-        mine = { ...mine, library: keepsLibrary ? mine.library : theirs.library };
+        kept = putAside(storage, system, text);
       }
     }
-    const { settings, saved, renumbered } = mergeSettings(base, mine, theirs, now());
-    if (this.#write({ version, base: saved, mine: settings, sent: [], before, renumbered: [...copy.renumbered, ...renumbered] })) clearDevice(storage, system);
+    const { settings, saved, renumbered } = mergeApart(base, copy.mine, theirs, now());
+    const written = this.#write({ version, base: saved, save, lost: false, device: null, mine: settings, sent: [], before, renumbered: [...copy.renumbered, ...renumbered] });
+    if (written && kept) clearDevice(storage, system);
     this.#show(settings, this.#newIds());
   }
 
@@ -310,7 +370,7 @@ export class ProfileSync {
     this.#failures = 0;
     const copy = this.#read();
     // Another tab may have heard of this save, or of a later one, first.
-    if (version > copy.version) this.#write({ ...copy, version, base: saving.settings, sent: [], before: null });
+    if (version > copy.version) this.#write({ ...copy, version, base: saving.settings, save: saving.profile.saves[0] ?? null, lost: false, sent: [], before: null });
     this.#saveIn(SAVE_DELAY_MS);
   }
 
@@ -338,7 +398,7 @@ export class ProfileSync {
     // As without signing in: the edits go under the device's own keys,
     // where another tab may have put its own by now.
     const { storage, system, now } = this.#options;
-    const { settings, renumbered } = mergeSettings(this.#device, copy.mine, deviceSettings(storage, system), now());
+    const { settings, renumbered } = mergeSettings(copy.device ?? untouchedSettings(), copy.mine, deviceSettings(storage, system), now());
     this.#forget();
     this.#show(settings, renumbered);
   }
@@ -351,7 +411,7 @@ export class ProfileSync {
     this.#saveTimer = this.#options.timers.set(() => {
       this.#saveTimer = null;
       this.#save();
-    }, ms);
+    }, this.#hurried ? 0 : ms);
   }
 
   /** Send the edits, unless a save is under way or this tab is behind: what ends either starts it again. */
@@ -364,7 +424,9 @@ export class ProfileSync {
     this.#commands += 1;
     const settings = withoutExpired(copy.mine, now());
     const id = copy.sent.find((other) => sameSettings(other.settings, settings))?.id ?? random().toString(36).slice(2, 12);
-    const profile = writeProfile(this.#profile, system, settings, id);
+    // What was lost is in this again, for the other devices that knew it.
+    const saves = copy.lost && copy.save !== null ? [copy.save, ...this.#profile.saves.filter((other) => other !== copy.save)] : this.#profile.saves;
+    const profile = writeProfile({ ...this.#profile, saves }, system, settings, id);
     this.#write({ ...copy, sent: [...copy.sent.filter((other) => other.id !== id), { id, settings }].slice(-SENT_KEPT) });
     try {
       if (send({ type: "profile_put", base_version: copy.version, settings: profile.raw })) this.#saving = { settings, profile };
@@ -393,8 +455,13 @@ export class ProfileSync {
     if (renumbered.size > 0 || !same(settings, shown)) this.#options.show(settings, renumbered);
   }
 
-  /** This system's copy as stored now, which another tab may have changed; the tab's own when there is none. */
+  /**
+   * This system's copy as stored now, which another tab may have changed;
+   * the tab's own when there is none. One that was there and is gone means
+   * that the user signed out in another tab.
+   */
   #read(): Copy {
+    if (this.#ended) return this.#copy;
     let text: string | null;
     try {
       text = this.#options.storage.get(this.#key);
@@ -402,6 +469,11 @@ export class ProfileSync {
       return this.#copy;
     }
     if (text === this.#text) return this.#copy;
+    if (text === null && this.#copy.base !== null) {
+      this.#ended = true;
+      this.#options.onSignedOutElsewhere();
+      return this.#copy;
+    }
     const copy = parseCopy(parseJson(text)[this.#options.system]);
     if (copy !== null) {
       this.#text = text;
@@ -433,9 +505,10 @@ export class ProfileSync {
   }
 
   #store(copies: Fields): boolean {
-    const text = JSON.stringify(copies);
+    if (this.#ended) return false;
+    const text = Object.keys(copies).length === 0 ? null : JSON.stringify(copies);
     try {
-      if (Object.keys(copies).length === 0) this.#options.storage.remove(this.#key);
+      if (text === null) this.#options.storage.remove(this.#key);
       else this.#options.storage.set(this.#key, text);
     } catch {
       return false;
@@ -453,7 +526,7 @@ export class ProfileSync {
 
 /** Whether a copy has edits that are not in the profile. */
 function isUnsaved(copy: Copy, now: number): boolean {
-  return copy.base !== null && !sameSettings(withoutExpired(copy.mine, now), withoutExpired(copy.base, now));
+  return copy.base !== null && (copy.lost || !sameSettings(withoutExpired(copy.mine, now), withoutExpired(copy.base, now)));
 }
 
 function parseJson(text: string | null): Fields {
@@ -467,15 +540,17 @@ function parseJson(text: string | null): Fields {
 /** A stored copy; null when there is none that can be read. */
 function parseCopy(value: unknown): Copy | null {
   if (value === undefined) return null;
-  const { version, base, mine, sent, before, renumbered } = fields(value);
+  const { version, base, save, lost, device, mine, sent, before, renumbered } = fields(value);
   const settings = systemSettingsFrom(mine);
   const from = base === null ? null : systemSettingsFrom(base);
-  if (settings === null || !Number.isSafeInteger(version) || (base !== null && from === null)) return null;
+  const own = base === null ? systemSettingsFrom(device) : null;
+  if (settings === null || !Number.isSafeInteger(version) || (from === null && own === null)) return null;
   const saves = (Array.isArray(sent) ? sent : []).flatMap((save) => {
     const { id, settings } = fields(save);
     const read = systemSettingsFrom(settings);
     return typeof id === "string" && read !== null ? [{ id, settings: read }] : [];
   });
   const ids = (Array.isArray(renumbered) ? renumbered : []).map(strings).filter((pair): pair is [string, string] => pair.length === 2);
-  return { version: version as number, base: from, mine: settings, sent: saves, before: typeof before === "string" ? before : null, renumbered: ids };
+  const id = typeof save === "string" ? save : null;
+  return { version: version as number, base: from, save: id, lost: lost === true, device: own, mine: settings, sent: saves, before: typeof before === "string" ? before : null, renumbered: ids };
 }
