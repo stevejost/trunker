@@ -23,13 +23,19 @@ android {
     buildFeatures {
         buildConfig = true
     }
+    testOptions {
+        unitTests.all {
+            useTestNG()
+        }
+    }
 }
 
 dependencies {
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     implementation "androidx.browser:browser:$androidxBrowserVersion"
     implementation project(':capacitor-android')
-    testImplementation "junit:junit:$junitVersion"
+    // Not JUnit: its licence, the EPL, is not one this project takes on.
+    testImplementation "org.testng:testng:$testngVersion"
 }
 
 apply from: 'capacitor.build.gradle'
