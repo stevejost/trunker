@@ -30,6 +30,7 @@ pub mod server;
 pub mod session;
 pub mod socket;
 pub mod state;
+pub mod store;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
