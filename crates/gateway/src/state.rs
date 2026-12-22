@@ -361,6 +361,11 @@ impl Gateway {
         self.engine = None;
     }
 
+    /// Whether client `id` is still connected.
+    pub fn is_connected(&self, id: ClientId) -> bool {
+        self.clients.contains_key(&id)
+    }
+
     /// Number of connected clients.
     pub fn client_count(&self) -> usize {
         self.clients.len()

@@ -3,8 +3,10 @@
 //! one at a time, as some stop it. The others make do with one that is
 //! down. Subjects and settings are made up.
 
+use std::io;
 use std::net::TcpListener;
 use std::process;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
@@ -406,9 +408,92 @@ fn a_save_sent_just_before_leaving_is_stored() {
     let _engine = setup.engine(&hello(false));
     let (mut stays, _) = setup.signed_in(&key, "user-1");
     let (mut leaves, _) = setup.signed_in(&key, "user-1");
-    leaves.send_command(&put(0, json!("last edit")));
+    leaves.send_command(&put(0, json!("an edit")));
+    leaves.send_command(&Command::ProfileGet);
+    leaves.send_command(&put(1, json!("last edit")));
     leaves.socket.close(None).unwrap();
-    assert_eq!(stays.event(), profile(1, json!("last edit")));
+    assert_eq!(stays.event(), profile(1, json!("an edit")));
+    assert_eq!(stays.event(), profile(2, json!("last edit")));
+    setup.gateway.shutdown();
+}
+
+/// A TCP proxy in front of the database, to break its connections without
+/// the server noticing before it has finished what it was asked.
+struct Proxy {
+    url: String,
+    connections: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Proxy {
+    fn new(database: &Database) -> Self {
+        let (credentials, rest) = database.url.split_once('@').unwrap();
+        let (server, path) = rest.split_once('/').unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(Mutex::new(Vec::new()));
+        let (accepted, server) = (Arc::clone(&connections), server.to_owned());
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                let client = client.unwrap();
+                let server = TcpStream::connect(&server).unwrap();
+                accepted.lock().unwrap().push(client.try_clone().unwrap());
+                for (from, to) in [(&client, &server), (&server, &client)] {
+                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    thread::spawn(move || {
+                        let _ = io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(Shutdown::Write);
+                    });
+                }
+            }
+        });
+        Self {
+            url: format!("{credentials}@localhost:{port}/{path}"),
+            connections,
+        }
+    }
+
+    /// Break the connections made so far; new ones work.
+    fn cut(&self) {
+        for connection in self.connections.lock().unwrap().drain(..) {
+            connection.shutdown(Shutdown::Both).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: run tools/gateway_store_tests.py"]
+fn a_save_whose_answer_was_lost_reaches_the_other_connections() {
+    let database = Database::new();
+    let proxy = Proxy::new(&database);
+    let key = SigningKey::ec("k");
+    let setup = setup_with_store(&key, &proxy.url);
+    let _engine = setup.engine(&hello(false));
+    let (mut saver, _) = setup.signed_in(&key, "user-1");
+    let (mut other, _) = setup.signed_in(&key, "user-1");
+    // Saves take a second, in which the connection breaks.
+    database.sql(
+        "CREATE FUNCTION wait() RETURNS trigger LANGUAGE plpgsql
+         AS 'BEGIN PERFORM pg_sleep(1); RETURN NULL; END';
+         CREATE TRIGGER wait AFTER INSERT ON profiles EXECUTE FUNCTION wait()",
+    );
+    saver.send_command(&put(0, json!("edit")));
+    let deadline = Instant::now() + TIMEOUT;
+    let sleeping = "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'";
+    while database.sql(sleeping) != "1" {
+        assert!(Instant::now() < deadline, "the save never started");
+    }
+    proxy.cut();
+    assert!(retry(&saver.event()), "the answer was lost");
+
+    // The first answers may come before the save is stored.
+    while saver.ask(&Command::ProfileGet) != profile(1, json!("edit")) {
+        assert!(Instant::now() < deadline, "the save was not stored");
+        thread::sleep(QUIET);
+    }
+    assert_eq!(other.event(), profile(1, json!("edit")), "pushed");
+    // Once is enough.
+    assert_eq!(saver.ask(&Command::ProfileGet), profile(1, json!("edit")));
+    assert!(other.hears_nothing());
     setup.gateway.shutdown();
 }
 

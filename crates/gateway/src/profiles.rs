@@ -14,10 +14,15 @@
 //! **Bounds.** A client may have [`MAX_QUEUED_CALLS`] commands waiting for
 //! the store and send [`RATE_LIMIT`] per [`RATE_WINDOW`]; more are refused
 //! in their turn. One that goes on without reading the refusals until
-//! [`MAX_QUEUED_JOBS`] wait is hung up on. The thread ends once the client
-//! has gone and what it had queued is done, so its last save is not lost.
+//! [`MAX_QUEUED_JOBS`] wait is hung up on.
+//!
+//! The thread outlives its connection to finish the saves it had queued,
+//! so the last one is not lost, but does nothing else and gives up at the
+//! first the store fails. As reconnecting makes a new thread, there may be
+//! only [`MAX_WORKERS`] in all; past that, signing in is put off.
 
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,7 +32,7 @@ use serde_json::Value;
 use trunker_wire::{Event, Profile, Role};
 
 use crate::socket::Reply;
-use crate::state::{ClientId, Gateway};
+use crate::state::{ClientId, Gateway, MAX_CLIENTS};
 use crate::store::{CALL_TIMEOUT, PutOutcome, Store, StoreError};
 use crate::{event_frame, lock};
 
@@ -48,6 +53,43 @@ const RATE_LIMIT: u32 = 10;
 
 /// See [`RATE_LIMIT`].
 const RATE_WINDOW: Duration = Duration::from_secs(10);
+
+/// Most profile threads at once: one for every client, and as many again
+/// that finish the saves of clients who have gone.
+const MAX_WORKERS: usize = 2 * MAX_CLIENTS;
+
+/// The profile store, and how many profile threads use it.
+pub struct SharedStore {
+    store: Store,
+    workers: AtomicUsize,
+}
+
+impl SharedStore {
+    /// `store`, with no threads yet.
+    pub fn new(store: Store) -> Self {
+        Self {
+            store,
+            workers: AtomicUsize::new(0),
+        }
+    }
+
+    /// A place for one more profile thread, or `None` if there are
+    /// [`MAX_WORKERS`].
+    pub fn slot(self: &Arc<Self>) -> Option<WorkerSlot> {
+        // Counted first; dropping the slot uncounts it.
+        let slot = WorkerSlot(Arc::clone(self));
+        (self.workers.fetch_add(1, Ordering::Relaxed) < MAX_WORKERS).then_some(slot)
+    }
+}
+
+/// A profile thread's place, given back when dropped.
+pub struct WorkerSlot(Arc<SharedStore>);
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        self.0.workers.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Counts what a connection asks for in windows of [`RATE_WINDOW`].
 struct RateLimit {
@@ -139,8 +181,8 @@ impl ProfileQueue {
 
 /// What a client's profile thread works with.
 pub struct ProfileWorker {
-    /// The profile store.
-    pub store: Arc<Store>,
+    /// Its place among the threads that use the profile store.
+    pub slot: WorkerSlot,
     /// The gateway's state.
     pub gateway: Arc<Mutex<Gateway>>,
     /// The client.
@@ -149,13 +191,20 @@ pub struct ProfileWorker {
     pub peer: String,
     /// The client's user, for as long as it is connected.
     pub subject: String,
+    /// The lowest version a save was based on that may have been stored
+    /// without an answer, so that nobody was told of it.
+    pub unconfirmed_base: Option<u64>,
 }
 
 impl ProfileWorker {
+    fn store(&self) -> &Store {
+        &self.slot.0.store
+    }
+
     /// Sign the client in for the first time, waiting up to
     /// [`ROLE_TIMEOUT`] for its stored role, and start its thread. The
     /// caller may wait: until this is done the client gets no calls.
-    pub fn start(self, known_role: Role) -> io::Result<ProfileQueue> {
+    pub fn start(mut self, known_role: Role) -> io::Result<ProfileQueue> {
         self.sign_in(known_role);
         let (jobs, queue) = bounded(MAX_QUEUED_JOBS);
         thread::Builder::new()
@@ -169,16 +218,23 @@ impl ProfileWorker {
         })
     }
 
-    /// Do the client's jobs until it has gone and none are left.
-    fn run(&self, queue: &Receiver<Job>) {
+    /// Do the client's jobs until it has gone and none are left. Once it
+    /// has gone only saves matter, until the store fails one.
+    fn run(&mut self, queue: &Receiver<Job>) {
         for job in queue {
+            let connected = lock(&self.gateway).is_connected(self.id);
             match job {
-                Job::SignIn(known_role) => self.sign_in(known_role),
-                Job::Get => self.get(),
                 Job::Put {
                     base_version,
                     settings,
-                } => self.put(base_version, settings),
+                } => {
+                    if !self.put(base_version, settings) && !connected {
+                        return;
+                    }
+                }
+                _ if !connected => {}
+                Job::SignIn(known_role) => self.sign_in(known_role),
+                Job::Get => self.get(),
                 Job::Refuse => self.fail("too many requests; try again later".into(), true),
             }
         }
@@ -189,7 +245,7 @@ impl ProfileWorker {
     /// does not answer.
     fn sign_in(&self, known_role: Role) {
         // Asked for an admin too, as this adds a new user.
-        let role = match self.store.sign_in(&self.subject, ROLE_TIMEOUT) {
+        let role = match self.store().sign_in(&self.subject, ROLE_TIMEOUT) {
             Ok(stored) if known_role != Role::Admin => stored,
             Ok(_) => known_role,
             Err(error) => {
@@ -201,22 +257,24 @@ impl ProfileWorker {
         lock(&self.gateway).sign_in(self.id, &self.subject, role);
     }
 
-    fn get(&self) {
-        match self.store.profile(&self.subject) {
-            Ok(profile) => self.reply(&Event::Profile(profile)),
+    fn get(&mut self) {
+        match self.store().profile(&self.subject) {
+            Ok(stored) => self.reply_stored(stored),
             Err(error) => self.store_failed("your settings cannot be read now", &error),
         }
     }
 
-    fn put(&self, base_version: u64, settings: Value) {
+    /// Save `settings`. False if the store failed, which is not when it
+    /// refuses the settings or finds a conflict.
+    fn put(&mut self, base_version: u64, settings: Value) -> bool {
         let save = || {
-            self.store
+            self.store()
                 .put_profile(&self.subject, base_version, settings.clone())
         };
         let outcome = match save() {
             // They signed in while the database was down.
             Err(StoreError::UnknownUser) => self
-                .store
+                .store()
                 .sign_in(&self.subject, CALL_TIMEOUT)
                 .and_then(|_| save()),
             outcome => outcome,
@@ -224,12 +282,43 @@ impl ProfileWorker {
         match outcome {
             Ok(PutOutcome::Saved(version)) => {
                 self.reply(&Event::ProfileSaved { version });
-                if let Some(frame) = event_frame(&Event::Profile(Profile { version, settings })) {
-                    lock(&self.gateway).push_profile(self.id, &self.subject, &frame);
-                }
+                self.push(&Event::Profile(Profile { version, settings }));
+                true
             }
-            Ok(PutOutcome::Conflict(stored)) => self.reply(&Event::Profile(stored)),
-            Err(error) => self.store_failed("your settings may not have been saved", &error),
+            Ok(PutOutcome::Conflict(stored)) => {
+                self.reply_stored(stored);
+                true
+            }
+            Err(error) => {
+                if matches!(error, StoreError::Timeout | StoreError::Interrupted(_)) {
+                    let base = self.unconfirmed_base.unwrap_or(base_version);
+                    self.unconfirmed_base = Some(base.min(base_version));
+                }
+                self.store_failed("your settings may not have been saved", &error);
+                is_settings_fault(&error)
+            }
+        }
+    }
+
+    /// Tell the client what is stored. If that may be a save of its own
+    /// that got no answer, the user's other connections learn of it now:
+    /// the client has no reason to save it again.
+    fn reply_stored(&mut self, stored: Profile) {
+        let push = self
+            .unconfirmed_base
+            .is_some_and(|base| stored.version > base);
+        let event = Event::Profile(stored);
+        self.reply(&event);
+        if push {
+            self.push(&event);
+        }
+    }
+
+    /// Send the stored profile to the user's other connections.
+    fn push(&mut self, profile: &Event) {
+        self.unconfirmed_base = None;
+        if let Some(frame) = event_frame(profile) {
+            lock(&self.gateway).push_profile(self.id, &self.subject, &frame);
         }
     }
 
@@ -237,11 +326,10 @@ impl ProfileWorker {
     /// fault, or else `what`.
     fn store_failed(&self, what: &str, error: &StoreError) {
         tracing::warn!(peer = self.peer, %error, "a profile request failed");
-        match error {
-            StoreError::SettingsTooLarge { .. } | StoreError::NulCharacter => {
-                self.fail(error.to_string(), false);
-            }
-            _ => self.fail(format!("{what}; try again later"), true),
+        if is_settings_fault(error) {
+            self.fail(error.to_string(), false);
+        } else {
+            self.fail(format!("{what}; try again later"), true);
         }
     }
 
@@ -256,9 +344,28 @@ impl ProfileWorker {
     }
 }
 
+/// Whether the settings cannot be stored, however often it is tried.
+fn is_settings_fault(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::SettingsTooLarge { .. } | StoreError::NulCharacter
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_slot_is_free_again_once_dropped() {
+        let store = Store::new("postgres://gateway@localhost/db?sslmode=disable").unwrap();
+        let shared = Arc::new(SharedStore::new(store));
+        let mut slots: Vec<_> = (0..MAX_WORKERS).map(|_| shared.slot().unwrap()).collect();
+        assert!(shared.slot().is_none());
+        assert!(shared.slot().is_none(), "a refusal takes no place");
+        slots.pop();
+        assert!(shared.slot().is_some());
+    }
 
     #[test]
     fn a_rate_limit_counts_per_window() {
