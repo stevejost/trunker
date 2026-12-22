@@ -77,6 +77,12 @@ impl SignIn {
 
     /// Check a token, which must be for the same user as the one before,
     /// if any. An error is the reason for the client.
+    ///
+    /// The connection waits meanwhile, its queue included. That matters
+    /// only for a token signed with a key the gateway has yet to fetch: if
+    /// the provider is slow and many calls are up, the queue can fill and
+    /// the client is dropped, and has to reconnect. Accepted, as it takes a
+    /// new key between two hourly refreshes.
     fn accept(&mut self, token: &str, peer: &str) -> Result<&User, &'static str> {
         let user = self.verifier.verify(token).map_err(|refusal| {
             tracing::warn!(peer, %refusal, "sign-in refused");
@@ -148,8 +154,9 @@ impl Protocol for ClientSession {
         match frame.kind {
             FrameKind::Command => match frame.json::<Command>(FrameKind::Command) {
                 Ok(command) => return self.command(command),
-                // Not the error, which may quote a token.
-                Err(_) => tracing::warn!(peer, "ignoring a malformed command"),
+                // Not the error, which may quote a token; and only for
+                // debugging, as anyone can send these without end.
+                Err(_) => tracing::debug!(peer, "ignoring a malformed command"),
             },
             FrameKind::Heartbeat | FrameKind::Unknown(_) => {}
             kind => {
@@ -188,5 +195,104 @@ fn wire_frame(message: Message, peer: &str) -> Option<(Frame, SharedFrame)> {
             tracing::warn!(peer, %error, "a malformed frame; disconnecting");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    use crossbeam_channel::{Receiver, bounded};
+    use trunker_wire::{AudioFormat, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, write_frame};
+
+    use super::*;
+    use crate::auth::{AuthConfig, FetchError};
+    use crate::encode;
+    use crate::state::Outlet;
+    use crate::tokens::{AUDIENCE, ISSUER};
+
+    /// Collects what is logged.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A connection's outgoing side, and the queue it fills.
+    fn outlet() -> (Outlet, Receiver<SharedFrame>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (sender, queue) = bounded(8);
+        let outlet = Outlet {
+            peer: "peer".into(),
+            sender,
+            socket: TcpStream::connect(listener.local_addr().unwrap()).unwrap(),
+        };
+        (outlet, queue)
+    }
+
+    /// A client that has connected and not signed in.
+    fn client() -> ClientSession {
+        let hello = Hello {
+            protocol: PROTOCOL_NAME.into(),
+            version: PROTOCOL_VERSION,
+            audio: AudioFormat::v1(),
+            systems: Vec::new(),
+        };
+        let bytes = encode(FrameKind::Hello, &hello).unwrap();
+        let mut gateway = Gateway::default();
+        let engine = gateway.engine_connected(outlet().0);
+        assert!(gateway.engine_frame(engine, &Frame::from_message(&bytes).unwrap(), bytes));
+        let (outlet, _queue) = outlet();
+        let id = gateway.add_client(outlet, None).unwrap();
+        let config = AuthConfig {
+            issuer: ISSUER.into(),
+            client_id: "app".into(),
+            audience: AUDIENCE.into(),
+            admin_subjects: Vec::new(),
+        };
+        let fetch = Box::new(|_: &str| Err(FetchError::Status(503)));
+        ClientSession {
+            gateway: Arc::new(Mutex::new(gateway)),
+            id,
+            peer: "peer".into(),
+            sign_in: Some(SignIn::new(Arc::new(Verifier::new(config, fetch).unwrap()))),
+        }
+    }
+
+    fn message(kind: FrameKind, payload: &[u8]) -> Message {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, kind, payload).unwrap();
+        Message::binary(bytes)
+    }
+
+    #[test]
+    fn malformed_commands_do_not_fill_the_log() {
+        let mut client = client();
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..100 {
+                let reply = client.receive(message(FrameKind::Command, b"{"));
+                assert_eq!(reply, Reply::Continue);
+            }
+            assert_eq!(lock(&log.0).len(), 0);
+            // A frame that ends the connection is still logged.
+            let reply = client.receive(message(FrameKind::Hello, b"{}"));
+            assert_eq!(reply, Reply::Close);
+            assert_ne!(lock(&log.0).len(), 0);
+        });
     }
 }
