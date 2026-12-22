@@ -63,8 +63,8 @@ trunker-gateway --listen 192.168.1.10:7360 --engine-credential-file engine.key \
 - `--oidc-audience`: what tokens must carry in `aud`. Apps ask for it as
   `resource` (RFC 8707). It names this gateway and is never fetched.
 - `--admin-subject`: the `sub` of an admin; repeat it for more. Everyone
-  else who signs in is a listener. Roles stored on the gateway come later
-  (#260).
+  else who signs in is a listener, unless the database below says
+  otherwise.
 
 The first three go together. `GET /auth/config` hands them to the apps, so
 none is a secret.
@@ -96,6 +96,66 @@ a token names an unknown one, at most once a minute. If the provider is
 down the gateway keeps the keys it has. The log says why a token was
 refused; the client is told only that it was. Tokens and subjects are never
 logged.
+
+## Roles and profiles
+
+With a PostgreSQL database the gateway keeps, for each user who signs in,
+a role and a profile: the settings their clients share (#260). It stores
+the provider's subject, the role and the settings with a version, and
+nothing else about a person. Without a database, or without signing in,
+profile commands are answered `unsupported`.
+
+```bash
+# A database for this machine only, its data in a named volume.
+umask 077; password=$(openssl rand -hex 24)
+echo "POSTGRES_PASSWORD=$password" > postgres.env
+echo "postgres://trunker:$password@localhost:5432/trunker" > database.url
+docker run --detach --name trunker-postgres --restart unless-stopped \
+    --publish 127.0.0.1:5432:5432 --volume trunker-postgres:/var/lib/postgresql \
+    --env-file postgres.env --env POSTGRES_USER=trunker postgres:18-alpine
+
+trunker-gateway ... --oidc-issuer ... --database-url-file database.url
+```
+
+- **The URL** holds a password, so it comes from `--database-url-file` or
+  the `TRUNKER_DATABASE_URL` environment variable, never from the command
+  line, and is never logged. An empty variable counts as not set. For a database on another machine add
+  `?sslmode=require`: the certificate and host name are then verified. The
+  default, `prefer`, falls back to plain text.
+- **The schema** is made and migrated by the gateway itself, when it
+  connects. A schema from a newer gateway is refused.
+- **Roles:** a user's first sign-in records them as a `listener`. An
+  `--admin-subject` is always an admin, whatever is stored, and is recorded
+  as a listener too, so without the option they are one. There is no screen
+  for roles yet; change one in the database:
+
+  ```bash
+  docker exec trunker-postgres psql -U trunker \
+      -c "UPDATE users SET role = 'operator' WHERE subject = 'SUBJECT'"
+  ```
+
+  The roles are `listener`, `operator` and `admin`. A change counts from
+  the user's next token, which connected clients send before the old one
+  expires.
+- **Backups** are `pg_dump`'s job; the gateway makes none:
+
+  ```bash
+  docker exec trunker-postgres pg_dump -U trunker trunker > trunker-profiles.sql
+  ```
+
+**When the database is down,** calls and audio go on as if nothing
+happened, and so does signing in:
+- The gateway starts without it, with a warning, and connects when it can:
+  after a power cut the two may come up in any order, and the calls should
+  not wait for the profiles. Only what waiting cannot mend stops the start:
+  a URL that cannot be read or names no host, or a schema from a newer gateway. A database
+  that accepts connections but never answers delays the start by 8 s.
+- A user who signs in, or sends a fresh token, waits at most 2 s for their
+  stored role. Then they get the one known without it: admin for an
+  `--admin-subject`, otherwise listener, never a higher one. The stored
+  role returns with their next token.
+- `profile_get` and `profile_put` are answered `profile_failed` with
+  `retry` true, within about 8 s each.
 
 ## The engine link
 
@@ -154,9 +214,21 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
 - **Origins:** without signing in, a browser page must come from the
   gateway's own origin. With it, any origin may connect: the token is in
   a message, never something the browser adds by itself.
-- **Reserved commands:** `profile_get` and `profile_put` are answered
-  `unsupported` until #260, and so is `authenticate` where there is no
-  signing in.
+- **Profiles**, for signed-in clients of a gateway with a database:
+  `profile_get` is answered `profile`; `profile_put` is answered
+  `profile_saved`, or `profile` with what is stored when it was based on
+  another version. After a save the user's other connections get
+  `profile`. If the database stored a save but its answer was lost, they
+  get it when the saver next reads the profile or conflicts with it on the
+  same connection; if the saver leaves instead, they see it only when they
+  next ask, save or reconnect. `profile_failed` says why not, and whether trying again may
+  help. A client's answers come in the order of its commands, which is how
+  it tells what a `profile_failed` is about. Each client's store calls have
+  a thread of their own, so a slow database never holds up its audio. When
+  a client leaves, the saves it had queued are still made, up to the first
+  that the database fails; the rest is dropped.
+- **Unsupported commands:** `profile_get` and `profile_put` without a
+  database, and `authenticate` where there is no signing in.
 - **Not relayed:** the signal debugger's feed (`/wire/signal` is `404`,
   and `signal_subscribe` is refused `not_enabled`), and any event type or
   frame kind newer than the gateway: it relays only what it can vet, so a
@@ -174,6 +246,10 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
 | Request head | 16 KiB, 5 s |
 | Message from a peer | one frame, at most 64 KiB |
 | Investigations awaiting the engine | 64 |
+| Settings in a profile | 60 KiB of JSON |
+| Profile commands | 10 per 10 s and connection, 4 waiting for the database; more get `profile_failed`. A client with 64 waiting, refused ones included, is closed (1013) |
+| Threads for store calls | 128: one per client, and those finishing the saves of clients who left; at the limit signing in is put off (1013) |
+| Fresh tokens, with a database | 10 per 10 s and connection; more close it (1013) |
 | Signing in | 10 s after connecting; clients doing so count towards the 64 |
 | Silent peer | dropped after 30 s (pinged every 10 s) |
 
@@ -190,3 +266,9 @@ reconnect.
 `tests/gateway.rs`, which runs the gateway in process against a fake
 engine and wire clients on loopback. Tokens are signed with keys the tests
 generate, for a fake provider; no network is needed.
+
+`python3 tools/gateway_store_tests.py` runs the tests that need a database,
+marked `#[ignore]`: `src/store.rs` and `tests/gateway/profiles.rs`. It
+starts a PostgreSQL container of its own, which some of the tests stop and
+start, and removes it at the end. It needs Docker and the
+`postgres:18-alpine` image.

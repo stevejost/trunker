@@ -7,15 +7,17 @@
 //! A client's session also signs it in (#204): it checks each
 //! `authenticate` token on the connection's own thread, without the
 //! gateway's lock, and ends the connection when no token comes in time or
-//! the last one expires.
+//! the last one expires. Where there is a profile store, the stored role
+//! and the profile commands go through [`crate::profiles`].
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use trunker_wire::{Command, Event, Frame, FrameKind};
+use trunker_wire::{Command, Event, Frame, FrameKind, Role};
 use tungstenite::Message;
 
 use crate::auth::{Refusal, User, Verifier};
+use crate::profiles::{ProfileQueue, ProfileWorker, SharedStore};
 use crate::socket::{Protocol, Reply};
 use crate::state::{ClientId, EngineId, Gateway, unix_millis};
 use crate::{SharedFrame, event_frame, lock};
@@ -70,16 +72,22 @@ pub struct SignIn {
     connected: Instant,
     /// The user of the last token accepted.
     user: Option<User>,
+    /// Users' roles and profiles, if they are kept.
+    store: Option<Arc<SharedStore>>,
+    /// Set at the first sign-in where there is a store.
+    profiles: Option<ProfileQueue>,
 }
 
 impl SignIn {
     /// The state of a client that connects now, to be checked by
     /// `verifier`.
-    pub fn new(verifier: Arc<Verifier>) -> Self {
+    pub fn new(verifier: Arc<Verifier>, store: Option<Arc<SharedStore>>) -> Self {
         Self {
             verifier,
             connected: Instant::now(),
             user: None,
+            store,
+            profiles: None,
         }
     }
 
@@ -125,21 +133,73 @@ impl SignIn {
 impl ClientSession {
     /// Apply a command.
     fn command(&mut self, command: Command) -> Reply {
-        match (command, &mut self.sign_in) {
-            (Command::Authenticate { token }, Some(sign_in)) => {
-                match sign_in.accept(&token, &self.peer).map(|user| user.role) {
-                    Ok(role) => lock(&self.gateway).sign_in(self.id, role),
-                    Err(NotAccepted::Refused(reason)) => {
-                        return self.finish(&Event::AuthFailed {
-                            reason: reason.into(),
-                        });
+        let Some(sign_in) = &mut self.sign_in else {
+            lock(&self.gateway).client_command(self.id, command);
+            return Reply::Continue;
+        };
+        match (command, &mut sign_in.profiles) {
+            (Command::Authenticate { token }, _) => match sign_in.accept(&token, &self.peer) {
+                Ok(user) => {
+                    let (subject, role) = (user.subject.clone(), user.role);
+                    self.signed_in(subject, role)
+                }
+                Err(NotAccepted::Refused(reason)) => self.finish(&Event::AuthFailed {
+                    reason: reason.into(),
+                }),
+                Err(NotAccepted::Unchecked) => Reply::HangUp,
+            },
+            (Command::ProfileGet, Some(profiles)) => profiles.get(),
+            (
+                Command::ProfilePut {
+                    base_version,
+                    settings,
+                },
+                Some(profiles),
+            ) => profiles.put(base_version, settings),
+            (command, _) => {
+                lock(&self.gateway).client_command(self.id, command);
+                Reply::Continue
+            }
+        }
+    }
+
+    /// A token for `subject` was accepted; `role` is what is known of
+    /// their role without the store.
+    fn signed_in(&mut self, subject: String, role: Role) -> Reply {
+        let Some(sign_in) = &mut self.sign_in else {
+            return Reply::Continue;
+        };
+        match (&mut sign_in.profiles, &sign_in.store) {
+            (Some(profiles), _) => profiles.sign_in_again(role),
+            (None, Some(store)) => {
+                let Some(slot) = store.slot() else {
+                    tracing::warn!(peer = self.peer, "too many profile threads; not signing in");
+                    return Reply::HangUp;
+                };
+                let worker = ProfileWorker {
+                    slot,
+                    gateway: Arc::clone(&self.gateway),
+                    id: self.id,
+                    peer: self.peer.clone(),
+                    subject,
+                    unconfirmed_base: None,
+                };
+                match worker.start(role) {
+                    Ok(profiles) => {
+                        sign_in.profiles = Some(profiles);
+                        Reply::Continue
                     }
-                    Err(NotAccepted::Unchecked) => return Reply::HangUp,
+                    Err(error) => {
+                        tracing::warn!(peer = self.peer, %error, "cannot start a profile thread");
+                        Reply::HangUp
+                    }
                 }
             }
-            (command, _) => lock(&self.gateway).client_command(self.id, command),
+            (None, None) => {
+                lock(&self.gateway).sign_in(self.id, &subject, role);
+                Reply::Continue
+            }
         }
-        Reply::Continue
     }
 
     /// End the connection with `event`. The client is forgotten first, so
@@ -214,6 +274,8 @@ fn wire_frame(message: Message, peer: &str) -> Option<(Frame, SharedFrame)> {
 mod tests {
     use std::io::{self, Write};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
 
     use crossbeam_channel::{Receiver, bounded};
     use trunker_wire::{AudioFormat, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, write_frame};
@@ -222,6 +284,7 @@ mod tests {
     use crate::auth::{AuthConfig, FetchError};
     use crate::encode;
     use crate::state::Outlet;
+    use crate::store::Store;
     use crate::tokens::{AUDIENCE, ISSUER, SigningKey, claims};
 
     /// Collects what is logged.
@@ -251,8 +314,8 @@ mod tests {
         (outlet, queue)
     }
 
-    /// A client that has connected and not signed in.
-    fn client() -> ClientSession {
+    /// A gateway state whose engine has said hello.
+    fn greeted_gateway() -> Gateway {
         let hello = Hello {
             protocol: PROTOCOL_NAME.into(),
             version: PROTOCOL_VERSION,
@@ -263,6 +326,12 @@ mod tests {
         let mut gateway = Gateway::default();
         let engine = gateway.engine_connected(outlet().0);
         assert!(gateway.engine_frame(engine, &Frame::from_message(&bytes).unwrap(), bytes));
+        gateway
+    }
+
+    /// A client that has connected and not signed in.
+    fn client() -> ClientSession {
+        let mut gateway = greeted_gateway();
         let (outlet, _queue) = outlet();
         let id = gateway.add_client(outlet, None).unwrap();
         let config = AuthConfig {
@@ -276,7 +345,10 @@ mod tests {
             gateway: Arc::new(Mutex::new(gateway)),
             id,
             peer: "peer".into(),
-            sign_in: Some(SignIn::new(Arc::new(Verifier::new(config, fetch).unwrap()))),
+            sign_in: Some(SignIn::new(
+                Arc::new(Verifier::new(config, fetch).unwrap()),
+                None,
+            )),
         }
     }
 
@@ -284,6 +356,91 @@ mod tests {
         let mut bytes = Vec::new();
         write_frame(&mut bytes, kind, payload).unwrap();
         Message::binary(bytes)
+    }
+
+    #[test]
+    fn a_saved_profile_is_pushed_to_the_users_other_connections_alone() {
+        let mut gateway = greeted_gateway();
+        let mut connect = |subject: Option<&str>| {
+            let (outlet, queue) = outlet();
+            let id = gateway.add_client(outlet, None).unwrap();
+            if let Some(subject) = subject {
+                gateway.sign_in(id, subject, Role::Listener);
+            }
+            while queue.try_recv().is_ok() {}
+            (id, queue)
+        };
+        let (saver, saver_queue) = connect(Some("user-1"));
+        let (_, same_user) = connect(Some("user-1"));
+        let (_, other_user) = connect(Some("user-2"));
+        let (_, not_signed_in) = connect(None);
+        let frame = event_frame(&Event::ProfileSaved { version: 1 }).unwrap();
+        gateway.push_profile(saver, "user-1", &frame);
+        assert_eq!(same_user.try_recv().unwrap(), frame);
+        for queue in [saver_queue, other_user, not_signed_in] {
+            assert!(queue.try_recv().is_err());
+        }
+
+        // One that does not read is dropped, and holds nobody up.
+        for _ in 0..=same_user.capacity().unwrap() {
+            gateway.push_profile(saver, "user-1", &frame);
+        }
+        assert_eq!(gateway.client_count(), 3);
+    }
+
+    /// A store whose database closes every connection, and the count of
+    /// those.
+    fn broken_store() -> (Arc<SharedStore>, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&connections);
+        thread::spawn(move || {
+            for _connection in listener.incoming() {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let url = format!("postgres://gateway@{address}/db?sslmode=disable");
+        let store = SharedStore::new(Store::new(&url).unwrap());
+        (Arc::new(store), connections)
+    }
+
+    #[test]
+    fn a_client_that_has_gone_costs_a_broken_database_one_more_call() {
+        let (store, connections) = broken_store();
+        let mut client = client();
+        client.sign_in.as_mut().unwrap().store = Some(Arc::clone(&store));
+        lock(&client.gateway).remove_client(client.id);
+        let reply = client.signed_in("user-1".into(), Role::Listener);
+        assert_eq!(reply, Reply::Continue);
+        let mut profiles = client.sign_in.take().unwrap().profiles.unwrap();
+        profiles.get();
+        for _ in 0..3 {
+            profiles.put(0, "last edit".into());
+        }
+        drop(profiles);
+        // Its thread holds the only other reference to the store.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&store) > 1 {
+            assert!(Instant::now() < deadline, "the thread goes on");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let calls = connections.load(Ordering::SeqCst);
+        assert_eq!(calls, 2, "signing in and the first save");
+    }
+
+    #[test]
+    fn signing_in_is_put_off_while_there_are_too_many_profile_threads() {
+        let (store, connections) = broken_store();
+        let mut client = client();
+        client.sign_in.as_mut().unwrap().store = Some(Arc::clone(&store));
+        let slots: Vec<_> = std::iter::from_fn(|| store.slot()).collect();
+        let reply = client.signed_in("user-1".into(), Role::Listener);
+        assert_eq!(reply, Reply::HangUp);
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+        drop(slots);
+        let reply = client.signed_in("user-1".into(), Role::Listener);
+        assert_eq!(reply, Reply::Continue);
     }
 
     #[test]

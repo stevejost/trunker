@@ -19,9 +19,11 @@ use crate::app::AppFiles;
 use crate::auth::{Verifier, keep_keys_fresh};
 use crate::http::{self, Peer, Route, Status};
 use crate::lock;
+use crate::profiles::SharedStore;
 use crate::session::{ClientSession, EngineSession, SignIn};
 use crate::socket::{self, PeerStream};
 use crate::state::{CLIENT_QUEUE_FRAMES, ClientRefusal, ENGINE_QUEUE_FRAMES, Gateway, Outlet};
+use crate::store::Store;
 
 /// How long a connection may take to send its request head, and the
 /// longest any socket write may block before the peer is dropped.
@@ -74,6 +76,9 @@ pub struct GatewayConfig {
     pub app: AppFiles,
     /// Checks clients' access tokens; `None` lets everyone on the LAN in.
     pub auth: Option<Verifier>,
+    /// Users' roles and profiles (#260), used only with `auth`; `None`
+    /// keeps neither.
+    pub store: Option<Store>,
 }
 
 /// A running gateway.
@@ -98,6 +103,7 @@ struct Shared {
 /// Signing in, where it is needed.
 struct Auth {
     verifier: Arc<Verifier>,
+    store: Option<Arc<SharedStore>>,
     /// The body of `GET /auth/config`.
     client_config: String,
 }
@@ -115,7 +121,9 @@ pub fn start(config: GatewayConfig) -> Result<RunningGateway, StartError> {
     let listener = TcpListener::bind(address).map_err(listen_error)?;
     let accept_listener = listener.try_clone().map_err(listen_error)?;
     let state = Arc::new(Mutex::new(Gateway::default()));
+    let store = config.store.map(|store| Arc::new(SharedStore::new(store)));
     let auth = config.auth.map(|verifier| Auth {
+        store,
         client_config: verifier.client_config(),
         verifier: Arc::new(verifier),
     });
@@ -365,7 +373,7 @@ fn start_client(
     let sign_in = shared
         .auth
         .as_ref()
-        .map(|auth| SignIn::new(Arc::clone(&auth.verifier)));
+        .map(|auth| SignIn::new(Arc::clone(&auth.verifier), auth.store.clone()));
     // Without signing in, everyone on the LAN may do everything.
     let role = sign_in.is_none().then_some(Role::Admin);
     // Refused if the engine's hello changed since the request, or the

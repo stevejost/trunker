@@ -13,6 +13,7 @@ use tokens::{AUDIENCE, FakeProvider, ISSUER, SigningKey, claims};
 use trunker_gateway::app::AppFiles;
 use trunker_gateway::auth::{AuthConfig, FetchError, LEEWAY_S, Verifier};
 use trunker_gateway::session::SIGN_IN_TIMEOUT;
+use trunker_gateway::store::Store;
 use trunker_gateway::{GatewayConfig, RunningGateway, lock, start};
 use trunker_wire::engine_link::EngineCredential;
 use trunker_wire::{
@@ -23,6 +24,8 @@ use trunker_wire::{
 use tungstenite::client::IntoClientRequest;
 use tungstenite::{Message, WebSocket};
 
+#[path = "gateway/profiles.rs"]
+mod profiles;
 #[path = "support/tokens.rs"]
 mod tokens;
 
@@ -52,11 +55,16 @@ struct Setup {
 }
 
 fn setup() -> Setup {
-    setup_with(None)
+    setup_with(None, None)
 }
 
 /// A gateway whose clients sign in with tokens signed by `key`.
 fn setup_with_sign_in(key: &SigningKey) -> Setup {
+    setup_with(Some(verifier(key)), None)
+}
+
+/// Accepts tokens signed by `key`; `admin-1` is an admin.
+fn verifier(key: &SigningKey) -> Verifier {
     let provider = FakeProvider::with(&[key]);
     let fetch = move |url: &str| {
         let provider: &Arc<FakeProvider> = &provider;
@@ -68,16 +76,17 @@ fn setup_with_sign_in(key: &SigningKey) -> Setup {
         audience: AUDIENCE.into(),
         admin_subjects: vec!["admin-1".into()],
     };
-    setup_with(Some(Verifier::new(config, Box::new(fetch)).unwrap()))
+    Verifier::new(config, Box::new(fetch)).unwrap()
 }
 
-fn setup_with(auth: Option<Verifier>) -> Setup {
+fn setup_with(auth: Option<Verifier>, store: Option<Store>) -> Setup {
     let credential = throwaway_credential();
     let gateway = start(GatewayConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         credential: credential.clone(),
         app: AppFiles::default(),
         auth,
+        store,
     })
     .unwrap();
     let address = gateway.local_addr().unwrap();
@@ -692,6 +701,7 @@ fn a_public_or_every_interface_address_is_refused() {
             credential: throwaway_credential(),
             app: AppFiles::default(),
             auth: None,
+            store: None,
         });
         assert!(refused.is_err(), "{address}");
     }
