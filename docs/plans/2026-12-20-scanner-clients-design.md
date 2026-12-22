@@ -606,7 +606,7 @@ Three things can stop it, and each has one answer:
 | What stops it | Answer |
 |---|---|
 | Chromium freezes a page that has been hidden and silent for a minute, and a scanner is silent between calls. This is most likely what ended the Chrome tab trials (#286). | While it plays, the WebView does not pass on that its window is hidden (`ScannerWebView`). |
-| Android freezes or ends an app in the background, and Doze cuts its network. | A `mediaPlayback` foreground service, started by the Start audio tap. |
+| Android freezes or ends an app in the background, and Doze cuts its network. | A `mediaPlayback` foreground service, started when the app connects, in sight. |
 | The processor sleeps: Web Audio closes the sound device after 30 s of silence. | The service holds a wake lock. |
 
 - **The session says "playing" through silences and reconnects.** Android

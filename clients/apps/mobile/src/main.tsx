@@ -18,7 +18,7 @@ import { changeServer } from "./change-server.ts";
 import { Footer } from "./components/Footer.tsx";
 import { ServerScreen } from "./components/ServerScreen.tsx";
 import { BEAT_MS, Heart } from "./diagnostics.ts";
-import { Lifecycle, nowPlayingText } from "./lifecycle.ts";
+import { Lifecycle, nowPlayingText, playWhenConnected } from "./lifecycle.ts";
 import { native } from "./native.ts";
 import { nativeFetch } from "./native-fetch.ts";
 import { checkConfig, parseServer, saveServer, savedServer } from "./server.ts";
@@ -63,9 +63,12 @@ async function join(app: StartedApp, output: BackgroundOutput, redirectUri: stri
     audio: output.state,
     samples: output.source.take(),
   }));
+  // The app's WebView needs no tap before sound, unlike a browser.
+  const play = playWhenConnected(scanner, () => document.visibilityState === "visible");
   scanner.subscribe(() => {
     heart.wire(scanner.status.state);
     lifecycle.changed();
+    play();
   });
   setInterval(() => {
     void native.beat(heart.beat());

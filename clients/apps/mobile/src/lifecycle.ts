@@ -21,6 +21,23 @@ export function nowPlayingText(store: ScannerStore): NowPlaying {
   return { title, text: state === "idle" ? (systemName ?? "") : dept, muted };
 }
 
+/**
+ * Start the audio by itself, once `store` is connected and `seen`: Android
+ * lets the media service start only then. Call the result after every
+ * change. Once per run of the app and once per sign-in, so that Stop on the
+ * lock screen stays stopped.
+ */
+export function playWhenConnected(store: ScannerStore, seen: () => boolean): () => void {
+  let started = false;
+  return () => {
+    const { state } = store.status;
+    if (state === "signed_out") started = false;
+    if (started || state !== "open" || !seen()) return;
+    started = true;
+    void store.startAudio();
+  };
+}
+
 export class Lifecycle {
   readonly #store: ScannerStore;
   readonly #output: BackgroundOutput;

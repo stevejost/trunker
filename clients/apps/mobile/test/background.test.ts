@@ -12,7 +12,7 @@ import { ScannerStore } from "@trunker/scanner-web/scanner/store.ts";
 import { FakeSocket, FakeTimers, eventMessage, helloMessage, sentCommands } from "../../../packages/client-core/test/fakes.ts";
 import { BackgroundOutput, CountingSource } from "../src/background-output.ts";
 import type { SoundOutput } from "../src/background-output.ts";
-import { Lifecycle, nowPlayingText } from "../src/lifecycle.ts";
+import { Lifecycle, nowPlayingText, playWhenConnected } from "../src/lifecycle.ts";
 import type { NowPlaying, StopReason } from "../src/native.ts";
 
 const UNIT = 7_654_321;
@@ -87,7 +87,7 @@ function rig(options: { signedOut?: boolean; user?: string } = {}) {
     socket?.receive(helloMessage([{ name: "Synthetic" }]));
     return socket;
   };
-  return { store, output, lifecycle, timers, sound, service, calls, shown, sockets, open, signIn: () => (token = true) };
+  return { store, output, lifecycle, timers, sound, service, calls, shown, sockets, open, signIn: () => (token = true), signOut: () => (token = false) };
 }
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -250,6 +250,56 @@ describe("Lifecycle", () => {
     store.start();
     await settle();
     assert.equal(sockets.length, 1);
+  });
+});
+
+describe("playWhenConnected", () => {
+  it("starts once connected and seen, and not again after Stop", async () => {
+    const { store, lifecycle, calls, open } = rig();
+    let seen = false;
+    const play = playWhenConnected(store, () => seen);
+    store.subscribe(play);
+    seen = true;
+    play();
+    assert.deepEqual(calls, [], "not connected");
+    seen = false;
+    const socket = open();
+    assert.deepEqual(calls, [], "not seen");
+    seen = true;
+    play();
+    await settle();
+    assert.deepEqual(calls, ["start"]);
+    assert.equal(store.output.running, true);
+    await lifecycle.serviceStopped();
+    socket?.serverClose(1006);
+    store.retryNow();
+    open();
+    await settle();
+    assert.equal(store.status.state, "open");
+    assert.deepEqual(calls, ["start"]);
+  });
+
+  it("starts again after the next sign-in", async () => {
+    const { store, calls, open, signIn, signOut } = rig({ signedOut: true });
+    store.subscribe(playWhenConnected(store, () => true));
+    await settle();
+    assert.equal(store.status.state, "signed_out");
+    const enter = async () => {
+      signIn();
+      store.stop();
+      store.start();
+      await settle();
+      open()?.receive(eventMessage({ type: "signed_in", role: "listener" }));
+      await settle();
+    };
+    await enter();
+    assert.deepEqual(calls, ["start"]);
+    signOut();
+    store.signedOut();
+    await settle();
+    assert.equal(store.output.running, false);
+    await enter();
+    assert.equal(calls.filter((call) => call === "start").length, 2);
   });
 });
 

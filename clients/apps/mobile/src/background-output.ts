@@ -24,6 +24,8 @@ export type BackgroundOutputOptions = {
 };
 
 export class BackgroundOutput implements Output {
+  /** Shown beside Start audio: the app starts by itself, so it is off only before that or after a stop. */
+  readonly offText = "Audio is off.";
   /** Whether the media service runs. */
   playing = false;
   /** What the sound card pulls from. */

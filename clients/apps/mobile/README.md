@@ -61,8 +61,8 @@ stays a public one with PKCE; the app needs no allowed origins.
 
 ## Try it on the phone
 
-1. Enter the server, sign in, Start audio. Lock the phone, unplugged, for 35
-   minutes with quiet stretches. Then open Diagnostics, at the bottom of the
+1. Enter the server and sign in: it plays by itself. Lock the phone,
+   unplugged, for 35 minutes with quiet stretches. Then open Diagnostics, at the bottom of the
    page: it says what happened.
 2. The same on cellular; then walk out of Wi-Fi's reach while it plays.
 3. While it plays: a phone call, a navigation prompt, unplugged headphones,

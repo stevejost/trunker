@@ -18,6 +18,8 @@ export interface Output {
   readonly running: boolean;
   /** The level of what was rendered, for the meter. */
   readonly peaks: PeakHold;
+  /** What to say while it is off; by default, that browsers need a click. */
+  readonly offText?: string;
   start(): Promise<void>;
   setGain(volume: number, muted: boolean): void;
 }
