@@ -26,10 +26,10 @@ use trunker_wire::{
     HEARTBEAT_INTERVAL_MS, Hello, InspectState, InvestigateBuffer, InvestigateInfo,
     InvestigateReply, Knob, KnobKind, KnobScale, KnobSet, KnobValue, LogEntry, LogKind,
     LoopProfile, LoopReadouts, PROTOCOL_NAME, PROTOCOL_VERSION, Patch, Profile, ReceiverStrip,
-    ShadowCompare, ShadowInspect, ShadowSession, ShadowState, SignalData, SignalEvent, SignalInfo,
-    SignalInspect, SignalModulation, SignalRefusal, SignalTable, SignalWindow, SpectrumAxis,
-    SpectrumRow, SyncReadout, SyncState, SystemInfo, TalkgroupInfo, Talkgroups, Target,
-    write_frame,
+    Role, ShadowCompare, ShadowInspect, ShadowSession, ShadowState, SignalData, SignalEvent,
+    SignalInfo, SignalInspect, SignalModulation, SignalRefusal, SignalTable, SignalWindow,
+    SpectrumAxis, SpectrumRow, SyncReadout, SyncState, SystemInfo, TalkgroupInfo, Talkgroups,
+    Target, write_frame,
 };
 
 /// Set to regenerate the fixtures instead of checking them.
@@ -223,6 +223,12 @@ fn events() -> Vec<Fixture> {
             "event_unsupported",
             Event::Unsupported {
                 command: "authenticate".into(),
+            },
+        ),
+        event(
+            "event_signed_in",
+            Event::SignedIn {
+                role: Role::Listener,
             },
         ),
         event(

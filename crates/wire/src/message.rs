@@ -363,6 +363,14 @@ pub enum Event {
         command: String,
     },
     /// Reserved for the gateway (#204); no server sends it yet. The token
+    /// of an `authenticate` was accepted; to its sender alone, before
+    /// anything else that needs signing in. Sent again for each fresh
+    /// token.
+    SignedIn {
+        /// What the user may do.
+        role: crate::Role,
+    },
+    /// Reserved for the gateway (#204); no server sends it yet. The token
     /// of an `authenticate` was refused; the server closes the connection
     /// after it.
     AuthFailed {

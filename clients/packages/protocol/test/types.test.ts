@@ -96,6 +96,7 @@ const events: Record<string, Event> = {
     reason: "a save of talkgroup 200 is already in progress",
   },
   "event_unsupported.bin": { type: "unsupported", command: "authenticate" },
+  "event_signed_in.bin": { type: "signed_in", role: "listener" },
   "event_auth_failed.bin": { type: "auth_failed", reason: "token signature does not verify" },
   "event_auth_expired.bin": { type: "auth_expired" },
   "event_profile.bin": { type: "profile", version: 3, settings },

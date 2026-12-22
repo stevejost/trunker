@@ -232,6 +232,7 @@ describe("forward compatibility", () => {
         case "talkgroups":
         case "investigate_reply":
         case "unsupported":
+        case "signed_in":
         case "auth_failed":
         case "auth_expired":
         case "profile":

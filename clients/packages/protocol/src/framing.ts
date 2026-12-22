@@ -86,6 +86,7 @@ const KNOWN_EVENT_TYPES: Record<Event["type"], true> = {
   talkgroups: true,
   investigate_reply: true,
   unsupported: true,
+  signed_in: true,
   auth_failed: true,
   auth_expired: true,
   profile: true,
