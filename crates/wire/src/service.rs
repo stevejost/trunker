@@ -274,6 +274,11 @@ mod tests {
                 version: 3,
                 settings: json!({"scan_lists": ["Sheriff"]}),
             }),
+            Event::ProfileSaved { version: 4 },
+            Event::ProfileFailed {
+                reason: "try again later".into(),
+                retry: true,
+            },
             Event::Unsupported {
                 command: "authenticate".into(),
             },

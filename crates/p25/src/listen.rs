@@ -455,6 +455,8 @@ fn handle_event(
             | Event::AuthFailed { .. }
             | Event::AuthExpired
             | Event::Profile(_)
+            | Event::ProfileSaved { .. }
+            | Event::ProfileFailed { .. }
             | Event::Unknown,
         ) => {}
         Err(error) => tracing::warn!(%error, "ignoring malformed event"),

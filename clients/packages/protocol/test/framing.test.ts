@@ -236,6 +236,8 @@ describe("forward compatibility", () => {
         case "auth_failed":
         case "auth_expired":
         case "profile":
+        case "profile_saved":
+        case "profile_failed":
           labels.push(event.type);
           break;
         default: {
