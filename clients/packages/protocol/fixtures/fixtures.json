@@ -277,6 +277,16 @@
       }
     },
     {
+      "file": "event_signed_in.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 43,
+      "message": {
+        "role": "listener",
+        "type": "signed_in"
+      }
+    },
+    {
       "file": "event_auth_failed.bin",
       "kind": "event",
       "kind_byte": 2,

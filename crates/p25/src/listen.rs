@@ -451,6 +451,7 @@ fn handle_event(
             | Event::Talkgroups(_)
             | Event::InvestigateReply(_)
             | Event::Unsupported { .. }
+            | Event::SignedIn { .. }
             | Event::AuthFailed { .. }
             | Event::AuthExpired
             | Event::Profile(_)

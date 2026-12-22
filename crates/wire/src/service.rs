@@ -109,6 +109,24 @@ pub struct InvestigateReply {
     pub reason: Option<String>,
 }
 
+/// What a signed-in user may do, held by the gateway and never read from
+/// the token (reserved for #204).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Calls and audio.
+    Listener,
+    /// A listener who also edits shared settings.
+    Operator,
+    /// Everything, the signal page and raw IQ included.
+    Admin,
+    /// A role this version does not know; treat it as a listener.
+    #[serde(other)]
+    #[cfg_attr(test, ts(skip))]
+    Unknown,
+}
+
 /// A user's profile (reserved for #260; no server sends it yet, and its
 /// shape may change before one does): settings that follow the user
 /// across devices.
@@ -247,6 +265,7 @@ mod tests {
             Event::Talkgroups(talkgroups()),
             Event::InvestigateReply(accepted()),
             Event::InvestigateReply(refused()),
+            Event::SignedIn { role: Role::Admin },
             Event::AuthFailed {
                 reason: "token expired".into(),
             },

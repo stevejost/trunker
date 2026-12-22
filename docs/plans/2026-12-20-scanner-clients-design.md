@@ -229,8 +229,26 @@ variant, which older peers skip, so the protocol version stays 1:
 - **Reserved, not implemented:** `authenticate { token }` (#204),
   `profile_get` and `profile_put { base_version, settings }` (#260); an
   engine answers each with an `unsupported { command }` event to the
-  sender. The gateway's `auth_failed { reason }`, `auth_expired` and
-  `profile { version, settings }` events are defined but never sent yet.
+  sender. The gateway's `signed_in { role }`, `auth_failed { reason }`,
+  `auth_expired` and `profile { version, settings }` events are defined but
+  never sent yet.
+- **Signing in to a gateway (#204, the contract):**
+  - `GET /auth/config` answers `{ "issuer", "client_id", "resource" }` when
+    the server needs signing in, readable from any origin; `404` means it
+    does not (an engine, or a gateway on a LAN without auth). The client
+    finds the provider's endpoints from the issuer's
+    `/.well-known/openid-configuration` and sends `resource` with its
+    authorization and token requests.
+  - After the upgrade a gateway that needs signing in sends the hello
+    alone. The client sends `authenticate { token }` within 10 s; the
+    gateway answers `signed_in { role }`, then the talkgroup table and the
+    replay, as it greets a client without auth.
+  - The client sends a fresh token on the open connection before the old
+    one expires, for the same user; each is answered `signed_in`.
+  - `auth_failed` or `auth_expired` comes just before the gateway closes
+    the connection. The client gets a new token before it reconnects.
+  - The access token is in the wire message only: never in a URL, a
+    cookie or a log.
   Replies (`investigate_reply`, `unsupported`, `profile`) go to one client;
   every other event still goes to every client.
 

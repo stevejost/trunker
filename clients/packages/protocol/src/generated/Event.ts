@@ -6,6 +6,7 @@ import type { Frequency } from "./Frequency.ts";
 import type { InvestigateReply } from "./InvestigateReply.ts";
 import type { Patch } from "./Patch.ts";
 import type { Profile } from "./Profile.ts";
+import type { Role } from "./Role.ts";
 import type { TalkgroupId } from "./TalkgroupId.ts";
 import type { Talkgroups } from "./Talkgroups.ts";
 import type { TimestampMs } from "./TimestampMs.ts";
@@ -108,7 +109,11 @@ timestamp_ms: TimestampMs, } | { "type": "patch_started" } & Patch | { "type": "
 /**
  * The command's `type`.
  */
-command: string, } | { "type": "auth_failed", 
+command: string, } | { "type": "signed_in", 
+/**
+ * What the user may do.
+ */
+role: Role, } | { "type": "auth_failed", 
 /**
  * Why, in words for the user.
  */

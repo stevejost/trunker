@@ -31,6 +31,7 @@ export type * from "./LoopReadouts.ts";
 export type * from "./Patch.ts";
 export type * from "./Profile.ts";
 export type * from "./ReceiverStrip.ts";
+export type * from "./Role.ts";
 export type * from "./ShadowCompare.ts";
 export type * from "./ShadowInspect.ts";
 export type * from "./ShadowSession.ts";
