@@ -69,6 +69,12 @@ export class AudioOutput {
     this.#onState();
   }
 
+  /** Suspend the context: silence, and nothing is pulled, until the next `start`. */
+  async stop(): Promise<void> {
+    await this.#context?.suspend();
+    this.#onState();
+  }
+
   /** Output gain: `volume` (0 to 1), or silence when `muted`. Ramped, so it never clicks. */
   setGain(volume: number, muted: boolean): void {
     const gain = muted ? 0 : volume;

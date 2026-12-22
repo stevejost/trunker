@@ -189,6 +189,12 @@ export class ScannerStore {
     this.session.connection.retryNow();
   }
 
+  /** Drop the connection and open another: the phone moved to another network, where the old one is dead. */
+  reconnect(): void {
+    this.session.connection.stop();
+    this.session.connection.start();
+  }
+
   /** The user signed out: it ends at the sign-in panel, with nothing of theirs left here. */
   signedOut(): void {
     this.session.signedOut();
