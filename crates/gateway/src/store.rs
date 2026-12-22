@@ -10,14 +10,16 @@
 //! synchronous wrapper `postgres`: that one waits without limit, even when
 //! dropped, for a server that accepts a connection and then goes silent.
 //! Here a call runs on the caller's own thread under one deadline
-//! ([`CALL_TIMEOUT`]), waiting its turn included.
+//! ([`CALL_TIMEOUT`], or a shorter one for signing in), waiting its turn
+//! included.
 //!
 //! **Database restarts.** The connection is checked before each call and
 //! replaced if it is dead or silent; one whose call was cut off is never
 //! used again. So nothing is ever retried: a call that breaks halfway fails
 //! with [`StoreError::Interrupted`] or [`StoreError::Timeout`], as a write
 //! may or may not have been applied. The caller reads the profile to find
-//! out.
+//! out. The schema is checked, and brought up to date, on every new
+//! connection, so a gateway can start before its database does.
 //!
 //! **TLS** follows the URL's `sslmode`: `disable`, `prefer` (the default;
 //! falls back to plain text if the server has no TLS) or `require`.
@@ -56,8 +58,7 @@ const FRAME_RESERVE_BYTES: usize = 4 * 1024;
 /// gives them back, so that a profile always fits one wire frame.
 pub const MAX_SETTINGS_BYTES: usize = MAX_FRAME_LENGTH as usize - FRAME_RESERVE_BYTES;
 
-/// Longest a caller waits for any call, connecting included. It is under
-/// the 10 s a client has to sign in.
+/// Longest a caller waits for a profile call, connecting included.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Longest wait for a TCP connection to one of the database's addresses.
@@ -100,7 +101,7 @@ pub enum StoreError {
     #[error("lost the database connection during the call: {0}")]
     Interrupted(String),
     /// No answer in time. A write may or may not have been applied.
-    #[error("no answer from the database within {} s", CALL_TIMEOUT.as_secs())]
+    #[error("no answer from the database in time")]
     Timeout,
     /// The server refused a statement, which had no effect.
     #[error("the database refused a statement: SQLSTATE {0}")]
@@ -130,7 +131,7 @@ pub enum StoreError {
     /// PostgreSQL's `jsonb` cannot store the NUL character.
     #[error("the settings contain a NUL character (\\u0000), which cannot be stored")]
     NulCharacter,
-    /// A profile needs its user first: see [`Store::set_role`].
+    /// A profile needs its user first: see [`Store::sign_in`].
     #[error("cannot save a profile for a user without a role")]
     UnknownUser,
     /// [`Role::Unknown`] is for reading newer messages, not for storing.
@@ -221,11 +222,11 @@ pub struct Store {
 }
 
 impl Store {
-    /// Connect to the database at `url` and bring its schema up to date.
-    pub fn open(url: &str) -> Result<Self, StoreError> {
+    /// The store in the database at `url`. Connects only when first used.
+    pub fn new(url: &str) -> Result<Self, StoreError> {
         let mut config: Config = url.parse().map_err(|_| StoreError::InvalidUrl)?;
         config.connect_timeout(CONNECT_TIMEOUT);
-        let store = Self {
+        Ok(Self {
             runtime: runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -233,14 +234,20 @@ impl Store {
             tls: tls_connector(config.get_ssl_mode())?,
             config,
             connection: Mutex::new(None),
-        };
-        store.call(migrate)?;
-        Ok(store)
+        })
+    }
+
+    /// Connect now, which brings the schema up to date, to find out at
+    /// start-up whether the store works.
+    pub fn check(&self) -> Result<(), StoreError> {
+        self.call(CALL_TIMEOUT, async |_| Ok(()))
     }
 
     /// The user's profile; version 0 with null settings if none is saved.
     pub fn profile(&self, subject: &str) -> Result<Profile, StoreError> {
-        self.call(async |client| read_profile(client, subject).await)
+        self.call(CALL_TIMEOUT, async |client| {
+            read_profile(client, subject).await
+        })
     }
 
     /// Save `settings` if the stored version is still `base_version` (0 if
@@ -253,19 +260,36 @@ impl Store {
         settings: Value,
     ) -> Result<PutOutcome, StoreError> {
         check_settings(&settings)?;
-        self.call(async |client| write_profile(client, subject, base_version, &settings).await)
+        self.call(CALL_TIMEOUT, async |client| {
+            write_profile(client, subject, base_version, &settings).await
+        })
     }
 
     /// The user's role, or `None` for a user the store does not know.
     pub fn role(&self, subject: &str) -> Result<Option<Role>, StoreError> {
-        self.call(async |client| {
+        self.call(CALL_TIMEOUT, async |client| {
+            read_role(client, subject).await
+        })
+    }
+
+    /// The role of a user who signs in; one the store does not know is
+    /// added as a listener. Waits at most `limit`.
+    pub fn sign_in(&self, subject: &str, limit: Duration) -> Result<Role, StoreError> {
+        self.call(limit, async |client| {
+            if let Some(role) = read_role(client, subject).await? {
+                return Ok(role);
+            }
+            // The update changes nothing: it returns the role of a user
+            // someone else has added since.
             let row = client
-                .query_opt(
-                    "SELECT role FROM users WHERE subject = $1",
-                    &[&Redacted(subject)],
+                .query_one(
+                    "INSERT INTO users (subject, role) VALUES ($1, $2)
+                     ON CONFLICT (subject) DO UPDATE SET role = users.role
+                     RETURNING role",
+                    &[&Redacted(subject), &role_name(Role::Listener)?],
                 )
                 .await?;
-            row.map(|row| role_from_name(column(&row, 0)?)).transpose()
+            role_from_name(column(&row, 0)?)
         })
     }
 
@@ -273,7 +297,7 @@ impl Store {
     /// them.
     pub fn set_role(&self, subject: &str, role: Role) -> Result<(), StoreError> {
         let name = role_name(role)?;
-        self.call(async |client| {
+        self.call(CALL_TIMEOUT, async |client| {
             client
                 .execute(
                     "INSERT INTO users (subject, role) VALUES ($1, $2)
@@ -286,23 +310,28 @@ impl Store {
     }
 
     /// Run `work` on a connection that worked a moment ago, a new one if
-    /// need be, for at most [`CALL_TIMEOUT`] in all.
+    /// need be, for at most `limit` in all.
     fn call<T>(
         &self,
+        limit: Duration,
         work: impl AsyncFnOnce(&mut Client) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let call = async {
             let mut slot = self.connection.lock().await;
             let mut connection = match slot.take() {
                 Some(connection) if connection.is_usable().await => connection,
-                _ => Connection::open(&self.config, &self.tls).await?,
+                _ => {
+                    let mut connection = Connection::open(&self.config, &self.tls).await?;
+                    migrate(&mut connection.client).await?;
+                    connection
+                }
             };
             let result = work(&mut connection.client).await;
             *slot = Some(connection);
             result
         };
         self.runtime
-            .block_on(async { timeout(CALL_TIMEOUT, call).await })
+            .block_on(async { timeout(limit, call).await })
             .unwrap_or(Err(StoreError::Timeout))
     }
 }
@@ -410,6 +439,16 @@ async fn migrate(client: &mut Client) -> Result<(), StoreError> {
         return Err(StoreError::NewerSchema { found, supported });
     }
     Ok(transaction.commit().await?)
+}
+
+async fn read_role(client: &Client, subject: &str) -> Result<Option<Role>, StoreError> {
+    let row = client
+        .query_opt(
+            "SELECT role FROM users WHERE subject = $1",
+            &[&Redacted(subject)],
+        )
+        .await?;
+    row.map(|row| role_from_name(column(&row, 0)?)).transpose()
 }
 
 async fn read_profile(client: &mut Client, subject: &str) -> Result<Profile, StoreError> {
@@ -568,6 +607,13 @@ mod tests {
     const USER: &str = "user_test_1";
     const OTHER_USER: &str = "user_test_2";
 
+    /// A store whose database has been reached.
+    fn open_store(url: &str) -> Result<Store, StoreError> {
+        let store = Store::new(url)?;
+        store.check()?;
+        Ok(store)
+    }
+
     /// A schema of its own in the test database, dropped with this value.
     struct TestSchema {
         name: String,
@@ -601,7 +647,7 @@ mod tests {
         }
 
         fn store(&self) -> Store {
-            Store::open(&self.url).unwrap()
+            open_store(&self.url).unwrap()
         }
 
         /// Drop the store's connections from the server's side.
@@ -797,7 +843,7 @@ mod tests {
             "postgres://gateway:hunter2@localhost/db?sslmode=hunter2",
             "hunter2",
         ] {
-            let error = Store::open(url).err().unwrap();
+            let error = open_store(url).err().unwrap();
             assert!(matches!(error, StoreError::InvalidUrl), "{error}");
             assert_hides(&error, "hunter2");
         }
@@ -810,7 +856,7 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let error = Store::open(&format!("postgres://gateway:hunter2@{address}/db"))
+        let error = open_store(&format!("postgres://gateway:hunter2@{address}/db"))
             .err()
             .unwrap();
         assert!(matches!(error, StoreError::Unavailable(_)), "{error}");
@@ -823,7 +869,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let started = Instant::now();
-        let error = Store::open(&format!("postgres://gateway:hunter2@{address}/db"))
+        let error = open_store(&format!("postgres://gateway:hunter2@{address}/db"))
             .err()
             .unwrap();
         assert!(matches!(error, StoreError::Timeout), "{error}");
@@ -992,6 +1038,20 @@ mod tests {
 
     #[test]
     #[ignore = "needs PostgreSQL: run tools/gateway_store_tests.py"]
+    fn signing_in_adds_a_listener_and_keeps_a_stored_role() {
+        let schema = TestSchema::new();
+        let store = schema.store();
+        for _ in 0..2 {
+            assert_eq!(store.sign_in(USER, CALL_TIMEOUT).unwrap(), Role::Listener);
+        }
+        assert_eq!(store.role(USER).unwrap(), Some(Role::Listener));
+        store.set_role(USER, Role::Operator).unwrap();
+        assert_eq!(store.sign_in(USER, CALL_TIMEOUT).unwrap(), Role::Operator);
+        assert_eq!(store.role(OTHER_USER).unwrap(), None);
+    }
+
+    #[test]
+    #[ignore = "needs PostgreSQL: run tools/gateway_store_tests.py"]
     fn a_profile_needs_a_known_user() {
         let schema = TestSchema::new();
         let store = schema.store();
@@ -1035,7 +1095,7 @@ mod tests {
             .admin
             .execute("INSERT INTO schema_migrations (version) VALUES (999)", &[])
             .unwrap();
-        let error = Store::open(&schema.url).err().unwrap();
+        let error = open_store(&schema.url).err().unwrap();
         assert_eq!(
             error.to_string(),
             "the database schema is version 999, but this gateway knows only up to 1"
@@ -1051,7 +1111,7 @@ mod tests {
             for _ in 0..4 {
                 scope.spawn(|| {
                     barrier.wait();
-                    Store::open(url).unwrap()
+                    open_store(url).unwrap()
                 });
             }
         });
@@ -1108,7 +1168,7 @@ mod tests {
     fn a_connection_that_went_silent_is_replaced_within_the_call() {
         let schema = TestSchema::new();
         let proxy = Proxy::new(&schema);
-        let store = Store::open(&proxy.url).unwrap();
+        let store = open_store(&proxy.url).unwrap();
         proxy.silence_existing();
         assert_eq!(store.role(USER).unwrap(), None);
         assert_eq!(proxy.accepted.load(Ordering::SeqCst), 2);
@@ -1119,7 +1179,7 @@ mod tests {
     fn the_store_recovers_from_a_server_that_was_silent() {
         let mut schema = TestSchema::new();
         let proxy = Proxy::new(&schema);
-        let store = Store::open(&proxy.url).unwrap();
+        let store = open_store(&proxy.url).unwrap();
         store.set_role(USER, Role::Listener).unwrap();
 
         // Silent in the middle of a statement.
@@ -1178,7 +1238,7 @@ mod tests {
         let password = "hunter2";
         let (credentials, address) = schema.url.split_once('@').unwrap();
         let (user, _) = credentials.rsplit_once(':').unwrap();
-        let error = Store::open(&format!("{user}:{password}@{address}"))
+        let error = open_store(&format!("{user}:{password}@{address}"))
             .err()
             .unwrap();
         let invalid_password = SqlState::INVALID_PASSWORD.code();
@@ -1193,7 +1253,7 @@ mod tests {
         let schema = TestSchema::new();
         assert!(schema.url.contains("sslmode=require"), "a TLS test server");
         let url = schema.url.replace("@localhost:", "@127.0.0.1:");
-        let error = Store::open(&url).err().unwrap();
+        let error = open_store(&url).err().unwrap();
         assert!(matches!(error, StoreError::Unavailable(_)), "{error}");
         assert!(error.to_string().contains("certificate"), "{error}");
     }
