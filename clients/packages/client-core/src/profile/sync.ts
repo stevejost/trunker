@@ -59,6 +59,8 @@ export type ProfileStatus =
 
 /** The device's copy of one system's settings. */
 type Copy = {
+  /** Names this copy in the ids of its saves, whichever tab sends them. */
+  tag: string;
   /** The profile's version `base` is from. */
   version: number;
   /** The settings as last known to be stored; null before the first profile. */
@@ -133,7 +135,7 @@ export class ProfileSync {
     this.#options = options;
     this.#key = PROFILE_PREFIX + JSON.stringify([options.server, options.user]);
     const device = deviceSettings(options.storage, options.system);
-    this.#copy = { version: 0, base: null, save: null, lost: false, device, mine: device, sent: [], before: null, renumbered: [] };
+    this.#copy = { tag: options.random().toString(36).slice(2, 10), version: 0, base: null, save: null, lost: false, device, mine: device, sent: [], before: null, renumbered: [] };
     this.#copy = this.#read();
     this.#shown = this.#copy.mine;
     this.#followed = this.#copy.renumbered.length;
@@ -284,16 +286,20 @@ export class ProfileSync {
     } else {
       const known = this.#profile.saves;
       const own = copy.sent.filter(({ id }) => known.includes(id)).sort((a, b) => known.indexOf(a.id) - known.indexOf(b.id))[0];
-      const follows = own !== undefined || (copy.save !== null && known.includes(copy.save));
+      // Tabs can overwrite each other's `sent` when they store at the same
+      // moment. The save right after the copy's version, by this copy, still
+      // tells that what is new in it was made here, and by nobody else.
+      const direct = own === undefined && version === copy.version + 1 && known[0]?.startsWith(`${copy.tag}-`) === true;
+      const follows = own !== undefined || direct || (copy.save !== null && known.includes(copy.save));
       const whole = follows ? null : this.#restored(copy, copy.base, theirs, version, known.length);
-      const { settings, saved, renumbered } = mergeSettings(own?.settings ?? copy.base, copy.mine, whole?.settings ?? theirs, this.#options.now(), whole?.renumbered);
+      const { settings, saved, renumbered } = mergeSettings(own?.settings ?? copy.base, copy.mine, whole?.settings ?? theirs, this.#options.now(), whole?.renumbered, direct);
       const lost = whole !== null && !sameSettings(whole.settings, whole.saved);
       // A new version decides every save sent; the same one says nothing.
       const sent = version === copy.version ? copy.sent : [];
       // Restored under new ids, it is not what other devices know that save as.
       const lostSave = whole?.renumbered.size === 0 ? copy.save : null;
       const save = lost ? lostSave : (known[0] ?? null);
-      this.#write({ version, base: saved, save, lost, device: null, mine: settings, sent, before: own === undefined ? copy.before : null, renumbered: [...copy.renumbered, ...renumbered] });
+      this.#write({ tag: copy.tag, version, base: saved, save, lost, device: null, mine: settings, sent, before: own === undefined && !direct ? copy.before : null, renumbered: [...copy.renumbered, ...renumbered] });
       this.#show(settings, this.#newIds());
     }
     this.#saveIn(SAVE_DELAY_MS);
@@ -356,7 +362,7 @@ export class ProfileSync {
       }
     }
     const { settings, saved, renumbered } = mergeApart(base, copy.mine, theirs, now());
-    const written = this.#write({ version, base: saved, save, lost: false, device: null, mine: settings, sent: [], before, renumbered: [...copy.renumbered, ...renumbered] });
+    const written = this.#write({ tag: copy.tag, version, base: saved, save, lost: false, device: null, mine: settings, sent: [], before, renumbered: [...copy.renumbered, ...renumbered] });
     if (written && kept) clearDevice(storage, system);
     this.#show(settings, this.#newIds());
   }
@@ -423,7 +429,7 @@ export class ProfileSync {
     if (copy.base === null || !isUnsaved(copy, now())) return;
     this.#commands += 1;
     const settings = withoutExpired(copy.mine, now());
-    const id = copy.sent.find((other) => sameSettings(other.settings, settings))?.id ?? random().toString(36).slice(2, 12);
+    const id = copy.sent.find((other) => sameSettings(other.settings, settings))?.id ?? `${copy.tag}-${random().toString(36).slice(2, 12)}`;
     // What was lost is in this again, for the other devices that knew it.
     const saves = copy.lost && copy.save !== null ? [copy.save, ...this.#profile.saves.filter((other) => other !== copy.save)] : this.#profile.saves;
     const profile = writeProfile({ ...this.#profile, saves }, system, settings, id);
@@ -540,11 +546,11 @@ function parseJson(text: string | null): Fields {
 /** A stored copy; null when there is none that can be read. */
 function parseCopy(value: unknown): Copy | null {
   if (value === undefined) return null;
-  const { version, base, save, lost, device, mine, sent, before, renumbered } = fields(value);
+  const { tag, version, base, save, lost, device, mine, sent, before, renumbered } = fields(value);
   const settings = systemSettingsFrom(mine);
   const from = base === null ? null : systemSettingsFrom(base);
   const own = base === null ? systemSettingsFrom(device) : null;
-  if (settings === null || !Number.isSafeInteger(version) || (from === null && own === null)) return null;
+  if (typeof tag !== "string" || settings === null || !Number.isSafeInteger(version) || (from === null && own === null)) return null;
   const saves = (Array.isArray(sent) ? sent : []).flatMap((save) => {
     const { id, settings } = fields(save);
     const read = systemSettingsFrom(settings);
@@ -552,5 +558,5 @@ function parseCopy(value: unknown): Copy | null {
   });
   const ids = (Array.isArray(renumbered) ? renumbered : []).map(strings).filter((pair): pair is [string, string] => pair.length === 2);
   const id = typeof save === "string" ? save : null;
-  return { version: version as number, base: from, save: id, lost: lost === true, device: own, mine: settings, sent: saves, before: typeof before === "string" ? before : null, renumbered: ids };
+  return { tag, version: version as number, base: from, save: id, lost: lost === true, device: own, mine: settings, sent: saves, before: typeof before === "string" ? before : null, renumbered: ids };
 }

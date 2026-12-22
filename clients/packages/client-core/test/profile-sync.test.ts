@@ -381,6 +381,25 @@ describe("what a browser had, at the first sign-in", () => {
   }
 });
 
+describe("two tabs that store at the same moment", () => {
+  it("keep one of a new list, when the note of its save is overwritten", async () => {
+    const { online, timers, wait } = rig();
+    const browser = new Browser();
+    const [first, second, other] = [await online(browser), await online(browser), await online(new Browser())];
+    list(first, "A");
+    timers.advance(SAVE_DELAY_MS);
+    first.take(); // stored; the other tab hears of it before this one does
+    // What the second tab's write leaves when it read before the save.
+    const copies = JSON.parse(browser.storage.get(copyKey())!) as Record<string, { sent: unknown[] }>;
+    assert.equal(copies[SYSTEM]!.sent.length, 1);
+    copies[SYSTEM]!.sent = [];
+    browser.storage.set(copyKey(), JSON.stringify(copies));
+    second.receive();
+    wait();
+    assert.deepEqual([first.lists, second.lists, other.lists], [["A"], ["A"], ["A"]]);
+  });
+});
+
 describe("signing out", () => {
   it("waits for a save under way, and then for what came after it", async () => {
     const { gateway, online, timers, wait } = rig();

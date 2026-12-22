@@ -33,11 +33,12 @@ export type Merged = {
 
 /**
  * Merge the edits from `base` to `mine` into `theirs`. `renamed` are ids of
- * `base` that `theirs` has under new ones already.
+ * `base` that `theirs` has under new ones already. `shared` says that every
+ * id `theirs` made since `base` was made by `mine`, and names the same thing.
  */
-export function mergeSettings(base: SystemSettings, mine: SystemSettings, theirs: SystemSettings, now: number, renamed: Renumbered = new Map()): Merged {
+export function mergeSettings(base: SystemSettings, mine: SystemSettings, theirs: SystemSettings, now: number, renamed: Renumbered = new Map(), shared = false): Merged {
   const [b, m, t] = [withoutExpired(base, now), withoutExpired(mine, now), withoutExpired(theirs, now)];
-  const made = newNumbers(b.library, m.library, t.library);
+  const made = shared ? new Map<string, string>() : newNumbers(b.library, m.library, t.library);
   // Those of `mine` first: applied one after the other, no id changes twice.
   const renumbered = new Map([...made, ...[...renamed].filter(([from]) => !made.has(from))]);
   const own = renumber(m.library, renumbered);
