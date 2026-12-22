@@ -10,7 +10,7 @@ has no TLS and no limits per user yet (#259), so an access token crosses
 the LAN in clear. It listens only on a loopback or LAN address, refuses
 `0.0.0.0`, `::` and public addresses, and says so at start-up. Do not put
 it in front of the internet, through a proxy or otherwise, until those
-land.
+land; a TLS proxy that admits the LAN only is fine.
 
 ## Running it on a LAN
 
@@ -41,6 +41,26 @@ never logged.
 Without `--app-dir` the gateway serves no pages, only `/engine` and
 `/wire`; the scanner-web dev server can then proxy to it
 (`TRUNKER_WEB=192.168.1.10:7360 pnpm -C clients/apps/scanner-web dev`).
+
+## In a container
+
+The `Dockerfile` at the top of the repository builds the gateway with the
+web app in it; the radio stays with `p25` on its own machine.
+
+```bash
+docker build -t trunker-gateway .
+```
+
+- It runs as user 65532, needs no writable files and no capabilities, and
+  serves the app by itself. Every other option goes after the image name.
+- `TRUNKER_ENGINE_CREDENTIAL` and `TRUNKER_DATABASE_URL` carry the secrets.
+- It must listen on the container's own address, as `0.0.0.0` is refused: in
+  Kubernetes `--listen=$(POD_IP):7360`, with `POD_IP` from
+  `status.podIP`; in Docker a fixed `--ip` on a network of your own.
+- Run one replica: it holds the live calls, and an engine links to one
+  gateway.
+- Behind a TLS proxy, forward `/app`, `/auth` and `/wire` (a WebSocket), not
+  `/engine`, and admit your own network only, until the limits land (#259).
 
 ## Signing in
 
