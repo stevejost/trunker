@@ -9,7 +9,7 @@ import { MemoryStorage } from "@trunker/client-core";
 import { PeakHold } from "@trunker/scanner-web/audio/pull.ts";
 import { ScannerStore } from "@trunker/scanner-web/scanner/store.ts";
 
-import { FakeSocket, FakeTimers, eventMessage, helloMessage } from "../../../packages/client-core/test/fakes.ts";
+import { FakeSocket, FakeTimers, eventMessage, helloMessage, sentCommands } from "../../../packages/client-core/test/fakes.ts";
 import { BackgroundOutput, CountingSource } from "../src/background-output.ts";
 import type { SoundOutput } from "../src/background-output.ts";
 import { Lifecycle, nowPlayingText } from "../src/lifecycle.ts";
@@ -38,7 +38,7 @@ class FakeSound implements SoundOutput {
   }
 }
 
-function rig(options: { signedOut?: boolean } = {}) {
+function rig(options: { signedOut?: boolean; user?: string } = {}) {
   const calls: string[] = [];
   const shown: NowPlaying[] = [];
   const service = {
@@ -55,6 +55,7 @@ function rig(options: { signedOut?: boolean } = {}) {
   const sound = new FakeSound();
   const timers = new FakeTimers();
   let token = !options.signedOut;
+  const subject = options.user === undefined ? {} : { subject: options.user };
   const store = new ScannerStore({
     url: "wss://scanner.example/wire",
     storage: new MemoryStorage(),
@@ -74,7 +75,7 @@ function rig(options: { signedOut?: boolean } = {}) {
       timers,
       random: () => 0.5,
     },
-    ...(options.signedOut === undefined ? {} : { tokens: { token: async () => (token ? { token: "t", expiresInMs: null } : null) } }),
+    ...(options.signedOut === undefined && options.user === undefined ? {} : { tokens: { token: async () => (token ? { token: "t", expiresInMs: null, ...subject } : null) } }),
   });
   const output = store.output as BackgroundOutput;
   store.start();
@@ -86,7 +87,7 @@ function rig(options: { signedOut?: boolean } = {}) {
     socket?.receive(helloMessage([{ name: "Synthetic" }]));
     return socket;
   };
-  return { store, output, lifecycle, sound, service, calls, shown, sockets, open, signIn: () => (token = true) };
+  return { store, output, lifecycle, timers, sound, service, calls, shown, sockets, open, signIn: () => (token = true) };
 }
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -158,6 +159,7 @@ describe("Lifecycle", () => {
     const state = () => store.status.state;
     open();
     lifecycle.setVisible(false);
+    await settle();
     assert.equal(state(), "stopped");
     lifecycle.setVisible(true);
     assert.equal(sockets.length, 2);
@@ -166,8 +168,40 @@ describe("Lifecycle", () => {
     lifecycle.setVisible(false);
     assert.equal(state(), "open");
     await lifecycle.serviceStopped(); // Stop on the lock screen
+    await settle();
     assert.equal(state(), "stopped");
     assert.equal(sockets.length, 2);
+  });
+
+  it("saves an edit before it stops, hidden, and stays when it is seen again meanwhile", async () => {
+    const { store, lifecycle, timers, sockets, open } = rig({ user: "user-1" });
+    await settle();
+    const socket = open();
+    socket?.receive(eventMessage({ type: "signed_in", role: "listener" }));
+    socket?.receive(eventMessage({ type: "profile", version: 0, settings: null }));
+    const puts = () => (socket === undefined ? [] : sentCommands(socket)).filter(({ type }) => type === "profile_put").length;
+    const avoid = (talkgroup: number) => store.act((now) => store.session.scanner.avoid(talkgroup, "always", now));
+
+    avoid(4101);
+    assert.equal(store.session.profileStatus.state, "unsaved");
+    lifecycle.setVisible(false);
+    lifecycle.setVisible(true);
+    timers.advance(0);
+    assert.equal(puts(), 1);
+    socket?.receive(eventMessage({ type: "profile_saved", version: 1 }));
+    await settle();
+    assert.equal(store.status.state, "open", "seen again before it was saved");
+
+    avoid(4102);
+    lifecycle.setVisible(false);
+    await settle();
+    assert.equal(store.status.state, "open", "it waits for the save");
+    timers.advance(0);
+    assert.equal(puts(), 2);
+    socket?.receive(eventMessage({ type: "profile_saved", version: 2 }));
+    await settle();
+    assert.equal(store.status.state, "stopped");
+    assert.equal(sockets.length, 1);
   });
 
   it("takes Play and Pause as mute, and the next start is heard", async () => {
@@ -185,13 +219,14 @@ describe("Lifecycle", () => {
     assert.equal(store.output.running, false);
   });
 
-  it("opens a new connection at once on another network, and none when stopped", () => {
+  it("opens a new connection at once on another network, and none when stopped", async () => {
     const { lifecycle, sockets, open } = rig();
     open();
     lifecycle.networkChanged();
     assert.equal(sockets.length, 2);
     assert.notEqual(sockets[0]?.closed, null);
     lifecycle.setVisible(false);
+    await settle();
     lifecycle.networkChanged();
     assert.equal(sockets.length, 2);
   });

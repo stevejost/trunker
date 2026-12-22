@@ -27,6 +27,8 @@ export class Lifecycle {
   readonly #native: Pick<TrunkerNative, "updatePlayback">;
   #visible = true;
   #running = true;
+  /** Saving the last edits before the scanner stops. */
+  #leaving = false;
   /** The last NowPlaying sent, as JSON. */
   #shown = "";
 
@@ -50,9 +52,23 @@ export class Lifecycle {
     // Signed out, it waits for the user either way; a restart would only
     // hide the panel that says why.
     if (run === this.#running || this.#store.status.state === "signed_out") return;
-    this.#running = run;
-    if (run) this.#store.start();
-    else this.#store.stop();
+    if (!run) return void this.#leave();
+    this.#running = true;
+    this.#store.start();
+  }
+
+  /**
+   * Stop the scanner once the user's last edits are in their account, or
+   * cannot be now (bounded by `saveNow`), unless it should run again by then.
+   */
+  async #leave(): Promise<void> {
+    if (this.#leaving) return;
+    this.#leaving = true;
+    await this.#store.session.saveNow();
+    this.#leaving = false;
+    if (this.#visible || this.#output.playing || this.#store.status.state === "signed_out") return;
+    this.#running = false;
+    this.#store.stop();
   }
 
   /** Something in the store changed, or the media service started or ended. */
