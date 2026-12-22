@@ -35,6 +35,7 @@ pub mod server;
 pub mod session;
 pub mod socket;
 pub mod state;
+pub mod store;
 #[cfg(test)]
 #[path = "../tests/support/tokens.rs"]
 mod tokens;
