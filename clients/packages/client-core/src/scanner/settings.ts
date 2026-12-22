@@ -27,7 +27,7 @@ export type PriorityLevel = 1 | 2;
 
 /** What the user chose, stored per system. Talkgroup numbers are object keys, as JSON keeps them. */
 export type ScannerSettings = {
-  /** Scan lists (talkgroup categories) left unticked. */
+  /** Categories the user had unticked before there was a library (#255); read once, to make the first one. */
   disabledLists: string[];
   /** User priority by talkgroup. */
   priorities: Record<string, PriorityLevel>;

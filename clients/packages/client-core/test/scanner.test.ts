@@ -9,11 +9,13 @@ import { WireError, decodeAudio, decodeFrame, encodeFrame, frameFromMessage, FRA
 import type { Event, SystemInfo, TalkgroupInfo } from "@trunker/protocol";
 
 import {
+  OTHER_DEPARTMENT,
+  addList,
+  updateList,
   AudioStore,
   DEFAULT_DELAY_SECONDS,
   MemoryStorage,
   STORAGE_PREFIX,
-  OTHER_LIST,
   RECENT_LIMIT,
   Scanner,
   avoidExpiry,
@@ -49,6 +51,21 @@ function scanner(): Scanner {
   const s = new Scanner({ ...defaultSettings(), delaySeconds: 0 });
   s.setTalkgroups(TABLE);
   return s;
+}
+
+/** Turn Everything off and make scan lists, all on, by name and departments; returns their ids by name. */
+function withLists(s: Scanner, lists: Record<string, string[]>): Record<string, string> {
+  const ids: Record<string, string> = {};
+  s.changeLibrary((library) => {
+    let next = { ...library, everything: false };
+    for (const [name, departments] of Object.entries(lists)) {
+      const added = addList(next, name);
+      ids[name] = added.id;
+      next = updateList(added.library, added.id, { departments, enabled: true });
+    }
+    return next;
+  }, T0);
+  return ids;
 }
 
 function start(s: Scanner, callId: number, talkgroup: number, at: number, extra: Record<string, unknown> = {}): boolean {
@@ -301,16 +318,16 @@ test("a playing call that turns encrypted stops at once", () => {
 
 test("unticked scan lists are not played; Other holds unknown talkgroups", () => {
   const s = scanner();
-  assert.deepEqual(s.listNames(), ["Fire", "Sheriff", OTHER_LIST]);
-  assert.equal(s.listOf(9999), OTHER_LIST);
-  s.setListEnabled("Fire", false, T0);
+  const fire = withLists(s, { Fire: ["Fire"], Unplaced: [OTHER_DEPARTMENT] });
+  assert.equal(s.deptName(9999), OTHER_DEPARTMENT);
+  s.setListEnabled(fire["Fire"]!, false, T0);
   start(s, 1, 5201, T0);
   assert.equal(s.currentId, null);
   start(s, 2, 9999, T0 + 10);
   assert.equal(s.currentId, 2);
-  s.setListEnabled(OTHER_LIST, false, T0 + 20);
+  s.setListEnabled(fire["Unplaced"]!, false, T0 + 20);
   assert.equal(s.currentId, null, "unticking the playing list stops it");
-  s.setListEnabled("Fire", true, T0 + 30);
+  s.setListEnabled(fire["Fire"]!, true, T0 + 30);
   assert.equal(s.currentId, 1);
 });
 
@@ -392,7 +409,7 @@ test("settings parse tolerates garbage and round-trips", () => {
   s.setPriority(4101, 1, T0);
   s.avoid(5201, "always", T0);
   s.avoid(5205, "1h", T0);
-  s.setListEnabled("Fire", false, T0);
+  s.settings.disabledLists = ["Fire"];
   s.setContinueSeconds(8);
   const back = parseSettings(JSON.stringify(s.settings));
   assert.deepEqual(back, s.settings);
@@ -866,10 +883,11 @@ test("patch: Avoid on a patched call avoids its supergroup and stops it, even af
 
 test("patch: an unticked list skips the call only when every talkgroup's list is unticked", () => {
   const s = scanner();
-  s.setListEnabled("Sheriff", false, T0);
+  const ids = withLists(s, { Sheriff: ["Sheriff"], Fire: ["Fire"] });
+  s.setListEnabled(ids["Sheriff"]!, false, T0);
   patched(s, 1, T0);
   assert.equal(s.currentId, 1, "Fire is ticked");
-  s.setListEnabled("Fire", false, T0 + 10);
+  s.setListEnabled(ids["Fire"]!, false, T0 + 10);
   assert.equal(s.currentId, null);
 });
 
@@ -1067,10 +1085,11 @@ test("(new) talkgroup parts: part 0 starts a new table, later parts add to it", 
     ({ system: "Synthetic", part: index, parts, talkgroups });
   s.addTalkgroups(part(0, 2, TABLE.slice(0, 2)));
   assert.deepEqual([...s.talkgroups.keys()], [4101, 4102]);
-  assert.deepEqual(s.listNames(), ["Sheriff", OTHER_LIST], "a partial table is used as it comes");
+  assert.equal(s.libraryReady, false, "a partial table makes no library");
   s.addTalkgroups(part(1, 2, TABLE.slice(2)));
   assert.deepEqual([...s.talkgroups.keys()], [4101, 4102, 5201, 5205]);
   assert.equal(s.label(5205), "Fire Tac 5");
+  assert.deepEqual(s.library.departments.map((department) => department.name), ["Fire", "Sheriff"]);
   s.addTalkgroups(part(0, 1, [entry(6001, "Public Works", "City", "Public Works")]));
   assert.deepEqual([...s.talkgroups.keys()], [6001], "a new part 0 replaces the table");
 });
@@ -1079,7 +1098,7 @@ test("(new) empty table fields fall back as missing ones did", () => {
   const s = new Scanner();
   s.setTalkgroups([entry(4101, "  ", "", "")]);
   assert.equal(s.label(4101), "TG 4101");
-  assert.equal(s.listOf(4101), OTHER_LIST);
+  assert.equal(s.deptOf(4101), null);
 });
 
 test("(new) settings are stored per system under the vanilla page's key", () => {

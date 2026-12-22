@@ -6,40 +6,53 @@ import { useState } from "react";
 
 import { MAX_CONTINUE_SECONDS, MAX_DELAY_SECONDS, MIN_CONTINUE_SECONDS } from "@trunker/client-core";
 
+import { ROUTE_HREF } from "../../routes.ts";
 import type { ScannerStore } from "../../scanner/store.ts";
 import { avoidRows, scanListRows } from "../../scanner/view.ts";
 import { Chevron, CollapsiblePanel, NoEntry, RemoveButton, Star } from "./bits.tsx";
+
+/** A scan list's switch. `dim`: Everything is on, so this one changes nothing for now. */
+function ListToggle(props: { name: string; rule: string; count: string; on: boolean; dim: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      aria-pressed={props.on}
+      onClick={props.onClick}
+      className={`flex w-full items-start gap-3 rounded-[10px] border-0 bg-transparent px-2 py-2.5 text-left text-zinc-100 hover:bg-[#1F1F23] ${props.dim ? "opacity-55" : ""}`}
+    >
+      <span aria-hidden="true" className={`relative mt-0.5 h-5 w-[34px] flex-none rounded-full ${props.on ? "bg-zinc-50" : "bg-edge"}`}>
+        <span className={`absolute top-0.5 h-4 w-4 rounded-full ${props.on ? "left-4 bg-zinc-950" : "left-0.5 bg-zinc-400"}`} />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block font-semibold">{props.name}</span>
+        <span className="block text-xs text-zinc-400">{props.rule}</span>
+      </span>
+      <span className="mt-0.5 font-mono text-xs text-zinc-400">{props.count}</span>
+    </button>
+  );
+}
 
 function ScanLists(props: { store: ScannerStore }) {
   const { store } = props;
   const scanner = store.session.scanner;
   const rows = scanListRows(scanner);
+  const { everything } = scanner.library;
+  const on = rows.filter((row) => row.enabled).length;
   return (
     <CollapsiblePanel
       store={store}
       section="lists"
       title="Scan lists"
-      summary={`${rows.filter((row) => row.enabled).length} of ${rows.length} on`}
-      help="What you want to hear: the departments of the talkgroup table. Turn several on at once."
+      summary={everything ? "Everything" : `${on} of ${rows.length} on`}
+      help="What you want to hear. Turn several on at once: a call plays when any of them has it. Turning one on turns Everything off. Make and change them in the Library."
     >
       {rows.map((row) => (
-        <button
-          key={row.name}
-          type="button"
-          aria-pressed={row.enabled}
-          onClick={() => store.act((t) => scanner.setListEnabled(row.name, !row.enabled, t))}
-          className="flex w-full items-start gap-3 rounded-[10px] border-0 bg-transparent px-2 py-2.5 text-left text-zinc-100 hover:bg-[#1F1F23]"
-        >
-          <span aria-hidden="true" className={`relative mt-0.5 h-5 w-[34px] flex-none rounded-full ${row.enabled ? "bg-zinc-50" : "bg-edge"}`}>
-            <span className={`absolute top-0.5 h-4 w-4 rounded-full ${row.enabled ? "left-4 bg-zinc-950" : "left-0.5 bg-zinc-400"}`} />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="block font-semibold">{row.name}</span>
-            <span className="block text-xs text-zinc-400">{row.rule}</span>
-          </span>
-          <span className="mt-0.5 font-mono text-xs text-zinc-400">{row.count}</span>
-        </button>
+        <ListToggle key={row.id} name={row.name} rule={row.rule} count={row.count} on={row.enabled} dim={everything} onClick={() => store.act((t) => scanner.setListEnabled(row.id, !row.enabled, t))} />
       ))}
+      <ListToggle name="Everything" rule="Every call, unknown talkgroups included" count="all" on={everything} dim={false} onClick={() => store.act((t) => scanner.setEverything(!everything, t))} />
+      <a href={ROUTE_HREF.library} className="mt-1.5 block px-2 text-xs font-semibold text-zinc-300 hover:text-zinc-50">
+        Edit in Library
+      </a>
     </CollapsiblePanel>
   );
 }
@@ -109,7 +122,7 @@ function Avoided(props: { store: ScannerStore }) {
   );
 }
 
-/** A whole-seconds field that commits on change (blur or Enter), as the vanilla page's; the setting shows when not being edited. */
+/** A whole-seconds field that commits on change (blur or Enter); the setting shows when not being edited. */
 function SecondsField(props: { id: string; value: number; min: number; max: number; onCommit: (value: string) => void }) {
   const [draft, setDraft] = useState<string | null>(null);
   const commit = () => {

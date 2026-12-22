@@ -1,7 +1,7 @@
 // The shared header: logo, the system pill, the main navigation and the
 // screen's own controls on the right. Scanner is the landing screen;
-// History jumps to its Recent calls; Library comes with #255; Signal is
-// admin only (#203).
+// History jumps to its Recent calls; Library holds the scan lists and
+// departments (#255); Signal is admin only (#203).
 
 import type { MouseEvent, ReactNode } from "react";
 
@@ -54,10 +54,9 @@ export function Header(props: { route: Route; role: Role; pill: ReactNode; onHis
         <a href={ROUTE_HREF.scanner} aria-current={route === "scanner" ? "page" : undefined} className={route === "scanner" ? CURRENT : OTHER}>
           Scanner
         </a>
-        <span aria-disabled="true" title="Coming soon" className={`${LINK} cursor-not-allowed font-medium text-zinc-600`}>
+        <a href={ROUTE_HREF.library} aria-current={route === "library" ? "page" : undefined} className={route === "library" ? CURRENT : OTHER}>
           Library
-          <span className="sr-only"> (coming soon)</span>
-        </span>
+        </a>
         <a href={`${ROUTE_HREF.scanner}`} onClick={history} className={OTHER}>
           History
         </a>

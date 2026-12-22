@@ -1,0 +1,90 @@
+// The Library screen's view (#255): its talkgroup rows, the filter, and
+// what a scan list says it plays. No React and no DOM.
+
+import { departmentOf, typeOf } from "@trunker/client-core";
+import type { Library, ScanList, Scanner } from "@trunker/client-core";
+
+import { isNever } from "../scanner/view.ts";
+
+/** A talkgroup as the Library lists it. */
+export type TalkgroupRow = {
+  talkgroup: number;
+  name: string;
+  description: string;
+  /** Its department's id. */
+  department: string;
+  /** Its type, or empty. */
+  type: string;
+  never: boolean;
+};
+
+/** Every talkgroup of the table, and any other the user placed, by number. */
+export function talkgroupRows(scanner: Scanner): TalkgroupRow[] {
+  const numbers = new Set([...scanner.talkgroups.keys(), ...Object.keys(scanner.library.moved).map(Number)]);
+  return [...numbers]
+    .sort((a, b) => a - b)
+    .map((talkgroup) => {
+      const info = scanner.talkgroups.get(talkgroup);
+      return {
+        talkgroup,
+        name: scanner.label(talkgroup),
+        description: info?.description.trim() ?? "",
+        department: departmentOf(scanner.library, talkgroup, info),
+        type: typeOf(info),
+        never: isNever(scanner, talkgroup),
+      };
+    });
+}
+
+/** Shortest term looked up in descriptions, whose small words would match everything. */
+const MIN_DESCRIPTION_TERM = 3;
+
+/**
+ * The rows matching every word of `text`, each the start of a word of the
+ * name, number or type: "tac b" finds "FD TAC B7" and not "FD TAC A6".
+ * Longer words are looked up in the description too.
+ */
+export function filterRows(rows: readonly TalkgroupRow[], text: string): TalkgroupRow[] {
+  const terms = words(text);
+  return rows.filter((row) => {
+    const short = words(`${row.name} ${row.talkgroup} ${row.type}`);
+    const long = words(row.description);
+    const starts = (list: string[], term: string) => list.some((word) => word.startsWith(term));
+    return terms.every((term) => starts(short, term) || (term.length >= MIN_DESCRIPTION_TERM && starts(long, term)));
+  });
+}
+
+const words = (text: string): string[] => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((word) => word !== "");
+
+/** The types the table uses, in name order; empty when it gives none. */
+export function tableTypes(rows: readonly TalkgroupRow[]): string[] {
+  return [...new Set(rows.map((row) => row.type).filter((type) => type !== ""))].sort((a, b) => a.localeCompare(b));
+}
+
+/** The rows a list covers, its unticked and Never listen talkgroups included, in department order. */
+export function listRows(library: Library, list: ScanList, rows: readonly TalkgroupRow[]): TalkgroupRow[] {
+  const order = new Map(library.departments.map((department, index) => [department.id, index]));
+  return rows
+    .filter((row) => list.departments.includes(row.department) && (list.types.length === 0 || list.types.includes(row.type)))
+    .sort((a, b) => (order.get(a.department) ?? order.size) - (order.get(b.department) ?? order.size) || a.talkgroup - b.talkgroup);
+}
+
+/** "Plays 118 talkgroups from 2 departments, leaving out 3 you unticked." */
+export function listSentence(list: ScanList, matched: readonly TalkgroupRow[]): string {
+  if (list.departments.length === 0) return "Pick the departments you want to hear.";
+  const out = matched.filter((row) => list.out.includes(row.talkgroup)).length;
+  const never = matched.filter((row) => row.never && !list.out.includes(row.talkgroup)).length;
+  const left = [out > 0 ? `${out} you unticked` : "", never > 0 ? `${never} on Never listen` : ""].filter((part) => part !== "");
+  const plays = matched.length - out - never;
+  return `Plays ${count(plays, "talkgroup")} from ${count(list.departments.length, "department")}${left.length > 0 ? `, leaving out ${left.join(" and ")}` : ""}.`;
+}
+
+/** "1 talkgroup", "3 talkgroups". */
+export function count(number: number, noun: string): string {
+  return `${number} ${noun}${number === 1 ? "" : "s"}`;
+}
+
+/** `items` with `item` added, or removed when it is there. */
+export function toggled<T>(items: readonly T[], item: T): T[] {
+  return items.includes(item) ? items.filter((other) => other !== item) : [...items, item];
+}

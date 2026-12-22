@@ -5,6 +5,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { Header } from "./components/Header.tsx";
+import { LibraryScreen } from "./components/library/LibraryScreen.tsx";
 import { ScannerHeaderControls, ScannerPill } from "./components/scanner/HeaderControls.tsx";
 import { ScannerScreen } from "./components/scanner/ScannerScreen.tsx";
 import { SignalPill, SignalScreen } from "./components/SignalScreen.tsx";
@@ -31,7 +32,7 @@ export function App(props: { scanner: ScannerStore; signal: () => SignalFeed; ro
   const { scanner, role } = props;
   useSyncExternalStore(scanner.subscribe, scanner.getSnapshot);
   const requested = useRoute();
-  const route = requested === "signal" && seesSignal(role) ? "signal" : "scanner";
+  const route = requested === "signal" && !seesSignal(role) ? "scanner" : requested;
   const feed = route === "signal" ? props.signal() : null;
   useEffect(() => {
     if (feed === null) return;
@@ -40,8 +41,7 @@ export function App(props: { scanner: ScannerStore; signal: () => SignalFeed; ro
   }, [feed]);
   const name = scanner.session.systemName;
   useEffect(() => {
-    const screen = route === "signal" ? "signal" : "scanner";
-    document.title = name === null ? `trunker ${screen}` : `${name} · trunker ${screen}`;
+    document.title = name === null ? `trunker ${route}` : `${name} · trunker ${route}`;
   }, [name, route]);
 
   const showHistory = () => {
@@ -63,7 +63,9 @@ export function App(props: { scanner: ScannerStore; signal: () => SignalFeed; ro
           <ScannerHeaderControls store={scanner} role={role} />
         )}
       </Header>
-      {feed !== null ? <SignalScreen store={feed.store} /> : <ScannerScreen store={scanner} role={role} />}
+      {feed !== null && <SignalScreen store={feed.store} />}
+      {route === "library" && <LibraryScreen store={scanner} />}
+      {route === "scanner" && <ScannerScreen store={scanner} role={role} />}
     </div>
   );
 }

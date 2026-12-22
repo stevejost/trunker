@@ -2,10 +2,9 @@
 // client-core's Scanner. No React and no DOM, so the tests drive it with a
 // Scanner fed synthetic events. The wording follows the desktop v2 board
 // (docs/mockups/scanner-clients/ScannerDesktop.dc.html) where the board
-// has the feature, and the vanilla page (crates/p25/web/app.js) where only
-// it does.
+// has the feature.
 
-import { OTHER_LIST, formatDuration, formatMHz } from "@trunker/client-core";
+import { formatDuration, formatMHz, listPlays } from "@trunker/client-core";
 import type { RecentCall, Scanner, ScannerCall } from "@trunker/client-core";
 import type { TalkgroupInfo } from "@trunker/protocol";
 
@@ -43,11 +42,18 @@ export function serviceOf(info: TalkgroupInfo | undefined): Service {
   return "other";
 }
 
-/** The service of a call: its first talkgroup the table names, else unknown. */
+/** The service of a talkgroup: what the user set for its department, else its tag's. */
+export function talkgroupService(scanner: Scanner, talkgroup: number): Service {
+  const dept = scanner.deptOf(talkgroup);
+  const set = scanner.library.departments.find((department) => department.id === dept)?.service ?? null;
+  return set ?? serviceOf(scanner.talkgroups.get(talkgroup));
+}
+
+/** The service of a call: its first talkgroup's that has one, else unknown. */
 export function callService(scanner: Scanner, talkgroups: readonly number[]): Service {
   for (const talkgroup of talkgroups) {
-    const info = scanner.talkgroups.get(talkgroup);
-    if (info !== undefined) return serviceOf(info);
+    const service = talkgroupService(scanner, talkgroup);
+    if (service !== "unknown") return service;
   }
   return "unknown";
 }
@@ -55,8 +61,8 @@ export function callService(scanner: Scanner, talkgroups: readonly number[]): Se
 /** "Sheriff · Law Dispatch": a talkgroup's department and tag, as far as the table gives them. */
 export function deptLine(scanner: Scanner, talkgroup: number): string {
   const info = scanner.talkgroups.get(talkgroup);
-  if (info === undefined) return NOT_IN_TABLE;
-  return [info.category.trim() || OTHER_LIST, info.tag.trim()].filter((part) => part !== "").join(" · ");
+  if (info === undefined && scanner.deptOf(talkgroup) === null) return NOT_IN_TABLE;
+  return [scanner.deptName(talkgroup), info?.tag.trim() ?? ""].filter((part) => part !== "").join(" · ");
 }
 
 /** "unit 1042" when the server sent the unit, else empty. The client never hides one it got. */
@@ -88,11 +94,13 @@ export function timeLeft(expiresAt: number | null, now: number): string {
 /** The mode chip above Now playing. */
 export type ModeChip = { text: string; held: boolean };
 
-/** "SCANNING · 3 LISTS", "HOLD · TALKGROUP", "HOLD · DEPARTMENT · SHERIFF". */
+/** "SCANNING · 3 LISTS", "SCANNING · EVERYTHING", "HOLD · TALKGROUP", "HOLD · DEPARTMENT · SHERIFF". */
 export function modeChip(scanner: Scanner): ModeChip {
   if (scanner.mode === "hold") return { text: "HOLD · TALKGROUP", held: true };
-  if (scanner.mode === "dept") return { text: `HOLD · DEPARTMENT · ${(scanner.holdDept ?? "").toUpperCase()}`, held: true };
-  const lists = scanner.listNames().filter((name) => scanner.listEnabled(name)).length;
+  if (scanner.mode === "dept") return { text: `HOLD · DEPARTMENT · ${scanner.holdDeptName().toUpperCase()}`, held: true };
+  if (scanner.library.everything) return { text: "SCANNING · EVERYTHING", held: false };
+  const lists = scanner.library.lists.filter((list) => list.enabled).length;
+  if (lists === 0) return { text: "NO SCAN LIST ON", held: false };
   return { text: `SCANNING · ${lists} ${lists === 1 ? "LIST" : "LISTS"}`, held: false };
 }
 
@@ -149,16 +157,25 @@ function talkgroupsView(scanner: Scanner, talkgroups: readonly number[]): Pick<N
   };
 }
 
+/** " · scan list Local": the list that lets a call play; empty for a call picked from outside them. */
+function listText(scanner: Scanner, talkgroups: readonly number[]): string {
+  for (const talkgroup of talkgroups) {
+    const list = scanner.listPlaying(talkgroup);
+    if (list !== null) return ` · scan list ${list.name}`;
+  }
+  return scanner.library.everything ? " · Everything" : "";
+}
+
 /** The line under the meter: why the call plays, or what the scanner waits for. */
 export function whyText(scanner: Scanner, now: number, clipLabel: string | null): string {
   if (clipLabel !== null) return `Replaying ${clipLabel}`;
   const call = scanner.current();
   if (call !== null) {
-    const list = ` · scan list ${scanner.listOf(call.talkgroup)}`;
+    const list = listText(scanner, call.talkgroups);
     if (call.emergency) return `Emergency · cuts in over everything${list}`;
     if (scanner.manual) return `You picked this call${list}`;
     if (scanner.mode === "hold") return `Holding on ${scanner.label(scanner.holdTalkgroup ?? call.talkgroup)}`;
-    if (scanner.mode === "dept") return `Holding on department ${scanner.holdDept ?? ""}`;
+    if (scanner.mode === "dept") return `Holding on department ${scanner.holdDeptName()}`;
     const level = scanner.callPriority(call.talkgroups);
     if (level > 0) return `Playing first: P${level} talkgroup${list}`;
     return `Scanning${list}`;
@@ -166,7 +183,8 @@ export function whyText(scanner: Scanner, now: number, clipLabel: string | null)
   const wait = scanner.waiting(now);
   if (wait !== null) return `Delay: waiting for a reply, ${Math.ceil((wait.until - now) / SECOND_MS)} s`;
   if (scanner.mode === "hold" && scanner.holdTalkgroup !== null) return `Holding on ${scanner.label(scanner.holdTalkgroup)} · waiting for its next call`;
-  if (scanner.mode === "dept") return `Holding on department ${scanner.holdDept ?? ""} · waiting for its next call`;
+  if (scanner.mode === "dept") return `Holding on department ${scanner.holdDeptName()} · waiting for its next call`;
+  if (!scanner.library.everything && !scanner.library.lists.some((list) => list.enabled)) return "No scan list is on: turn one on to hear calls";
   return "Scanning · waiting for a call";
 }
 
@@ -271,19 +289,25 @@ export function avoidRows(scanner: Scanner, now: number): { timed: AvoidRow[]; n
   return { timed, never };
 }
 
-/** One scan list toggle: a department of the talkgroup table, or Other. */
-export type ScanListRow = { name: string; enabled: boolean; rule: string; count: string };
+/** One scan list toggle. */
+export type ScanListRow = { id: string; name: string; enabled: boolean; rule: string; count: string };
 
-/** The scan lists: each department's tags as its rule and its talkgroup count; Other last. */
+/** The scan lists in the user's order: what each is made of, and how many talkgroups it plays. */
 export function scanListRows(scanner: Scanner): ScanListRow[] {
-  return scanner.listNames().map((name) => {
-    const members = [...scanner.talkgroups.values()].filter((info) => scanner.listOf(info.talkgroup) === name);
-    if (name === OTHER_LIST) {
-      return { name, enabled: scanner.listEnabled(name), rule: "Talkgroups with no department, or not in the table", count: "" };
-    }
-    const tags = [...new Set(members.map((info) => info.tag.trim()).filter((tag) => tag !== ""))].sort((a, b) => a.localeCompare(b));
-    return { name, enabled: scanner.listEnabled(name), rule: tags.length > 0 ? tags.join(", ") : "Department", count: String(members.length) };
+  const { library } = scanner;
+  const names = new Map(library.departments.map((department) => [department.id, department.name]));
+  return library.lists.map((list) => {
+    const departments = list.departments.map((id) => names.get(id) ?? "Not in a department");
+    const who = departments.length === 0 ? "No departments yet" : departments.length > 2 ? `${departments.length} departments` : departments.join(", ");
+    const rule = list.types.length === 0 ? who : `${who} · ${list.types.join(", ")}`;
+    const count = [...scanner.talkgroups.values()].filter((info) => !isNever(scanner, info.talkgroup) && listPlays(library, list, info.talkgroup, info)).length;
+    return { id: list.id, name: list.name, enabled: list.enabled, rule, count: String(count) };
   });
+}
+
+/** Whether a talkgroup is on Never listen: avoided with no end. */
+export function isNever(scanner: Scanner, talkgroup: number): boolean {
+  return scanner.settings.avoids[talkgroup] === null;
 }
 
 /** The call the Now playing Investigate saves: the playing call, else the last one of the talkgroup Hold would take. */

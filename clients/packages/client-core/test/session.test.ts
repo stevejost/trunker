@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 
 import type { Event, TalkgroupInfo } from "@trunker/protocol";
 
-import { DEFAULT_BACKOFF, MemoryStorage, OPUS_FRAME_SAMPLES, STORAGE_PREFIX, ScannerSession, TICK_MS } from "../src/index.ts";
+import { DEFAULT_BACKOFF, LIBRARY_PREFIX, MemoryStorage, OPUS_FRAME_SAMPLES, STORAGE_PREFIX, ScannerSession, TICK_MS, addList, loadLibrary } from "../src/index.ts";
 import type { ConnectionStatus, OpusCallDecoder, OpusDecoderOptions } from "../src/index.ts";
 
 import { FakeServer, FakeTimers } from "./fakes.ts";
@@ -235,5 +235,40 @@ describe("ScannerSession", () => {
     timers.advance(60_000);
     assert.equal(server.sockets.length, 1);
     assert.equal(changes(), before, "no more ticks");
+  });
+});
+
+describe("the library in storage (#255)", () => {
+  const table: Event = { type: "talkgroups", system: SYSTEM, part: 0, parts: 1, talkgroups: TABLE };
+  const names = (storage: MemoryStorage) => loadLibrary(storage, SYSTEM)?.lists.map((list) => list.name);
+  const add = (session: ScannerSession, name: string) => session.act((now) => session.scanner.changeLibrary((library) => addList(library, name).library, now));
+
+  it("is not overwritten by another tab that only changed a setting, and that tab follows it", () => {
+    const storage = new MemoryStorage();
+    const a = rig({ storage });
+    const b = rig({ storage });
+    for (const { server } of [a, b]) {
+      server.accept();
+      server.send(table);
+    }
+    add(a.session, "Local");
+    b.session.act((now) => b.session.scanner.avoid(4101, "15m", now));
+    b.timers.advance(16 * 60_000);
+    assert.deepEqual(names(storage), ["Local"]);
+    b.session.storageChanged("something.else");
+    assert.deepEqual(b.session.scanner.library.lists, []);
+    b.session.storageChanged(LIBRARY_PREFIX + SYSTEM);
+    add(b.session, "Wide");
+    assert.deepEqual(names(storage), ["Local", "Wide"]);
+  });
+
+  it("is stored without a talkgroup table, and kept when one comes", () => {
+    const { server, session, storage } = rig();
+    server.accept();
+    add(session, "Local");
+    assert.deepEqual(names(storage), ["Local"]);
+    server.send(table);
+    assert.deepEqual(names(storage), ["Local"]);
+    assert.deepEqual(session.scanner.library.departments.map((department) => department.name), ["Fire", "Sheriff"]);
   });
 });

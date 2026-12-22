@@ -6,7 +6,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 
-import { AVOID_OPTIONS } from "@trunker/client-core";
+import { AVOID_OPTIONS, departmentName } from "@trunker/client-core";
 
 import { METER_BARS, METER_MIN_PX, barHeight } from "../../audio/pull.ts";
 import type { PeakHold } from "../../audio/pull.ts";
@@ -191,7 +191,8 @@ export function NowPlaying(props: { store: ScannerStore; role: Role; toast: stri
   const call = scanner.current();
   const wait = scanner.waiting(now);
   const holdTalkgroup = scanner.holdCandidate();
-  const dept = scanner.mode === "dept" ? scanner.holdDept : scanner.deptCandidate();
+  const deptId = scanner.mode === "dept" ? scanner.holdDept : scanner.deptCandidate();
+  const dept = deptId === null ? null : departmentName(scanner.library, deptId);
   const running = store.output.running;
   const muted = scanner.settings.muted;
   const level = call === null ? 0 : scanner.priority(call.talkgroup);

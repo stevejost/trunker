@@ -8,6 +8,8 @@ export * from "./audio/opus.ts";
 export { Decimator } from "./audio/decimate.ts";
 export * from "./audio/playout.ts";
 export * from "./audio/scanner-audio.ts";
+export * from "./library/library.ts";
+export * from "./library/storage.ts";
 export * from "./platform/storage.ts";
 export * from "./scanner/avoid.ts";
 export * from "./scanner/audio-store.ts";
