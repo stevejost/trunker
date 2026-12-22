@@ -162,8 +162,12 @@ code. Its README has the details; the decisions:
 gateway, which handles certificates. The gateway itself speaks plain WS on
 localhost. The container image (#205) ships both.
 
-**Storage:** SQLite to start (profiles, engine credentials). Calls and audio
-stay in memory until the archive exists.
+**Storage:** PostgreSQL (maintainer, 2026-12-21), for users' roles and
+profiles (#260): the subject, a role, and the settings with a version, so a
+save based on an older version is refused with the stored profile instead of
+overwriting it. The gateway migrates its own schema at start; backups are
+`pg_dump`'s job. The engine credential stays in configuration. Calls and
+audio stay in memory until the archive exists.
 
 **Hosted first.** Because the first deployment is one public instance for
 other people, the MVP also needs: sign-up through the OIDC provider (no
