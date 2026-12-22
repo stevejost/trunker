@@ -45,7 +45,7 @@ pub const PROTOCOL_NAME: &str = "trunker";
 /// `systems` is an optional field: old clients ignore it, and new ones
 /// read its absence as an older server's, with no system named and no
 /// investigate buffer. The `talkgroups`, `investigate_reply`,
-/// `unsupported` and reserved auth and profile events are new event
+/// `unsupported`, sign-in and profile events are new event
 /// types, which old clients skip; the `investigate`, `authenticate` and
 /// profile commands are new commands, which an old server ignores, as it
 /// ignores any command it does not know. A client that asks an old server
@@ -458,17 +458,17 @@ pub enum Command {
         /// A call from a `call_start` on this connection.
         call_id: CallId,
     },
-    /// Reserved for the gateway (#204): present an access token, first
+    /// For a gateway (#204): present an access token, first
     /// after the hello and again before it expires. An engine replies
     /// `unsupported`.
     Authenticate {
         /// The OAuth access token.
         token: String,
     },
-    /// Reserved for the gateway (#260): ask for the user's profile. An
+    /// For a gateway (#260): ask for the user's profile. An
     /// engine replies `unsupported`.
     ProfileGet,
-    /// Reserved for the gateway (#260): replace the user's profile. An
+    /// For a gateway (#260): replace the user's profile. An
     /// engine replies `unsupported`.
     ProfilePut {
         /// The profile version these settings were edited from, for

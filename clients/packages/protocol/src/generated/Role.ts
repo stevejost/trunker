@@ -2,6 +2,6 @@
 
 /**
  * What a signed-in user may do, held by the gateway and never read from
- * the token (reserved for #204).
+ * the token (#204).
  */
 export type Role = "listener" | "operator" | "admin";
