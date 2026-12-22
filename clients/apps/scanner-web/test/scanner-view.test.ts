@@ -261,13 +261,16 @@ describe("the side panels", () => {
   it("shows each scan list's rule and what it plays, and names the list a call plays from", () => {
     const scanner = scannerWith(start(1, 4101, T0));
     const id = onlyList(scanner, "Local", ["Sheriff", "Fire"]);
-    assert.deepEqual(scanListRows(scanner), [{ id, name: "Local", enabled: true, rule: "Sheriff, Fire", count: "4" }]);
+    assert.deepEqual(scanListRows(scanner), [{ id, name: "Local", enabled: true, rule: "Sheriff, Fire", count: "4", silent: false }]);
     assert.deepEqual(modeChip(scanner), { text: "SCANNING · 1 LIST", held: false });
     assert.equal(whyText(scanner, T0, null), "Scanning · scan list Local");
     scanner.changeLibrary((library) => updateList(library, id, { departments: ["Sheriff", "Fire", "County EMS"], types: ["Law Tac", "Fire-Tac"] }), T0);
     scanner.avoid(5205, "always", T0);
-    assert.deepEqual(scanListRows(scanner)[0], { id, name: "Local", enabled: true, rule: "3 departments · Law Tac, Fire-Tac", count: "1" });
+    assert.deepEqual(scanListRows(scanner)[0], { id, name: "Local", enabled: true, rule: "3 departments · Law Tac, Fire-Tac", count: "1", silent: false });
+    scanner.changeLibrary((library) => updateList(library, id, { departments: [] }), T0);
+    assert.equal(scanListRows(scanner)[0]?.silent, true, "on, with nothing to play");
     scanner.setListEnabled(id, false, T0);
+    assert.equal(scanListRows(scanner)[0]?.silent, false);
     assert.equal(modeChip(scanner).text, "NO SCAN LIST ON");
     assert.match(whyText(scanner, T0, null), /turn one on/);
   });

@@ -289,8 +289,8 @@ export function avoidRows(scanner: Scanner, now: number): { timed: AvoidRow[]; n
   return { timed, never };
 }
 
-/** One scan list toggle. */
-export type ScanListRow = { id: string; name: string; enabled: boolean; rule: string; count: string };
+/** One scan list toggle; `silent` is a list that is on but has no department, so it plays nothing. */
+export type ScanListRow = { id: string; name: string; enabled: boolean; rule: string; count: string; silent: boolean };
 
 /** The scan lists in the user's order: what each is made of, and how many talkgroups it plays. */
 export function scanListRows(scanner: Scanner): ScanListRow[] {
@@ -301,7 +301,7 @@ export function scanListRows(scanner: Scanner): ScanListRow[] {
     const who = departments.length === 0 ? "No departments yet" : departments.length > 2 ? `${departments.length} departments` : departments.join(", ");
     const rule = list.types.length === 0 ? who : `${who} · ${list.types.join(", ")}`;
     const count = [...scanner.talkgroups.values()].filter((info) => !isNever(scanner, info.talkgroup) && listPlays(library, list, info.talkgroup, info)).length;
-    return { id: list.id, name: list.name, enabled: list.enabled, rule, count: String(count) };
+    return { id: list.id, name: list.name, enabled: list.enabled, rule, count: String(count), silent: list.enabled && departments.length === 0 };
   });
 }
 

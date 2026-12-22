@@ -12,7 +12,7 @@ import { avoidRows, scanListRows } from "../../scanner/view.ts";
 import { Chevron, CollapsiblePanel, NoEntry, RemoveButton, Star } from "./bits.tsx";
 
 /** A scan list's switch. `dim`: Everything is on, so this one changes nothing for now. */
-function ListToggle(props: { name: string; rule: string; count: string; on: boolean; dim: boolean; onClick: () => void }) {
+function ListToggle(props: { name: string; rule: string; count: string; on: boolean; dim: boolean; silent?: boolean; onClick: () => void }) {
   return (
     <button
       type="button"
@@ -25,7 +25,11 @@ function ListToggle(props: { name: string; rule: string; count: string; on: bool
       </span>
       <span className="min-w-0 flex-1">
         <span className="block font-semibold">{props.name}</span>
-        <span className="block text-xs text-zinc-400">{props.rule}</span>
+        {props.silent === true ? (
+          <span className="block text-xs font-medium text-[#FBBF24]">Plays nothing yet: pick departments in the Library</span>
+        ) : (
+          <span className="block text-xs text-zinc-400">{props.rule}</span>
+        )}
       </span>
       <span className="mt-0.5 font-mono text-xs text-zinc-400">{props.count}</span>
     </button>
@@ -47,7 +51,7 @@ function ScanLists(props: { store: ScannerStore }) {
       help="What you want to hear. Turn several on at once: a call plays when any of them has it. Turning one on turns Everything off. Make and change them in the Library."
     >
       {rows.map((row) => (
-        <ListToggle key={row.id} name={row.name} rule={row.rule} count={row.count} on={row.enabled} dim={everything} onClick={() => store.act((t) => scanner.setListEnabled(row.id, !row.enabled, t))} />
+        <ListToggle key={row.id} name={row.name} rule={row.rule} count={row.count} on={row.enabled} silent={row.silent} dim={everything} onClick={() => store.act((t) => scanner.setListEnabled(row.id, !row.enabled, t))} />
       ))}
       <ListToggle name="Everything" rule="Every call, unknown talkgroups included" count="all" on={everything} dim={false} onClick={() => store.act((t) => scanner.setEverything(!everything, t))} />
       <a href={ROUTE_HREF.library} className="mt-1.5 block px-2 text-xs font-semibold text-zinc-300 hover:text-zinc-50">

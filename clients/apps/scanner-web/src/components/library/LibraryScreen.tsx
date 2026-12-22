@@ -14,6 +14,7 @@ import { avoidRows, isNever, scanListRows } from "../../scanner/view.ts";
 import { Chevron, RemoveButton, SMALL } from "../scanner/bits.tsx";
 import { DepartmentEditor } from "./DepartmentEditor.tsx";
 import { ListEditor } from "./ListEditor.tsx";
+import { Backup } from "./Backup.tsx";
 import { PANEL } from "./parts.tsx";
 
 /** What the middle column edits. */
@@ -71,7 +72,7 @@ function Lists(props: { store: ScannerStore; picked: Picked; pick: (picked: Pick
                   {row.name}
                   {row.enabled && <span className="ml-2 text-[11px] font-semibold text-[#4ADE80]">ON</span>}
                 </span>
-                <span className="block text-xs text-zinc-400">{row.rule}</span>
+                {row.silent ? <span className="block text-xs font-medium text-[#FBBF24]">Plays nothing yet: pick its departments</span> : <span className="block text-xs text-zinc-400">{row.rule}</span>}
               </span>
               <span className="font-mono text-xs text-zinc-400">{row.count}</span>
             </button>
@@ -181,6 +182,7 @@ export function LibraryScreen(props: { store: ScannerStore }) {
       <div className="flex max-w-[340px] min-w-0 flex-[1_1_280px] flex-col gap-3">
         <Lists store={store} picked={picked} pick={pick} change={change} />
         <NeverListen store={store} />
+        <Backup store={store} change={change} />
       </div>
       <main className="min-w-0 flex-[999_1_520px]">
         {list !== undefined && <ListEditor key={list.id} store={store} list={list} rows={rows} change={change} pick={pick} />}

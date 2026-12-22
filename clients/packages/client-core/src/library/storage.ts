@@ -71,3 +71,30 @@ export function saveLibrary(storage: KeyValueStorage, systemName: string, librar
     return false;
   }
 }
+
+/** A system's library as the text of an export file. */
+export function exportLibrary(systemName: string, library: Library): string {
+  return `${JSON.stringify({ system: systemName, ...library }, null, 2)}\n`;
+}
+
+/** What reading an export file gave: a library, or why not in words for the user. */
+export type ImportedLibrary = { library: Library } | { problem: string };
+
+/**
+ * Read an export file for `systemName`. Also takes a copy of the browser's
+ * own storage entry, `{"trunker.library.v1.<system>": "<library>"}`.
+ */
+export function importLibrary(text: string, systemName: string): ImportedLibrary {
+  let file: Fields;
+  try {
+    file = fields(JSON.parse(text));
+  } catch {
+    return { problem: "That file is not a library export." };
+  }
+  const entry = Object.entries(file).find(([key]) => key.startsWith(LIBRARY_PREFIX));
+  const system = entry === undefined ? file["system"] : entry[0].slice(LIBRARY_PREFIX.length);
+  const library = parseLibrary(entry === undefined ? text : typeof entry[1] === "string" ? entry[1] : null);
+  if (library === null || typeof system !== "string") return { problem: "That file is not a library export." };
+  if (system !== systemName) return { problem: `That library is for ${system}, and this scanner is on ${systemName}.` };
+  return { library };
+}
