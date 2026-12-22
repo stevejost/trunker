@@ -4,20 +4,27 @@
 
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tokens::{AUDIENCE, FakeProvider, ISSUER, SigningKey, claims};
 use trunker_gateway::app::AppFiles;
+use trunker_gateway::auth::{AuthConfig, FetchError, LEEWAY_S, Verifier};
+use trunker_gateway::session::SIGN_IN_TIMEOUT;
 use trunker_gateway::{GatewayConfig, RunningGateway, lock, start};
 use trunker_wire::engine_link::EngineCredential;
 use trunker_wire::{
     AudioFormat, AudioPacket, CallEndReason, CallId, Command, Event, Frame, FrameKind, Hello,
-    InvestigateInfo, InvestigateReply, PROTOCOL_NAME, PROTOCOL_VERSION, Patch, SignalEvent,
+    InvestigateInfo, InvestigateReply, PROTOCOL_NAME, PROTOCOL_VERSION, Patch, Role, SignalEvent,
     SignalRefusal, SystemInfo, TalkgroupInfo, Talkgroups, Target, write_frame,
 };
 use tungstenite::client::IntoClientRequest;
 use tungstenite::{Message, WebSocket};
+
+#[path = "support/tokens.rs"]
+mod tokens;
 
 /// Longest a test waits for anything.
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -45,11 +52,32 @@ struct Setup {
 }
 
 fn setup() -> Setup {
+    setup_with(None)
+}
+
+/// A gateway whose clients sign in with tokens signed by `key`.
+fn setup_with_sign_in(key: &SigningKey) -> Setup {
+    let provider = FakeProvider::with(&[key]);
+    let fetch = move |url: &str| {
+        let provider: &Arc<FakeProvider> = &provider;
+        provider.respond(url).ok_or(FetchError::Status(503))
+    };
+    let config = AuthConfig {
+        issuer: ISSUER.into(),
+        client_id: "app".into(),
+        audience: AUDIENCE.into(),
+        admin_subjects: vec!["admin-1".into()],
+    };
+    setup_with(Some(Verifier::new(config, Box::new(fetch)).unwrap()))
+}
+
+fn setup_with(auth: Option<Verifier>) -> Setup {
     let credential = throwaway_credential();
     let gateway = start(GatewayConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         credential: credential.clone(),
         app: AppFiles::default(),
+        auth,
     })
     .unwrap();
     let address = gateway.local_addr().unwrap();
@@ -187,6 +215,10 @@ impl Peer {
         self.send(FrameKind::Command, &serde_json::to_vec(command).unwrap());
     }
 
+    fn authenticate(&mut self, token: String) {
+        self.send_command(&Command::Authenticate { token });
+    }
+
     fn send_audio(&mut self, call_id: u64, sequence: u32, data: Vec<u8>) {
         let packet = AudioPacket {
             call_id: CallId(call_id),
@@ -274,12 +306,18 @@ impl Peer {
 
 /// The HTTP status line a plain GET or upgrade attempt gets.
 fn status_line(address: SocketAddr, request: &str) -> String {
+    let response = response(address, request);
+    response.lines().next().unwrap_or_default().to_owned()
+}
+
+/// The whole HTTP response to `request`.
+fn response(address: SocketAddr, request: &str) -> String {
     let mut stream = TcpStream::connect(address).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     stream.write_all(request.as_bytes()).unwrap();
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
-    response.lines().next().unwrap_or_default().to_owned()
+    response
 }
 
 fn upgrade_request(path: &str, extra: &str) -> String {
@@ -653,7 +691,290 @@ fn a_public_or_every_interface_address_is_refused() {
             listen: address.parse().unwrap(),
             credential: throwaway_credential(),
             app: AppFiles::default(),
+            auth: None,
         });
         assert!(refused.is_err(), "{address}");
     }
+}
+
+/// A talkgroup table with one entry.
+fn table() -> Event {
+    Event::Talkgroups(Talkgroups {
+        system: "demo".into(),
+        part: 0,
+        parts: 1,
+        talkgroups: Vec::new(),
+    })
+}
+
+#[test]
+fn nothing_but_the_hello_comes_before_signing_in_and_then_everything_once() {
+    let key = SigningKey::rsa("k");
+    let setup = setup_with_sign_in(&key);
+    let mut engine = setup.engine(&hello(true));
+    let mut observer = setup.client();
+    observer.next();
+    observer.authenticate(key.token(&claims("user-2", 60)));
+    let listener = Event::SignedIn {
+        role: Role::Listener,
+    };
+    assert_eq!(observer.event(), listener);
+
+    let mut client = setup.client();
+    assert_eq!(client.next().unwrap().kind, FrameKind::Hello);
+    engine.send_event(&table());
+    engine.send_event(&Event::PatchStarted(patch()));
+    engine.send_event(&call_start(1, 100));
+    engine.send_audio(1, 0, vec![1; 20]);
+    engine.send_event(&call_start(2, 200));
+    engine.send_event(&call_end(2));
+    while observer.next().unwrap().kind != FrameKind::Audio {}
+    while observer.event() != call_end(2) {}
+    // Ignored, not answered, before signing in.
+    client.send_command(&Command::ProfileGet);
+    client.send_command(&Command::Investigate { call_id: CallId(1) });
+    client.send_command(&Command::Subscribe {
+        targets: Vec::new(),
+    });
+    assert!(client.hears_nothing());
+    assert!(engine.hears_nothing());
+
+    client.authenticate(key.token(&claims("user-1", 60)));
+    assert_eq!(client.event(), listener);
+    assert_eq!(client.event(), table());
+    assert_eq!(client.event(), Event::PatchStarted(patch()));
+    assert_eq!(client.event(), call_start(1, 100));
+    engine.send_audio(1, 1, vec![1; 20]);
+    assert_eq!(client.audio().sequence, 1, "the early subscribe is ignored");
+    client.sync();
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn signing_in_during_a_stream_of_calls_misses_and_repeats_nothing() {
+    const CALLS: u64 = 150;
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let mut engine = setup.engine(&hello(false));
+    let mut client = setup.client();
+    client.next();
+    client.authenticate(key.token(&claims("user-1", 60)));
+    let sender = thread::spawn(move || {
+        for call_id in 0..CALLS {
+            engine.send_event(&call_start(call_id, 100));
+            thread::sleep(Duration::from_millis(1));
+        }
+        engine
+    });
+    assert!(matches!(client.event(), Event::SignedIn { .. }));
+    for call_id in 0..CALLS {
+        assert_eq!(client.event(), call_start(call_id, 100));
+    }
+    drop(sender.join().unwrap());
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn a_refused_token_is_told_and_closed_without_detail() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let _engine = setup.engine(&hello(false));
+    let expired = key.token(&claims("user-1", -120));
+    let impostor = SigningKey::ec("k").token(&claims("user-1", 60));
+    let mut reasons = Vec::new();
+    for token in [expired, impostor, "garbage".into()] {
+        let mut client = setup.client();
+        client.next();
+        client.authenticate(token);
+        // Unread input must not cost the client the reason.
+        for _ in 0..20 {
+            client.send_command(&Command::SubscribeAll);
+        }
+        let Event::AuthFailed { reason } = client.event() else {
+            panic!("expected a refusal");
+        };
+        reasons.push(reason);
+        assert!(client.next().is_none(), "closed");
+    }
+    reasons.dedup();
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    setup.wait_for("the clients to go", |state| state.client_count() == 0);
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn a_client_that_does_not_sign_in_is_closed() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let _engine = setup.engine(&hello(false));
+    let mut client = setup.client();
+    let connected = Instant::now();
+    client.next();
+    let stream = client.socket.get_ref();
+    stream
+        .set_read_timeout(Some(SIGN_IN_TIMEOUT + TIMEOUT))
+        .unwrap();
+    assert!(client.next().is_none(), "closed with no auth_failed");
+    let waited = connected.elapsed();
+    assert!(waited > SIGN_IN_TIMEOUT - QUIET, "{waited:?}");
+    setup.gateway.shutdown();
+}
+
+/// A WebSocket frame as a client sends it, masked with zeros. `head` is
+/// the first byte: FIN and the opcode (RFC 6455 §5.2).
+fn client_frame(head: u8, payload: &[u8]) -> Vec<u8> {
+    let length = u8::try_from(payload.len()).unwrap();
+    assert!(length < 126, "a short frame");
+    [&[head, 0x80 | length, 0, 0, 0, 0], payload].concat()
+}
+
+/// Send `first`, then `repeated` without pause until the gateway closes
+/// the connection or falls silent, and return all it sent meanwhile. Its
+/// frames are not masked, so JSON can be looked for in the bytes.
+fn flood(client: &Peer, first: &[u8], repeated: &[u8]) -> String {
+    let mut stream = client.socket.get_ref().try_clone().unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    writer.write_all(first).unwrap();
+    let batch = repeated.repeat(4096);
+    let flooding = thread::spawn(move || while writer.write_all(&batch).is_ok() {});
+    stream
+        .set_read_timeout(Some(SIGN_IN_TIMEOUT + TIMEOUT))
+        .unwrap();
+    let mut received = Vec::new();
+    // Ends with a reset, as the flood is left unread.
+    let _ = stream.read_to_end(&mut received);
+    let _ = stream.shutdown(Shutdown::Both);
+    flooding.join().unwrap();
+    String::from_utf8_lossy(&received).into_owned()
+}
+
+#[test]
+fn a_flood_of_messages_does_not_put_off_the_sign_in_deadline() {
+    let setup = setup_with_sign_in(&SigningKey::ec("k"));
+    let _engine = setup.engine(&hello(false));
+    let mut client = setup.client();
+    let connected = Instant::now();
+    client.next();
+    let heartbeat = client_frame(0x82, &frame_bytes(FrameKind::Heartbeat, &[]));
+    flood(&client, &[], &heartbeat);
+    let waited = connected.elapsed();
+    assert!(waited < SIGN_IN_TIMEOUT + TIMEOUT / 2, "{waited:?}");
+    setup.wait_for("the client to go", |state| state.client_count() == 0);
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn a_message_that_never_ends_does_not_put_off_expiry() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let _engine = setup.engine(&hello(false));
+    let mut client = setup.client();
+    client.next();
+    client.authenticate(key.token(&expiring_in("user-1", 2)));
+    assert!(matches!(client.event(), Event::SignedIn { .. }));
+    // A binary message's first fragment, then empty continuations.
+    let received = flood(&client, &client_frame(0x02, &[]), &client_frame(0x00, &[]));
+    assert!(received.contains("auth_expired"), "{received:?}");
+    setup.gateway.shutdown();
+}
+
+/// Claims for a token that the gateway stops accepting in about
+/// `seconds`.
+fn expiring_in(subject: &str, seconds: i64) -> serde_json::Value {
+    claims(subject, seconds - i64::try_from(LEEWAY_S).unwrap())
+}
+
+#[test]
+fn an_expired_token_ends_the_connection_and_a_fresh_one_extends_it() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let mut engine = setup.engine(&hello(false));
+    engine.send_event(&call_start(1, 100));
+    let mut lapsing = setup.client();
+    let mut refreshed = setup.client();
+    for client in [&mut lapsing, &mut refreshed] {
+        client.next();
+        client.authenticate(key.token(&expiring_in("user-1", 2)));
+        assert!(matches!(client.event(), Event::SignedIn { .. }));
+        assert_eq!(client.event(), call_start(1, 100));
+    }
+    refreshed.authenticate(key.token(&claims("user-1", 60)));
+    assert!(matches!(refreshed.event(), Event::SignedIn { .. }));
+
+    assert_eq!(lapsing.event(), Event::AuthExpired);
+    assert!(lapsing.next().is_none(), "closed");
+    assert!(refreshed.hears_nothing(), "no second greeting or replay");
+    engine.send_event(&call_end(1));
+    assert_eq!(refreshed.event(), call_end(1));
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn a_fresh_token_for_another_user_is_refused() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let _engine = setup.engine(&hello(false));
+    let mut client = setup.client();
+    client.next();
+    client.authenticate(key.token(&claims("user-1", 60)));
+    assert!(matches!(client.event(), Event::SignedIn { .. }));
+    client.authenticate(key.token(&claims("admin-1", 60)));
+    assert!(matches!(client.event(), Event::AuthFailed { .. }));
+    assert!(client.next().is_none(), "closed");
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn only_an_admin_may_investigate() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let mut engine = setup.engine(&hello(true));
+    let investigate = Command::Investigate { call_id: CallId(5) };
+
+    let mut listener = setup.client();
+    listener.next();
+    listener.authenticate(key.token(&claims("user-1", 60)));
+    assert!(matches!(listener.event(), Event::SignedIn { .. }));
+    listener.send_command(&investigate);
+    let Event::InvestigateReply(refused) = listener.event() else {
+        panic!("expected a refusal");
+    };
+    assert!(!refused.accepted);
+    assert_eq!(
+        refused.reason.as_deref(),
+        Some("only an admin can save conversations")
+    );
+    assert!(engine.hears_nothing());
+
+    let mut admin = setup.client();
+    admin.next();
+    admin.authenticate(key.token(&claims("admin-1", 60)));
+    assert_eq!(admin.event(), Event::SignedIn { role: Role::Admin });
+    admin.send_command(&investigate);
+    assert_eq!(engine.command(), investigate);
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn the_auth_config_is_public_where_clients_sign_in() {
+    let get = "GET /auth/config HTTP/1.1\r\nOrigin: https://app.example\r\n\r\n";
+    let open = setup();
+    assert_eq!(status_line(open.address, get), "HTTP/1.1 404 Not Found");
+    let _engine = open.engine(&hello(false));
+    let foreign = upgrade_request("/wire", "Origin: https://app.example\r\n");
+    let refused = status_line(open.address, &foreign);
+    assert_eq!(refused, "HTTP/1.1 403 Forbidden");
+    open.gateway.shutdown();
+
+    let setup = setup_with_sign_in(&SigningKey::ec("k"));
+    let response = response(setup.address, get);
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(head.contains("Content-Type: application/json"), "{head}");
+    assert!(head.contains("Access-Control-Allow-Origin: *"), "{head}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({"issuer": ISSUER, "client_id": "app", "resource": AUDIENCE})
+    );
+    setup.gateway.shutdown();
 }
