@@ -1,0 +1,232 @@
+// Signing in against an in-memory provider: what is sent, what is refused,
+// and how tokens are kept, refreshed, rotated and forgotten.
+
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import { EXPIRY_MARGIN_MS, INSECURE_CONTEXT, fetchAuthConfig, isSignInCallback } from "../src/index.ts";
+import { codeChallenge, randomString } from "../src/pkce.ts";
+
+import { CONFIG, LIFETIME_S, REDIRECT_URI, callback, rig } from "./fakes.ts";
+
+const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+describe("PKCE", () => {
+  it("makes RFC 7636 appendix B's challenge from its verifier", async () => {
+    assert.equal(await codeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+  });
+
+  it("makes verifiers of the allowed length and characters, never twice the same", () => {
+    assert.match(randomString(), /^[A-Za-z0-9_-]{43}$/);
+    assert.notEqual(randomString(), randomString());
+  });
+
+  it("refuses to sign in without a secure context, and opens nothing", async (t) => {
+    const { client, opened, provider } = rig();
+    t.mock.getter(globalThis, "crypto", () => ({ getRandomValues: (bytes: Uint8Array) => bytes }));
+    await assert.rejects(client().signIn("#/"), new Error(INSECURE_CONTEXT));
+    assert.deepEqual([opened, provider.fetched], [[], []]);
+  });
+});
+
+describe("fetchAuthConfig", () => {
+  const answer = (response: () => Response) => fetchAuthConfig("https://scanner.example/auth/config", async () => response());
+
+  it("reads the contract's configuration", async () => {
+    assert.deepEqual(await answer(() => Response.json({ ...CONFIG, later: 1 })), CONFIG);
+  });
+
+  it("takes anything else as no signing in", async () => {
+    assert.equal(await answer(() => new Response("not found", { status: 404 })), null);
+    assert.equal(await answer(() => new Response("<!doctype html>", { headers: { "content-type": "text/html" } })), null);
+    assert.equal(await answer(() => Response.json(null)), null);
+    assert.equal(await answer(() => Response.json({ issuer: CONFIG.issuer, client_id: "" })), null);
+    assert.equal(await answer(() => Response.json(CONFIG, { status: 500 })), null);
+    assert.equal(await fetchAuthConfig("https://scanner.example/auth/config", () => Promise.reject(new TypeError("offline"))), null);
+  });
+});
+
+describe("signing in", () => {
+  it("asks for a code with PKCE, state and resource, then trades it, and returns the route left", async () => {
+    const { provider, client, page } = rig();
+    await client().signIn("#/library");
+    const asked = new URL(page());
+    assert.equal(asked.origin + asked.pathname, `${CONFIG.issuer}/authorize`);
+    const { state, code_challenge, ...rest } = Object.fromEntries(asked.searchParams);
+    assert.match(state ?? "", /^.{43}$/);
+    assert.match(code_challenge ?? "", /^.{43}$/);
+    assert.deepEqual(rest, {
+      response_type: "code", client_id: CONFIG.client_id, redirect_uri: REDIRECT_URI,
+      scope: "openid offline_access", code_challenge_method: "S256", resource: CONFIG.resource,
+    });
+
+    const back = client();
+    assert.equal(await back.completeSignIn(provider.approve(page(), { iss: CONFIG.issuer })), "#/library");
+    const form = provider.posted[0]?.form;
+    assert.equal(form?.["grant_type"], "authorization_code");
+    assert.equal(form?.["resource"], CONFIG.resource);
+    assert.equal(form?.["client_id"], CONFIG.client_id);
+    const token = await back.token();
+    assert.match(token?.token ?? "", /^access-/);
+    assert.equal(token?.expiresInMs, LIFETIME_S * 1000);
+    assert.deepEqual(await client().token(), token, "a reload keeps it");
+    assert.equal(await client({ ...CONFIG, resource: "https://other.example" }).token(), null, "another gateway does not get it");
+  });
+
+  it("does not ask for offline_access of a provider that does not list it", async () => {
+    const { provider, client, page } = rig();
+    provider.metadata["scopes_supported"] = ["openid", "profile"];
+    await client().signIn("#/");
+    assert.equal(new URL(page()).searchParams.get("scope"), "openid");
+  });
+
+  it("knows a callback from any other address", () => {
+    assert.equal(isSignInCallback(callback(REDIRECT_URI, { code: "c", state: "s" })), true);
+    assert.equal(isSignInCallback(callback(REDIRECT_URI, { error: "e", state: "s" })), true);
+    assert.equal(isSignInCallback(`${REDIRECT_URI}?code=c`), false);
+    assert.equal(isSignInCallback(`${REDIRECT_URI}#/library`), false);
+  });
+
+  it("refuses an answer with another state, or to no sign-in, or given twice; no code is sent", async () => {
+    const { provider, client, page } = rig();
+    await assert.rejects(client().completeSignIn(callback(REDIRECT_URI, { code: "c", state: "s" })), /not to a sign-in begun here/);
+    await client().signIn("#/");
+    const good = provider.approve(page());
+    await assert.rejects(client().completeSignIn(provider.approve(page(), { state: "forged" })), /not to a sign-in begun here/);
+    await assert.rejects(client().completeSignIn(good), /not to a sign-in begun here/);
+    assert.deepEqual(provider.posted, []);
+    assert.equal(await client().token(), null);
+  });
+
+  it("refuses an answer from another issuer, or from none when the provider always says", async () => {
+    const { provider, client, page } = rig();
+    await client().signIn("#/");
+    await assert.rejects(client().completeSignIn(provider.approve(page(), { iss: "https://evil.example" })), /another sign-in provider/);
+    provider.metadata["authorization_response_iss_parameter_supported"] = true;
+    await client().signIn("#/");
+    await assert.rejects(client().completeSignIn(provider.approve(page())), /another sign-in provider/);
+    assert.deepEqual(provider.posted, []);
+  });
+
+  it("refuses a discovery document of another issuer, or with a plain http endpoint", async () => {
+    const { provider, client, opened } = rig();
+    provider.metadata["issuer"] = `${CONFIG.issuer}/`;
+    await assert.rejects(client().signIn("#/"), /names another issuer/);
+    provider.metadata["issuer"] = CONFIG.issuer;
+    provider.metadata["token_endpoint"] = "http://id.example/token";
+    await assert.rejects(client().signIn("#/"), /token endpoint is not an https address/);
+    assert.deepEqual(opened, []);
+  });
+
+  it("reports the provider's refusals, on the way back and for the code", async () => {
+    const { provider, client, page } = rig();
+    const refusal = (error: string) => callback(REDIRECT_URI, { error, state: new URL(page()).searchParams.get("state") ?? "" });
+    await client().signIn("#/");
+    await assert.rejects(client().completeSignIn(refusal("access_denied")), /cancelled or not allowed/);
+    await client().signIn("#/");
+    await assert.rejects(client().completeSignIn(refusal("invalid_scope")), /refused \(invalid_scope\)/);
+    await client().signIn("#/");
+    provider.answer = { status: 400, body: { error: "invalid_target" } };
+    await assert.rejects(client().completeSignIn(provider.approve(page())), /refused \(invalid_target\)/);
+    await client().signIn("#/");
+    provider.answer = { status: 200, body: { access_token: "a", token_type: "DPoP" } };
+    await assert.rejects(client().completeSignIn(provider.approve(page())), /no bearer token/);
+    assert.equal(await client().token(), null);
+  });
+});
+
+describe("tokens", () => {
+  const refreshes = (provider: ReturnType<typeof rig>["provider"]) => provider.posted.filter(({ form }) => form["grant_type"] === "refresh_token");
+
+  it("refreshes near expiry, with the resource, and uses each rotated refresh token once", async () => {
+    const { provider, clock, client, signedIn } = rig();
+    const auth = await signedIn();
+    const first = await auth.token();
+    clock.now += LIFETIME_S * 1000 - EXPIRY_MARGIN_MS - 1;
+    assert.equal((await auth.token())?.token, first?.token);
+    clock.now += 1;
+    const second = await auth.token();
+    assert.notEqual(second?.token, first?.token);
+    assert.equal(second?.expiresInMs, LIFETIME_S * 1000);
+    assert.equal(refreshes(provider)[0]?.form["resource"], CONFIG.resource);
+    clock.now += LIFETIME_S * 1000;
+    const third = await client().token();
+    assert.notEqual(third, null, "the rotated token was kept across a reload");
+    assert.notEqual(refreshes(provider)[0]?.form["refresh_token"], refreshes(provider)[1]?.form["refresh_token"]);
+  });
+
+  it("keeps a refresh token the provider does not rotate", async () => {
+    const { provider, clock, signedIn } = rig();
+    provider.rotates = false;
+    const auth = await signedIn();
+    for (let turn = 0; turn < 2; turn += 1) {
+      clock.now += LIFETIME_S * 1000;
+      assert.notEqual(await auth.token(), null);
+    }
+    assert.equal(refreshes(provider)[0]?.form["refresh_token"], refreshes(provider)[1]?.form["refresh_token"]);
+  });
+
+  it("replaces the token it is told to, sharing one request among all who ask at once", async () => {
+    const { provider, signedIn } = rig();
+    const auth = await signedIn();
+    const old = await auth.token();
+    const [a, b] = await Promise.all([auth.token(old?.token), auth.token(old?.token)]);
+    assert.notEqual(a?.token, old?.token);
+    assert.deepEqual(a, b);
+    assert.deepEqual(await auth.token(old?.token), a, "already replaced");
+    assert.equal(refreshes(provider).length, 1);
+  });
+
+  it("needs a new sign-in when the refresh token is refused, or there is none", async () => {
+    const refused = rig();
+    const auth = await refused.signedIn();
+    refused.clock.now += LIFETIME_S * 1000;
+    refused.provider.answer = { status: 400, body: { error: "invalid_grant" } };
+    assert.equal(await auth.token(), null);
+    assert.equal(refused.storage.values.size, 0);
+
+    const online = rig();
+    online.provider.offline = false;
+    const short = await online.signedIn();
+    assert.notEqual(await short.token(), null);
+    online.clock.now += LIFETIME_S * 1000;
+    assert.equal(await short.token(), null);
+    assert.equal(refreshes(online.provider).length, 0);
+  });
+
+  it("keeps the sign-in when the provider only fails for now", async () => {
+    const { provider, clock, signedIn } = rig();
+    const auth = await signedIn();
+    clock.now += LIFETIME_S * 1000;
+    provider.answer = { status: 503, body: "busy" };
+    await assert.rejects(auth.token(), /status 503/);
+    provider.answer = null;
+    assert.notEqual(await auth.token(), null);
+  });
+
+  it("signs out: forgets the tokens, revokes the refresh token, and a refresh under way does not undo it", async () => {
+    const { provider, storage, signedIn, client } = rig();
+    const auth = await signedIn();
+    const old = await auth.token();
+    const underWay = auth.token(old?.token);
+    await auth.signOut();
+    assert.equal(await underWay, null);
+    await settle();
+    assert.equal(storage.values.size, 0);
+    assert.equal(await auth.token(), null);
+    assert.equal(await client().token(), null);
+    const revoked = provider.posted.find(({ path }) => path === "/revoke")?.form;
+    assert.match(revoked?.["token"] ?? "", /^refresh-/);
+    assert.equal(revoked?.["client_id"], CONFIG.client_id);
+  });
+
+  it("never puts a token in an address", async () => {
+    const { provider, opened, clock, signedIn } = rig();
+    const auth = await signedIn();
+    clock.now += LIFETIME_S * 1000;
+    await auth.token();
+    await auth.signOut();
+    await settle();
+    assert.doesNotMatch([...provider.fetched, ...opened].join(" "), /access-|refresh-/);
+  });
+});

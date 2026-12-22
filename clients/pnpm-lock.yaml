@@ -206,6 +206,15 @@ importers:
         specifier: 8.4.4
         version: 8.4.4(@types/node@26.6.12)(jiti@2.7.0)
 
+  packages/auth:
+    devDependencies:
+      '@types/node':
+        specifier: 26.6.12
+        version: 26.6.12
+      typescript:
+        specifier: 7.1.2
+        version: 7.1.2
+
   packages/client-core:
     dependencies:
       '@trunker/protocol':
