@@ -8,17 +8,19 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crossbeam_channel::bounded;
+use crossbeam_channel::{Sender, bounded};
 use thiserror::Error;
+use trunker_wire::Role;
 use trunker_wire::engine_link::{EngineCredential, is_lan_address};
 use tungstenite::WebSocket;
-use tungstenite::protocol::Role;
+use tungstenite::protocol::Role as SocketRole;
 
 use crate::app::AppFiles;
+use crate::auth::{Verifier, keep_keys_fresh};
 use crate::http::{self, Peer, Route, Status};
 use crate::lock;
-use crate::session::{ClientSession, EngineSession};
-use crate::socket;
+use crate::session::{ClientSession, EngineSession, SignIn};
+use crate::socket::{self, PeerStream};
 use crate::state::{CLIENT_QUEUE_FRAMES, ClientRefusal, ENGINE_QUEUE_FRAMES, Gateway, Outlet};
 
 /// How long a connection may take to send its request head, and the
@@ -42,13 +44,13 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
 pub enum StartError {
     /// The address includes every interface, public ones too.
     #[error(
-        "{0} listens on every interface; without client authentication and TLS the gateway \
+        "{0} listens on every interface; without TLS and connection limits the gateway \
          is LAN only, so give a loopback or LAN address such as 127.0.0.1:7360 or 192.168.1.10:7360"
     )]
     Unspecified(SocketAddr),
     /// The address is not on the LAN.
     #[error(
-        "{0} is not a loopback or LAN address; without client authentication and TLS the \
+        "{0} is not a loopback or LAN address; without TLS and connection limits the \
          gateway is LAN only"
     )]
     NotLan(SocketAddr),
@@ -70,6 +72,8 @@ pub struct GatewayConfig {
     pub credential: EngineCredential,
     /// The web app, served under `/app/`; empty to serve none.
     pub app: AppFiles,
+    /// Checks clients' access tokens; `None` lets everyone on the LAN in.
+    pub auth: Option<Verifier>,
 }
 
 /// A running gateway.
@@ -78,6 +82,8 @@ pub struct RunningGateway {
     accept: JoinHandle<()>,
     /// The accept thread's listener, held so the thread can be woken.
     listener: TcpListener,
+    /// Dropped to stop the thread that refreshes the sign-in keys.
+    _refresh_keys: Option<Sender<()>>,
 }
 
 /// What every connection's thread shares.
@@ -85,7 +91,15 @@ struct Shared {
     state: Arc<Mutex<Gateway>>,
     credential: EngineCredential,
     app: AppFiles,
+    auth: Option<Auth>,
     pending: AtomicUsize,
+}
+
+/// Signing in, where it is needed.
+struct Auth {
+    verifier: Arc<Verifier>,
+    /// The body of `GET /auth/config`.
+    client_config: String,
 }
 
 /// Check that `address` is LAN only, bind it and start accepting.
@@ -101,10 +115,20 @@ pub fn start(config: GatewayConfig) -> Result<RunningGateway, StartError> {
     let listener = TcpListener::bind(address).map_err(listen_error)?;
     let accept_listener = listener.try_clone().map_err(listen_error)?;
     let state = Arc::new(Mutex::new(Gateway::default()));
+    let auth = config.auth.map(|verifier| Auth {
+        client_config: verifier.client_config(),
+        verifier: Arc::new(verifier),
+    });
+    let refresh_keys = auth
+        .as_ref()
+        .map(|auth| spawn_key_refresh(&auth.verifier))
+        .transpose()
+        .map_err(listen_error)?;
     let shared = Arc::new(Shared {
         state: Arc::clone(&state),
         credential: config.credential,
         app: config.app,
+        auth,
         pending: AtomicUsize::new(0),
     });
     let accept = thread::Builder::new()
@@ -115,7 +139,19 @@ pub fn start(config: GatewayConfig) -> Result<RunningGateway, StartError> {
         state,
         accept,
         listener,
+        _refresh_keys: refresh_keys,
     })
+}
+
+/// Start the thread that fetches the sign-in provider's keys now and
+/// refreshes them until the returned sender is dropped.
+fn spawn_key_refresh(verifier: &Arc<Verifier>) -> io::Result<Sender<()>> {
+    let (running, stop) = bounded(0);
+    let verifier = Arc::clone(verifier);
+    thread::Builder::new()
+        .name("gateway-keys".into())
+        .spawn(move || keep_keys_fresh(&verifier, &stop))?;
+    Ok(running)
 }
 
 impl RunningGateway {
@@ -236,7 +272,9 @@ fn handle_connection(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) -
         }
     };
     drop(slot);
-    match http::route(&request, &shared.credential, &shared.app) {
+    let client_config = shared.auth.as_ref().map(|auth| auth.client_config.as_str());
+    match http::route(&request, &shared.credential, &shared.app, client_config) {
+        Route::AuthConfig(config) => http::write_auth_config(&mut stream, config),
         Route::File(file) => http::write_file(&mut stream, file),
         Route::Status(status) => {
             if status == Status::Unauthorized {
@@ -258,7 +296,7 @@ fn handle_connection(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) -
             let socket = upgraded(&stream, request.rest)?;
             match who {
                 Peer::Engine => start_engine(stream, socket, peer, &shared.state),
-                Peer::Client => start_client(stream, socket, peer, &shared.state),
+                Peer::Client => start_client(stream, socket, peer, shared),
             }
         }
     }
@@ -268,12 +306,12 @@ fn handle_connection(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) -
 /// the request head, are `received`. Its thread polls for input itself,
 /// so reads never time out; writes keep [`SOCKET_TIMEOUT`], which is all
 /// that stops a peer that has stopped reading from holding the thread.
-fn upgraded(stream: &TcpStream, received: Vec<u8>) -> io::Result<WebSocket<TcpStream>> {
+fn upgraded(stream: &TcpStream, received: Vec<u8>) -> io::Result<WebSocket<PeerStream>> {
     stream.set_read_timeout(None)?;
     Ok(WebSocket::from_partially_read(
-        stream.try_clone()?,
+        PeerStream::new(stream.try_clone()?),
         received,
-        Role::Server,
+        SocketRole::Server,
         Some(socket::config()),
     ))
 }
@@ -281,7 +319,7 @@ fn upgraded(stream: &TcpStream, received: Vec<u8>) -> io::Result<WebSocket<TcpSt
 /// Link the engine and start its connection's thread.
 fn start_engine(
     stream: TcpStream,
-    socket: WebSocket<TcpStream>,
+    socket: WebSocket<PeerStream>,
     peer: SocketAddr,
     state: &Arc<Mutex<Gateway>>,
 ) -> io::Result<()> {
@@ -310,35 +348,46 @@ fn start_engine(
     Ok(())
 }
 
-/// Start a client's connection's thread and register the client.
+/// Register a client and start its connection's thread.
 fn start_client(
     stream: TcpStream,
-    socket: WebSocket<TcpStream>,
+    socket: WebSocket<PeerStream>,
     peer: SocketAddr,
-    state: &Arc<Mutex<Gateway>>,
+    shared: &Shared,
 ) -> io::Result<()> {
     let (sender, queue) = bounded(CLIENT_QUEUE_FRAMES);
-    let id = lock(state).reserve_client_id();
     let peer = peer.to_string();
-    let mut session = ClientSession {
-        gateway: Arc::clone(state),
-        id,
-        peer: peer.clone(),
-    };
-    let thread_peer = peer.clone();
-    thread::Builder::new()
-        .name(format!("gateway-client-{peer}"))
-        .spawn(move || {
-            socket::run(socket, &queue, &thread_peer, &mut session);
-            lock(&session.gateway).remove_client(session.id);
-        })?;
     let outlet = Outlet {
-        peer,
+        peer: peer.clone(),
         sender,
         socket: stream,
     };
-    // Refused (the engine's hello changed, or the gateway is full or
-    // stopping): its queue closes and its thread ends.
-    lock(state).add_client(id, outlet);
+    let sign_in = shared
+        .auth
+        .as_ref()
+        .map(|auth| SignIn::new(Arc::clone(&auth.verifier)));
+    // Without signing in, everyone on the LAN may do everything.
+    let role = sign_in.is_none().then_some(Role::Admin);
+    // Refused if the engine's hello changed since the request, or the
+    // gateway is full or stopping.
+    let Some(id) = lock(&shared.state).add_client(outlet, role) else {
+        return Ok(());
+    };
+    let mut session = ClientSession {
+        gateway: Arc::clone(&shared.state),
+        id,
+        peer: peer.clone(),
+        sign_in,
+    };
+    let spawned = thread::Builder::new()
+        .name(format!("gateway-client-{peer}"))
+        .spawn(move || {
+            socket::run(socket, &queue, &peer, &mut session);
+            lock(&session.gateway).remove_client(session.id);
+        });
+    if let Err(error) = spawned {
+        lock(&shared.state).remove_client(id);
+        return Err(error);
+    }
     Ok(())
 }

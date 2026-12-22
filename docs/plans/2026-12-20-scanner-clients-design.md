@@ -251,6 +251,9 @@ variant, which older peers skip, so the protocol version stays 1:
     one expires, for the same user; each is answered `signed_in`.
   - `auth_failed` or `auth_expired` comes just before the gateway closes
     the connection. The client gets a new token before it reconnects.
+    `auth_failed` always means the token was refused. A connection closed
+    with neither says nothing about the token: the client keeps it and
+    tries again with backoff.
   - The access token is in the wire message only: never in a URL, a
     cookie or a log.
   Replies (`investigate_reply`, `unsupported`, `profile`) go to one client;
