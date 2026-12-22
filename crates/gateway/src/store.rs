@@ -43,7 +43,7 @@ use tokio::runtime::{self, Runtime};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tokio_postgres::config::SslMode;
+use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::error::{Severity, SqlState};
 use tokio_postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{Client, Config, Row};
@@ -83,7 +83,7 @@ const MIGRATION_LOCK: i64 = 0x7472_756e_6b65_7200;
 /// password, a subject or settings.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    /// The connection URL cannot be parsed. The parser's own message can
+    /// The connection URL cannot be parsed, or names no host. The parser's own message can
     /// quote parts of the URL, so it is not repeated.
     #[error(
         "invalid database URL: expected postgres://USER:PASSWORD@HOST:PORT/DATABASE, special \
@@ -225,6 +225,11 @@ impl Store {
     /// The store in the database at `url`. Connects only when first used.
     pub fn new(url: &str) -> Result<Self, StoreError> {
         let mut config: Config = url.parse().map_err(|_| StoreError::InvalidUrl)?;
+        // It parses, but no connection could ever be made.
+        let unnamed = |host: &Host| matches!(host, Host::Tcp(name) if name.is_empty());
+        if config.get_hosts().iter().all(unnamed) && config.get_hostaddrs().is_empty() {
+            return Err(StoreError::InvalidUrl);
+        }
         config.connect_timeout(CONNECT_TIMEOUT);
         Ok(Self {
             runtime: runtime::Builder::new_current_thread()

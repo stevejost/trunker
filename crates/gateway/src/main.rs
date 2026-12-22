@@ -92,15 +92,21 @@ impl Cli {
 }
 
 /// The database URL in `file` if one is given, else in the environment
-/// variable, if that is set. No error repeats it.
+/// variable, if that is set and not empty. No error repeats it.
 fn database_url(file: Option<&Path>) -> Result<Option<String>> {
     if let Some(path) = file {
         let url = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read the database URL file {}", path.display()))?;
         return Ok(Some(url.trim().to_owned()));
     }
-    match std::env::var(DATABASE_URL_ENV) {
-        Ok(url) => Ok(Some(url.trim().to_owned())),
+    database_url_from_env(std::env::var(DATABASE_URL_ENV))
+}
+
+/// The database URL in the environment variable's `value`. An empty one
+/// counts as not set: that is how compose files pass on an unset one.
+fn database_url_from_env(value: Result<String, VarError>) -> Result<Option<String>> {
+    match value {
+        Ok(url) => Ok(Some(url.trim().to_owned()).filter(|url| !url.is_empty())),
         Err(VarError::NotPresent) => Ok(None),
         // Its own message would quote the value.
         Err(VarError::NotUnicode(_)) => bail!("{DATABASE_URL_ENV} is not valid UTF-8"),
@@ -207,6 +213,15 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_database_url_variable_counts_as_not_set() {
+        for empty in ["", " \n"] {
+            assert_eq!(database_url_from_env(Ok(empty.into())).unwrap(), None);
+        }
+        let url = database_url_from_env(Ok("postgres://localhost/db".into()));
+        assert_eq!(url.unwrap().as_deref(), Some("postgres://localhost/db"));
+    }
+
+    #[test]
     fn a_database_that_is_down_does_not_stop_the_start_but_a_bad_url_does() {
         let address = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -215,5 +230,14 @@ mod tests {
         assert!(open_store(&format!("postgres://gateway:hunter2@{address}/db")).is_ok());
         let error = open_store("postgres://gateway:hunter2@localhost:notaport/db").err();
         assert!(!format!("{:?}", error.unwrap()).contains("hunter2"));
+        // An empty file's, and URLs without a host.
+        for url in [
+            "",
+            "postgres://u:p@/db",
+            "postgres://u:p@:5432/db",
+            "postgres:///db",
+        ] {
+            assert!(open_store(url).is_err(), "{url:?}");
+        }
     }
 }
