@@ -11,7 +11,7 @@ import { browserAuth, takeCallback } from "../src/platform/browser-auth.ts";
 import type { BrowserWindow } from "../src/platform/browser-auth.ts";
 import { pageRole } from "../src/role.ts";
 import { ScannerStore } from "../src/scanner/store.ts";
-import { SignIn, readAuthConfig } from "../src/sign-in.ts";
+import { SignIn, UNSAVED_QUESTION, readAuthConfig } from "../src/sign-in.ts";
 
 function fakeWindow(href: string) {
   const { origin, pathname } = new URL(href);
@@ -91,21 +91,48 @@ describe("readAuthConfig", () => {
 
 describe("SignIn", () => {
   const auth = { signIn: async (_route: string) => {}, completeSignIn: async (_url: string) => "#/library", signOut: async () => {} };
+  const steps = { save: async () => true, confirm: () => false, signedOut: () => {} };
 
   it("returns to the route the user left, the scanner when there was none", async () => {
-    assert.equal(await new SignIn(auth, () => {}).complete("url"), "#/library");
-    assert.equal(await new SignIn({ ...auth, completeSignIn: async () => "" }, () => {}).complete("url"), "#/");
+    assert.equal(await new SignIn(auth, steps).complete("url"), "#/library");
+    assert.equal(await new SignIn({ ...auth, completeSignIn: async () => "" }, steps).complete("url"), "#/");
   });
 
   it("says why signing in failed, else why the user is signed out", async () => {
     const failing = { ...auth, signIn: () => Promise.reject(new Error("no answer")), completeSignIn: () => Promise.reject(new Error("cancelled")) };
-    const signIn = new SignIn(failing, () => {});
+    const signIn = new SignIn(failing, steps);
     assert.equal(signIn.message(null), "This scanner needs you to sign in.");
     assert.equal(signIn.message("account suspended"), "Signed out: account suspended.");
     assert.equal(await signIn.complete("url"), null);
     assert.equal(signIn.message(null), "Could not sign in: cancelled.");
     assert.equal(await signIn.start("#/"), false);
     assert.equal(signIn.message("account suspended"), "Could not sign in: no answer.");
+  });
+
+  it("signing out saves first, and asks before it loses edits", async () => {
+    for (const [saved, sure, expected] of [
+      [true, false, ["save", "tokens", "signed out"]],
+      [false, false, ["save", UNSAVED_QUESTION]],
+      [false, true, ["save", UNSAVED_QUESTION, "tokens", "signed out"]],
+    ] as const) {
+      const done: string[] = [];
+      const signIn = new SignIn(
+        { ...auth, signOut: async () => void done.push("tokens") },
+        {
+          save: async () => {
+            done.push("save");
+            return saved;
+          },
+          confirm: (question) => {
+            done.push(question);
+            return sure;
+          },
+          signedOut: () => void done.push("signed out"),
+        },
+      );
+      await Promise.all([signIn.signOut(), signIn.signOut()]); // a double click is one
+      assert.deepEqual(done, expected);
+    }
   });
 
   it("signing out forgets the tokens, then the scanner ends signed out", async () => {
@@ -132,7 +159,7 @@ describe("SignIn", () => {
     const signOut = async () => {
       signedIn = false;
     };
-    await new SignIn({ ...auth, signOut }, () => store.signedOut()).signOut();
+    await new SignIn({ ...auth, signOut }, { save: () => store.session.saveNow(), confirm: () => false, signedOut: () => store.signedOut() }).signOut();
     await settle();
     assert.deepEqual(store.status, { state: "signed_out", reason: null });
     assert.equal(sockets.length, 1);

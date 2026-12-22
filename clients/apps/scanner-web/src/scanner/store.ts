@@ -33,6 +33,8 @@ export type ScannerStoreOptions = {
   session?: Partial<Pick<ScannerSessionOptions, "createSocket" | "timers" | "random" | "audio">>;
   /** Signs in to a gateway that needs it (#204). */
   tokens?: TokenSource;
+  /** The user signed out in another tab of this browser. */
+  onSignedOutElsewhere?: () => void;
 };
 
 /** The scanner as the screen sees it. */
@@ -72,6 +74,7 @@ export class ScannerStore {
         this.picked = { ...this.picked, id: ids.get(this.picked.id) ?? this.picked.id };
       },
       ...(options.tokens === undefined ? {} : { tokens: options.tokens }),
+      ...(options.onSignedOutElsewhere === undefined ? {} : { onSignedOutElsewhere: options.onSignedOutElsewhere }),
       ...options.session,
     });
     this.output = options.output(this);

@@ -44,11 +44,15 @@ client-core's `profile/`:
   library. When the profile has one, it wins, and the browser's library and
   settings are kept, unused, under `trunker.before-sign-in.v1.<system>` in
   localStorage. That entry's text, saved to a file, can be imported on the
-  Library page.
+  Library page. Edits made after signing in go into the profile either way.
 - **The copy in this browser** (`trunker.profile.v1.<server and user>`)
   belongs to one user on one server, and all of that user's tabs share it.
-  Signing out sends what is not saved yet, then removes the copy: edits
-  made offline are lost when the user signs out before reconnecting.
+  Signing out saves what is not saved yet, for up to 5 s, then removes the
+  copy; when it cannot save, as offline, it asks before it loses the edits.
+  The user's other tabs in this browser are signed out too, and keep nothing.
+- **A gateway that lost its database**, or restored an old backup, gets the
+  settings back from each device that reconnects: what either has is kept,
+  so something deleted since the backup can come back.
 - Settings saved by a newer version of the app are never written over.
 
 On the LAN, with `p25 --web`, and with a gateway that keeps no profiles,

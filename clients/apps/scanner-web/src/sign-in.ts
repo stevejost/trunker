@@ -24,16 +24,29 @@ export async function readAuthConfig(
   }
 }
 
+/** Asked before signing out with edits that could not be saved. */
+export const UNSAVED_QUESTION = "Your last changes are not saved to your account, and signing out now loses them. Sign out anyway?";
+
+/** What signing out needs from the app. */
+export type SignOutSteps = {
+  /** Save the user's unsaved edits; false when that cannot be done now. */
+  save: () => Promise<boolean>;
+  /** Ask the user; false when they would rather stay. */
+  confirm: (question: string) => boolean;
+  /** The tokens are gone. */
+  signedOut: () => void;
+};
+
 export class SignIn {
   /** Why the last attempt failed, in words; null when none did. */
   error: string | null = null;
   readonly #auth: Pick<AuthClient, "signIn" | "completeSignIn" | "signOut">;
-  readonly #onSignedOut: () => void;
+  readonly #steps: SignOutSteps;
+  #leaving = false;
 
-  /** `onSignedOut` runs once the tokens are gone. */
-  constructor(auth: Pick<AuthClient, "signIn" | "completeSignIn" | "signOut">, onSignedOut: () => void) {
+  constructor(auth: Pick<AuthClient, "signIn" | "completeSignIn" | "signOut">, steps: SignOutSteps) {
     this.#auth = auth;
-    this.#onSignedOut = onSignedOut;
+    this.#steps = steps;
   }
 
   /** Go to the provider's page, to come back to `route` (a location hash); false, with `error` set, when that fails. */
@@ -47,9 +60,21 @@ export class SignIn {
     return this.#try(async () => (await this.#auth.completeSignIn(callbackUrl)) || "#/");
   }
 
+  /** The user's Sign out: saves their last edits first, and asks when it cannot. */
   async signOut(): Promise<void> {
+    if (this.#leaving) return;
+    this.#leaving = true;
+    try {
+      if ((await this.#steps.save()) || this.#steps.confirm(UNSAVED_QUESTION)) await this.signOutNow();
+    } finally {
+      this.#leaving = false;
+    }
+  }
+
+  /** Sign out without saving or asking: the user already did, in another tab. */
+  async signOutNow(): Promise<void> {
     await this.#auth.signOut();
-    this.#onSignedOut();
+    this.#steps.signedOut();
   }
 
   /** What the panel says; `reason` is the connection's, null when the user never was signed in. */
