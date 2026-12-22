@@ -168,6 +168,25 @@ describe("a session with a token source", () => {
     assert.equal(server.sockets.length, 2, "no reconnect loop");
   });
 
+  it("keeps its token and backs off when the gateway hangs up without refusing it", async () => {
+    const tokens = new FakeTokens();
+    const { server, timers, statuses } = rig({ tokens });
+    const delays = [500, 1000, 2000, 4000];
+    for (const retryInMs of delays) {
+      await settle();
+      server.accept();
+      server.drop();
+      const status = statuses.at(-1);
+      assert.equal(status?.state === "waiting" && status.retryInMs, retryInMs);
+      timers.advance(retryInMs);
+    }
+    await settle();
+    assert.deepEqual(tokens.asked, [undefined, undefined, undefined, undefined, undefined]);
+    server.accept();
+    server.send(SIGNED_IN);
+    assert.equal(statuses.at(-1)?.state, "open");
+  });
+
   it("without a token opens no socket, until it is started again", async () => {
     const tokens = new FakeTokens();
     tokens.instead = null;
