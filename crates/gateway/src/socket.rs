@@ -5,7 +5,10 @@
 //! connection's outgoing queue for at most [`POLL_INTERVAL`], writes what
 //! arrives, and between messages reads whatever the peer sent without
 //! waiting: data messages go to the connection's [`Protocol`], and
-//! reading lets tungstenite answer pings and the close handshake.
+//! reading lets tungstenite answer pings and the close handshake. One such
+//! read ends after [`POLL_INTERVAL`] even if the peer has sent more, so a
+//! peer that never stops sending cannot hold up the deadlines, the queue
+//! or the keepalives.
 //!
 //! The thread pings every [`PING_INTERVAL`] and drops a peer that sends
 //! nothing at all, not even a pong, for [`SILENCE_LIMIT`]; it sends the
@@ -17,7 +20,7 @@
 //! (1002 Protocol Error, or 1009 Message Too Big), or when the protocol
 //! ends it with a last frame (1008 Policy Violation).
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
@@ -30,7 +33,8 @@ use tungstenite::{Bytes, Message, Utf8Bytes, WebSocket};
 use crate::SharedFrame;
 
 /// Longest the thread waits for a queued message before checking the
-/// socket for input, and the period of those checks under load.
+/// socket for input, the pause between those checks under load, and the
+/// longest one of them reads.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// How often the gateway pings the peer.
@@ -54,6 +58,46 @@ const LENGTH_PREFIX_BYTES: usize = 4;
 /// Largest message accepted from a peer: the largest wire frame with its
 /// length prefix, one frame per message.
 const MAX_MESSAGE_BYTES: usize = LENGTH_PREFIX_BYTES + MAX_FRAME_LENGTH as usize;
+
+/// A peer's socket, which stops having input once a poll's time is up.
+///
+/// The limit is here and not between messages because tungstenite reads on
+/// by itself until a message is complete, and one can be made of endless
+/// empty fragments.
+pub struct PeerStream {
+    stream: TcpStream,
+    /// When reads start to answer [`io::ErrorKind::WouldBlock`].
+    read_until: Instant,
+}
+
+impl PeerStream {
+    /// Wrap a connected socket. [`run`] decides when it is read.
+    pub fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            read_until: Instant::now(),
+        }
+    }
+}
+
+impl Read for PeerStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if Instant::now() >= self.read_until {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for PeerStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
 
 /// What to do after a data message from the peer.
 #[derive(Debug, PartialEq)]
@@ -121,7 +165,7 @@ struct Clock {
 /// writing queued frames as binary messages and handing the peer's
 /// messages to `protocol`.
 pub fn run(
-    mut socket: WebSocket<TcpStream>,
+    mut socket: WebSocket<PeerStream>,
     queue: &Receiver<SharedFrame>,
     peer: &str,
     protocol: &mut impl Protocol,
@@ -152,11 +196,11 @@ pub fn run(
             break;
         }
     }
-    let _ = socket.get_ref().shutdown(Shutdown::Both);
+    let _ = socket.get_ref().stream.shutdown(Shutdown::Both);
 }
 
 /// Send a close frame, best effort: the peer may already be gone.
-fn close(socket: &mut WebSocket<TcpStream>, code: CloseCode, reason: &'static str) {
+fn close(socket: &mut WebSocket<PeerStream>, code: CloseCode, reason: &'static str) {
     let _ = socket.close(Some(CloseFrame {
         code,
         reason: Utf8Bytes::from_static(reason),
@@ -168,7 +212,7 @@ fn close(socket: &mut WebSocket<TcpStream>, code: CloseCode, reason: &'static st
 /// [`LINGER`] to read them. Closing a socket with input unread resets the
 /// connection, which can lose what was just sent, so the input is read
 /// and dropped meanwhile.
-fn finish(socket: &mut WebSocket<TcpStream>, frame: SharedFrame) {
+fn finish(socket: &mut WebSocket<PeerStream>, frame: SharedFrame) {
     if socket
         .send(Message::Binary(Bytes::from_owner(frame)))
         .is_err()
@@ -176,7 +220,7 @@ fn finish(socket: &mut WebSocket<TcpStream>, frame: SharedFrame) {
         return;
     }
     close(socket, CloseCode::Policy, "sign in again");
-    let mut stream = socket.get_ref();
+    let mut stream = &socket.get_ref().stream;
     let _ = stream.shutdown(Shutdown::Write);
     let deadline = Instant::now() + LINGER;
     let mut discarded = [0; 1024];
@@ -194,15 +238,18 @@ fn finish(socket: &mut WebSocket<TcpStream>, frame: SharedFrame) {
 /// Between queued messages: read the peer's input, then ping and send a
 /// heartbeat when due. Returns false once the connection should end.
 fn keep_alive(
-    socket: &mut WebSocket<TcpStream>,
+    socket: &mut WebSocket<PeerStream>,
     clock: &mut Clock,
     peer: &str,
     protocol: &mut impl Protocol,
 ) -> bool {
     let now = Instant::now();
     if now.duration_since(clock.polled) >= POLL_INTERVAL {
-        clock.polled = now;
-        match poll_input(socket, protocol) {
+        let input = poll_input(socket, protocol);
+        // After the read, so that a flooded connection still gets time to
+        // write its queue.
+        clock.polled = Instant::now();
+        match input {
             Input::Heard => clock.heard = now,
             Input::Quiet => {}
             Input::Closed => return false,
@@ -244,10 +291,11 @@ fn keep_alive(
     true
 }
 
-/// Read everything the peer has sent so far without blocking, handing
-/// data messages to `protocol`.
-fn poll_input(socket: &mut WebSocket<TcpStream>, protocol: &mut impl Protocol) -> Input {
-    if socket.get_ref().set_nonblocking(true).is_err() {
+/// Read what the peer has sent so far without blocking, for at most
+/// [`POLL_INTERVAL`], handing data messages to `protocol`.
+fn poll_input(socket: &mut WebSocket<PeerStream>, protocol: &mut impl Protocol) -> Input {
+    socket.get_mut().read_until = Instant::now() + POLL_INTERVAL;
+    if socket.get_ref().stream.set_nonblocking(true).is_err() {
         return Input::Closed;
     }
     let mut input = Input::Quiet;
@@ -291,7 +339,7 @@ fn poll_input(socket: &mut WebSocket<TcpStream>, protocol: &mut impl Protocol) -
             }
         }
     }
-    if socket.get_ref().set_nonblocking(false).is_err() {
+    if socket.get_ref().stream.set_nonblocking(false).is_err() {
         return Input::Closed;
     }
     input

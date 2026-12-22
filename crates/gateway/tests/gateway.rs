@@ -4,7 +4,7 @@
 
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -818,6 +818,61 @@ fn a_client_that_does_not_sign_in_is_closed() {
     let waited = connected.elapsed();
     assert!(waited > SIGN_IN_TIMEOUT - QUIET, "{waited:?}");
     assert!(client.next().is_none(), "closed");
+    setup.gateway.shutdown();
+}
+
+/// A WebSocket frame as a client sends it, masked with zeros. `head` is
+/// the first byte: FIN and the opcode (RFC 6455 §5.2).
+fn client_frame(head: u8, payload: &[u8]) -> Vec<u8> {
+    let length = u8::try_from(payload.len()).unwrap();
+    assert!(length < 126, "a short frame");
+    [&[head, 0x80 | length, 0, 0, 0, 0], payload].concat()
+}
+
+/// Send `first`, then `repeated` without pause until the gateway closes
+/// the connection or falls silent, and return all it sent meanwhile. Its
+/// frames are not masked, so JSON can be looked for in the bytes.
+fn flood(client: &Peer, first: &[u8], repeated: &[u8]) -> String {
+    let mut stream = client.socket.get_ref().try_clone().unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    writer.write_all(first).unwrap();
+    let batch = repeated.repeat(4096);
+    let flooding = thread::spawn(move || while writer.write_all(&batch).is_ok() {});
+    stream
+        .set_read_timeout(Some(SIGN_IN_TIMEOUT + TIMEOUT))
+        .unwrap();
+    let mut received = Vec::new();
+    // Ends with a reset, as the flood is left unread.
+    let _ = stream.read_to_end(&mut received);
+    let _ = stream.shutdown(Shutdown::Both);
+    flooding.join().unwrap();
+    String::from_utf8_lossy(&received).into_owned()
+}
+
+#[test]
+fn a_flood_of_messages_does_not_put_off_the_sign_in_deadline() {
+    let setup = setup_with_sign_in(&SigningKey::ec("k"));
+    let _engine = setup.engine(&hello(false));
+    let mut client = setup.client();
+    client.next();
+    let heartbeat = client_frame(0x82, &frame_bytes(FrameKind::Heartbeat, &[]));
+    let received = flood(&client, &[], &heartbeat);
+    assert!(received.contains("auth_failed"), "{received:?}");
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn a_message_that_never_ends_does_not_put_off_expiry() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let _engine = setup.engine(&hello(false));
+    let mut client = setup.client();
+    client.next();
+    client.authenticate(key.token(&expiring_in("user-1", 2)));
+    assert!(matches!(client.event(), Event::SignedIn { .. }));
+    // A binary message's first fragment, then empty continuations.
+    let received = flood(&client, &client_frame(0x02, &[]), &client_frame(0x00, &[]));
+    assert!(received.contains("auth_expired"), "{received:?}");
     setup.gateway.shutdown();
 }
 

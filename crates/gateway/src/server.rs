@@ -20,7 +20,7 @@ use crate::auth::{Verifier, keep_keys_fresh};
 use crate::http::{self, Peer, Route, Status};
 use crate::lock;
 use crate::session::{ClientSession, EngineSession, SignIn};
-use crate::socket;
+use crate::socket::{self, PeerStream};
 use crate::state::{CLIENT_QUEUE_FRAMES, ClientRefusal, ENGINE_QUEUE_FRAMES, Gateway, Outlet};
 
 /// How long a connection may take to send its request head, and the
@@ -306,10 +306,10 @@ fn handle_connection(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) -
 /// the request head, are `received`. Its thread polls for input itself,
 /// so reads never time out; writes keep [`SOCKET_TIMEOUT`], which is all
 /// that stops a peer that has stopped reading from holding the thread.
-fn upgraded(stream: &TcpStream, received: Vec<u8>) -> io::Result<WebSocket<TcpStream>> {
+fn upgraded(stream: &TcpStream, received: Vec<u8>) -> io::Result<WebSocket<PeerStream>> {
     stream.set_read_timeout(None)?;
     Ok(WebSocket::from_partially_read(
-        stream.try_clone()?,
+        PeerStream::new(stream.try_clone()?),
         received,
         SocketRole::Server,
         Some(socket::config()),
@@ -319,7 +319,7 @@ fn upgraded(stream: &TcpStream, received: Vec<u8>) -> io::Result<WebSocket<TcpSt
 /// Link the engine and start its connection's thread.
 fn start_engine(
     stream: TcpStream,
-    socket: WebSocket<TcpStream>,
+    socket: WebSocket<PeerStream>,
     peer: SocketAddr,
     state: &Arc<Mutex<Gateway>>,
 ) -> io::Result<()> {
@@ -351,7 +351,7 @@ fn start_engine(
 /// Register a client and start its connection's thread.
 fn start_client(
     stream: TcpStream,
-    socket: WebSocket<TcpStream>,
+    socket: WebSocket<PeerStream>,
     peer: SocketAddr,
     shared: &Shared,
 ) -> io::Result<()> {
