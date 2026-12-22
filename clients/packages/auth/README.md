@@ -6,7 +6,8 @@ contract is in `docs/plans/2026-12-20-scanner-clients-design.md`, "Signing
 in to a gateway". No React and no DOM.
 
 - `fetchAuthConfig(url)` reads `/auth/config`; null means the server needs
-  no signing in.
+  no signing in. It rejects when the server cannot be reached or fails:
+  ask again, since that says nothing about signing in.
 - `AuthClient` does the rest: `signIn(returnTo)` opens the provider's page,
   `completeSignIn(callbackUrl)` checks its answer (state, and the issuer by
   RFC 9207) and trades the code, `token()` gives a valid access token,

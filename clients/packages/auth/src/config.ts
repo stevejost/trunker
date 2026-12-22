@@ -23,16 +23,15 @@ export type AuthConfig = {
 /**
  * The server's sign-in configuration, or null when it needs none: an
  * engine or a LAN gateway answers 404, or a page for any address, so
- * anything but JSON of the right shape means no signing in. No answer at
- * all counts as that too: the connection then says what is wrong.
+ * an answer that is not JSON of the right shape means no signing in.
+ * Rejects when the server did not say: it cannot be reached, or it (or a
+ * proxy before it) answers with another error. Ask again then.
  */
 export async function fetchAuthConfig(url: string, fetch: Fetch = globalThis.fetch): Promise<AuthConfig | null> {
-  try {
-    const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-    return response.ok ? parseAuthConfig(await response.json()) : null;
-  } catch {
-    return null;
-  }
+  const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`the server did not say how to sign in (status ${response.status})`);
+  return parseAuthConfig(parseJson(await response.text()));
 }
 
 function parseAuthConfig(value: unknown): AuthConfig | null {
@@ -40,6 +39,16 @@ function parseAuthConfig(value: unknown): AuthConfig | null {
   const { issuer, client_id, resource } = value;
   if (!isText(issuer) || !isText(client_id) || !isText(resource)) return null;
   return { issuer, client_id, resource };
+}
+
+/** `text` as JSON; null when there is none or it is not JSON. */
+export function parseJson(text: string | null): unknown {
+  if (text === null) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 /** Whether `value` is a JSON object, whose fields are still unknown. */

@@ -41,8 +41,15 @@ describe("fetchAuthConfig", () => {
     assert.equal(await answer(() => new Response("<!doctype html>", { headers: { "content-type": "text/html" } })), null);
     assert.equal(await answer(() => Response.json(null)), null);
     assert.equal(await answer(() => Response.json({ issuer: CONFIG.issuer, client_id: "" })), null);
-    assert.equal(await answer(() => Response.json(CONFIG, { status: 500 })), null);
-    assert.equal(await fetchAuthConfig("https://scanner.example/auth/config", () => Promise.reject(new TypeError("offline"))), null);
+  });
+
+  it("does not take a failure for no signing in", async () => {
+    for (const status of [500, 502, 503]) {
+      await assert.rejects(answer(() => Response.json(CONFIG, { status })), new RegExp(`status ${status}`));
+    }
+    await assert.rejects(fetchAuthConfig("https://scanner.example/auth/config", () => Promise.reject(new TypeError("offline"))), /offline/);
+    const cutOff = new ReadableStream({ start: (controller) => controller.error(new TypeError("cut off")) });
+    await assert.rejects(answer(() => new Response(cutOff)), /cut off/);
   });
 });
 

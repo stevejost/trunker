@@ -10,14 +10,22 @@ import { AudioOutput } from "./audio/output.ts";
 import { browserAuth, takeCallback } from "./platform/browser-auth.ts";
 import { LocalStorage } from "./platform/local-storage.ts";
 import { ScannerStore } from "./scanner/store.ts";
-import { SignIn } from "./sign-in.ts";
+import { SignIn, readAuthConfig } from "./sign-in.ts";
 import { SignalStore } from "./signal/store.ts";
 import "./styles.css";
+
+const root = document.getElementById("root");
+if (root === null) throw new Error("index.html has no #root element");
 
 // Signing in (#204), when the server is a gateway that needs it. First of
 // all, a code the provider sent the user back with leaves the address bar.
 const callback = takeCallback(window);
-const authConfig = await fetchAuthConfig(AUTH_CONFIG_PATH);
+const authConfig = await readAuthConfig(
+  () => fetchAuthConfig(AUTH_CONFIG_PATH),
+  () => {
+    root.textContent = "The server does not answer. Trying again..."; // until React renders
+  },
+);
 const auth = authConfig === null ? null : new AuthClient({ config: authConfig, platform: browserAuth(window) });
 const signIn = auth === null ? null : new SignIn(auth, () => scanner.reconnect());
 if (signIn !== null && callback !== null) {
@@ -61,8 +69,6 @@ function signalFeed(): SignalFeed {
   return feed;
 }
 
-const root = document.getElementById("root");
-if (root === null) throw new Error("index.html has no #root element");
 createRoot(root).render(
   <StrictMode>
     <App scanner={scanner} signal={signalFeed} signIn={signIn} />

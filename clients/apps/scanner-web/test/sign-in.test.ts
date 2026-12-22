@@ -11,7 +11,7 @@ import { browserAuth, takeCallback } from "../src/platform/browser-auth.ts";
 import type { BrowserWindow } from "../src/platform/browser-auth.ts";
 import { pageRole } from "../src/role.ts";
 import { ScannerStore } from "../src/scanner/store.ts";
-import { SignIn } from "../src/sign-in.ts";
+import { SignIn, readAuthConfig } from "../src/sign-in.ts";
 
 function fakeWindow(href: string) {
   const { origin, pathname } = new URL(href);
@@ -65,6 +65,27 @@ describe("takeCallback", () => {
     const visit = fakeWindow("https://scanner.example/app/#/library");
     assert.equal(takeCallback(visit.window), null);
     assert.deepEqual(visit.replaced, []);
+  });
+});
+
+describe("readAuthConfig", () => {
+  it("asks until the server answers, waiting longer each time", async () => {
+    const config = { issuer: "https://id.example", client_id: "scanner", resource: "https://scanner.example" };
+    for (const answer of [config, null]) {
+      const waits: number[] = [];
+      let failures = 0;
+      const read = async () => {
+        if (waits.length < 3) throw new Error("status 503");
+        return answer;
+      };
+      const found = await readAuthConfig(read, () => void (failures += 1), async (ms) => void waits.push(ms));
+      assert.deepEqual(found, answer);
+      assert.equal(failures, 3);
+      for (const [index, longest] of [500, 1000, 2000].entries()) {
+        const wait = waits[index] ?? 0;
+        assert.ok(wait >= longest / 2 && wait <= longest, `wait ${index + 1}: ${wait} ms`);
+      }
+    }
   });
 });
 

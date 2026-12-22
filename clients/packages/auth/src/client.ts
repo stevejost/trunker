@@ -2,7 +2,7 @@
 // (RFC 6749 §4.1, RFC 7636) for a public client, and the tokens it yields.
 // Opening the provider's page and keeping strings come from the platform.
 
-import { isObject, isText } from "./config.ts";
+import { isObject, isText, parseJson } from "./config.ts";
 import type { AuthConfig, Fetch } from "./config.ts";
 import { codeChallenge, randomString } from "./pkce.ts";
 import { GrantRefused, discover, requestGrant, revoke } from "./provider.ts";
@@ -238,14 +238,4 @@ function parseTokens(text: string | null): Tokens | null {
     expiresAt: typeof expiresAt === "number" ? expiresAt : null,
     refreshToken: isText(refreshToken) ? refreshToken : null,
   };
-}
-
-/** Kept text as JSON; null when there is none or it is damaged. */
-function parseJson(text: string | null): unknown {
-  if (text === null) return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
 }

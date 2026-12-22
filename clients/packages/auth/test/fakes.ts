@@ -7,6 +7,7 @@ import { AuthClient } from "../src/index.ts";
 import type { AuthConfig, AuthPlatform, AuthStorage } from "../src/index.ts";
 
 export const CONFIG: AuthConfig = { issuer: "https://id.example", client_id: "scanner", resource: "https://scanner.example" };
+export const SERVER = "https://scanner.example";
 export const REDIRECT_URI = "https://scanner.example/app/";
 export const LIFETIME_S = 3600;
 
