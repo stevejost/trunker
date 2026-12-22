@@ -1,0 +1,4 @@
+include ':app'
+
+// Written by `pnpm android:sync`: run that first.
+apply from: 'capacitor.settings.gradle'

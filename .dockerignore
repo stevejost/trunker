@@ -10,3 +10,5 @@
 **/node_modules
 **/dist
 **/.env*
+# The Android project; the page around it stays, for pnpm's lockfile.
+clients/apps/mobile/android
