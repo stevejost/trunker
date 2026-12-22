@@ -22,6 +22,9 @@ export type Beat = {
   samples: number;
 };
 
+/** Why the page stops the service, for the log: these words and no others, as the log may be shared. */
+export type StopReason = "signed out" | "sound failed" | "server changed";
+
 /** What the native side tells the page. */
 export type NativeEvents = {
   /** Play or pause: lock screen, notification, headset, or another app that took the sound for good. */
@@ -45,7 +48,7 @@ export interface TrunkerNative {
   startPlayback(now: NowPlaying): Promise<void>;
   updatePlayback(now: NowPlaying): Promise<void>;
   /** Stop the service; no `stopped` event follows. */
-  stopPlayback(): Promise<void>;
+  stopPlayback(options: { why: StopReason }): Promise<void>;
   /** Show the provider's page in the system browser. */
   openSignIn(options: { url: string }): Promise<void>;
   secretGet(options: { key: string }): Promise<{ value: string | null }>;

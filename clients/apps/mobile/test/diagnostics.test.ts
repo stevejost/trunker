@@ -40,6 +40,12 @@ describe("verdict", () => {
     assert.match(says({ e: "start" }, { e: "renderer" }, { e: "stop", why: "renderer" }), /ended the page/);
   });
 
+  it("names a sign-out and a sound that did not start, and not a page's other stops", () => {
+    assert.match(says({ e: "start" }, minute(), { e: "stop", why: "signed out" }), /signed out while it played/);
+    assert.match(says({ e: "start" }, { e: "stop", why: "sound failed" }), /did not let the sound start/);
+    assert.match(says({ e: "start" }, minute(), { e: "stop", why: "server changed" }), /No fault.*server changed/);
+  });
+
   it("judges the last run only", () => {
     assert.match(says({ e: "start" }, minute({ sleptMs: 60_000 }), { e: "stop", why: "paused" }, { e: "start" }, minute()), /No fault in the last 1 min/);
   });

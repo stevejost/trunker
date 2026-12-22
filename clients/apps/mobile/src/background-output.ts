@@ -7,7 +7,7 @@ import type { SampleSource } from "@trunker/client-core";
 import type { AudioOutput } from "@trunker/scanner-web/audio/output.ts";
 import type { Output } from "@trunker/scanner-web/scanner/store.ts";
 
-import type { NowPlaying, TrunkerNative } from "./native.ts";
+import type { NowPlaying, StopReason, TrunkerNative } from "./native.ts";
 
 /** The part of AudioOutput used here. */
 export type SoundOutput = Output & Pick<AudioOutput, "stop" | "state">;
@@ -64,14 +64,14 @@ export class BackgroundOutput implements Output {
     try {
       await this.#sound.start();
     } catch (error) {
-      await this.stop();
+      await this.stop("sound failed");
       throw error;
     }
   }
 
-  /** Stop the sound and the service. */
-  async stop(): Promise<void> {
-    await this.#service.stopPlayback();
+  /** Stop the sound and the service; the log says `why`. */
+  async stop(why: StopReason): Promise<void> {
+    await this.#service.stopPlayback({ why });
     await this.stopped();
   }
 

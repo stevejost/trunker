@@ -45,17 +45,20 @@ public final class PlaybackService extends Service {
     /** What the page hears of the service. */
     interface Listener {
         /** The service runs; {@code error} says why it does not, else null. */
-        void onStarted(String error);
+        default void onStarted(String error) {}
 
-        void onControl(boolean play);
+        default void onControl(boolean play) {}
 
-        void onInterrupted(boolean on);
+        default void onInterrupted(boolean on) {}
 
         /** It ended by itself. */
-        void onStopped(String why);
+        default void onStopped(String why) {}
 
-        void onNetworkChanged();
+        default void onNetworkChanged() {}
     }
+
+    /** Listens when no page does. */
+    private static final Listener NOBODY = new Listener() {};
 
     /** What the lock screen shows. */
     record NowPlaying(String title, String text, boolean muted) {}
@@ -77,8 +80,9 @@ public final class PlaybackService extends Service {
     private static PlaybackService running = null;
     /** Set from asking Android for the service until it runs. */
     private static NowPlaying starting = null;
-    private static boolean stopWhenStarted = false;
-    private static Listener listener = null;
+    /** Why the service is to end as soon as it runs; null when it is not. */
+    private static String stopWhenStarted = null;
+    private static Listener listener = NOBODY;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final PlaybackModel model = new PlaybackModel();
@@ -102,7 +106,7 @@ public final class PlaybackService extends Service {
             return;
         }
         starting = now;
-        stopWhenStarted = false;
+        stopWhenStarted = null;
         try {
             ContextCompat.startForegroundService(context, new Intent(context, PlaybackService.class));
         } catch (IllegalStateException | SecurityException refused) {
@@ -123,7 +127,12 @@ public final class PlaybackService extends Service {
     static void stop(String why) {
         // Android ends an app whose service was asked for and never came up: let it start first.
         if (running != null) running.end(why, false);
-        else if (starting != null) stopWhenStarted = true;
+        else if (starting != null) stopWhenStarted = why;
+    }
+
+    /** {@code gone} is destroyed: let go of it, and of the activity it holds. */
+    static void forget(Listener gone) {
+        if (listener == gone) listener = NOBODY;
     }
 
     @Override
@@ -163,7 +172,7 @@ public final class PlaybackService extends Service {
         if (now.muted()) handler.postDelayed(pausedForLong, PAUSE_LIMIT_MS);
         update(now);
         listener.onStarted(null);
-        if (stopWhenStarted) end("page", false);
+        if (stopWhenStarted != null) end(stopWhenStarted, false);
     }
 
     /** Release everything and end; {@code tellPage} when it is not the page's own wish. */

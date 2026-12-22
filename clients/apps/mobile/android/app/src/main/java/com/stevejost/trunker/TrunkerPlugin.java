@@ -65,6 +65,7 @@ public final class TrunkerPlugin extends Plugin implements PlaybackService.Liste
     @Override
     protected void handleOnDestroy() {
         PlaybackService.stop("activity gone");
+        PlaybackService.forget(this);
     }
 
     @Override
@@ -109,8 +110,9 @@ public final class TrunkerPlugin extends Plugin implements PlaybackService.Liste
 
     @PluginMethod
     public void stopPlayback(PluginCall call) {
+        String why = call.getString("why", "page");
         bridge.executeOnMainThread(() -> {
-            PlaybackService.stop("page");
+            PlaybackService.stop(why);
             keepVisible(false);
             call.resolve();
         });

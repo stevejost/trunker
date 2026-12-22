@@ -13,7 +13,7 @@ import { FakeSocket, FakeTimers, eventMessage, helloMessage, sentCommands } from
 import { BackgroundOutput, CountingSource } from "../src/background-output.ts";
 import type { SoundOutput } from "../src/background-output.ts";
 import { Lifecycle, nowPlayingText } from "../src/lifecycle.ts";
-import type { NowPlaying } from "../src/native.ts";
+import type { NowPlaying, StopReason } from "../src/native.ts";
 
 const UNIT = 7_654_321;
 
@@ -48,7 +48,7 @@ function rig(options: { signedOut?: boolean; user?: string } = {}) {
       calls.push("start");
       shown.push(now);
     },
-    stopPlayback: async () => void calls.push("stop"),
+    stopPlayback: async ({ why }: { why: StopReason }) => void calls.push(`stop: ${why}`),
     updatePlayback: async (now: NowPlaying) => void shown.push(now),
   };
   const sockets: FakeSocket[] = [];
@@ -113,7 +113,7 @@ describe("BackgroundOutput", () => {
     await store.startAudio();
     assert.equal(store.audioError, "no sound card");
     assert.equal(output.playing, false);
-    assert.deepEqual(calls, ["start", "stop"]);
+    assert.deepEqual(calls, ["start", "stop: sound failed"]);
   });
 
   it("is silent while another app has the sound, and leaves the user's mute alone", async () => {
@@ -135,7 +135,7 @@ describe("BackgroundOutput", () => {
     sound.running = false;
     await output.revive();
     assert.equal(sound.running, true);
-    await output.stop();
+    await output.stop("signed out");
     await output.revive();
     assert.equal(sound.running, false);
   });
@@ -243,7 +243,7 @@ describe("Lifecycle", () => {
     assert.equal(sockets.length, 0);
     await store.startAudio();
     await settle();
-    assert.ok(calls.includes("stop"));
+    assert.ok(calls.includes("stop: signed out"));
     assert.equal(store.output.running, false);
     signIn();
     store.stop();

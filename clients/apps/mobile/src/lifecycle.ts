@@ -79,7 +79,7 @@ export class Lifecycle {
       return;
     }
     if (this.#store.status.state === "signed_out") {
-      void this.#output.stop(); // nothing will play until the user signs in
+      void this.#output.stop("signed out"); // nothing will play until the user signs in
       return;
     }
     const now = nowPlayingText(this.#store);
