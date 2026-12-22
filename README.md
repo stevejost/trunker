@@ -338,7 +338,8 @@ tools; `--serve` is not needed for it. It has no authentication either, so it st
 Library page starts with a department for each Category. There you can
 rename, split and merge departments, and build scan lists from them: a list
 may cover several departments, and several lists may be on at once. Your
-library is kept in the browser.
+library is kept in the browser; Export and Import there make a backup or
+move it to another device.
 A RadioReference talkgroup CSV export works as is; a hand-written file needs
 only a `Decimal` column, plus `Alpha Tag` and `Category` to name and group
 talkgroups:

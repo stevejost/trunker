@@ -8,6 +8,8 @@ import { test } from "node:test";
 import type { Event, TalkgroupInfo } from "@trunker/protocol";
 
 import {
+  exportLibrary,
+  importLibrary,
   LIBRARY_PREFIX,
   MemoryStorage,
   OTHER_DEPARTMENT,
@@ -213,4 +215,15 @@ test("another system starts without the last one's hold and table", () => {
   assert.equal(scanner.mode, "scan");
   assert.equal(scanner.talkgroups.size, 0);
   assert.equal(scanner.libraryReady, false);
+});
+
+test("an exported library imports again, for its own system only", () => {
+  const { library } = addList(firstLibrary(TABLE, []), "Local");
+  assert.deepEqual(importLibrary(exportLibrary("Synthetic", library), "Synthetic"), { library });
+  const copied = JSON.stringify({ [`${LIBRARY_PREFIX}Synthetic`]: JSON.stringify(library) });
+  assert.deepEqual(importLibrary(copied, "Synthetic"), { library }, "a copy of the storage entry");
+  assert.match((importLibrary(copied, "Other") as { problem: string }).problem, /for Synthetic.*on Other/);
+  for (const bad of ["", "nonsense", "null", "[]", "{}", '{"system":"Synthetic"}', `{"${LIBRARY_PREFIX}Synthetic":7}`]) {
+    assert.ok("problem" in importLibrary(bad, "Synthetic"), bad);
+  }
 });
