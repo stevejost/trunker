@@ -13,7 +13,11 @@ RUN pnpm install --frozen-lockfile && pnpm --filter @trunker/scanner-web build
 
 FROM rust:1-trixie AS gateway
 WORKDIR /src
-COPY . .
+# By name, and never .cargo/config.toml: its target-cpu=native makes a program
+# that only runs on processors like the build machine's. Docker ignores
+# .dockerignore when the context is piped in, so that cannot keep it out.
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
 # Release builds here keep debug information for profiling; the image does not.
 RUN cargo build --locked --release -p trunker-gateway --config profile.release.debug=0 --config profile.release.strip=true
 
