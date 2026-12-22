@@ -62,7 +62,7 @@ function Lists(props: { store: ScannerStore; picked: Picked; pick: (picked: Pick
           + New
         </button>
       </div>
-      <p className="mt-1 mb-2.5 text-xs text-zinc-400">What you want to hear. Turn several on at once on the Scanner page.</p>
+      <p className="mt-1 mb-2.5 text-xs text-zinc-400">What you want to hear. Turn several on at once on the Scanner page. When several calls wait, the list nearest the top plays first.</p>
       <ul className="m-0 flex list-none flex-col gap-1 p-0">
         {rows.map((row, index) => (
           <li key={row.id} className="flex items-center">

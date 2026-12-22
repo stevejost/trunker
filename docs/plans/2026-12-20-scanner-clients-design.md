@@ -568,6 +568,9 @@ goes beyond the terms above:
 - "Not in a department" can be picked like a department.
 - Several lists may be on; a call plays when any of them has it. Turning a
   list on turns Everything off.
+- The order of the lists is the order waiting calls play in, after
+  emergencies and priorities (maintainer, 2026-12-21). It never cuts into
+  a playing call or the Delay.
 - The first library keeps what played before: Everything, or one list of
   the departments the user had left ticked.
 - Talkgroups without a category cannot be moved into a department yet; the

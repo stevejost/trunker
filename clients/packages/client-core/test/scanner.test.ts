@@ -11,6 +11,7 @@ import type { Event, SystemInfo, TalkgroupInfo } from "@trunker/protocol";
 import {
   OTHER_DEPARTMENT,
   addList,
+  reorderList,
   updateList,
   AudioStore,
   DEFAULT_DELAY_SECONDS,
@@ -1123,4 +1124,42 @@ test("(new) blocked storage: defaults, and settings last for the visit", () => {
   };
   assert.deepEqual(loadSettings(blocked, "Synthetic"), defaultSettings());
   assert.equal(saveSettings(blocked, "Synthetic", defaultSettings()), false);
+});
+
+test("(new) waiting calls play in the scan lists' order, after priority, and cut nothing off", () => {
+  const s = scanner();
+  const ids = withLists(s, { Near: ["Sheriff"], Far: ["Fire"] });
+  start(s, 1, 5201, T0);
+  start(s, 2, 5205, T0 + 10);
+  start(s, 3, 4101, T0 + 20);
+  assert.equal(s.currentId, 1, "the nearer list does not cut into a playing call");
+  end(s, 1, T0 + 30);
+  assert.equal(s.currentId, 3, "it plays next, though the other call is older");
+  s.setPriority(5205, 2, T0);
+  assert.deepEqual(s.activeCalls().map((c) => c.id), [2, 3], "a priority goes before the lists' order");
+  s.setPriority(5205, 0, T0);
+  s.changeLibrary((library) => reorderList(library, ids["Far"]!, -1), T0);
+  assert.deepEqual(s.activeCalls().map((c) => c.id), [2, 3], "moving a list up counts at once");
+  s.setListEnabled(ids["Far"]!, false, T0);
+  assert.deepEqual(s.activeCalls().map((c) => c.id), [3, 2], "a list that is off gives no place");
+  s.setEverything(true, T0);
+  assert.deepEqual(s.activeCalls().map((c) => c.id), [2, 3], "Everything: the oldest first");
+});
+
+test("(new) a talkgroup in several lists takes the highest that is on, and a patched call its best member's", () => {
+  const s = scanner();
+  withLists(s, { Near: ["Sheriff"], Wide: ["Fire", "Sheriff"] });
+  assert.deepEqual([[4101], [5201], [5201, 4101], [9999]].map((talkgroups) => s.listRank(talkgroups)), [0, 1, 0, 2]);
+});
+
+test("(new) the Delay still holds for a reply when a nearer list has a call waiting", () => {
+  const s = new Scanner({ ...defaultSettings(), delaySeconds: 2 });
+  s.setTalkgroups(TABLE);
+  withLists(s, { Near: ["Sheriff"], Far: ["Fire"] });
+  start(s, 1, 5201, T0);
+  start(s, 2, 4101, T0 + 10);
+  end(s, 1, T0 + 100);
+  assert.equal(s.currentId, null);
+  start(s, 3, 5201, T0 + 500);
+  assert.equal(s.currentId, 3, "the reply");
 });
