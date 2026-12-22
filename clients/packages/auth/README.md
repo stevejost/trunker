@@ -15,9 +15,9 @@ in to a gateway". No React and no DOM.
   provider to revoke the refresh token. It fits client-core's
   `TokenSource`.
 - `AuthPlatform` is what an app supplies: storage, its redirect URI, and
-  how to show the provider's page. A browser changes the page's address; a
-  Capacitor app would open the system browser, get the answer by deep link
-  and keep the tokens in the system's secure storage.
+  how to show the provider's page. A browser changes the page's address; the
+  Android app (`apps/mobile`) opens the system browser, gets the answer by
+  deep link and keeps the tokens under a key of the Android Keystore.
 
 ## Which server gets a token
 

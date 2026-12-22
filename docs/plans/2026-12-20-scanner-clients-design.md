@@ -594,6 +594,42 @@ Capacitor, from the same bundle. Native work (#184):
 design**, on iOS most of all. Spike it before building the mobile app:
 Android first (#247, the device on hand), then iOS (#248).
 
+#### Android (#247, built; no phone has run it yet)
+
+`clients/apps/mobile` builds, and its logic is tested off the device. That it
+plays for 30 minutes behind a locked screen is argued from the source code of
+Chromium and Android, not observed. Its README has the trial to run.
+
+Everything stays in the WebView: socket, scanner logic, Opus and Web Audio.
+Three things can stop it, and each has one answer:
+
+| What stops it | Answer |
+|---|---|
+| Chromium freezes a page that has been hidden and silent for a minute, and a scanner is silent between calls. This is most likely what ended the Chrome tab trials (#286). | While it plays, the WebView does not pass on that its window is hidden (`ScannerWebView`). |
+| Android freezes or ends an app in the background, and Doze cuts its network. | A `mediaPlayback` foreground service, started by the Start audio tap. |
+| The processor sleeps: Web Audio closes the sound device after 30 s of silence. | The service holds a wake lock. |
+
+- **The session says "playing" through silences and reconnects.** Android
+  stops treating a service as a media service after ten minutes of pause.
+  Pause is mute, and a pause of nine minutes ends the service.
+- **The first answer leans on behaviour, not on a documented promise.** The
+  WebView updates by itself, so the app logs its version and whether the page
+  was visible, frozen, silent or disconnected. Diagnostics, at the bottom of
+  the app's page, turns the log into a sentence.
+- **If that log shows the page alive but the sound dead,** a native audio
+  output takes the place of `AudioOutput`; if it shows sockets dying, a
+  native socket goes in through `createSocket`. Neither helps a frozen page,
+  so neither was built first.
+- **The server must have sign-in.** `/wire` takes a foreign origin only then,
+  and the app's origin is `https://localhost`. The app also refuses a server
+  whose `resource` is on another origin. Requests for signing in use native
+  HTTP, which no cross-origin rule touches.
+- **It targets Android 16.** Apps that target 17 need a further permission to
+  reach a server on the local network. A public build would have to ask.
+- **Not measured:** battery use overnight, and whether the first syllable
+  after a long silence is lost while the sound device opens. **Known gap:**
+  the Library's Backup download probably does nothing in a WebView.
+
 ## Library, scan lists and re-import
 
 Terms, as the desktop mockups use them:
