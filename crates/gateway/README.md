@@ -174,6 +174,13 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
 | Signing in | 10 s after connecting; clients doing so count towards the 64 |
 | Silent peer | dropped after 30 s (pinged every 10 s) |
 
+A client's connection waits while its token is checked. That is instant
+unless the provider has started signing with a key the gateway has not
+fetched yet (it refreshes them hourly): then the key is fetched first, at
+up to 5 s for each of two requests. If the provider is that slow while many
+calls are up, the client's queue can fill and it is dropped, and has to
+reconnect.
+
 ## Tests
 
 `cargo test -p trunker-gateway`: unit tests per module, and
