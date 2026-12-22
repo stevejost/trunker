@@ -1,0 +1,12 @@
+# The gateway image (Dockerfile) needs the sources only. Everything else
+# stays out of the build, recordings, local settings and specs above all.
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE*
+!crates
+!clients
+**/target
+**/node_modules
+**/dist
+**/.env*
