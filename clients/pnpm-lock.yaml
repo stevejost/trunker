@@ -168,6 +168,9 @@ importers:
 
   apps/scanner-web:
     dependencies:
+      '@trunker/auth':
+        specifier: workspace:*
+        version: link:../../packages/auth
       '@trunker/client-core':
         specifier: workspace:*
         version: link:../../packages/client-core

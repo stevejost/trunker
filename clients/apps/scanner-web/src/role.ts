@@ -8,10 +8,18 @@ export type Role = "listener" | "operator" | "admin";
 
 /**
  * On the LAN there is no login: whoever opens `p25 --web` owns the
- * receiver, so the page runs as admin. Behind the gateway the role will
- * come from the signed-in profile (#204) instead of this constant.
+ * receiver, so the page runs as admin. A gateway that needs signing in
+ * gives the role instead (#204).
  */
 export const LAN_ROLE: Role = "admin";
+
+/**
+ * The page's role: `signedIn` is what the gateway said, null until it has.
+ * Until then the page shows what everyone may see.
+ */
+export function pageRole(needsSignIn: boolean, signedIn: Role | null): Role {
+  return needsSignIn ? (signedIn ?? "listener") : LAN_ROLE;
+}
 
 /** How the header names each role. */
 export const ROLE_LABEL: Readonly<Record<Role, string>> = {
