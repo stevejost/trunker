@@ -51,7 +51,7 @@ The first target system is Sacramento SRRCS: P25 Phase 1, CQPSK simulcast, NAC 0
   - `channel_manager.rs`, `call_stream.rs`, `output/`, `monitor/`, `debug/`.
 - `crates/p25`: the CLI.
 - `crates/wire`: the call-level wire protocol (length-prefixed JSON events plus Opus audio).
-- `crates/gateway`: `trunker-gateway`, which engines link to (`p25 trunk --gateway`) and clients connect to; LAN only until auth and TLS (#257).
+- `crates/gateway`: `trunker-gateway`, which engines link to (`p25 trunk --gateway`) and clients connect to (#257), signing in through an OIDC provider when one is configured (#204); LAN only until TLS and limits (#259). Any database is PostgreSQL; `tools/gateway_store_tests.py` runs the profile store's tests on a throwaway container.
 - `crates/p25-server`: legacy. **Never build it**; it is outside default-members.
 - `clients/`: the TypeScript clients, a pnpm workspace (no Turborepo).
   - `packages/protocol`: types generated from `crates/wire` by ts-rs, the frame codec, and golden frames from the Rust side.

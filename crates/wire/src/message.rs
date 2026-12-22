@@ -362,7 +362,7 @@ pub enum Event {
         /// The command's `type`.
         command: String,
     },
-    /// Reserved for the gateway (#204); no server sends it yet. The token
+    /// From a gateway that needs signing in (#204), never an engine. The token
     /// of an `authenticate` was accepted; to its sender alone, before
     /// anything else that needs signing in. Sent again for each fresh
     /// token.
@@ -370,14 +370,14 @@ pub enum Event {
         /// What the user may do.
         role: crate::Role,
     },
-    /// Reserved for the gateway (#204); no server sends it yet. The token
+    /// From a gateway that needs signing in (#204), never an engine. The token
     /// of an `authenticate` was refused; the server closes the connection
     /// after it.
     AuthFailed {
         /// Why, in words for the user.
         reason: String,
     },
-    /// Reserved for the gateway (#204); no server sends it yet. The
+    /// From a gateway that needs signing in (#204), never an engine. The
     /// connection's token expired with no fresh `authenticate`; the
     /// server closes the connection after it.
     AuthExpired,

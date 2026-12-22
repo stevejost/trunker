@@ -13,6 +13,10 @@
 //! connected; a reconnecting engine replays what is still open, and its
 //! hello must match the one clients were greeted with, or they are closed
 //! to reconnect and be greeted anew.
+//!
+//! Where signing in is needed (#204), a client gets the hello alone until
+//! [`Gateway::sign_in`]; the token itself is checked elsewhere, without
+//! the lock.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{Shutdown, TcpStream};
@@ -21,7 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crossbeam_channel::{Sender, TrySendError};
 use trunker_wire::{
     AudioFormat, AudioPacket, CallId, Command, Event, Frame, FrameKind, Hello, InvestigateReply,
-    PROTOCOL_NAME, PROTOCOL_VERSION, SignalEvent, SignalRefusal, Target,
+    PROTOCOL_NAME, PROTOCOL_VERSION, Role, SignalEvent, SignalRefusal, Target,
 };
 
 use crate::book::Book;
@@ -108,6 +112,17 @@ impl Outlet {
 struct Client {
     outlet: Outlet,
     audio: AudioFilter,
+    /// What the user may do; `None` until signed in, and until then the
+    /// client gets nothing but the hello.
+    role: Option<Role>,
+}
+
+impl Client {
+    /// Queue what everyone gets, if signed in; false if the queue is full
+    /// or gone.
+    fn relay(&self, frame: &SharedFrame) -> bool {
+        self.role.is_none() || self.outlet.send(frame)
+    }
 }
 
 /// The linked engine.
@@ -229,37 +244,57 @@ impl Gateway {
         }
     }
 
-    /// An id for a client about to connect.
-    pub fn reserve_client_id(&mut self) -> ClientId {
-        let id = ClientId(self.next_client_id);
-        self.next_client_id += 1;
-        id
-    }
-
-    /// Register client `id`: queue its greeting and the replay of what is
-    /// open, then send it every later event. Returns false, cutting it
-    /// off, when it cannot connect after all.
-    pub fn add_client(&mut self, id: ClientId, outlet: Outlet) -> bool {
+    /// Register a client. With a `role`: queue its greeting and the replay
+    /// of what is open, then send it every later event. With `None` it
+    /// must sign in first: queue the hello alone, and nothing more until
+    /// [`Gateway::sign_in`]. Returns `None`, cutting it off, when it
+    /// cannot connect after all.
+    pub fn add_client(&mut self, outlet: Outlet, role: Option<Role>) -> Option<ClientId> {
         if let Some(refusal) = self.client_refusal() {
             tracing::info!(peer = %outlet.peer, ?refusal, "client refused");
             outlet.cut();
-            return false;
+            return None;
         }
-        let greeted = self
-            .greeting
-            .iter()
-            .chain(self.book.replay())
-            .all(|frame| outlet.send(frame));
+        let greeted = match role {
+            Some(_) => self
+                .greeting
+                .iter()
+                .chain(self.book.replay())
+                .all(|frame| outlet.send(frame)),
+            None => self.greeting.iter().take(1).all(|hello| outlet.send(hello)),
+        };
         if !greeted {
-            return false;
+            return None;
         }
         tracing::info!(peer = %outlet.peer, open_calls = self.book.call_count(), "client connected");
+        let id = ClientId(self.next_client_id);
+        self.next_client_id += 1;
         let client = Client {
             outlet,
             audio: AudioFilter::All,
+            role,
         };
         self.clients.insert(id, client);
-        true
+        Some(id)
+    }
+
+    /// Client `id`'s token was accepted: tell it so, and the first time
+    /// send the rest of its greeting, the replay of what is open, and from
+    /// then on every event. All under one lock, so it misses nothing and
+    /// gets nothing twice.
+    pub fn sign_in(&mut self, id: ClientId, role: Role) {
+        let Some(client) = self.clients.get_mut(&id) else {
+            return;
+        };
+        let first = client.role.replace(role).is_none();
+        let rest = self.greeting.iter().skip(1).chain(self.book.replay());
+        let sent = event_frame(&Event::SignedIn { role })
+            .is_some_and(|signed_in| client.outlet.send(&signed_in))
+            && (!first || rest.into_iter().all(|frame| client.outlet.send(frame)));
+        tracing::info!(peer = %client.outlet.peer, ?role, first, "client signed in");
+        if !sent {
+            self.clients.remove(&id);
+        }
     }
 
     /// Forget a client whose connection ended.
@@ -269,12 +304,17 @@ impl Gateway {
         }
     }
 
-    /// Apply a command from client `id`. Replies go to its queue alone.
+    /// Apply a command from client `id`, ignored until it has signed in.
+    /// Replies go to its queue alone. `authenticate` only gets here when
+    /// there is no signing in.
     pub fn client_command(&mut self, id: ClientId, command: Command) {
+        let Some(role) = self.clients.get(&id).and_then(|client| client.role) else {
+            return;
+        };
         match command {
             Command::Subscribe { targets } => self.set_audio(id, AudioFilter::Targets(targets)),
             Command::SubscribeAll => self.set_audio(id, AudioFilter::All),
-            Command::Investigate { call_id } => self.investigate(id, call_id),
+            Command::Investigate { call_id } => self.investigate(id, role, call_id),
             Command::SignalSubscribe { .. }
             | Command::SignalTune { .. }
             | Command::SignalTuneReset => {
@@ -382,7 +422,7 @@ impl Gateway {
             return;
         };
         self.clients.retain(|_, client| {
-            !client.audio.wants(route.system, route.talkgroups) || client.outlet.send(bytes)
+            !client.audio.wants(route.system, route.talkgroups) || client.relay(bytes)
         });
     }
 
@@ -398,15 +438,17 @@ impl Gateway {
     }
 
     /// Forward client `id`'s investigate request to the engine, or refuse
-    /// it at once.
-    fn investigate(&mut self, id: ClientId, call_id: CallId) {
+    /// it at once. It saves raw IQ, so it is for admins.
+    fn investigate(&mut self, id: ClientId, role: Role, call_id: CallId) {
         let offered = self.hello.as_ref().is_some_and(|hello| {
             hello
                 .systems
                 .iter()
                 .any(|system| system.investigate.is_some())
         });
-        let refusal = if self.engine.is_none() {
+        let refusal = if role != Role::Admin {
+            "only an admin can save conversations"
+        } else if self.engine.is_none() {
             "no receiver is connected"
         } else if !offered {
             "this server cannot save conversations"
@@ -478,9 +520,10 @@ impl Gateway {
         }
     }
 
-    /// Send a frame to every client, dropping any that cannot take it.
+    /// Send a frame to every signed-in client, dropping any that cannot
+    /// take it.
     fn broadcast(&mut self, frame: &SharedFrame) {
-        self.clients.retain(|_, client| client.outlet.send(frame));
+        self.clients.retain(|_, client| client.relay(frame));
     }
 }
 
@@ -493,7 +536,7 @@ fn compatible(hello: &Hello) -> bool {
 }
 
 /// Now, in milliseconds since the Unix epoch.
-fn unix_millis() -> u64 {
+pub(crate) fn unix_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| {

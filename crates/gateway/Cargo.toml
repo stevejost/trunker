@@ -16,7 +16,9 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5"
 httparse = "1"
-serde = "1"
+# Access tokens, checked offline (#204).
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
@@ -24,3 +26,21 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 trunker-wire = { path = "../wire" }
 # Sync WebSocket on std TcpStream, as p25 --web: no async runtime.
 tungstenite = "0.30"
+# The profile store (store.rs), on PostgreSQL. Its synchronous API runs the
+# async client on a single-threaded tokio runtime, for deadlines that the
+# synchronous `postgres` crate does not offer. TLS to the database is rustls
+# with aws-lc-rs, as for sign-in, trusting the system's certificates; no OpenSSL.
+bytes = "1"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+tokio-postgres-rustls = "0.14"
+# Blocking HTTPS, for the sign-in provider's keys.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+# Tests sign tokens with keys they generate.
+aws-lc-rs = "1"
+base64 = "0.22"
+postgres = "0.19"

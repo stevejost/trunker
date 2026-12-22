@@ -162,8 +162,12 @@ code. Its README has the details; the decisions:
 gateway, which handles certificates. The gateway itself speaks plain WS on
 localhost. The container image (#205) ships both.
 
-**Storage:** SQLite to start (profiles, engine credentials). Calls and audio
-stay in memory until the archive exists.
+**Storage:** PostgreSQL (maintainer, 2026-12-21), for users' roles and
+profiles (#260): the subject, a role, and the settings with a version, so a
+save based on an older version is refused with the stored profile instead of
+overwriting it. The gateway migrates its own schema at start; backups are
+`pg_dump`'s job. The engine credential stays in configuration. Calls and
+audio stay in memory until the archive exists.
 
 **Hosted first.** Because the first deployment is one public instance for
 other people, the MVP also needs: sign-up through the OIDC provider (no
@@ -247,6 +251,9 @@ variant, which older peers skip, so the protocol version stays 1:
     one expires, for the same user; each is answered `signed_in`.
   - `auth_failed` or `auth_expired` comes just before the gateway closes
     the connection. The client gets a new token before it reconnects.
+    `auth_failed` always means the token was refused. A connection closed
+    with neither says nothing about the token: the client keeps it and
+    tries again with backoff.
   - The access token is in the wire message only: never in a URL, a
     cookie or a log.
   Replies (`investigate_reply`, `unsupported`, `profile`) go to one client;
