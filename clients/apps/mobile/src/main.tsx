@@ -14,6 +14,7 @@ import type { StartedApp } from "@trunker/scanner-web/start.tsx";
 import { appAuth, signInAnswer } from "./app-auth.ts";
 import "./app.css";
 import { BackgroundOutput, CountingSource } from "./background-output.ts";
+import { changeServer } from "./change-server.ts";
 import { Footer } from "./components/Footer.tsx";
 import { ServerScreen } from "./components/ServerScreen.tsx";
 import { BEAT_MS, Heart } from "./diagnostics.ts";
@@ -103,17 +104,18 @@ const root = element("root");
 const { launchUrl, redirectUri } = await native.attach();
 let app: StartedApp | null = null;
 
-async function changeServer(): Promise<void> {
-  if (!window.confirm("Sign out and choose another server?")) return;
-  if (app?.signIn && !(await app.signIn.signOut())) return;
-  await native.stopPlayback();
-  await native.secretClear();
-  saveServer(storage, null);
-  window.location.reload();
-}
+const onChangeServer = () => changeServer({
+  app,
+  native,
+  confirm: (question) => window.confirm(question),
+  alert: (message) => window.alert(message),
+  forgetServer: () => saveServer(storage, null),
+  reload: () => window.location.reload(),
+  wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+});
 
 let server = savedServer(storage) ?? (await chooseServer(root, __DEFAULT_SERVER__, null));
-createRoot(element("footer")).render(<Footer native={native} changeServer={changeServer} />);
+createRoot(element("footer")).render(<Footer native={native} changeServer={onChangeServer} />);
 while (app === null) {
   try {
     app = await start(root, server, launchUrl, redirectUri);
