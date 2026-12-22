@@ -1,0 +1,124 @@
+// The Android app's page: choose a server once, then the web app's own
+// screens, joined to the phone: the media service, the lock screen, the
+// system browser for signing in, and the network.
+
+import { CapacitorHttp } from "@capacitor/core";
+import { createRoot } from "react-dom/client";
+
+import { AUTH_CONFIG_PATH, fetchAuthConfig } from "@trunker/auth";
+import { AudioOutput } from "@trunker/scanner-web/audio/output.ts";
+import { LocalStorage } from "@trunker/scanner-web/platform/local-storage.ts";
+import { startApp } from "@trunker/scanner-web/start.tsx";
+import type { StartedApp } from "@trunker/scanner-web/start.tsx";
+
+import { appAuth, signInAnswer } from "./app-auth.ts";
+import "./app.css";
+import { BackgroundOutput, CountingSource } from "./background-output.ts";
+import { Footer } from "./components/Footer.tsx";
+import { ServerScreen } from "./components/ServerScreen.tsx";
+import { BEAT_MS, Heart } from "./diagnostics.ts";
+import { Lifecycle, nowPlayingText } from "./lifecycle.ts";
+import { native } from "./native.ts";
+import { nativeFetch } from "./native-fetch.ts";
+import { checkConfig, parseServer, saveServer, savedServer } from "./server.ts";
+
+/** The build's TRUNKER_SERVER, or "" (vite.config.ts). */
+declare const __DEFAULT_SERVER__: string;
+
+const storage = new LocalStorage();
+const fetch = nativeFetch(CapacitorHttp);
+
+function element(id: string): HTMLElement {
+  const found = document.getElementById(id);
+  if (found === null) throw new Error(`index.html has no #${id} element`);
+  return found;
+}
+
+/** Ask for the server until one will do. */
+function chooseServer(root: HTMLElement, address: string, error: string | null): Promise<URL> {
+  const screen = createRoot(root);
+  return new Promise((resolve) => {
+    const connect = async (typed: string) => {
+      const server = parseServer(typed);
+      const config = await fetchAuthConfig(new URL(AUTH_CONFIG_PATH, server).href, fetch).catch(() => {
+        throw new Error("The server does not answer");
+      });
+      checkConfig(server, config);
+      saveServer(storage, server);
+      screen.unmount();
+      resolve(server);
+    };
+    screen.render(<ServerScreen address={address} error={error} connect={connect} />);
+  });
+}
+
+/** Connect the running app to what the phone tells it, and report how the page does. */
+async function join(app: StartedApp, output: BackgroundOutput, redirectUri: string): Promise<void> {
+  const { scanner } = app;
+  const lifecycle = new Lifecycle(scanner, output, native);
+  const heart = new Heart(() => performance.now(), () => ({
+    page: document.visibilityState,
+    wire: scanner.status.state,
+    audio: output.state,
+    samples: output.source.take(),
+  }));
+  scanner.subscribe(() => {
+    heart.wire(scanner.status.state);
+    lifecycle.changed();
+  });
+  setInterval(() => {
+    void native.beat(heart.beat());
+    void output.revive().catch(() => {}); // tried again at the next beat
+  }, BEAT_MS);
+  await native.addListener("control", ({ action }) => lifecycle.control(action));
+  await native.addListener("interrupted", ({ on }) => output.setInterrupted(on));
+  await native.addListener("stopped", () => void lifecycle.serviceStopped());
+  await native.addListener("network", () => lifecycle.networkChanged());
+  await native.addListener("visible", ({ on }) => lifecycle.setVisible(on));
+  await native.addListener("signInAnswer", ({ url }) => {
+    const answer = signInAnswer(url, redirectUri);
+    if (answer !== null) void app.completeSignIn(answer);
+  });
+}
+
+/** Start the web app on `server`. Rejects when its sign-in is not one the app may use. */
+async function start(root: HTMLElement, server: URL, launchUrl: string | null, redirectUri: string): Promise<StartedApp> {
+  const app = await startApp(root, {
+    server,
+    fetch,
+    auth: appAuth(native, redirectUri),
+    callback: signInAnswer(launchUrl, redirectUri),
+    checkConfig: (config) => checkConfig(server, config),
+    output: (store) => {
+      const source = new CountingSource(store.session.audio);
+      const onChange = () => store.outputChanged();
+      return new BackgroundOutput({ source, sound: new AudioOutput(source, onChange), service: native, nowPlaying: () => nowPlayingText(store), onChange });
+    },
+  });
+  await join(app, app.scanner.output as BackgroundOutput, redirectUri);
+  return app;
+}
+
+const root = element("root");
+const { launchUrl, redirectUri } = await native.attach();
+let app: StartedApp | null = null;
+
+async function changeServer(): Promise<void> {
+  if (!window.confirm("Sign out and choose another server?")) return;
+  if (app?.signIn && !(await app.signIn.signOut())) return;
+  await native.stopPlayback();
+  await native.secretClear();
+  saveServer(storage, null);
+  window.location.reload();
+}
+
+let server = savedServer(storage) ?? (await chooseServer(root, __DEFAULT_SERVER__, null));
+createRoot(element("footer")).render(<Footer native={native} changeServer={changeServer} />);
+while (app === null) {
+  try {
+    app = await start(root, server, launchUrl, redirectUri);
+  } catch (error) {
+    root.textContent = "";
+    server = await chooseServer(root, server.origin, error instanceof Error ? error.message : String(error));
+  }
+}

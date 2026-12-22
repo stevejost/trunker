@@ -60,12 +60,14 @@ export class SignIn {
     return this.#try(async () => (await this.#auth.completeSignIn(callbackUrl)) || "#/");
   }
 
-  /** The user's Sign out: saves their last edits first, and asks when it cannot. */
-  async signOut(): Promise<void> {
-    if (this.#leaving) return;
+  /** The user's Sign out: saves their last edits first, and asks when it cannot. False when they stayed. */
+  async signOut(): Promise<boolean> {
+    if (this.#leaving) return false;
     this.#leaving = true;
     try {
-      if ((await this.#steps.save()) || this.#steps.confirm(UNSAVED_QUESTION)) await this.signOutNow();
+      if (!(await this.#steps.save()) && !this.#steps.confirm(UNSAVED_QUESTION)) return false;
+      await this.signOutNow();
+      return true;
     } finally {
       this.#leaving = false;
     }

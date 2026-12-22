@@ -1,0 +1,10 @@
+{
+  "appId": "com.stevejost.trunker_dev",
+  "appName": "trunker dev",
+  "webDir": "dist",
+  "loggingBehavior": "none",
+  "backgroundColor": "#09090b",
+  "plugins": {
+    "SystemBars": { "style": "DARK" }
+  }
+}

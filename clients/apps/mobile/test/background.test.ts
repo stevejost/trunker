@@ -1,0 +1,243 @@
+// Playing in the background: sound only with the media service, silence
+// while another app has the sound, when the scanner runs, and what the
+// lock screen says. Synthetic talkgroups and unit IDs only.
+
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import { MemoryStorage } from "@trunker/client-core";
+import { PeakHold } from "@trunker/scanner-web/audio/pull.ts";
+import { ScannerStore } from "@trunker/scanner-web/scanner/store.ts";
+
+import { FakeSocket, FakeTimers, eventMessage, helloMessage } from "../../../packages/client-core/test/fakes.ts";
+import { BackgroundOutput, CountingSource } from "../src/background-output.ts";
+import type { SoundOutput } from "../src/background-output.ts";
+import { Lifecycle, nowPlayingText } from "../src/lifecycle.ts";
+import type { NowPlaying } from "../src/native.ts";
+
+const UNIT = 7_654_321;
+
+/** A sound card that starts when told. */
+class FakeSound implements SoundOutput {
+  running = false;
+  readonly peaks = new PeakHold();
+  gain = -1;
+  fail = false;
+  get state() {
+    return this.running ? "running" : "suspended";
+  }
+  async start(): Promise<void> {
+    if (this.fail) throw new Error("no sound card");
+    this.running = true;
+  }
+  async stop(): Promise<void> {
+    this.running = false;
+  }
+  setGain(volume: number, muted: boolean): void {
+    this.gain = muted ? 0 : volume;
+  }
+}
+
+function rig(options: { signedOut?: boolean } = {}) {
+  const calls: string[] = [];
+  const shown: NowPlaying[] = [];
+  const service = {
+    refuse: false,
+    startPlayback: async (now: NowPlaying) => {
+      if (service.refuse) throw new Error("Android did not allow it");
+      calls.push("start");
+      shown.push(now);
+    },
+    stopPlayback: async () => void calls.push("stop"),
+    updatePlayback: async (now: NowPlaying) => void shown.push(now),
+  };
+  const sockets: FakeSocket[] = [];
+  const sound = new FakeSound();
+  const timers = new FakeTimers();
+  let token = !options.signedOut;
+  const store = new ScannerStore({
+    url: "wss://scanner.example/wire",
+    storage: new MemoryStorage(),
+    output: (made) => new BackgroundOutput({
+      source: new CountingSource(made.session.audio),
+      sound,
+      service,
+      nowPlaying: () => nowPlayingText(made),
+      onChange: () => made.outputChanged(),
+    }),
+    session: {
+      createSocket: (url) => {
+        const socket = new FakeSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+      timers,
+      random: () => 0.5,
+    },
+    ...(options.signedOut === undefined ? {} : { tokens: { token: async () => (token ? { token: "t", expiresInMs: null } : null) } }),
+  });
+  const output = store.output as BackgroundOutput;
+  store.start();
+  const lifecycle = new Lifecycle(store, output, service);
+  store.subscribe(() => lifecycle.changed());
+  const open = () => {
+    const socket = sockets.at(-1);
+    socket?.open();
+    socket?.receive(helloMessage([{ name: "Synthetic" }]));
+    return socket;
+  };
+  return { store, output, lifecycle, sound, service, calls, shown, sockets, open, signIn: () => (token = true) };
+}
+
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+describe("BackgroundOutput", () => {
+  it("plays only with the service, and says why it cannot", async () => {
+    const { store, output, sound, service, calls } = rig();
+    service.refuse = true;
+    await store.startAudio();
+    assert.equal(store.audioError, "Android did not allow it");
+    assert.equal(sound.running, false);
+    service.refuse = false;
+    await store.startAudio();
+    assert.equal(store.audioError, null);
+    assert.equal(output.running, true);
+    assert.equal(store.session.audio.running, true);
+    assert.deepEqual(calls, ["start"]);
+  });
+
+  it("stops the service again when the sound does not start", async () => {
+    const { store, output, sound, calls } = rig();
+    sound.fail = true;
+    await store.startAudio();
+    assert.equal(store.audioError, "no sound card");
+    assert.equal(output.playing, false);
+    assert.deepEqual(calls, ["start", "stop"]);
+  });
+
+  it("is silent while another app has the sound, and leaves the user's mute alone", async () => {
+    const { store, output, sound } = rig();
+    await store.startAudio();
+    store.setVolume(0.5);
+    output.setInterrupted(true);
+    assert.equal(sound.gain, 0);
+    store.setVolume(0.7);
+    assert.equal(sound.gain, 0);
+    assert.equal(store.session.scanner.settings.muted, false);
+    output.setInterrupted(false);
+    assert.equal(sound.gain, 0.7);
+  });
+
+  it("starts the sound again when it stopped by itself, but not after a stop", async () => {
+    const { store, output, sound } = rig();
+    await store.startAudio();
+    sound.running = false;
+    await output.revive();
+    assert.equal(sound.running, true);
+    await output.stop();
+    await output.revive();
+    assert.equal(sound.running, false);
+  });
+});
+
+describe("CountingSource", () => {
+  it("counts what is pulled since the last look", () => {
+    const source = new CountingSource({ render: (out) => out.fill(0.5) });
+    const out = new Float32Array(200);
+    source.render(out);
+    source.render(out);
+    assert.equal(out[0], 0.5);
+    assert.equal(source.take(), 400);
+    assert.equal(source.take(), 0);
+  });
+});
+
+describe("Lifecycle", () => {
+  it("runs the scanner while it is seen or heard", async () => {
+    const { store, lifecycle, sockets, open } = rig();
+    const state = () => store.status.state;
+    open();
+    lifecycle.setVisible(false);
+    assert.equal(state(), "stopped");
+    lifecycle.setVisible(true);
+    assert.equal(sockets.length, 2);
+    open();
+    await store.startAudio();
+    lifecycle.setVisible(false);
+    assert.equal(state(), "open");
+    await lifecycle.serviceStopped(); // Stop on the lock screen
+    assert.equal(state(), "stopped");
+    assert.equal(sockets.length, 2);
+  });
+
+  it("takes Play and Pause as mute, and the next start is heard", async () => {
+    const { store, lifecycle, shown } = rig();
+    await store.startAudio();
+    lifecycle.control("pause");
+    lifecycle.control("pause");
+    assert.equal(store.session.scanner.settings.muted, true);
+    assert.equal(shown.at(-1)?.muted, true);
+    lifecycle.control("play");
+    assert.equal(store.session.scanner.settings.muted, false);
+    lifecycle.control("pause");
+    await lifecycle.serviceStopped();
+    assert.equal(store.session.scanner.settings.muted, false);
+    assert.equal(store.output.running, false);
+  });
+
+  it("opens a new connection at once on another network, and none when stopped", () => {
+    const { lifecycle, sockets, open } = rig();
+    open();
+    lifecycle.networkChanged();
+    assert.equal(sockets.length, 2);
+    assert.notEqual(sockets[0]?.closed, null);
+    lifecycle.setVisible(false);
+    lifecycle.networkChanged();
+    assert.equal(sockets.length, 2);
+  });
+
+  it("stops the service when signed out, and leaves the panel alone", async () => {
+    const { store, lifecycle, calls, sockets, signIn } = rig({ signedOut: true });
+    await settle();
+    const state = () => store.status.state;
+    assert.equal(state(), "signed_out");
+    lifecycle.setVisible(false); // the system browser covers the app
+    lifecycle.setVisible(true);
+    lifecycle.networkChanged();
+    assert.equal(state(), "signed_out");
+    assert.equal(sockets.length, 0);
+    await store.startAudio();
+    await settle();
+    assert.ok(calls.includes("stop"));
+    assert.equal(store.output.running, false);
+    signIn();
+    store.stop();
+    store.start();
+    await settle();
+    assert.equal(sockets.length, 1);
+  });
+});
+
+describe("nowPlayingText", () => {
+  it("names the talkgroup, never the unit, and is sent only when it changes", async () => {
+    const { store, shown, open } = rig();
+    await store.startAudio();
+    assert.deepEqual(shown.at(-1), { title: "Reconnecting", text: "", muted: false });
+    const socket = open();
+    assert.deepEqual(shown.at(-1), { title: "Waiting for calls", text: "Synthetic", muted: false });
+    socket?.receive(eventMessage({
+      type: "talkgroups", system: "Synthetic", part: 0, parts: 1,
+      talkgroups: [{ talkgroup: 4101, alpha_tag: "Sheriff Dispatch", description: "", tag: "Law Dispatch", category: "Sheriff", mode: "D" }],
+    }));
+    socket?.receive(eventMessage({ type: "call_start", call_id: 1, system: "Synthetic", talkgroup: 4101, source: UNIT, frequency_hz: 851_012_500, slot: null, timestamp_ms: Date.now() }));
+    store.act((now) => store.session.scanner.listen(1, now));
+    assert.equal(shown.at(-1)?.title, "Sheriff Dispatch");
+    assert.match(shown.at(-1)?.text ?? "", /Law Dispatch/);
+    const count = shown.length;
+    store.setVolume(0.3);
+    assert.equal(shown.length, count);
+    assert.equal(JSON.stringify(shown).includes(String(UNIT)), false);
+    socket?.serverClose(1006);
+    assert.deepEqual(shown.at(-1), { title: "Reconnecting", text: "Synthetic", muted: false });
+  });
+});

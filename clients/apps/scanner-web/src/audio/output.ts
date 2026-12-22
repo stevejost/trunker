@@ -52,6 +52,11 @@ export class AudioOutput {
     return this.#context?.state === "running";
   }
 
+  /** The context's state, for diagnostics; null before the first start. */
+  get state(): string | null {
+    return this.#context?.state ?? null;
+  }
+
   /** How samples are pulled, once started. */
   get backend(): OutputBackend | null {
     return this.#backend;

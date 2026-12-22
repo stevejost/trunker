@@ -1,0 +1,36 @@
+{
+  "name": "@trunker/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "description": "trunker's Android app (#247): the scanner in a Capacitor WebView, kept playing with the screen locked by a media service",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "android:sync": "vite build && CAP_TELEMETRY_DISABLED=1 cap sync android",
+    "android": "pnpm android:sync && cd android && ./gradlew assembleDebug",
+    "typecheck": "tsc -p .",
+    "test": "node --test \"test/**/*.test.ts\""
+  },
+  "dependencies": {
+    "@capacitor/android": "9.2.0",
+    "@capacitor/core": "9.2.0",
+    "@trunker/auth": "workspace:*",
+    "@trunker/client-core": "workspace:*",
+    "@trunker/scanner-web": "workspace:*",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "9.2.0",
+    "@tailwindcss/vite": "4.3.5",
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "tailwindcss": "4.3.5",
+    "typescript": "7.1.2",
+    "vite": "8.4.4"
+  }
+}
