@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { OTHER_DEPARTMENT, Scanner, addList, moveTalkgroups, updateList } from "@trunker/client-core";
 import type { TalkgroupInfo } from "@trunker/protocol";
 
-import { filterRows, listRows, listSentence, tableTypes, talkgroupRows, toggled } from "../src/library/view.ts";
+import { backupText, filterRows, listRows, listSentence, tableTypes, talkgroupRows, toggled } from "../src/library/view.ts";
 import { routeOf } from "../src/routes.ts";
 
 const info = (talkgroup: number, alpha_tag: string, description: string, category: string, tag = ""): TalkgroupInfo => ({ talkgroup, alpha_tag, description, tag, category, mode: "D" });
@@ -69,4 +69,15 @@ test("toggled adds and removes; the Library has its own address", () => {
   assert.deepEqual(toggled([1], 2), [1, 2]);
   assert.equal(routeOf("#/library"), "library");
   assert.equal(routeOf("#/elsewhere"), "scanner");
+});
+
+test("the Backup panel says where the library is, and what is not saved", () => {
+  assert.match(backupText({ state: "device" }).about, /this browser only/);
+  assert.equal(backupText({ state: "device" }).problem, null);
+  for (const state of ["loading", "unsaved", "saved"] as const) {
+    const { about, problem } = backupText({ state });
+    assert.match(about, /saved to your account/);
+    assert.equal(problem === null, state === "saved", state);
+  }
+  assert.equal(backupText({ state: "failed", reason: "the settings are too large" }).problem, "Changes could not be saved to your account: the settings are too large.");
 });

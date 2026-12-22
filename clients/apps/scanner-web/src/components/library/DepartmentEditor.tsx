@@ -8,10 +8,9 @@ import { DEPARTMENT_SERVICES, canRemoveDepartment, mergeDepartment, moveTalkgrou
 import type { Department, Library } from "@trunker/client-core";
 
 import { count, filterRows } from "../../library/view.ts";
-import type { TalkgroupRow } from "../../library/view.ts";
+import type { Picked, TalkgroupRow } from "../../library/view.ts";
 import { SERVICE_LABEL } from "../../scanner/view.ts";
 import { SECONDARY, SMALL } from "../scanner/bits.tsx";
-import type { Picked } from "./LibraryScreen.tsx";
 import { CELL, Chip, HEAD, INPUT, NameField, PANEL, TableBox, TalkgroupName } from "./parts.tsx";
 
 /** The department's talkgroups, each with a tick; memoised as the list editor's. */

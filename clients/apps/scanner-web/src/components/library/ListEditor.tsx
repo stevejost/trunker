@@ -8,10 +8,9 @@ import { OTHER_DEPARTMENT, copyList, departmentName, removeList, updateList } fr
 import type { Library, ScanList } from "@trunker/client-core";
 
 import { filterRows, listRows, listSentence, tableTypes, toggled } from "../../library/view.ts";
-import type { TalkgroupRow } from "../../library/view.ts";
+import type { Picked, TalkgroupRow } from "../../library/view.ts";
 import type { ScannerStore } from "../../scanner/store.ts";
 import { SMALL } from "../scanner/bits.tsx";
-import type { Picked } from "./LibraryScreen.tsx";
 import { CELL, Chip, HEAD, INPUT, NameField, PANEL, TableBox, TalkgroupName } from "./parts.tsx";
 
 /** The list's talkgroups. Memoised: the page renders on every call event, and a list may hold hundreds. */

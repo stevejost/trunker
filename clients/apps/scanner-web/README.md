@@ -27,6 +27,33 @@ with `@trunker/auth` as its token source. Signing in needs https (or
 localhost). `packages/auth/README.md` has the provider's setup, and why
 tokens are kept in `sessionStorage`, so per tab.
 
+## The library and settings, signed in
+
+Signed in to a gateway that keeps profiles (#260), the user's library,
+priorities, avoids (Never listen too), Delay and Skip times follow them to
+every device; volume and collapsed panels stay on this one. The logic is in
+client-core's `profile/`:
+
+- Edits are saved a moment after the last one. Without a connection they
+  are kept in this browser and saved later; the Library's Backup panel says
+  when something is not saved, and why.
+- **Edits on two devices** are merged item by item (`merge.ts`). When both
+  changed the same item, the edit saved last wins, but a deletion always
+  loses to an edit.
+- **First sign-in:** what this browser had moves into a profile that has no
+  library. When the profile has one, it wins, and the browser's library and
+  settings are kept, unused, under `trunker.before-sign-in.v1.<system>` in
+  localStorage. That entry's text, saved to a file, can be imported on the
+  Library page.
+- **The copy in this browser** (`trunker.profile.v1.<server and user>`)
+  belongs to one user on one server, and all of that user's tabs share it.
+  Signing out sends what is not saved yet, then removes the copy: edits
+  made offline are lost when the user signs out before reconnecting.
+- Settings saved by a newer version of the app are never written over.
+
+On the LAN, with `p25 --web`, and with a gateway that keeps no profiles,
+the library and settings stay in this browser, as before.
+
 ## Build
 
 From the repository root:

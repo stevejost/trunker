@@ -8,6 +8,7 @@ import { ScannerSession } from "@trunker/client-core";
 import type { ConnectionStatus, KeyValueStorage, ScannerCall, ScannerSessionOptions, TokenSource } from "@trunker/client-core";
 
 import type { PeakHold } from "../audio/pull.ts";
+import type { Picked } from "../library/view.ts";
 import { Layout } from "./layout.ts";
 import type { Section } from "./layout.ts";
 import { CallSlots } from "./slots.ts";
@@ -48,6 +49,8 @@ export class ScannerStore {
   retryAt: number | null = null;
   /** What a replay clip plays ("last 10 s of Sheriff Dispatch"), while one plays. */
   clipLabel: string | null = null;
+  /** What the Library screen edits; null until the user picks. */
+  picked: Picked | null = null;
   /** Why audio could not start, in words; null when it did or was not tried. */
   audioError: string | null = null;
   readonly #now: () => number;
@@ -63,6 +66,11 @@ export class ScannerStore {
       now: this.#now,
       onChange: () => this.#changed(),
       onStatus: (status) => this.#status(status),
+      onRenumbered: (ids) => {
+        // Keep editing the same thing, not what now has its old id.
+        if (this.picked === null || this.picked.kind === "everything") return;
+        this.picked = { ...this.picked, id: ids.get(this.picked.id) ?? this.picked.id };
+      },
       ...(options.tokens === undefined ? {} : { tokens: options.tokens }),
       ...options.session,
     });
@@ -120,6 +128,12 @@ export class ScannerStore {
     this.session.setAudioRunning(this.output.running);
   }
 
+  /** Pick what the Library screen edits. */
+  readonly pick = (picked: Picked | null): void => {
+    this.picked = picked;
+    this.#changed();
+  };
+
   /** Set the volume, 0 to 1. */
   setVolume(volume: number): void {
     this.act(() => {
@@ -172,10 +186,9 @@ export class ScannerStore {
     this.session.connection.retryNow();
   }
 
-  /** Connect afresh: after signing out, that ends at the sign-in panel. */
-  reconnect(): void {
-    this.session.connection.stop();
-    this.session.connection.start();
+  /** The user signed out: it ends at the sign-in panel, with nothing of theirs left here. */
+  signedOut(): void {
+    this.session.signedOut();
   }
 
   #replay(playing: boolean, label: string): boolean {

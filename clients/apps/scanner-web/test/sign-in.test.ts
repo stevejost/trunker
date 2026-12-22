@@ -132,7 +132,7 @@ describe("SignIn", () => {
     const signOut = async () => {
       signedIn = false;
     };
-    await new SignIn({ ...auth, signOut }, () => store.reconnect()).signOut();
+    await new SignIn({ ...auth, signOut }, () => store.signedOut()).signOut();
     await settle();
     assert.deepEqual(store.status, { state: "signed_out", reason: null });
     assert.equal(sockets.length, 1);
