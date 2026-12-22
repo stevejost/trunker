@@ -160,8 +160,12 @@ export class AuthClient {
     const refreshToken = this.#tokens?.refreshToken ?? null;
     this.#tokens = null;
     await this.#platform.storage.remove(this.#tokensKey);
+    this.#revoke(refreshToken);
+  }
+
+  /** Ask the provider to revoke `refreshToken`, if any; the user is signed out here whether or not it hears. */
+  #revoke(refreshToken: string | null): void {
     if (refreshToken === null) return;
-    // Signed out here whether or not the provider hears of it.
     void this.#discover()
       .then((provider) => revoke(provider, this.#config.client_id, refreshToken, this.#fetch))
       .catch(() => {});
@@ -186,8 +190,12 @@ export class AuthClient {
       }
       return null;
     }
-    // Signed out while the provider answered: stay signed out.
-    if (this.#tokens !== old) return null;
+    // Signed out while the provider answered: stay signed out. Sign-out
+    // revoked the token spent here, not the one it was traded for.
+    if (this.#tokens !== old) {
+      this.#revoke(grant.refreshToken);
+      return null;
+    }
     return this.#keep(grant, old.refreshToken);
   }
 

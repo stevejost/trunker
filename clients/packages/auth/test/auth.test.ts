@@ -223,9 +223,12 @@ describe("tokens", () => {
     assert.equal(storage.values.size, 0);
     assert.equal(await auth.token(), null);
     assert.equal(await client().token(), null);
-    const revoked = provider.posted.find(({ path }) => path === "/revoke")?.form;
-    assert.match(revoked?.["token"] ?? "", /^refresh-/);
+    const [revoked, unused, ...more] = provider.posted.filter(({ path }) => path === "/revoke").map(({ form }) => form);
+    assert.equal(revoked?.["token"], refreshes(provider)[0]?.form["refresh_token"]);
     assert.equal(revoked?.["client_id"], CONFIG.client_id);
+    assert.match(unused?.["token"] ?? "", /^refresh-/);
+    assert.notEqual(unused?.["token"], revoked?.["token"], "the one the refresh brought is revoked too");
+    assert.deepEqual(more, []);
   });
 
   it("never puts a token in an address", async () => {
