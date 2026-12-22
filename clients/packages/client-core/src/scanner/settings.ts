@@ -73,15 +73,17 @@ const isFiniteNumber = (value: unknown): value is number => typeof value === "nu
 
 /** Settings from stored JSON text; anything malformed falls back to defaults. */
 export function parseSettings(text: string | null): ScannerSettings {
-  const settings = defaultSettings();
-  let raw: unknown;
   try {
-    raw = JSON.parse(text ?? "");
+    return settingsFrom(JSON.parse(text ?? ""));
   } catch {
-    return settings;
+    return defaultSettings();
   }
-  if (!raw || typeof raw !== "object") return settings;
-  const stored = raw as Record<string, unknown>;
+}
+
+/** Settings from parsed JSON; anything malformed falls back to defaults. */
+export function settingsFrom(value: unknown): ScannerSettings {
+  const settings = defaultSettings();
+  const stored = objectOrEmpty(value);
   if (Array.isArray(stored["disabledLists"])) {
     settings.disabledLists = stored["disabledLists"].filter((name): name is string => typeof name === "string");
   }

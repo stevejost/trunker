@@ -92,7 +92,7 @@ describe("the layout", () => {
     const blocked = (): never => {
       throw new Error("blocked");
     };
-    const layout = new Layout({ get: blocked, set: blocked });
+    const layout = new Layout({ get: blocked, set: blocked, remove: blocked });
     layout.setOpen("active", false);
     assert.equal(layout.isOpen("active"), false);
     assert.equal(layout.isOpen("lists"), true);

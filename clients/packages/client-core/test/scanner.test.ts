@@ -1121,6 +1121,9 @@ test("(new) blocked storage: defaults, and settings last for the visit", () => {
     set: () => {
       throw new Error("full");
     },
+    remove: () => {
+      throw new Error("blocked");
+    },
   };
   assert.deepEqual(loadSettings(blocked, "Synthetic"), defaultSettings());
   assert.equal(saveSettings(blocked, "Synthetic", defaultSettings()), false);

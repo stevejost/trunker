@@ -342,7 +342,7 @@ describe("the app around the screen", () => {
 
   it("keeps settings in the given web storage, and lets its errors through", () => {
     const values = new Map<string, string>();
-    const storage = new LocalStorage(() => ({ getItem: (key) => values.get(key) ?? null, setItem: (key, value) => void values.set(key, value) }));
+    const storage = new LocalStorage(() => ({ getItem: (key) => values.get(key) ?? null, setItem: (key, value) => void values.set(key, value), removeItem: (key) => void values.delete(key) }));
     storage.set("trunker.scanner.v1.Synthetic", "{}");
     assert.equal(storage.get("trunker.scanner.v1.Synthetic"), "{}");
     assert.equal(storage.get("other"), null);

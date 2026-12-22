@@ -1,18 +1,21 @@
-// Where a system's library is stored on the device, until the gateway
-// holds profiles (#260), and how stored JSON is read back.
+// Where a system's library is stored on the device without a profile
+// (#260; see ../profile/), and how stored JSON is read back.
 
 import type { KeyValueStorage } from "../platform/storage.ts";
-import { DEPARTMENT_SERVICES, LIBRARY_VERSION, emptyLibrary } from "./library.ts";
+import { DEPARTMENT_SERVICES, LIBRARY_VERSION, OTHER_DEPARTMENT, emptyLibrary } from "./library.ts";
 import type { Department, Library, ScanList } from "./library.ts";
 
 /** Prefix of the storage key; the system name follows it. */
 export const LIBRARY_PREFIX = "trunker.library.v1.";
 
-type Fields = Record<string, unknown>;
+/** A JSON object whose fields are not known yet. */
+export type Fields = Record<string, unknown>;
 
-const fields = (value: unknown): Fields => (value !== null && typeof value === "object" ? (value as Fields) : {});
+/** `value` as a JSON object; an empty one when it is not. */
+export const fields = (value: unknown): Fields => (value !== null && typeof value === "object" ? (value as Fields) : {});
 const array = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
-const strings = (value: unknown): string[] => array(value).filter((item) => typeof item === "string");
+/** The strings of a JSON array; none when it is not one. */
+export const strings = (value: unknown): string[] => array(value).filter((item) => typeof item === "string");
 const isTalkgroup = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 
 function parseDepartment(value: unknown): Department[] {
@@ -29,17 +32,23 @@ function parseList(value: unknown): ScanList[] {
 
 /** A library from stored JSON text; null when there is none that can be read. Malformed entries are dropped. */
 export function parseLibrary(text: string | null): Library | null {
-  let stored: Fields;
   try {
-    stored = fields(JSON.parse(text ?? "null"));
+    return libraryFrom(JSON.parse(text ?? "null"));
   } catch {
     return null;
   }
+}
+
+/** A library from parsed JSON; null when it cannot be read. Malformed entries, and ids of departments that are not there, are dropped. */
+export function libraryFrom(value: unknown): Library | null {
+  const stored = fields(value);
   if (stored["version"] !== LIBRARY_VERSION) return null;
   const departments = array(stored["departments"]).flatMap(parseDepartment);
   const known = new Set(departments.map((department) => department.id));
   const moved = Object.entries(fields(stored["moved"])).filter((entry): entry is [string, string] => typeof entry[1] === "string" && known.has(entry[1]));
-  const lists = array(stored["lists"]).flatMap(parseList);
+  const lists = array(stored["lists"])
+    .flatMap(parseList)
+    .map((list) => ({ ...list, departments: list.departments.filter((id) => known.has(id) || id === OTHER_DEPARTMENT) }));
   // Never hand out an id in use, whatever the stored counter says.
   const used = [...departments, ...lists].map(({ id }) => (/^#\d+$/.test(id) ? Number(id.slice(1)) : 0));
   const counter = isTalkgroup(stored["nextId"]) ? stored["nextId"] : 1;

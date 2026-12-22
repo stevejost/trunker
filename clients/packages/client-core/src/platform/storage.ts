@@ -9,6 +9,8 @@ export interface KeyValueStorage {
   get(key: string): string | null;
   /** Store `value` under `key`. May throw (storage full or blocked). */
   set(key: string, value: string): void;
+  /** Forget `key`. May throw (storage blocked). */
+  remove(key: string): void;
 }
 
 /** Storage that lasts as long as the object: for tests, and for when the platform's is blocked. */
@@ -21,5 +23,9 @@ export class MemoryStorage implements KeyValueStorage {
 
   set(key: string, value: string): void {
     this.#values.set(key, value);
+  }
+
+  remove(key: string): void {
+    this.#values.delete(key);
   }
 }
