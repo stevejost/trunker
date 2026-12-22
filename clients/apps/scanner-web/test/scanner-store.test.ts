@@ -7,8 +7,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { MemoryStorage, OPUS_FRAME_SAMPLES, STORAGE_PREFIX } from "@trunker/client-core";
-import type { OpusCallDecoder, OpusDecoderOptions, SocketLike, Timers } from "@trunker/client-core";
+import { MemoryStorage, OPUS_FRAME_SAMPLES, STORAGE_PREFIX, addList, emptyLibrary } from "@trunker/client-core";
+import type { OpusCallDecoder, OpusDecoderOptions, SocketLike, Timers, TokenSource } from "@trunker/client-core";
 import { FRAME_KIND, encodeFrame } from "@trunker/protocol";
 import type { Event, Hello } from "@trunker/protocol";
 
@@ -124,7 +124,7 @@ function audio(socket: Socket, callId: number, sequence: number): void {
 
 const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
-function rig(storage = new MemoryStorage()) {
+function rig(storage = new MemoryStorage(), tokens?: TokenSource) {
   const sockets: Socket[] = [];
   const clock = new Clock();
   const output = new FakeOutput();
@@ -133,6 +133,7 @@ function rig(storage = new MemoryStorage()) {
     storage,
     now: () => T0 + clock.now,
     output: () => output,
+    ...(tokens === undefined ? {} : { tokens }),
     session: {
       createSocket: () => {
         const socket = new Socket();
@@ -175,6 +176,22 @@ describe("the scanner store", () => {
     socket().open();
     socket().frame(FRAME_KIND.hello, hello);
     assert.deepEqual(output.gains.at(-1), [0.3, false]);
+  });
+
+  it("keeps the picked list when a profile's merge gives it another id", async () => {
+    const { store, socket } = rig(new MemoryStorage(), { token: async () => ({ token: "t", expiresInMs: null, subject: "user-1" }) });
+    await settle();
+    socket().open();
+    socket().frame(FRAME_KIND.hello, hello);
+    socket().frame(FRAME_KIND.event, { type: "signed_in", role: "listener" });
+    socket().frame(FRAME_KIND.event, { type: "profile", version: 0, settings: null });
+    store.act((now) => store.session.scanner.changeLibrary((library) => addList(library, "Mine").library, now));
+    store.pick({ kind: "list", id: "#1" });
+    const theirs = addList(emptyLibrary(), "Theirs").library;
+    socket().frame(FRAME_KIND.event, { type: "profile", version: 1, settings: { version: 1, systems: { [SYSTEM]: { library: theirs } } } });
+    assert.deepEqual(store.picked, { kind: "list", id: "#2" });
+    assert.deepEqual(store.session.scanner.library.lists.map(({ id, name }) => [id, name]).toSorted(), [["#1", "Theirs"], ["#2", "Mine"]]);
+    store.stop();
   });
 
   it("plays only once the output runs, and says why it could not start", async () => {

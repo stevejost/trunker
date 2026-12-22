@@ -101,15 +101,21 @@ export function listPlays(library: Library, list: ScanList, talkgroup: number, i
  * places it.
  */
 export function addCategories(library: Library, table: Iterable<TalkgroupInfo>): Library {
-  const known = new Set(library.departments.flatMap((department) => department.categories));
-  const fresh = new Set<string>();
-  for (const info of table) {
-    const category = categoryOf(info);
-    if (category !== "" && category !== OTHER_DEPARTMENT && !known.has(category)) fresh.add(category);
-  }
-  if (fresh.size === 0) return library;
-  const added = [...fresh].sort((a, b) => a.localeCompare(b)).map((category): Department => ({ id: category, name: category, categories: [category], service: null }));
+  return addCategoryNames(library, Array.from(table, categoryOf));
+}
+
+/** `addCategories` for the categories' names. */
+export function addCategoryNames(library: Library, categories: readonly string[]): Library {
+  const known = new Set(["", OTHER_DEPARTMENT, ...library.departments.flatMap((department) => department.categories)]);
+  const fresh = [...new Set(categories)].filter((category) => !known.has(category));
+  if (fresh.length === 0) return library;
+  const added = fresh.sort((a, b) => a.localeCompare(b)).map(automaticDepartment);
   return { ...library, departments: [...library.departments, ...added] };
+}
+
+/** The department a category gets by itself. */
+export function automaticDepartment(category: string): Department {
+  return { id: category, name: category, categories: [category], service: null };
 }
 
 /**

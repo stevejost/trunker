@@ -1,11 +1,12 @@
 // Export the library to a file, and import one: a backup, and the way to
-// another device until profiles hold the library (#260).
+// another device where no profile holds the library (#260).
 
 import { useRef, useState } from "react";
 
 import { addCategories, exportLibrary, importLibrary } from "@trunker/client-core";
 import type { Library } from "@trunker/client-core";
 
+import { backupText } from "../../library/view.ts";
 import type { ScannerStore } from "../../scanner/store.ts";
 import { SMALL } from "../scanner/bits.tsx";
 import { PANEL } from "./parts.tsx";
@@ -26,6 +27,7 @@ export function Backup(props: { store: ScannerStore; change: (change: (library: 
   const [said, say] = useState("");
   const [replaced, setReplaced] = useState<Library | null>(null);
   if (systemName === null) return null;
+  const { about, problem } = backupText(session.profileStatus);
   const load = async (chosen: File) => {
     const read = importLibrary(await chosen.text(), systemName);
     if ("problem" in read) return say(read.problem);
@@ -42,7 +44,8 @@ export function Backup(props: { store: ScannerStore; change: (change: (library: 
   return (
     <section aria-label="Backup" className={PANEL}>
       <h2 className="m-0 text-[15px] font-semibold">Backup</h2>
-      <p className="mt-1 mb-2.5 text-xs text-zinc-400">Your library is saved in this browser only. Export it to keep a copy or move it to another device. Never listen is not included.</p>
+      <p className="mt-1 mb-2.5 text-xs text-zinc-400">{about}</p>
+      {problem !== null && <p className="mt-0 mb-2.5 text-xs font-medium text-[#FBBF24]">{problem}</p>}
       <div className="flex flex-wrap items-center gap-2">
         <button type="button" onClick={() => download(`trunker-library-${systemName.replace(/[^\w-]+/g, "-")}.json`, exportLibrary(systemName, scanner.library))} className={SMALL}>
           Export

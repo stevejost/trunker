@@ -1,6 +1,6 @@
 // Pieces the Library's two editors share.
 
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
 
 export const PANEL = "rounded-2xl border border-line bg-panel px-4 py-3.5";
@@ -21,8 +21,14 @@ export function Chip(props: { on: boolean; onClick: () => void; children: ReactN
 /** A name edited in place; an emptied one goes back to what it was when the field is left. */
 export function NameField(props: { label: string; name: string; onChange: (name: string) => void }) {
   const before = useRef(props.name);
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    // Renamed on another device; never under the user's hands.
+    if (input.current !== null && input.current !== document.activeElement) input.current.value = props.name;
+  }, [props.name]);
   return (
     <input
+      ref={input}
       aria-label={props.label}
       defaultValue={props.name}
       onChange={(event) => event.target.value.trim() !== "" && props.onChange(event.target.value)}

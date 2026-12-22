@@ -2,7 +2,9 @@
 // joins one WireConnection, the Scanner, the replay AudioStore and the
 // ScannerAudio; loads and saves settings per system; keeps the audio on
 // the scanner's current call; and runs the scanner's clock (expiries once
-// a second, and the end of a Delay to the moment). The app renders from
+// a second, and the end of a Delay to the moment). Signed in to a gateway
+// that keeps profiles, the user's settings follow them (../profile/,
+// #260); otherwise they stay on the device. The app renders from
 // `scanner` and `audio` whenever `onChange` fires, and calls the actions.
 
 import { AUDIO_FRAME_MS } from "@trunker/protocol";
@@ -12,8 +14,14 @@ import { ScannerAudio } from "../audio/scanner-audio.ts";
 import type { ScannerAudioOptions } from "../audio/scanner-audio.ts";
 import { WireConnection } from "../connection.ts";
 import type { Backoff, ConnectionStatus, SocketLike, SubscriptionCommand, Timers } from "../connection.ts";
+import { emptyLibrary } from "../library/library.ts";
 import type { Library } from "../library/library.ts";
 import { LIBRARY_PREFIX, loadLibrary, saveLibrary } from "../library/storage.ts";
+import { saveDeviceOnly } from "../profile/device.ts";
+import type { Renumbered } from "../profile/merge.ts";
+import { followingSettings, sameLibrary } from "../profile/settings.ts";
+import { ProfileSync } from "../profile/sync.ts";
+import type { ProfileStatus } from "../profile/sync.ts";
 import type { KeyValueStorage } from "../platform/storage.ts";
 import type { TokenSource } from "../platform/tokens.ts";
 import { AudioStore } from "./audio-store.ts";
@@ -24,6 +32,12 @@ import { loadSettings, saveSettings } from "./settings.ts";
 
 /** How often expiries (avoids, Continue windows, the Delay) are checked, in ms. */
 export const TICK_MS = 1_000;
+
+/** Signing out waits this long for unsaved edits to be saved, in ms. */
+export const SIGN_OUT_SAVE_MS = 5_000;
+
+/** The user's first profile waits this long for the talkgroup table, in ms, when the device's first library needs that. */
+export const TABLE_WAIT_MS = 10_000;
 
 /** Length of "Replay last 10 s", in blocks. */
 export const REPLAY_TAIL_BLOCKS = 10_000 / AUDIO_FRAME_MS;
@@ -47,6 +61,10 @@ export type ScannerSessionOptions = {
   onChange?: () => void;
   /** Each change of connection status. */
   onStatus?: (status: ConnectionStatus) => void;
+  /** Lists and departments got new ids, by their old ones (another device had taken those). */
+  onRenumbered?: (ids: Renumbered) => void;
+  /** The user signed out in another tab of this browser: sign this one out too. */
+  onSignedOutElsewhere?: () => void;
   /** The local clock in epoch ms; `Date.now` by default. */
   now?: () => number;
   createSocket?: (url: string) => SocketLike;
@@ -79,6 +97,14 @@ export class ScannerSession {
   #eventSystem: string | null = null;
   /** The library as last loaded or stored: only a changed one is stored, so an idle tab never undoes another's edits. */
   #storedLibrary: Library | null = null;
+  /** The user's profile; null without a signed-in user, whose settings then stay on the device. */
+  #profile: ProfileSync | null = null;
+  /** The user `#profile` is of. */
+  #user: string | null = null;
+  /** The user's first profile, until the table has made the device's first library, or `until` (see `#holds`). */
+  #held: { event: Event; until: number } | null = null;
+  /** Looks whether signing out can go on, while it waits (see `saveNow`). */
+  #leaving: (() => void) | null = null;
   #tickTimer: unknown = null;
   #waitTimer: unknown = null;
 
@@ -121,8 +147,55 @@ export class ScannerSession {
     this.#changed();
   }
 
+  /** Where the user's library and settings are kept, and whether edits are saved. */
+  get profileStatus(): ProfileStatus {
+    return this.#profile?.status ?? { state: "device" };
+  }
+
+  /**
+   * Save the edits not in the user's account yet: before signing out, which
+   * deletes them here. False when they cannot be saved, or not in time.
+   */
+  saveNow(): Promise<boolean> {
+    const profile = this.#profile;
+    if (!profile?.active) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const end = (saved: boolean) => {
+        this.#clearTimer(timer);
+        this.#leaving = null;
+        profile.hurry(false);
+        resolve(saved);
+      };
+      const timer = this.#timers.set(() => end(!profile.unsaved), SIGN_OUT_SAVE_MS);
+      this.#leaving = () => {
+        const { state } = profile.status;
+        if (!profile.unsaved) end(true);
+        else if (!this.connection.ready || state === "failed" || state === "device") end(false);
+      };
+      profile.hurry(true);
+      this.#leaving();
+    });
+  }
+
+  /**
+   * The user signed out: nothing of theirs stays on the device or the
+   * screen (see `saveNow` for edits not saved yet). Then connect afresh,
+   * which ends signed out.
+   */
+  signedOut(): void {
+    this.#profile?.signedOut();
+    this.#profile = null;
+    this.#user = null;
+    this.systemName = null;
+    this.scanner.settings = loadSettings(this.#options.storage, null);
+    this.scanner.setSystemLibrary(null);
+    this.connection.stop();
+    this.connection.start();
+  }
+
   /** Another tab stored something under `key`: take its library if it is this system's. */
   storageChanged(key: string | null): void {
+    if (this.#profile?.active) return this.#profile.storageChanged(key);
     if (this.systemName === null || key !== LIBRARY_PREFIX + this.systemName) return;
     const library = loadLibrary(this.#options.storage, this.systemName);
     if (library === null) return;
@@ -179,19 +252,62 @@ export class ScannerSession {
     this.#eventSystem = system?.name ?? this.#options.system ?? null;
     this.scanner.setInvestigate(system);
     const name = this.#eventSystem || UNNAMED_SYSTEM;
-    if (name !== this.systemName) {
+    const { user } = this.connection;
+    if (name !== this.systemName || user !== this.#user) {
       this.systemName = name;
       this.scanner.settings = loadSettings(this.#options.storage, name);
       this.scanner.setSystemLibrary(loadLibrary(this.#options.storage, name));
       this.#storedLibrary = this.scanner.library;
+      this.#followUser(name, user);
+    } else if (this.#profile?.active === false) {
+      this.#followUser(name, user); // the server may keep profiles now
     }
     this.#changed();
+  }
+
+  /** Keep `user`'s settings of system `name` in step with their profile; with no user they stay on the device. */
+  #followUser(name: string, user: string | null): void {
+    this.#profile?.disconnected();
+    this.#profile = null;
+    this.#held = null;
+    this.#user = user;
+    if (user === null) return;
+    const { storage, url, random } = this.#options;
+    const profile = new ProfileSync({
+      storage, server: new URL(url).origin, user, system: name, timers: this.#timers, now: this.#now, random: random ?? Math.random,
+      send: (command) => this.connection.send(command),
+      show: (settings, renumbered) => {
+        this.scanner.takeSettings(settings, renumbered, this.#now());
+        if (renumbered.size > 0) this.#options.onRenumbered?.(renumbered);
+        this.#save(); // the table's categories may have joined
+      },
+      onChange: () => this.#changed(),
+      onSignedOutElsewhere: () => this.#options.onSignedOutElsewhere?.(),
+    });
+    this.#profile = profile;
+    const { library, ...settings } = profile.settings;
+    Object.assign(this.scanner.settings, structuredClone(settings));
+    // An empty one stays to be made from the table.
+    this.scanner.setSystemLibrary(sameLibrary(library, emptyLibrary()) ? null : library);
   }
 
   #event(event: Event): void {
     if (event.type === "talkgroups") {
       if (!this.#ours(event.system)) return;
-      if (this.scanner.addTalkgroups(event)) this.#save();
+      const first = !this.scanner.libraryReady;
+      if (this.scanner.addTalkgroups(event)) {
+        if (first) this.#profile?.madeLibrary(this.scanner.library);
+        this.#save();
+      }
+      if (this.scanner.libraryReady) this.#release();
+    } else if (event.type === "profile" || event.type === "profile_saved" || event.type === "profile_failed" || event.type === "unsupported") {
+      if (event.type === "profile" && this.#holds()) {
+        this.#held = { event, until: this.#held?.until ?? this.#now() + TABLE_WAIT_MS };
+        return;
+      }
+      const active = this.#profile?.active;
+      this.#profile?.handleEvent(event);
+      if (active && !this.#profile?.active) this.#save(); // the device keeps them, as without signing in
     } else if (event.type !== "signed_in") {
       // Call events matter; an investigate_reply is answered through
       // WireConnection.investigate, and the rest are not the scanner's.
@@ -201,6 +317,22 @@ export class ScannerSession {
     }
     // After a `signed_in` the role may be new.
     this.#changed();
+  }
+
+  /**
+   * Whether the user's first profile must wait: the device has unticked
+   * categories from before there was a library, and only the table makes the
+   * library that is to move up or aside.
+   */
+  #holds(): boolean {
+    return this.#profile?.status.state === "loading" && !this.scanner.libraryReady && this.scanner.settings.disabledLists.length > 0;
+  }
+
+  /** Take the profile that waited. */
+  #release(): void {
+    const held = this.#held;
+    this.#held = null;
+    if (held !== null) this.#profile?.handleEvent(held.event);
   }
 
   /** Whether an event of `system` is for this scanner: any, when the hello named none. */
@@ -216,9 +348,12 @@ export class ScannerSession {
   #status(status: ConnectionStatus): void {
     if (status.state === "open") {
       this.scanner.resetCalls(); // the server replays the calls in progress
+      this.#profile?.connected();
     } else if (status.state === "waiting" || status.state === "stopped" || status.state === "signed_out") {
       this.scanner.resetCalls();
       this.scanner.setInvestigate(null);
+      this.#profile?.disconnected();
+      this.#held = null;
       void this.audio.endAll(); // what is queued plays out
     }
     this.#options.onStatus?.(status);
@@ -239,10 +374,17 @@ export class ScannerSession {
   #changed(): void {
     this.#syncAudio();
     this.#scheduleWaitEnd();
+    this.#leaving?.();
     this.#options.onChange?.();
   }
 
   #save(): void {
+    if (this.#options.tokens !== undefined && this.systemName === null) return; // whose they are is not known yet
+    if (this.#profile?.active) {
+      this.#profile.edited({ ...followingSettings(this.scanner.settings), library: this.scanner.library });
+      saveDeviceOnly(this.#options.storage, this.systemName, this.scanner.settings);
+      return;
+    }
     saveSettings(this.#options.storage, this.systemName, this.scanner.settings);
     const { library, libraryReady } = this.scanner;
     if (this.systemName === null || !libraryReady || library === this.#storedLibrary) return;
@@ -251,6 +393,7 @@ export class ScannerSession {
 
   #tick(): void {
     if (this.scanner.tick(this.#now())) this.#save();
+    if (this.#held !== null && this.#held.until <= this.#now()) this.#release();
     this.#changed();
     this.#scheduleTick();
   }

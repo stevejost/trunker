@@ -8,6 +8,7 @@ import type { KeyValueStorage } from "@trunker/client-core";
 export interface WebStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem(key: string): void;
 }
 
 /** Settings in localStorage. Reading the storage itself may throw (blocked); so may get and set, as the interface allows. */
@@ -25,5 +26,9 @@ export class LocalStorage implements KeyValueStorage {
 
   set(key: string, value: string): void {
     this.#storage().setItem(key, value);
+  }
+
+  remove(key: string): void {
+    this.#storage().removeItem(key);
   }
 }

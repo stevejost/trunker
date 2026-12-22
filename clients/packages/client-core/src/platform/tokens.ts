@@ -6,6 +6,8 @@ export type AccessToken = {
   token: string;
   /** Time to its expiry in ms; null when it is not known. */
   expiresInMs: number | null;
+  /** Whose it is, to keep users' settings apart on the device; without it there is no profile (#260). */
+  subject?: string;
 };
 
 /** Gives access tokens for the server the connection is to. */

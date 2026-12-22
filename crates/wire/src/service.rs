@@ -1,6 +1,6 @@
 //! What a server offers beyond calls and audio (#251): the systems it
 //! decodes, their talkgroup tables, and saving a conversation for
-//! investigation (#236). Also the messages reserved for the gateway, which
+//! investigation (#236). Also the messages for the gateway alone, which
 //! no engine implements: authentication (#204) and profile sync (#260).
 //!
 //! Everything web protocol v1 carried that trunker-wire lacked is here, so
@@ -110,7 +110,7 @@ pub struct InvestigateReply {
 }
 
 /// What a signed-in user may do, held by the gateway and never read from
-/// the token (reserved for #204).
+/// the token (#204).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -127,9 +127,8 @@ pub enum Role {
     Unknown,
 }
 
-/// A user's profile (reserved for #260; no server sends it yet, and its
-/// shape may change before one does): settings that follow the user
-/// across devices.
+/// A user's profile (#260): settings that follow the user across devices,
+/// kept by a gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct Profile {

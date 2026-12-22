@@ -2,13 +2,13 @@
 // left, the picked list or department in the middle, departments on the
 // right. Edits apply at once, to what plays too.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo } from "react";
 
 import { addDepartment, addList, reorderDepartment, reorderList } from "@trunker/client-core";
 import type { Library, ScanList } from "@trunker/client-core";
 
 import { talkgroupRows } from "../../library/view.ts";
-import type { TalkgroupRow } from "../../library/view.ts";
+import type { Picked, TalkgroupRow } from "../../library/view.ts";
 import type { ScannerStore } from "../../scanner/store.ts";
 import { avoidRows, isNever, scanListRows } from "../../scanner/view.ts";
 import { Chevron, RemoveButton, SMALL } from "../scanner/bits.tsx";
@@ -16,9 +16,6 @@ import { DepartmentEditor } from "./DepartmentEditor.tsx";
 import { ListEditor } from "./ListEditor.tsx";
 import { Backup } from "./Backup.tsx";
 import { PANEL } from "./parts.tsx";
-
-/** What the middle column edits. */
-export type Picked = { kind: "everything" } | { kind: "list" | "department"; id: string };
 
 const ROW = "flex w-full min-w-0 items-start gap-2 rounded-[10px] border px-2.5 py-2 text-left";
 const rowStyle = (picked: boolean) => `${ROW} ${picked ? "border-zinc-600 bg-line" : "border-transparent bg-transparent hover:bg-[#1F1F23]"}`;
@@ -170,11 +167,12 @@ export function LibraryScreen(props: { store: ScannerStore }) {
   const { scanner } = store.session;
   const { library } = scanner;
   const rows = useRows(store);
-  const [choice, pick] = useState<Picked | null>(null);
+  const { pick } = store;
+  useEffect(() => () => pick(null), [pick]); // the next visit starts at the first list
   const change = (edit: (library: Library) => Library) => store.act((now) => scanner.changeLibrary(edit, now));
 
   const first: Picked = library.lists[0] === undefined ? { kind: "everything" } : { kind: "list", id: library.lists[0].id };
-  const picked = choice ?? first;
+  const picked = store.picked ?? first;
   const list: ScanList | undefined = picked.kind === "list" ? library.lists.find((other) => other.id === picked.id) : undefined;
   const department = picked.kind === "department" ? library.departments.find((other) => other.id === picked.id) : undefined;
   return (

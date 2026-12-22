@@ -27,7 +27,11 @@ const authConfig = await readAuthConfig(
   },
 );
 const auth = authConfig === null ? null : new AuthClient({ server: window.location.origin, config: authConfig, platform: browserAuth(window) });
-const signIn = auth === null ? null : new SignIn(auth, () => scanner.reconnect());
+const signIn = auth === null ? null : new SignIn(auth, {
+  save: () => scanner.session.saveNow(),
+  confirm: (question) => window.confirm(question),
+  signedOut: () => scanner.signedOut(),
+});
 if (signIn !== null && callback !== null) {
   const route = await signIn.complete(callback);
   if (route !== null) window.history.replaceState(null, "", route);
@@ -39,11 +43,11 @@ const scanner = new ScannerStore({
   url: wireUrl(window.location),
   storage: new LocalStorage(),
   output: (store) => new AudioOutput(store.session.audio, () => store.outputChanged()),
-  ...(auth === null ? {} : { tokens: auth }),
+  ...(auth === null ? {} : { tokens: auth, onSignedOutElsewhere: () => void signIn?.signOutNow() }),
 });
 scanner.start();
-// Another tab changed the library: follow it, or this tab's next edit
-// would undo that one's.
+// Another tab changed the library or the user's copy of their profile:
+// follow it, or this tab's next edit would undo that one's.
 window.addEventListener("storage", (event) => scanner.session.storageChanged(event.key));
 // A phone or a background tab that comes back reconnects at once, not
 // after the backoff it built up while away.
