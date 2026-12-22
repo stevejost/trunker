@@ -18,7 +18,8 @@
 //! written first, then a close with 1001 Going Away), when a write fails,
 //! when the peer closes, when the protocol says the peer broke it
 //! (1002 Protocol Error, or 1009 Message Too Big), or when the protocol
-//! ends it with a last frame (1008 Policy Violation).
+//! ends it with a last frame (1008 Policy Violation) or hangs up (1013 Try
+//! Again Later).
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -99,6 +100,9 @@ impl Write for PeerStream {
     }
 }
 
+/// The close reason of a [`Reply::HangUp`].
+const TRY_AGAIN: &str = "try again later";
+
 /// What to do after a data message from the peer.
 #[derive(Debug, PartialEq)]
 pub enum Reply {
@@ -109,6 +113,9 @@ pub enum Reply {
     /// Write this frame, whatever is still queued, then close the
     /// connection.
     Finish(SharedFrame),
+    /// Close the connection through no fault of the peer, which may try
+    /// again later.
+    HangUp,
 }
 
 /// The side of the protocol a connection speaks.
@@ -147,8 +154,8 @@ enum Input {
     Quiet,
     /// The peer closed the connection, or it failed.
     Closed,
-    /// The peer broke the protocol: close with this code and reason.
-    Violation(CloseCode, &'static str),
+    /// Close with this code and reason.
+    End(CloseCode, &'static str),
     /// The protocol ends the connection with this frame.
     Finished(SharedFrame),
 }
@@ -253,7 +260,7 @@ fn keep_alive(
             Input::Heard => clock.heard = now,
             Input::Quiet => {}
             Input::Closed => return false,
-            Input::Violation(code, reason) => {
+            Input::End(code, reason) => {
                 close(socket, code, reason);
                 return false;
             }
@@ -267,6 +274,10 @@ fn keep_alive(
             Reply::Close => return false,
             Reply::Finish(frame) => {
                 finish(socket, frame);
+                return false;
+            }
+            Reply::HangUp => {
+                close(socket, CloseCode::Again, TRY_AGAIN);
                 return false;
             }
         }
@@ -313,11 +324,15 @@ fn poll_input(socket: &mut WebSocket<PeerStream>, protocol: &mut impl Protocol) 
                 match protocol.receive(message) {
                     Reply::Continue => {}
                     Reply::Close => {
-                        input = Input::Violation(CloseCode::Protocol, "protocol violation");
+                        input = Input::End(CloseCode::Protocol, "protocol violation");
                         break;
                     }
                     Reply::Finish(frame) => {
                         input = Input::Finished(frame);
+                        break;
+                    }
+                    Reply::HangUp => {
+                        input = Input::End(CloseCode::Again, TRY_AGAIN);
                         break;
                     }
                 }
@@ -329,7 +344,7 @@ fn poll_input(socket: &mut WebSocket<PeerStream>, protocol: &mut impl Protocol) 
             }
             Err(tungstenite::Error::Capacity(error)) => {
                 tracing::debug!(%error, "peer sent an oversized message");
-                input = Input::Violation(CloseCode::Size, "message too big");
+                input = Input::End(CloseCode::Size, "message too big");
                 break;
             }
             Err(error) => {

@@ -56,6 +56,14 @@ pub struct ClientSession {
     pub sign_in: Option<SignIn>,
 }
 
+/// Why a client's token was not taken.
+enum NotAccepted {
+    /// It was refused, for this reason in words for the user.
+    Refused(&'static str),
+    /// It could not be checked, which says nothing about the token.
+    Unchecked,
+}
+
 /// A client's signing in.
 pub struct SignIn {
     verifier: Arc<Verifier>,
@@ -76,19 +84,19 @@ impl SignIn {
     }
 
     /// Check a token, which must be for the same user as the one before,
-    /// if any. An error is the reason for the client.
+    /// if any.
     ///
     /// The connection waits meanwhile, its queue included. That matters
     /// only for a token signed with a key the gateway has yet to fetch: if
     /// the provider is slow and many calls are up, the queue can fill and
     /// the client is dropped, and has to reconnect. Accepted, as it takes a
     /// new key between two hourly refreshes.
-    fn accept(&mut self, token: &str, peer: &str) -> Result<&User, &'static str> {
+    fn accept(&mut self, token: &str, peer: &str) -> Result<&User, NotAccepted> {
         let user = self.verifier.verify(token).map_err(|refusal| {
             tracing::warn!(peer, %refusal, "sign-in refused");
             match refusal {
-                Refusal::Unavailable => "signing in is not available right now; try again later",
-                _ => "the sign-in was not accepted; sign in again",
+                Refusal::Unavailable => NotAccepted::Unchecked,
+                _ => NotAccepted::Refused("the sign-in was not accepted; sign in again"),
             }
         })?;
         if self
@@ -97,19 +105,19 @@ impl SignIn {
             .is_some_and(|old| old.subject != user.subject)
         {
             tracing::warn!(peer, "a token for another user; refused");
-            return Err("this connection belongs to another user; reconnect");
+            return Err(NotAccepted::Refused(
+                "this connection belongs to another user; reconnect",
+            ));
         }
         Ok(self.user.insert(user))
     }
 
-    /// What to tell a client whose time is up, if it is.
-    fn overdue(&self) -> Option<Event> {
+    /// Whether the client has let the time to sign in, or its token, run
+    /// out.
+    fn overdue(&self) -> bool {
         match &self.user {
-            None if self.connected.elapsed() >= SIGN_IN_TIMEOUT => Some(Event::AuthFailed {
-                reason: "no sign-in in time; reconnect".into(),
-            }),
-            Some(user) if unix_millis() / 1000 > user.expires_at => Some(Event::AuthExpired),
-            _ => None,
+            None => self.connected.elapsed() >= SIGN_IN_TIMEOUT,
+            Some(user) => unix_millis() / 1000 > user.expires_at,
         }
     }
 }
@@ -121,11 +129,12 @@ impl ClientSession {
             (Command::Authenticate { token }, Some(sign_in)) => {
                 match sign_in.accept(&token, &self.peer).map(|user| user.role) {
                     Ok(role) => lock(&self.gateway).sign_in(self.id, role),
-                    Err(reason) => {
+                    Err(NotAccepted::Refused(reason)) => {
                         return self.finish(&Event::AuthFailed {
                             reason: reason.into(),
                         });
                     }
+                    Err(NotAccepted::Unchecked) => return Reply::HangUp,
                 }
             }
             (command, _) => lock(&self.gateway).client_command(self.id, command),
@@ -172,12 +181,15 @@ impl Protocol for ClientSession {
     }
 
     fn check(&mut self) -> Reply {
-        match self.sign_in.as_ref().and_then(SignIn::overdue) {
-            Some(event) => {
-                tracing::info!(peer = self.peer, "the client's time to sign in ran out");
-                self.finish(&event)
-            }
-            None => Reply::Continue,
+        let Some(sign_in) = self.sign_in.as_ref().filter(|sign_in| sign_in.overdue()) else {
+            return Reply::Continue;
+        };
+        tracing::info!(peer = self.peer, "the client's time to sign in ran out");
+        if sign_in.user.is_some() {
+            self.finish(&Event::AuthExpired)
+        } else {
+            // No token was refused, so no `auth_failed`.
+            Reply::HangUp
         }
     }
 }
@@ -210,7 +222,7 @@ mod tests {
     use crate::auth::{AuthConfig, FetchError};
     use crate::encode;
     use crate::state::Outlet;
-    use crate::tokens::{AUDIENCE, ISSUER};
+    use crate::tokens::{AUDIENCE, ISSUER, SigningKey, claims};
 
     /// Collects what is logged.
     #[derive(Clone, Default)]
@@ -272,6 +284,14 @@ mod tests {
         let mut bytes = Vec::new();
         write_frame(&mut bytes, kind, payload).unwrap();
         Message::binary(bytes)
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_checked_is_not_refused() {
+        let token = SigningKey::ec("k").token(&claims("user-1", 60));
+        let command = serde_json::to_vec(&Command::Authenticate { token }).unwrap();
+        let reply = client().receive(message(FrameKind::Command, &command));
+        assert_eq!(reply, Reply::HangUp, "the provider's keys never arrived");
     }
 
     #[test]

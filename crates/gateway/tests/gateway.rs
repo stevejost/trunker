@@ -814,10 +814,9 @@ fn a_client_that_does_not_sign_in_is_closed() {
     stream
         .set_read_timeout(Some(SIGN_IN_TIMEOUT + TIMEOUT))
         .unwrap();
-    assert!(matches!(client.event(), Event::AuthFailed { .. }));
+    assert!(client.next().is_none(), "closed with no auth_failed");
     let waited = connected.elapsed();
     assert!(waited > SIGN_IN_TIMEOUT - QUIET, "{waited:?}");
-    assert!(client.next().is_none(), "closed");
     setup.gateway.shutdown();
 }
 
@@ -854,10 +853,13 @@ fn a_flood_of_messages_does_not_put_off_the_sign_in_deadline() {
     let setup = setup_with_sign_in(&SigningKey::ec("k"));
     let _engine = setup.engine(&hello(false));
     let mut client = setup.client();
+    let connected = Instant::now();
     client.next();
     let heartbeat = client_frame(0x82, &frame_bytes(FrameKind::Heartbeat, &[]));
-    let received = flood(&client, &[], &heartbeat);
-    assert!(received.contains("auth_failed"), "{received:?}");
+    flood(&client, &[], &heartbeat);
+    let waited = connected.elapsed();
+    assert!(waited < SIGN_IN_TIMEOUT + TIMEOUT / 2, "{waited:?}");
+    setup.wait_for("the client to go", |state| state.client_count() == 0);
     setup.gateway.shutdown();
 }
 

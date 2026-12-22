@@ -127,7 +127,10 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
   are ignored before that. It sends a fresh token, for the same user, on
   the open connection before the old one expires; each is answered
   `signed_in`. A refused token gets `auth_failed` and an expired one
-  `auth_expired`, and the connection closes (1008).
+  `auth_expired`, and the connection closes (1008). When the gateway
+  cannot check a token, because it has no keys from the provider yet, or
+  no token comes in 10 s, it closes with neither (1013) and the client
+  tries again.
 - **Greeting:** the engine's hello and talkgroup table, then the open
   patches, clear-the-air alerts and calls. Before any engine has said
   hello, `/wire` answers `503` and the client retries.
