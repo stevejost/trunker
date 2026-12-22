@@ -11,6 +11,7 @@ export * from "./audio/scanner-audio.ts";
 export * from "./library/library.ts";
 export * from "./library/storage.ts";
 export * from "./platform/storage.ts";
+export * from "./platform/tokens.ts";
 export * from "./scanner/avoid.ts";
 export * from "./scanner/audio-store.ts";
 export * from "./scanner/format.ts";

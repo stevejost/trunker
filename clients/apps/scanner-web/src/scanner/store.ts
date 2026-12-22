@@ -5,7 +5,7 @@
 // DOM, so the tests drive it with a fake socket and a fake output.
 
 import { ScannerSession } from "@trunker/client-core";
-import type { ConnectionStatus, KeyValueStorage, ScannerCall, ScannerSessionOptions } from "@trunker/client-core";
+import type { ConnectionStatus, KeyValueStorage, ScannerCall, ScannerSessionOptions, TokenSource } from "@trunker/client-core";
 
 import type { PeakHold } from "../audio/pull.ts";
 import { Layout } from "./layout.ts";
@@ -30,6 +30,8 @@ export type ScannerStoreOptions = {
   now?: () => number;
   /** Passed to the session: sockets, timers, decoders (for tests). */
   session?: Partial<Pick<ScannerSessionOptions, "createSocket" | "timers" | "random" | "audio">>;
+  /** Signs in to a gateway that needs it (#204). */
+  tokens?: TokenSource;
 };
 
 /** The scanner as the screen sees it. */
@@ -61,6 +63,7 @@ export class ScannerStore {
       now: this.#now,
       onChange: () => this.#changed(),
       onStatus: (status) => this.#status(status),
+      ...(options.tokens === undefined ? {} : { tokens: options.tokens }),
       ...options.session,
     });
     this.output = options.output(this);
@@ -167,6 +170,12 @@ export class ScannerStore {
   /** Reconnect now if waiting to: the page came back to the foreground. */
   retryNow(): void {
     this.session.connection.retryNow();
+  }
+
+  /** Connect afresh: after signing out, that ends at the sign-in panel. */
+  reconnect(): void {
+    this.session.connection.stop();
+    this.session.connection.start();
   }
 
   #replay(playing: boolean, label: string): boolean {

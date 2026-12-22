@@ -1,16 +1,37 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
+import { AUTH_CONFIG_PATH, AuthClient, fetchAuthConfig } from "@trunker/auth";
 import { SIGNAL_WIRE_PATH, WireConnection, wireUrl } from "@trunker/client-core";
 
 import { App } from "./App.tsx";
 import type { SignalFeed } from "./App.tsx";
 import { AudioOutput } from "./audio/output.ts";
+import { browserAuth, takeCallback } from "./platform/browser-auth.ts";
 import { LocalStorage } from "./platform/local-storage.ts";
-import { LAN_ROLE } from "./role.ts";
 import { ScannerStore } from "./scanner/store.ts";
+import { SignIn, readAuthConfig } from "./sign-in.ts";
 import { SignalStore } from "./signal/store.ts";
 import "./styles.css";
+
+const root = document.getElementById("root");
+if (root === null) throw new Error("index.html has no #root element");
+
+// Signing in (#204), when the server is a gateway that needs it. First of
+// all, a code the provider sent the user back with leaves the address bar.
+const callback = takeCallback(window);
+const authConfig = await readAuthConfig(
+  () => fetchAuthConfig(AUTH_CONFIG_PATH),
+  () => {
+    root.textContent = "The server does not answer. Trying again..."; // until React renders
+  },
+);
+const auth = authConfig === null ? null : new AuthClient({ server: window.location.origin, config: authConfig, platform: browserAuth(window) });
+const signIn = auth === null ? null : new SignIn(auth, () => scanner.reconnect());
+if (signIn !== null && callback !== null) {
+  const route = await signIn.complete(callback);
+  if (route !== null) window.history.replaceState(null, "", route);
+}
 
 // The scanner: one session on /wire for the page's life, settings in
 // localStorage under the vanilla page's keys, audio through Web Audio.
@@ -18,6 +39,7 @@ const scanner = new ScannerStore({
   url: wireUrl(window.location),
   storage: new LocalStorage(),
   output: (store) => new AudioOutput(store.session.audio, () => store.outputChanged()),
+  ...(auth === null ? {} : { tokens: auth }),
 });
 scanner.start();
 // Another tab changed the library: follow it, or this tab's next edit
@@ -47,10 +69,8 @@ function signalFeed(): SignalFeed {
   return feed;
 }
 
-const root = document.getElementById("root");
-if (root === null) throw new Error("index.html has no #root element");
 createRoot(root).render(
   <StrictMode>
-    <App scanner={scanner} signal={signalFeed} role={LAN_ROLE} />
+    <App scanner={scanner} signal={signalFeed} signIn={signIn} />
   </StrictMode>,
 );

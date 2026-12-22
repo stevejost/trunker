@@ -1,6 +1,7 @@
 // The app shell: the shared header, then the screen the hash names. The
 // scanner runs for the page's life (its audio keeps playing on the Signal
-// screen); the signal feed connects only while its screen shows.
+// screen); the signal feed connects only while its screen shows. Signed out
+// of a gateway that needs signing in, a panel takes the screens' place.
 
 import { useEffect, useState, useSyncExternalStore } from "react";
 
@@ -9,10 +10,11 @@ import { LibraryScreen } from "./components/library/LibraryScreen.tsx";
 import { ScannerHeaderControls, ScannerPill } from "./components/scanner/HeaderControls.tsx";
 import { ScannerScreen } from "./components/scanner/ScannerScreen.tsx";
 import { SignalPill, SignalScreen } from "./components/SignalScreen.tsx";
-import { seesSignal } from "./role.ts";
-import type { Role } from "./role.ts";
+import { SignInPanel } from "./components/SignInPanel.tsx";
+import { pageRole, seesSignal } from "./role.ts";
 import { ROUTE_HREF, routeOf } from "./routes.ts";
 import type { ScannerStore } from "./scanner/store.ts";
+import type { SignIn } from "./sign-in.ts";
 import type { SignalStore } from "./signal/store.ts";
 
 /** The signal screen's store and its connection, made on the first visit. */
@@ -28,9 +30,11 @@ function useRoute() {
   return routeOf(hash);
 }
 
-export function App(props: { scanner: ScannerStore; signal: () => SignalFeed; role: Role }) {
-  const { scanner, role } = props;
+/** `signIn` is null when the server needs no signing in. */
+export function App(props: { scanner: ScannerStore; signal: () => SignalFeed; signIn: SignIn | null }) {
+  const { scanner, signIn } = props;
   useSyncExternalStore(scanner.subscribe, scanner.getSnapshot);
+  const role = pageRole(signIn !== null, scanner.session.connection.role);
   const requested = useRoute();
   const route = requested === "signal" && !seesSignal(role) ? "scanner" : requested;
   const feed = route === "signal" ? props.signal() : null;
@@ -54,13 +58,15 @@ export function App(props: { scanner: ScannerStore; signal: () => SignalFeed; ro
     });
   };
 
+  if (signIn !== null && scanner.status.state === "signed_out") return <SignInPanel signIn={signIn} reason={scanner.status.reason} />;
+
   return (
     <div className="min-h-screen">
       <Header route={route} role={role} onHistory={showHistory} pill={feed !== null ? <SignalPill store={feed.store} /> : <ScannerPill store={scanner} />}>
         {feed !== null ? (
           <span className="rounded-md border border-edge px-2.5 py-1 text-xs font-semibold tracking-wider text-zinc-300">ADMIN ONLY</span>
         ) : (
-          <ScannerHeaderControls store={scanner} role={role} />
+          <ScannerHeaderControls store={scanner} role={role} signIn={signIn} />
         )}
       </Header>
       {feed !== null && <SignalScreen store={feed.store} />}

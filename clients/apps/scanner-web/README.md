@@ -15,6 +15,18 @@ opens `/wire/signal` while it shows, as `docs/TUNING.md` describes. Both
 speak trunker-wire over a WebSocket on the page's own origin. On the LAN
 there is no login and the page runs as admin (`src/role.ts`).
 
+## Signing in to a gateway
+
+At startup the page asks its server for `/auth/config`. `p25 --web` and a
+gateway without auth answer 404 and nothing changes. While the server
+does not answer, or fails, the page says so and keeps asking. A gateway that needs
+signing in (#204) gives the OpenID provider: the page then shows a sign-in
+panel until the user has been to the provider and back, the header shows
+the role the gateway gave, with Sign out, and the session authenticates
+with `@trunker/auth` as its token source. Signing in needs https (or
+localhost). `packages/auth/README.md` has the provider's setup, and why
+tokens are kept in `sessionStorage`, so per tab.
+
 ## Build
 
 From the repository root:
@@ -50,7 +62,7 @@ falls back to a ScriptProcessorNode.
 
 Run a decode with the web server on (for the signal screen, as
 `docs/TUNING.md` "Signal page" says), then the Vite dev server, which
-proxies `/wire` (and the paths under it) to it (`TRUNKER_WEB`, default
+proxies `/wire` (and the paths under it) and a gateway's `/auth` to it (`TRUNKER_WEB`, default
 `127.0.0.1:8080`):
 
 ```bash
@@ -91,7 +103,9 @@ needs it.
   collapsed, kept in storage (`layout.ts`).
 - `src/audio/`: the Web Audio output (`output.ts`) and its pure parts
   (`pull.ts`).
-- `src/platform/`: the localStorage adapter for client-core's settings.
+- `src/platform/`: the localStorage adapter for client-core's settings,
+  and the browser's part of signing in (`browser-auth.ts`).
+- `src/sign-in.ts`: what the sign-in panel and Sign out do.
 - `src/signal/`: the signal screen's pure logic; `store.ts` turns wire
   messages into the view state and keeps the canvases' bounded buffers
   (waterfall tiers, loop series, point trails).

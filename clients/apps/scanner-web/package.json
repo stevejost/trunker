@@ -13,6 +13,7 @@
     "test": "node --test \"test/**/*.test.ts\""
   },
   "dependencies": {
+    "@trunker/auth": "workspace:*",
     "@trunker/client-core": "workspace:*",
     "@trunker/protocol": "workspace:*",
     "react": "19.3.1",

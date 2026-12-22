@@ -15,6 +15,7 @@ import type { Backoff, ConnectionStatus, SocketLike, SubscriptionCommand, Timers
 import type { Library } from "../library/library.ts";
 import { LIBRARY_PREFIX, loadLibrary, saveLibrary } from "../library/storage.ts";
 import type { KeyValueStorage } from "../platform/storage.ts";
+import type { TokenSource } from "../platform/tokens.ts";
 import { AudioStore } from "./audio-store.ts";
 import { UNNAMED_SYSTEM, helloSystem } from "./investigate.ts";
 import { Scanner } from "./scanner.ts";
@@ -52,6 +53,8 @@ export type ScannerSessionOptions = {
   timers?: Timers;
   backoff?: Backoff;
   random?: () => number;
+  /** Signs in to a gateway that needs it (#204); `connection.role` is then the user's. */
+  tokens?: TokenSource;
   /** Decoder creation and error reporting for the audio. */
   audio?: ScannerAudioOptions;
 };
@@ -90,7 +93,7 @@ export class ScannerSession {
       onMessage: (message) => this.#message(message),
       onStatus: (status) => this.#status(status),
       subscription: SCANNER_SUBSCRIPTION,
-      ...pick(options, ["createSocket", "timers", "backoff", "random"]),
+      ...pick(options, ["createSocket", "timers", "backoff", "random", "tokens"]),
     });
     this.scanner.settings = loadSettings(options.storage, null);
   }
@@ -189,13 +192,14 @@ export class ScannerSession {
     if (event.type === "talkgroups") {
       if (!this.#ours(event.system)) return;
       if (this.scanner.addTalkgroups(event)) this.#save();
-    } else {
+    } else if (event.type !== "signed_in") {
       // Call events matter; an investigate_reply is answered through
       // WireConnection.investigate, and the rest are not the scanner's.
       if (event.type === "call_start" && !this.#ours(event.system)) return;
       if (!this.scanner.handleEvent(event, this.#now())) return;
       if (event.type === "call_end") void this.audio.endCall(event.call_id);
     }
+    // After a `signed_in` the role may be new.
     this.#changed();
   }
 
@@ -212,7 +216,7 @@ export class ScannerSession {
   #status(status: ConnectionStatus): void {
     if (status.state === "open") {
       this.scanner.resetCalls(); // the server replays the calls in progress
-    } else if (status.state === "waiting" || status.state === "stopped") {
+    } else if (status.state === "waiting" || status.state === "stopped" || status.state === "signed_out") {
       this.scanner.resetCalls();
       this.scanner.setInvestigate(null);
       void this.audio.endAll(); // what is queued plays out

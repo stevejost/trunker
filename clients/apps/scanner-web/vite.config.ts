@@ -1,6 +1,7 @@
 // scanner-web's build. `p25 --web` (web-ui feature) serves dist/ under
 // BASE, and the page opens /wire/signal on its own origin. The dev server
-// proxies /wire, a prefix of /wire/signal, to a running p25 (see
+// proxies /wire, a prefix of /wire/signal, and a gateway's /auth to a
+// running p25 or gateway (see
 // README.md): the browser's Origin and Host both stay the dev server's,
 // which is what p25's same-origin check compares, so neither is
 // rewritten.
@@ -21,6 +22,7 @@ export default defineConfig({
   server: {
     proxy: {
       "/wire": { target: `ws://${ENGINE}`, ws: true },
+      "/auth": { target: `http://${ENGINE}` },
     },
   },
   build: {
