@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use serde_json::Value;
+use serde_json::{Number, Value};
 use tokio::runtime::{self, Runtime};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -52,8 +52,8 @@ use trunker_wire::{MAX_FRAME_LENGTH, Profile, Role};
 /// kind and the message's own fields.
 const FRAME_RESERVE_BYTES: usize = 4 * 1024;
 
-/// Largest settings accepted, in bytes of compact JSON, so that a profile
-/// always fits one wire frame.
+/// Largest settings accepted, in bytes of compact JSON as the database
+/// gives them back, so that a profile always fits one wire frame.
 pub const MAX_SETTINGS_BYTES: usize = MAX_FRAME_LENGTH as usize - FRAME_RESERVE_BYTES;
 
 /// Longest a caller waits for any call, connecting included. It is under
@@ -122,7 +122,7 @@ pub enum StoreError {
     /// Settings too large to save.
     #[error("the settings are {length} bytes of JSON, over the limit of {maximum}")]
     SettingsTooLarge {
-        /// Size of the refused settings, in bytes of compact JSON.
+        /// Size the refused settings would have, in bytes of compact JSON.
         length: usize,
         /// [`MAX_SETTINGS_BYTES`].
         maximum: usize,
@@ -476,7 +476,7 @@ async fn write_profile(
 
 /// Refuse settings that would not fit a frame, or that `jsonb` refuses.
 fn check_settings(settings: &Value) -> Result<(), StoreError> {
-    let length = settings.to_string().len();
+    let length = settings.to_string().len() + digits_added(settings);
     if length > MAX_SETTINGS_BYTES {
         return Err(StoreError::SettingsTooLarge {
             length,
@@ -487,6 +487,26 @@ fn check_settings(settings: &Value) -> Result<(), StoreError> {
         return Err(StoreError::NulCharacter);
     }
     Ok(())
+}
+
+/// Upper bound of the bytes that storing `value` adds to it: `jsonb` writes
+/// numbers without an exponent, so 1e19 comes back as 20 digits.
+fn digits_added(value: &Value) -> usize {
+    match value {
+        Value::Number(number) => plain_length(number).saturating_sub(number.to_string().len()),
+        Value::Array(items) => items.iter().map(digits_added).sum(),
+        Value::Object(fields) => fields.values().map(digits_added).sum(),
+        Value::Null | Value::Bool(_) | Value::String(_) => 0,
+    }
+}
+
+/// Length of `number` written out without an exponent.
+fn plain_length(number: &Number) -> usize {
+    match number.as_f64() {
+        // Rust's `Display` for floats never uses an exponent.
+        Some(float) if number.is_f64() => float.to_string().len(),
+        _ => number.to_string().len(),
+    }
 }
 
 /// Whether any string or key in `value` has a NUL character.
@@ -719,6 +739,25 @@ mod tests {
     }
 
     #[test]
+    fn numbers_count_as_the_database_writes_them() {
+        for (settings, added) in [
+            (json!([1e19, {"a": -1e19}]), 30),
+            (json!(1e308), 309 - 6),
+            (json!(1e-7), 9 - 4),
+            (json!([0.1, 2.5, 100.0, u64::MAX, i64::MIN, "1e19"]), 0),
+        ] {
+            assert_eq!(digits_added(&settings), added, "{settings}");
+        }
+        assert!(matches!(
+            check_settings(&json!(vec![1e19; 10_000])),
+            Err(StoreError::SettingsTooLarge {
+                length: 210_001,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn nul_is_found_in_strings_and_keys_only() {
         for settings in [json!("a\0b"), json!({"a": [1, "\0"]}), json!({"a\0": 1})] {
             assert!(matches!(
@@ -901,6 +940,32 @@ mod tests {
         let largest = settings_of(MAX_SETTINGS_BYTES);
         store.put_profile(USER, 0, largest.clone()).unwrap();
         assert!(store.profile(USER).unwrap().settings == largest);
+    }
+
+    #[test]
+    #[ignore = "needs PostgreSQL: run tools/gateway_store_tests.py"]
+    fn numbers_the_database_rewrites_still_fit_a_frame() {
+        let schema = TestSchema::new();
+        let store = schema.store();
+        store.set_role(USER, Role::Listener).unwrap();
+        let mut version = 0;
+        for number in [
+            1e19,
+            -1e18,
+            1e308,
+            1e-300,
+            5.5e-17,
+            0.1,
+            9.007199254740993e-5,
+        ] {
+            let each = plain_length(&Number::from_f64(number).unwrap()) + 1;
+            let settings = json!(vec![number; MAX_SETTINGS_BYTES / each - 1]);
+            let saved = store.put_profile(USER, version, settings).unwrap();
+            version += 1;
+            assert_eq!(saved, PutOutcome::Saved(version), "{number}");
+            let event = Event::Profile(store.profile(USER).unwrap());
+            assert!(crate::event_frame(&event).is_some(), "{number}");
+        }
     }
 
     #[test]
