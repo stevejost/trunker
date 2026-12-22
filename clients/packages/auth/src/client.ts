@@ -32,6 +32,8 @@ export type AccessToken = {
   token: string;
   /** Time to its expiry in ms; null when the provider did not say. */
   expiresInMs: number | null;
+  /** Whose it is (see `subjectOf`); absent when the token does not say. */
+  subject?: string;
 };
 
 /** The tokens as kept. */
@@ -151,7 +153,9 @@ export class AuthClient {
       });
       tokens = await this.#refreshing;
     }
-    return tokens === null ? null : { token: tokens.accessToken, expiresInMs: this.#left(tokens) };
+    if (tokens === null) return null;
+    const subject = subjectOf(tokens.accessToken);
+    return { token: tokens.accessToken, expiresInMs: this.#left(tokens), ...(subject === null ? {} : { subject }) };
   }
 
   /** Forget the tokens, and ask the provider to revoke the refresh token. */
@@ -231,6 +235,23 @@ export class AuthClient {
     });
     return this.#provider;
   }
+}
+
+/**
+ * The `sub` claim of a JWT access token (RFC 9068 §2.2), or null. Read
+ * without verifying the token, which only the gateway can do: good for
+ * telling this browser's users apart in its storage, and nothing else.
+ */
+export function subjectOf(token: string): string | null {
+  const payload = (token.split(".")[1] ?? "").replaceAll("-", "+").replaceAll("_", "/");
+  let text: string;
+  try {
+    text = new TextDecoder().decode(Uint8Array.from(atob(payload), (char) => char.charCodeAt(0)));
+  } catch {
+    return null; // not base64: an opaque token
+  }
+  const claims = parseJson(text);
+  return isObject(claims) && isText(claims["sub"]) ? claims["sub"] : null;
 }
 
 function parsePending(text: string | null): Pending | null {

@@ -55,6 +55,11 @@ An access token goes to the gateway in `authenticate`, and refresh tokens
 only to the provider's token and revocation endpoints. Nothing here logs,
 and error messages never contain a token, a code or the provider's text.
 
+`token()` also gives the access token's `sub`, read without verifying it,
+so that the client can keep each user's settings apart on a shared browser
+(client-core's `profile/`). Nothing may trust it for more: only the gateway
+verifies tokens.
+
 ## Decisions
 
 - **No library.** `oauth4webapi` is small, maintained and a good fit, but

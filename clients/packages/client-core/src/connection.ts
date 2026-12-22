@@ -188,6 +188,11 @@ export class WireConnection {
     return this.#role;
   }
 
+  /** The user the current token is for, unverified (see AccessToken); null without one. */
+  get user(): string | null {
+    return this.#token?.subject ?? null;
+  }
+
   /** Whether the socket is open and its server has said hello, and `signed_in` with a token source. */
   get ready(): boolean {
     return this.#greeted && this.#socket?.readyState === SOCKET_OPEN;

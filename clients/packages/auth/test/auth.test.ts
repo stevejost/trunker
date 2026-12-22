@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { EXPIRY_MARGIN_MS, INSECURE_CONTEXT, fetchAuthConfig, isSignInCallback } from "../src/index.ts";
+import { EXPIRY_MARGIN_MS, INSECURE_CONTEXT, fetchAuthConfig, isSignInCallback, subjectOf } from "../src/index.ts";
 import { codeChallenge, randomString } from "../src/pkce.ts";
 
 import { CONFIG, LIFETIME_S, REDIRECT_URI, callback, rig } from "./fakes.ts";
@@ -239,5 +239,18 @@ describe("tokens", () => {
     await auth.signOut();
     await settle();
     assert.doesNotMatch([...provider.fetched, ...opened].join(" "), /access-|refresh-/);
+  });
+});
+
+describe("subjectOf", () => {
+  const jwt = (payload: string) => `e30.${Buffer.from(payload).toString("base64url")}.c2ln`;
+
+  it("reads the user of a JWT, whatever its alphabet", () => {
+    assert.equal(subjectOf(jwt('{"sub":"user-1"}')), "user-1");
+    assert.equal(subjectOf(jwt('{"sub":"\u00fc\u00ff\u00fe?>~"}')), "\u00fc\u00ff\u00fe?>~");
+  });
+
+  it("gives null for anything else", () => {
+    for (const token of ["", "opaque", "a.b", "a.!!.c", jwt("null"), jwt("nonsense"), jwt('{"sub":7}'), jwt("{}")]) assert.equal(subjectOf(token), null, token);
   });
 });
