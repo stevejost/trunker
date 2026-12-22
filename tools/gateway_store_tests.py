@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Run the gateway's profile store tests against a throwaway PostgreSQL.
+"""Run the gateway's profile tests against a throwaway PostgreSQL.
 
 Usage:
     tools/gateway_store_tests.py [CARGO TEST ARGS...]
 
 Starts a postgres:18-alpine container with a unique name, a password made
-for this run, a random port on 127.0.0.1 and its data in memory (no
-volume), with TLS from a certificate also made for this run. Then runs the
-ignored tests of crates/gateway/src/store.rs with
-TRUNKER_TEST_DATABASE_URL and SSL_CERT_FILE set, and removes the
-container, whatever happened. Extra arguments go to `cargo test`.
+for this run, a free port on 127.0.0.1 and an anonymous volume, with TLS
+from a certificate also made for this run. Then runs, with
+TRUNKER_TEST_DATABASE_URL, TRUNKER_TEST_DATABASE_CONTAINER and
+SSL_CERT_FILE set, the ignored tests of
+- crates/gateway/src/store.rs: the store alone;
+- crates/gateway/tests/gateway/profiles.rs: the gateway end to end, one
+  test at a time, as some stop and start the container.
+At the end it removes the container and its volume, whatever happened.
+Extra arguments go to `cargo test`.
 
 Needs Docker, openssl and cargo. Standard library only.
 """
@@ -18,13 +22,13 @@ import os
 import pathlib
 import secrets
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 
 IMAGE = "postgres:18-alpine"
-DATA_DIRECTORY = "/var/lib/postgresql"  # The image's declared volume.
 READY_TIMEOUT_S = 60
 REPOSITORY = pathlib.Path(__file__).resolve().parent.parent
 
@@ -73,10 +77,17 @@ def make_certificate(directory):
     return key, certificate
 
 
-def start_server(name, password):
+def free_port():
+    """A port free now. Docker's own choice would change when the tests
+    restart the container."""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        return listener.getsockname()[1]
+
+
+def start_server(name, password, port):
     """Start the container and wait until it accepts TCP connections."""
     run("docker", "run", "--detach", "--name", name, "--pull", "never",
-        "--tmpfs", DATA_DIRECTORY, "--publish", "127.0.0.1::5432",
+        "--publish", f"127.0.0.1:{port}:5432",
         "--env", "POSTGRES_PASSWORD", IMAGE,
         env={**os.environ, "POSTGRES_PASSWORD": password})
     deadline = time.monotonic() + READY_TIMEOUT_S
@@ -94,25 +105,32 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     name = f"trunker-store-test-{secrets.token_hex(8)}"
     password = secrets.token_hex(24)
-    tests = ["cargo", "test", "-p", "trunker-gateway", "--lib", *sys.argv[1:]]
+    tests = ["cargo", "test", "-p", "trunker-gateway", *sys.argv[1:]]
+    suites = [
+        ["--lib", "store::", "--", "--ignored"],
+        ["--test", "gateway", "profiles::", "--", "--ignored", "--test-threads=1"],
+    ]
     # Built before SSL_CERT_FILE is set, which would break cargo's downloads.
-    subprocess.run([*tests, "--no-run"], cwd=REPOSITORY, check=True)
+    subprocess.run([*tests, "--lib", "--test", "gateway", "--no-run"], cwd=REPOSITORY, check=True)
     try:
         with tempfile.TemporaryDirectory() as directory:
             key, certificate = make_certificate(pathlib.Path(directory))
-            start_server(name, password)
+            port = free_port()
+            start_server(name, password, port)
             run("docker", "exec", "-i", "-u", "postgres", name, "sh", "-c", ENABLE_TLS,
                 input=key.read_text() + certificate.read_text())
-            port = run("docker", "port", name, "5432/tcp").rsplit(":", 1)[1]
             url = f"postgres://postgres:{password}@localhost:{port}/postgres?sslmode=require"
-            return subprocess.run(
-                [*tests, "store::", "--", "--ignored"],
-                cwd=REPOSITORY,
-                env={**os.environ, "TRUNKER_TEST_DATABASE_URL": url,
-                     "SSL_CERT_FILE": str(certificate)},
-            ).returncode
+            environment = {**os.environ, "TRUNKER_TEST_DATABASE_URL": url,
+                           "TRUNKER_TEST_DATABASE_CONTAINER": name,
+                           "SSL_CERT_FILE": str(certificate)}
+            # Every suite runs, even after a failure.
+            return max([
+                subprocess.run([*tests, *suite], cwd=REPOSITORY, env=environment).returncode
+                for suite in suites
+            ])
     finally:
-        # Only ever this run's own container; absent if it never started.
+        # Only ever this run's own container, paused, stopped or running;
+        # absent if it never started.
         subprocess.run(["docker", "rm", "--force", "--volumes", name],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

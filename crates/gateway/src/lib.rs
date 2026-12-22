@@ -13,24 +13,30 @@
 //! calls when the engine goes away, is in [`state`]; the open calls,
 //! patches and alerts are its [`book`]. Commands the engine answers
 //! (`investigate`) go to the engine and the reply to the client that
-//! asked; the reserved profile commands are answered `unsupported` until
-//! #260; the signal feed is refused.
+//! asked; the signal feed is refused.
 //!
 //! With an OIDC provider configured, clients sign in with an access token
 //! ([`auth`], #204) and get nothing but the hello before; their role says
 //! what they may do. Without one, everyone on the LAN may do everything.
+//!
+//! With a PostgreSQL database too, the gateway keeps each user's role and
+//! profile ([`store`], #260) and answers the profile commands
+//! ([`profiles`]); otherwise they are `unsupported`. Calls and audio never
+//! depend on the database.
 //!
 //! **LAN only.** There is no TLS and there are no connection limits yet
 //! (#259), so the gateway listens only on loopback or LAN addresses and
 //! says so at start-up.
 //!
 //! Threads, not async, as in `p25`: one per connection, each writing its
-//! bounded queue and polling its socket ([`socket`]).
+//! bounded queue and polling its socket ([`socket`]), and one per
+//! signed-in client for its store calls.
 
 pub mod app;
 pub mod auth;
 pub mod book;
 pub mod http;
+pub mod profiles;
 pub mod server;
 pub mod session;
 pub mod socket;
