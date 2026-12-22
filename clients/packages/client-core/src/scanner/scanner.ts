@@ -459,8 +459,21 @@ export class Scanner {
     return level === 0 ? RANK_NO_PRIORITY : level;
   }
 
+  /**
+   * Place of a call's scan list in the user's order, 0 the top: the
+   * highest that is on and plays any of its talkgroups. Calls in no list
+   * come last; under Everything all are equal.
+   */
+  listRank(talkgroups: readonly number[]): number {
+    const { everything, lists } = this.library;
+    if (everything) return 0;
+    const places = talkgroups.map((talkgroup) => this.listPlaying(talkgroup)).filter((list) => list !== null).map((list) => lists.indexOf(list));
+    return Math.min(lists.length, ...places);
+  }
+
+  /** Selection order: emergency and priority, then the scan lists' order, then the oldest. */
   compare(a: ScannerCall, b: ScannerCall): number {
-    return this.rank(a) - this.rank(b) || a.startMs - b.startMs || a.id - b.id;
+    return this.rank(a) - this.rank(b) || this.listRank(a.talkgroups) - this.listRank(b.talkgroups) || a.startMs - b.startMs || a.id - b.id;
   }
 
   /** Active calls in selection order. */

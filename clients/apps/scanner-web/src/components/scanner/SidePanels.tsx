@@ -48,7 +48,7 @@ function ScanLists(props: { store: ScannerStore }) {
       section="lists"
       title="Scan lists"
       summary={everything ? "Everything" : `${on} of ${rows.length} on`}
-      help="What you want to hear. Turn several on at once: a call plays when any of them has it. Turning one on turns Everything off. Make and change them in the Library."
+      help="What you want to hear. Turn several on at once: a call plays when any of them has it. When several calls wait, the list nearest the top plays first. Turning one on turns Everything off. Make and change them in the Library."
     >
       {rows.map((row) => (
         <ListToggle key={row.id} name={row.name} rule={row.rule} count={row.count} on={row.enabled} silent={row.silent} dim={everything} onClick={() => store.act((t) => scanner.setListEnabled(row.id, !row.enabled, t))} />
