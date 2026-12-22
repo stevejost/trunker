@@ -68,6 +68,18 @@ describe("appAuth", () => {
   });
 });
 
+describe("the Android manifest", () => {
+  it("declares every configuration change: one left out restarts the activity, which ends the sound", () => {
+    const manifest = readFileSync(new URL("../android/app/src/main/AndroidManifest.xml", import.meta.url), "utf8");
+    const declared = /android:configChanges="([^"]*)"/.exec(manifest)?.[1]?.split("|").sort();
+    // attrs_manifest.xml of platform 37, without mcc and mnc, which restart nothing since Android 8, and resourcesUnused, not for apps.
+    assert.deepEqual(declared, [
+      "assetsPaths", "colorMode", "density", "fontScale", "fontWeightAdjustment", "grammaticalGender", "keyboard", "keyboardHidden", "layoutDirection", "locale",
+      "navigation", "orientation", "screenLayout", "screenSize", "smallestScreenSize", "touchscreen", "uiMode",
+    ]);
+  });
+});
+
 describe("the Capacitor configuration", () => {
   it("logs nothing: a debug build would write each plugin call to the system log, tokens included", () => {
     const config = JSON.parse(readFileSync(new URL("../capacitor.config.json", import.meta.url), "utf8")) as { loggingBehavior?: string };

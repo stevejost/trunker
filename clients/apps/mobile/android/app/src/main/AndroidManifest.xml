@@ -22,9 +22,10 @@
         android:supportsRtl="true"
         android:theme="@style/AppTheme.NoActionBar">
 
+        <!-- Every change that may be declared: one that is not makes Android start the activity again, which ends the page and the sound. -->
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
+            android:configChanges="orientation|keyboardHidden|keyboard|touchscreen|screenSize|locale|layoutDirection|smallestScreenSize|screenLayout|uiMode|navigation|density|colorMode|fontScale|fontWeightAdjustment|grammaticalGender|assetsPaths"
             android:exported="true"
             android:launchMode="singleTask">
 

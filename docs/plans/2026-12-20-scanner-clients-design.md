@@ -626,6 +626,10 @@ Three things can stop it, and each has one answer:
   HTTP, which no cross-origin rule touches.
 - **It targets Android 16.** Apps that target 17 need a further permission to
   reach a server on the local network. A public build would have to ask.
+- **Whatever restarts the activity ends the sound**, since the page goes with
+  it. The manifest declares every configuration change that can be. A new
+  wallpaper or theme (`assetsPaths`) is declarable only since Android 16, so
+  on older versions it may still stop the scanner at the next look at it.
 - **Not measured:** battery use overnight, and whether the first syllable
   after a long silence is lost while the sound device opens. **Known gap:**
   the Library's Backup download probably does nothing in a WebView.
