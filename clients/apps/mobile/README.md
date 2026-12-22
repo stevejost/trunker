@@ -50,12 +50,13 @@ forgets the server and the sign-in.
 Add this redirect URI to the client the gateway's `client_id` names, exactly:
 
 ```
-com.stevejost.trunker.dev:/signed-in
+com.stevejost.trunker.dev://signed-in
 ```
 
-One slash, and a dot where the application ID has an underscore, which a
-URI scheme may not hold. If the provider takes only another form, change
-`REDIRECT_URI` in `TrunkerPlugin.java` to match it to the letter. The client
+Two slashes, because some providers refuse the one-slash form as no valid
+URL, and a dot where the application ID has an underscore, which a URI
+scheme may not hold. `REDIRECT_URI` in `TrunkerPlugin.java` and the filter in
+`AndroidManifest.xml` must match it to the letter. The client
 stays a public one with PKCE; the app needs no allowed origins.
 
 ## Try it on the phone
@@ -86,7 +87,7 @@ run it with `--port 8089`, then `adb reverse tcp:8089 tcp:8089`, and enter
 
 - `capacitor.config.json` holds the application ID, and all else follows
   from it. A public build would be `com.stevejost.trunker`, with the
-  redirect URI `com.stevejost.trunker:/signed-in`.
+  redirect URI `com.stevejost.trunker://signed-in`.
 - Its `loggingBehavior` must stay `none`: otherwise a debug build writes
   every call to the native side to the system log, tokens included. A test
   checks it.

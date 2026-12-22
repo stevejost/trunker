@@ -7,7 +7,7 @@ export function devNative(): TrunkerNative {
   const secrets = new Map<string, string>();
   const nothing = async () => {};
   return {
-    attach: async () => ({ launchUrl: null, redirectUri: "com.example.trunker:/signed-in" }),
+    attach: async () => ({ launchUrl: null, redirectUri: "com.example.trunker://signed-in" }),
     startPlayback: nothing,
     updatePlayback: async (now) => console.info("now playing", now),
     stopPlayback: nothing,

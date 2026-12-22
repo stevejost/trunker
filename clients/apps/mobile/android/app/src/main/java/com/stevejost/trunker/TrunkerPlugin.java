@@ -22,7 +22,7 @@ import org.json.JSONObject;
 @CapacitorPlugin(name = "Trunker")
 public final class TrunkerPlugin extends Plugin implements PlaybackService.Listener {
 
-    private static final String REDIRECT_URI = BuildConfig.APP_SCHEME + ":/signed-in";
+    private static final String REDIRECT_URI = BuildConfig.APP_SCHEME + "://signed-in";
 
     private SecretStore secrets;
     /** The sign-in answer that opened the app, until the page takes it. */

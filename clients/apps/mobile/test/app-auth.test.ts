@@ -10,7 +10,7 @@ import { AuthClient } from "@trunker/auth";
 import { appAuth, signInAnswer } from "../src/app-auth.ts";
 import { nativeFetch } from "../src/native-fetch.ts";
 
-const REDIRECT = "com.example.trunker.dev:/signed-in";
+const REDIRECT = "com.example.trunker.dev://signed-in";
 
 function fakeNative() {
   const secrets = new Map<string, string>();
@@ -30,7 +30,7 @@ describe("signInAnswer", () => {
     const answer = `${REDIRECT}?code=c&state=s`;
     assert.equal(signInAnswer(answer, REDIRECT), answer);
     assert.equal(signInAnswer(`${REDIRECT}?error=access_denied&state=s`, REDIRECT), `${REDIRECT}?error=access_denied&state=s`);
-    for (const other of [null, REDIRECT, `${REDIRECT}?code=c`, `${REDIRECT}/x?code=c&state=s`, "com.example.trunker.dev:/other?code=c&state=s", "https://a.example/signed-in?code=c&state=s"]) {
+    for (const other of [null, REDIRECT, `${REDIRECT}?code=c`, `${REDIRECT}/x?code=c&state=s`, "com.example.trunker.dev://other?code=c&state=s", "https://a.example/signed-in?code=c&state=s"]) {
       assert.equal(signInAnswer(other, REDIRECT), null, String(other));
     }
   });

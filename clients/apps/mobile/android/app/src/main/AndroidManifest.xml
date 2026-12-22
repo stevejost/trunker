@@ -34,12 +34,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- The sign-in provider's answer, <scheme>:/signed-in. A filter cannot match the path of an address without a host; the page checks it (app-auth.ts). -->
+            <!-- The sign-in provider's answer, <scheme>://signed-in. The page checks the rest of it (app-auth.ts). -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="${appScheme}" />
+                <data android:scheme="${appScheme}" android:host="signed-in" />
             </intent-filter>
         </activity>
 
