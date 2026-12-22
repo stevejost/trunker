@@ -69,6 +69,8 @@ export class AuthClient {
   #loading: Promise<void> | null = null;
   #tokens: Tokens | null = null;
   #refreshing: Promise<Tokens | null> | null = null;
+  /** Settles when every revocation asked for so far has. */
+  #revocations: Promise<unknown> = Promise.resolve();
 
   /** `server` is the address `config` was read from, where the tokens will be sent. */
   constructor(options: { server: string; config: AuthConfig; platform: AuthPlatform; fetch?: Fetch; now?: () => number }) {
@@ -160,7 +162,7 @@ export class AuthClient {
     return { token: tokens.accessToken, expiresInMs: this.#left(tokens), ...(subject === null ? {} : { subject }) };
   }
 
-  /** Forget the tokens, and ask the provider to revoke the refresh token. */
+  /** Forget the tokens, and ask the provider to revoke the refresh token, without waiting for it (see `revoked`). */
   async signOut(): Promise<void> {
     await this.#load();
     const refreshToken = this.#tokens?.refreshToken ?? null;
@@ -169,12 +171,19 @@ export class AuthClient {
     this.#revoke(refreshToken);
   }
 
+  /** Resolves when the provider has answered every revocation, or could not be asked: for a caller about to end the page. */
+  async revoked(): Promise<void> {
+    await this.#refreshing?.catch(() => {}); // what it brings after a sign-out is revoked too
+    await this.#revocations;
+  }
+
   /** Ask the provider to revoke `refreshToken`, if any; the user is signed out here whether or not it hears. */
   #revoke(refreshToken: string | null): void {
     if (refreshToken === null) return;
-    void this.#discover()
+    const revocation = this.#discover()
       .then((provider) => revoke(provider, this.#config.client_id, refreshToken, this.#fetch))
       .catch(() => {});
+    this.#revocations = Promise.all([this.#revocations, revocation]);
   }
 
   /** Trade the refresh token for new tokens; null when that is no longer possible. */

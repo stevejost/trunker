@@ -59,8 +59,8 @@ export function App(props: { scanner: ScannerStore; signal: () => SignalFeed; si
   };
 
   if (signIn !== null && scanner.status.state === "signed_out") {
-    // Keyed by the failure, so that an answer that comes while the panel shows (the Android app) says why.
-    return <SignInPanel key={signIn.error ?? ""} signIn={signIn} reason={scanner.status.reason} />;
+    // A new panel for an answer that comes while it shows (the Android app), to say why it failed.
+    return <SignInPanel key={signIn.answers} signIn={signIn} reason={scanner.status.reason} />;
   }
 
   return (

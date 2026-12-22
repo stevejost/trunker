@@ -11,7 +11,7 @@ import { browserAuth, takeCallback } from "../src/platform/browser-auth.ts";
 import type { BrowserWindow } from "../src/platform/browser-auth.ts";
 import { pageRole } from "../src/role.ts";
 import { ScannerStore } from "../src/scanner/store.ts";
-import { SignIn, UNSAVED_QUESTION, readAuthConfig } from "../src/sign-in.ts";
+import { SignIn, UNSAVED_QUESTION, completeWhileRunning, readAuthConfig } from "../src/sign-in.ts";
 
 function fakeWindow(href: string) {
   const { origin, pathname } = new URL(href);
@@ -164,6 +164,41 @@ describe("SignIn", () => {
     assert.deepEqual(store.status, { state: "signed_out", reason: null });
     assert.equal(sockets.length, 1);
     store.stop();
+  });
+});
+
+describe("completeWhileRunning", () => {
+  /** The answer `completeSignIn` gives, with the connection in `state`. */
+  async function run(completeSignIn: () => Promise<string>, state: "signed_out" | "open") {
+    const done: string[] = [];
+    const signIn = new SignIn({ signIn: async () => {}, completeSignIn, signOut: async () => {} }, { save: async () => true, confirm: () => false, signedOut: () => {} });
+    const scanner = {
+      status: state === "open" ? { state } : { state, reason: null },
+      stop: () => void done.push("stop"),
+      start: () => void done.push("start"),
+    };
+    await completeWhileRunning(scanner, signIn, "url", (route) => done.push(route));
+    return { done, signIn };
+  }
+
+  it("goes back to the route, and restarts a scanner that was signed out", async () => {
+    const { done, signIn } = await run(async () => "#/library", "signed_out");
+    assert.deepEqual(done, ["#/library", "stop", "start"]);
+    assert.deepEqual([signIn.error, signIn.answers], [null, 1]);
+  });
+
+  it("does not interrupt a scanner that plays", async () => {
+    assert.deepEqual((await run(async () => "#/", "open")).done, ["#/"]);
+    assert.deepEqual((await run(() => Promise.reject(new Error("forged")), "open")).done, []);
+  });
+
+  it("keeps why an answer failed, and counts it, so that the panel is made anew", async () => {
+    const { done, signIn } = await run(() => Promise.reject(new Error("cancelled")), "signed_out");
+    assert.deepEqual(done, ["stop", "start"]);
+    assert.equal(signIn.message(null), "Could not sign in: cancelled.");
+    assert.equal(signIn.answers, 1);
+    await signIn.start("#/");
+    assert.equal(signIn.answers, 1, "only an answer counts");
   });
 });
 

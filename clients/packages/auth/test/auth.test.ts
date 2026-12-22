@@ -233,6 +233,32 @@ describe("tokens", () => {
     assert.deepEqual(more, []);
   });
 
+  it("tells when the revocations are over, the provider not asked for anything before", async () => {
+    const { provider, signedIn, client } = rig();
+    await signedIn();
+    const revocations = () => provider.posted.filter(({ path }) => path === "/revoke").length;
+    const reloaded = client();
+    await reloaded.revoked(); // nothing to wait for
+    await reloaded.signOut();
+    assert.equal(revocations(), 0, "signing out does not wait");
+    await reloaded.revoked();
+    assert.equal(revocations(), 1);
+
+    const again = await signedIn();
+    const underWay = again.token((await again.token())?.token);
+    await again.signOut();
+    await again.revoked();
+    assert.equal(revocations(), 3, "and the token a refresh under way brought");
+    assert.equal(await underWay, null);
+
+    await signedIn();
+    provider.metadata = {};
+    const cut = client();
+    await cut.signOut();
+    await cut.revoked(); // the provider cannot be asked: no error
+    assert.equal(revocations(), 3);
+  });
+
   it("never puts a token in an address", async () => {
     const { provider, opened, clock, signedIn } = rig();
     const auth = await signedIn();

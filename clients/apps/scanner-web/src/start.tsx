@@ -15,7 +15,7 @@ import type { SignalFeed } from "./App.tsx";
 import { LocalStorage } from "./platform/local-storage.ts";
 import { ScannerStore } from "./scanner/store.ts";
 import type { Output } from "./scanner/store.ts";
-import { SignIn, readAuthConfig } from "./sign-in.ts";
+import { SignIn, completeWhileRunning, readAuthConfig } from "./sign-in.ts";
 import { SignalStore } from "./signal/store.ts";
 
 /** What the app needs from where it runs. */
@@ -40,6 +40,8 @@ export type StartedApp = {
   signIn: SignIn | null;
   /** Finish a sign-in whose answer came while the app runs. */
   completeSignIn: (callbackUrl: string) => Promise<void>;
+  /** Resolves when the provider has dealt with a sign-out, which itself does not wait for it. */
+  revoked: () => Promise<void>;
 };
 
 /** Ask the server how to sign in, connect, and render into `root`. */
@@ -80,18 +82,14 @@ export async function startApp(root: HTMLElement, host: AppHost): Promise<Starte
       <App scanner={scanner} signal={signalFeed(server)} signIn={signIn} />
     </StrictMode>,
   );
-  return { scanner, signIn, completeSignIn: (callbackUrl) => completeSignIn(scanner, signIn, callbackUrl) };
-}
-
-async function completeSignIn(scanner: ScannerStore, signIn: SignIn | null, callbackUrl: string): Promise<void> {
-  if (signIn === null) return;
-  const route = await signIn.complete(callbackUrl);
-  if (route !== null) window.location.hash = route;
-  // Signed out, the connection waits for a start. Any other state is left
-  // alone: an answer nobody asked for must not interrupt the scanner.
-  if (scanner.status.state !== "signed_out") return;
-  scanner.stop();
-  scanner.start();
+  return {
+    scanner,
+    signIn,
+    completeSignIn: async (callbackUrl) => {
+      if (signIn !== null) await completeWhileRunning(scanner, signIn, callbackUrl, (route) => (window.location.hash = route));
+    },
+    revoked: async () => auth?.revoked(),
+  };
 }
 
 /**
