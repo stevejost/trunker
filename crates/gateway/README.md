@@ -119,7 +119,7 @@ trunker-gateway ... --oidc-issuer ... --database-url-file database.url
 
 - **The URL** holds a password, so it comes from `--database-url-file` or
   the `TRUNKER_DATABASE_URL` environment variable, never from the command
-  line, and is never logged. For a database on another machine add
+  line, and is never logged. An empty variable counts as not set. For a database on another machine add
   `?sslmode=require`: the certificate and host name are then verified. The
   default, `prefer`, falls back to plain text.
 - **The schema** is made and migrated by the gateway itself, when it
@@ -148,7 +148,7 @@ happened, and so does signing in:
 - The gateway starts without it, with a warning, and connects when it can:
   after a power cut the two may come up in any order, and the calls should
   not wait for the profiles. Only what waiting cannot mend stops the start:
-  a URL that cannot be read, or a schema from a newer gateway. A database
+  a URL that cannot be read or names no host, or a schema from a newer gateway. A database
   that accepts connections but never answers delays the start by 8 s.
 - A user who signs in, or sends a fresh token, waits at most 2 s for their
   stored role. Then they get the one known without it: admin for an
@@ -218,10 +218,15 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
   `profile_get` is answered `profile`; `profile_put` is answered
   `profile_saved`, or `profile` with what is stored when it was based on
   another version. After a save the user's other connections get
-  `profile`. `profile_failed` says why not, and whether trying again may
+  `profile`. If the database stored a save but its answer was lost, they
+  get it when the saver next reads the profile or conflicts with it on the
+  same connection; if the saver leaves instead, they see it only when they
+  next ask, save or reconnect. `profile_failed` says why not, and whether trying again may
   help. A client's answers come in the order of its commands, which is how
   it tells what a `profile_failed` is about. Each client's store calls have
-  a thread of their own, so a slow database never holds up its audio.
+  a thread of their own, so a slow database never holds up its audio. When
+  a client leaves, the saves it had queued are still made, up to the first
+  that the database fails; the rest is dropped.
 - **Unsupported commands:** `profile_get` and `profile_put` without a
   database, and `authenticate` where there is no signing in.
 - **Not relayed:** the signal debugger's feed (`/wire/signal` is `404`,
@@ -243,6 +248,7 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
 | Investigations awaiting the engine | 64 |
 | Settings in a profile | 60 KiB of JSON |
 | Profile commands | 10 per 10 s and connection, 4 waiting for the database; more get `profile_failed`. A client with 64 waiting, refused ones included, is closed (1013) |
+| Threads for store calls | 128: one per client, and those finishing the saves of clients who left; at the limit signing in is put off (1013) |
 | Fresh tokens, with a database | 10 per 10 s and connection; more close it (1013) |
 | Signing in | 10 s after connecting; clients doing so count towards the 64 |
 | Silent peer | dropped after 30 s (pinged every 10 s) |
