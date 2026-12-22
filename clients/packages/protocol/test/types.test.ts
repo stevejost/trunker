@@ -99,6 +99,8 @@ const events: Record<string, Event> = {
   "event_signed_in.bin": { type: "signed_in", role: "listener" },
   "event_auth_failed.bin": { type: "auth_failed", reason: "token signature does not verify" },
   "event_auth_expired.bin": { type: "auth_expired" },
+  "event_profile_saved.bin": { type: "profile_saved", version: 4 },
+  "event_profile_failed.bin": { type: "profile_failed", reason: "your settings could not be saved; try again later", retry: true },
   "event_profile.bin": { type: "profile", version: 3, settings },
 };
 

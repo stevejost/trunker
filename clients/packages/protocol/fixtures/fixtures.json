@@ -306,6 +306,27 @@
       }
     },
     {
+      "file": "event_profile_saved.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 41,
+      "message": {
+        "type": "profile_saved",
+        "version": 4
+      }
+    },
+    {
+      "file": "event_profile_failed.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 104,
+      "message": {
+        "reason": "your settings could not be saved; try again later",
+        "retry": true,
+        "type": "profile_failed"
+      }
+    },
+    {
       "file": "event_profile.bin",
       "kind": "event",
       "kind_byte": 2,

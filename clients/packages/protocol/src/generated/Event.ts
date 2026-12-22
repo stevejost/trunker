@@ -117,4 +117,17 @@ role: Role, } | { "type": "auth_failed",
 /**
  * Why, in words for the user.
  */
-reason: string, } | { "type": "auth_expired" } | { "type": "profile" } & Profile;
+reason: string, } | { "type": "auth_expired" } | { "type": "profile" } & Profile | { "type": "profile_saved", 
+/**
+ * The version it is stored as.
+ */
+version: number, } | { "type": "profile_failed", 
+/**
+ * Why, in words for the user.
+ */
+reason: string, 
+/**
+ * Whether trying again later may work; false when the settings
+ * themselves cannot be stored.
+ */
+retry: boolean, };

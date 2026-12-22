@@ -254,6 +254,20 @@ variant, which older peers skip, so the protocol version stays 1:
     `auth_failed` always means the token was refused. A connection closed
     with neither says nothing about the token: the client keeps it and
     tries again with backoff.
+- **Profiles over the wire (#260, the contract):** only once signed in, and
+  only the user's own. A gateway without a profile store answers
+  `unsupported`.
+  - `profile_get` is answered `profile { version, settings }`; version 0
+    with null settings means none is stored.
+  - `profile_put { base_version, settings }` is answered
+    `profile_saved { version }`, or `profile` with the stored one when
+    `base_version` is no longer current. The client merges its unsaved
+    edits into that and puts again.
+  - After a save the user's other connections get `profile`.
+  - A client takes any `profile` newer than the version it knows and
+    ignores the rest, so the order of replies and pushes does not matter.
+  - `profile_failed { reason, retry }`: it could not be done.
+  - The settings are the clients' JSON; the gateway checks only their size.
   - The access token is in the wire message only: never in a URL, a
     cookie or a log.
   Replies (`investigate_reply`, `unsupported`, `profile`) go to one client;
