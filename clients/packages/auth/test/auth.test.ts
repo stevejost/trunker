@@ -95,15 +95,17 @@ describe("signing in", () => {
     assert.equal(isSignInCallback(`${REDIRECT_URI}#/library`), false);
   });
 
-  it("refuses an answer with another state, or to no sign-in, or given twice; no code is sent", async () => {
+  it("refuses an answer with another state, or to no sign-in, or given twice, and still takes the right one", async () => {
     const { provider, client, page } = rig();
     await assert.rejects(client().completeSignIn(callback(REDIRECT_URI, { code: "c", state: "s" })), /not to a sign-in begun here/);
     await client().signIn("#/");
     const good = provider.approve(page());
-    await assert.rejects(client().completeSignIn(provider.approve(page(), { state: "forged" })), /not to a sign-in begun here/);
-    await assert.rejects(client().completeSignIn(good), /not to a sign-in begun here/);
+    await assert.rejects(client().completeSignIn(callback(REDIRECT_URI, { code: "c", state: "forged" })), /not to a sign-in begun here/);
     assert.deepEqual(provider.posted, []);
     assert.equal(await client().token(), null);
+    assert.equal(await client().completeSignIn(good), "#/", "the forged answer did not end the sign-in");
+    await assert.rejects(client().completeSignIn(good), /not to a sign-in begun here/);
+    assert.equal(provider.posted.length, 1);
   });
 
   it("refuses an answer from another issuer, or from none when the provider always says", async () => {

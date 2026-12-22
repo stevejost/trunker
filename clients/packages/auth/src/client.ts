@@ -107,14 +107,16 @@ export class AuthClient {
 
   /**
    * Finish the sign-in the provider answered at `callbackUrl`, and return
-   * its `returnTo`. Each sign-in is answered once, whatever the outcome.
+   * its `returnTo`. Each sign-in is answered once, whatever the outcome. An
+   * answer to another one leaves it waiting: any page can open an app's
+   * address while the user is at the provider.
    */
   async completeSignIn(callbackUrl: string): Promise<string> {
     const { storage, redirectUri } = this.#platform;
     const pending = parsePending(await storage.get(this.#pendingKey));
-    await storage.remove(this.#pendingKey);
     const answer = new URL(callbackUrl).searchParams;
     if (pending === null || answer.get("state") !== pending.state) throw new Error("this answer is not to a sign-in begun here");
+    await storage.remove(this.#pendingKey);
     const provider = await this.#discover();
     // RFC 9207 §2.4: the answer must come from the provider that was asked.
     const issuer = answer.get("iss");
