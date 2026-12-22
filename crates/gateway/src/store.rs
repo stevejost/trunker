@@ -4,17 +4,20 @@
 //! user's settings with a version. Nothing else personal is stored.
 //! Backups are `pg_dump`'s job.
 //!
-//! **One connection, on its own thread.** Profile calls are rare and take
-//! milliseconds, so a pool would only add parts. The `postgres` client
-//! cannot bound its own wait on a server that accepts a connection and
-//! then goes silent, so a thread owns it and callers wait for the answer
-//! with a deadline ([`CALL_TIMEOUT`]); behind a mutex they would hang with
-//! it, one after another.
+//! **One connection, used by one call at a time.** Profile calls are rare
+//! and take milliseconds, so a pool would only add parts. The callers are
+//! plain threads, but the client underneath is `tokio-postgres`, not its
+//! synchronous wrapper `postgres`: that one waits without limit, even when
+//! dropped, for a server that accepts a connection and then goes silent.
+//! Here a call runs on the caller's own thread under one deadline
+//! ([`CALL_TIMEOUT`]), waiting its turn included.
 //!
 //! **Database restarts.** The connection is checked before each call and
-//! replaced if it is dead, so nothing is ever retried: a call that breaks
-//! halfway fails with [`StoreError::Interrupted`], as a write may or may
-//! not have been applied. The caller reads the profile to find out.
+//! replaced if it is dead or silent; one whose call was cut off is never
+//! used again. So nothing is ever retried: a call that breaks halfway fails
+//! with [`StoreError::Interrupted`] or [`StoreError::Timeout`], as a write
+//! may or may not have been applied. The caller reads the profile to find
+//! out.
 //!
 //! **TLS** follows the URL's `sslmode`: `disable`, `prefer` (the default;
 //! falls back to plain text if the server has no TLS) or `require`.
@@ -28,17 +31,20 @@
 
 use std::error::Error as _;
 use std::fmt;
+use std::future::poll_fn;
 use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::BytesMut;
-use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, bounded};
-use postgres::config::SslMode;
-use postgres::error::{Severity, SqlState};
-use postgres::types::{IsNull, ToSql, Type, to_sql_checked};
-use postgres::{Client, Config};
 use serde_json::Value;
+use tokio::runtime::{self, Runtime};
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_postgres::config::SslMode;
+use tokio_postgres::error::{Severity, SqlState};
+use tokio_postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
+use tokio_postgres::{Client, Config, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use trunker_wire::{MAX_FRAME_LENGTH, Profile, Role};
 
@@ -64,14 +70,6 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
 /// included.
 const STATEMENT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// When the operating system gives up on a peer that has vanished:
-/// unacknowledged data waits this long, and a connection idle this long is
-/// probed.
-const DEAD_PEER_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Calls waiting for the connection before more have to wait to queue.
-const QUEUED_CALLS: usize = 64;
-
 /// The schema's migrations, oldest first; a schema's version is how many
 /// have been applied. Append only: never edit one that has been released.
 const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_users_and_profiles.sql")];
@@ -91,7 +89,7 @@ pub enum StoreError {
          characters percent-encoded, with sslmode (if given) disable, prefer or require"
     )]
     InvalidUrl,
-    /// TLS or the store's thread could not be set up.
+    /// TLS or the async runtime could not be set up.
     #[error("cannot set up the profile store: {0}")]
     Setup(String),
     /// No connection to the database; nothing was sent.
@@ -140,11 +138,11 @@ pub enum StoreError {
     UnknownRole,
 }
 
-impl From<postgres::Error> for StoreError {
+impl From<tokio_postgres::Error> for StoreError {
     /// A failed statement. An `ERROR` leaves the connection usable and the
     /// statement without effect; anything else means the connection is
     /// gone.
-    fn from(error: postgres::Error) -> Self {
+    fn from(error: tokio_postgres::Error) -> Self {
         match error.as_db_error() {
             Some(server) if server.parsed_severity() == Some(Severity::Error) => {
                 Self::Refused(server.code().code().to_owned())
@@ -155,7 +153,7 @@ impl From<postgres::Error> for StoreError {
 }
 
 /// An error's text without anything the server wrote except its SQLSTATE.
-fn describe(error: &postgres::Error) -> String {
+fn describe(error: &tokio_postgres::Error) -> String {
     match (error.as_db_error(), error.source()) {
         (Some(server), _) => format!("SQLSTATE {}", server.code().code()),
         (None, Some(source)) => format!("{error}: {source}"),
@@ -209,33 +207,40 @@ impl<T: ToSql> ToSql for Redacted<T> {
     to_sql_checked!();
 }
 
-/// Work for the thread that owns the connection.
-type Job = Box<dyn FnOnce(&mut Database) + Send>;
-
-/// The profile store. Shared by reference between the gateway's threads;
-/// dropping it ends its thread and closes the connection.
+/// The profile store. Shared by reference between the gateway's threads.
+/// Its calls block, and must not be made from async code.
 pub struct Store {
-    jobs: Sender<Job>,
+    /// Single-threaded: it runs only inside calls, on the callers' threads.
+    runtime: Runtime,
+    config: Config,
+    tls: MakeRustlsConnect,
+    /// Taken out while a call uses it, so that a call cut off by its
+    /// deadline drops it instead of leaving an unfinished query to the
+    /// next one.
+    connection: Mutex<Option<Connection>>,
 }
 
 impl Store {
     /// Connect to the database at `url` and bring its schema up to date.
     pub fn open(url: &str) -> Result<Self, StoreError> {
-        let mut database = Database::new(url)?;
-        let (jobs, queue): (Sender<Job>, Receiver<Job>) = bounded(QUEUED_CALLS);
-        thread::Builder::new()
-            .name("profile-store".into())
-            .spawn(move || queue.iter().for_each(|job| job(&mut database)))
-            .map_err(|error| StoreError::Setup(error.to_string()))?;
-        let store = Self { jobs };
+        let mut config: Config = url.parse().map_err(|_| StoreError::InvalidUrl)?;
+        config.connect_timeout(CONNECT_TIMEOUT);
+        let store = Self {
+            runtime: runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| StoreError::Setup(error.to_string()))?,
+            tls: tls_connector(config.get_ssl_mode())?,
+            config,
+            connection: Mutex::new(None),
+        };
         store.call(migrate)?;
         Ok(store)
     }
 
     /// The user's profile; version 0 with null settings if none is saved.
     pub fn profile(&self, subject: &str) -> Result<Profile, StoreError> {
-        let subject = subject.to_owned();
-        self.call(move |client| read_profile(client, &subject))
+        self.call(async |client| read_profile(client, subject).await)
     }
 
     /// Save `settings` if the stored version is still `base_version` (0 if
@@ -248,18 +253,18 @@ impl Store {
         settings: Value,
     ) -> Result<PutOutcome, StoreError> {
         check_settings(&settings)?;
-        let subject = subject.to_owned();
-        self.call(move |client| write_profile(client, &subject, base_version, &settings))
+        self.call(async |client| write_profile(client, subject, base_version, &settings).await)
     }
 
     /// The user's role, or `None` for a user the store does not know.
     pub fn role(&self, subject: &str) -> Result<Option<Role>, StoreError> {
-        let subject = subject.to_owned();
-        self.call(move |client| {
-            let row = client.query_opt(
-                "SELECT role FROM users WHERE subject = $1",
-                &[&Redacted(&subject)],
-            )?;
+        self.call(async |client| {
+            let row = client
+                .query_opt(
+                    "SELECT role FROM users WHERE subject = $1",
+                    &[&Redacted(subject)],
+                )
+                .await?;
             row.map(|row| role_from_name(column(&row, 0)?)).transpose()
         })
     }
@@ -268,98 +273,79 @@ impl Store {
     /// them.
     pub fn set_role(&self, subject: &str, role: Role) -> Result<(), StoreError> {
         let name = role_name(role)?;
-        let subject = subject.to_owned();
-        self.call(move |client| {
-            client.execute(
-                "INSERT INTO users (subject, role) VALUES ($1, $2)
-                 ON CONFLICT (subject) DO UPDATE SET role = EXCLUDED.role",
-                &[&Redacted(&subject), &name],
-            )?;
+        self.call(async |client| {
+            client
+                .execute(
+                    "INSERT INTO users (subject, role) VALUES ($1, $2)
+                     ON CONFLICT (subject) DO UPDATE SET role = EXCLUDED.role",
+                    &[&Redacted(subject), &name],
+                )
+                .await?;
             Ok(())
         })
     }
 
-    /// Run `work` on the connection's thread and wait for its result, for
-    /// at most [`CALL_TIMEOUT`].
-    fn call<T: Send + 'static>(
+    /// Run `work` on a connection that worked a moment ago, a new one if
+    /// need be, for at most [`CALL_TIMEOUT`] in all.
+    fn call<T>(
         &self,
-        work: impl FnOnce(&mut Client) -> Result<T, StoreError> + Send + 'static,
+        work: impl AsyncFnOnce(&mut Client) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let deadline = Instant::now() + CALL_TIMEOUT;
-        let (reply, answer) = bounded(1);
-        let job: Job = Box::new(move |database| {
-            // Nobody waits for a job that is this late: do not start it.
-            if Instant::now() < deadline {
-                // The caller may still give up during the work.
-                let _ = reply.send(database.client().and_then(work));
-            }
-        });
-        let stopped = || StoreError::Setup("the store's thread has stopped".into());
-        self.jobs
-            .send_deadline(job, deadline)
-            .map_err(|error| match error {
-                SendTimeoutError::Timeout(_) => StoreError::Timeout,
-                SendTimeoutError::Disconnected(_) => stopped(),
-            })?;
-        match answer.recv_deadline(deadline) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => Err(StoreError::Timeout),
-            // The job was dropped unanswered: too late, or a panic.
-            Err(RecvTimeoutError::Disconnected) if Instant::now() >= deadline => {
-                Err(StoreError::Timeout)
-            }
-            Err(RecvTimeoutError::Disconnected) => Err(stopped()),
-        }
-    }
-}
-
-/// How to reach the database, and the connection while there is one.
-struct Database {
-    config: Config,
-    tls: MakeRustlsConnect,
-    client: Option<Client>,
-}
-
-impl Database {
-    fn new(url: &str) -> Result<Self, StoreError> {
-        let mut config: Config = url.parse().map_err(|_| StoreError::InvalidUrl)?;
-        config
-            .connect_timeout(CONNECT_TIMEOUT)
-            .tcp_user_timeout(DEAD_PEER_TIMEOUT)
-            .keepalives_idle(DEAD_PEER_TIMEOUT)
-            // The library logs notices, which the server words.
-            .notice_callback(|_| {});
-        let tls = tls_connector(config.get_ssl_mode())?;
-        Ok(Self {
-            config,
-            tls,
-            client: None,
-        })
-    }
-
-    /// A connection that worked a moment ago, a new one if need be.
-    fn client(&mut self) -> Result<&mut Client, StoreError> {
-        let usable = self
-            .client
-            .take()
-            .and_then(|mut client| client.is_valid(CHECK_TIMEOUT).is_ok().then_some(client));
-        let client = match usable {
-            Some(client) => client,
-            None => self.connect()?,
+        let call = async {
+            let mut slot = self.connection.lock().await;
+            let mut connection = match slot.take() {
+                Some(connection) if connection.is_usable().await => connection,
+                _ => Connection::open(&self.config, &self.tls).await?,
+            };
+            let result = work(&mut connection.client).await;
+            *slot = Some(connection);
+            result
         };
-        Ok(self.client.insert(client))
+        self.runtime
+            .block_on(async { timeout(CALL_TIMEOUT, call).await })
+            .unwrap_or(Err(StoreError::Timeout))
     }
+}
 
-    fn connect(&self) -> Result<Client, StoreError> {
+/// A connection, and the task that does its reading and writing.
+struct Connection {
+    client: Client,
+    io: JoinHandle<()>,
+}
+
+impl Connection {
+    async fn open(config: &Config, tls: &MakeRustlsConnect) -> Result<Self, StoreError> {
         let unavailable = |error| StoreError::Unavailable(describe(&error));
-        let mut client = self.config.connect(self.tls.clone()).map_err(unavailable)?;
-        client
+        let (client, mut stream) = config.connect(tls.clone()).await.map_err(unavailable)?;
+        // Not `stream.await`, which logs notices, and the server words those.
+        let io = tokio::spawn(async move {
+            while let Some(Ok(_)) = poll_fn(|context| stream.poll_message(context)).await {}
+        });
+        let connection = Self { client, io };
+        connection
+            .client
             .batch_execute(&format!(
                 "SET statement_timeout = {}",
                 STATEMENT_TIMEOUT.as_millis()
             ))
+            .await
             .map_err(unavailable)?;
-        Ok(client)
+        Ok(connection)
+    }
+
+    async fn is_usable(&self) -> bool {
+        matches!(
+            timeout(CHECK_TIMEOUT, self.client.check_connection()).await,
+            Ok(Ok(()))
+        )
+    }
+}
+
+impl Drop for Connection {
+    /// Close at once: left alone, the task would wait for the answers a
+    /// silent server still owes.
+    fn drop(&mut self) {
+        self.io.abort();
     }
 }
 
@@ -386,43 +372,53 @@ fn tls_connector(mode: SslMode) -> Result<MakeRustlsConnect, StoreError> {
 }
 
 /// Apply the migrations the database does not have yet, all or none.
-fn migrate(client: &mut Client) -> Result<(), StoreError> {
-    let mut transaction = client.transaction()?;
+async fn migrate(client: &mut Client) -> Result<(), StoreError> {
+    let transaction = client.transaction().await?;
     // Held until the transaction ends.
-    transaction.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])?;
-    transaction.batch_execute(
-        "CREATE TABLE IF NOT EXISTS schema_migrations (
+    transaction
+        .execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
+        .await?;
+    transaction
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
              version integer PRIMARY KEY,
              applied_at timestamptz NOT NULL DEFAULT now()
          )",
-    )?;
-    let row = transaction.query_one(
-        "SELECT coalesce(max(version), 0) FROM schema_migrations",
-        &[],
-    )?;
+        )
+        .await?;
+    let row = transaction
+        .query_one(
+            "SELECT coalesce(max(version), 0) FROM schema_migrations",
+            &[],
+        )
+        .await?;
     let found: i32 = column(&row, 0)?;
     let mut supported = 0;
     for (version, migration) in (1..).zip(MIGRATIONS) {
         supported = version;
         if version > found {
-            transaction.batch_execute(migration)?;
-            transaction.execute(
-                "INSERT INTO schema_migrations (version) VALUES ($1)",
-                &[&version],
-            )?;
+            transaction.batch_execute(migration).await?;
+            transaction
+                .execute(
+                    "INSERT INTO schema_migrations (version) VALUES ($1)",
+                    &[&version],
+                )
+                .await?;
         }
     }
     if found > supported {
         return Err(StoreError::NewerSchema { found, supported });
     }
-    Ok(transaction.commit()?)
+    Ok(transaction.commit().await?)
 }
 
-fn read_profile(client: &mut Client, subject: &str) -> Result<Profile, StoreError> {
-    let row = client.query_opt(
-        "SELECT version, settings FROM profiles WHERE subject = $1",
-        &[&Redacted(subject)],
-    )?;
+async fn read_profile(client: &mut Client, subject: &str) -> Result<Profile, StoreError> {
+    let row = client
+        .query_opt(
+            "SELECT version, settings FROM profiles WHERE subject = $1",
+            &[&Redacted(subject)],
+        )
+        .await?;
     match row {
         Some(row) => Ok(Profile {
             version: version_column(&row, 0)?,
@@ -437,7 +433,7 @@ fn read_profile(client: &mut Client, subject: &str) -> Result<Profile, StoreErro
 
 /// The compare-and-swap: one statement, so the database decides between
 /// two writers, the first insert included.
-fn write_profile(
+async fn write_profile(
     client: &mut Client,
     subject: &str,
     base_version: u64,
@@ -446,21 +442,25 @@ fn write_profile(
     let subject_value = Redacted(subject);
     let settings = Redacted(settings);
     let saved = if base_version == 0 {
-        client.query_opt(
-            "INSERT INTO profiles (subject, version, settings) VALUES ($1, 1, $2)
+        client
+            .query_opt(
+                "INSERT INTO profiles (subject, version, settings) VALUES ($1, 1, $2)
              ON CONFLICT (subject) DO NOTHING
              RETURNING version",
-            &[&subject_value, &settings],
-        )
+                &[&subject_value, &settings],
+            )
+            .await
     } else {
         // A version beyond bigint was never stored, and neither was -1.
         let base_version = i64::try_from(base_version).unwrap_or(-1);
-        client.query_opt(
-            "UPDATE profiles SET version = version + 1, settings = $2
+        client
+            .query_opt(
+                "UPDATE profiles SET version = version + 1, settings = $2
              WHERE subject = $1 AND version = $3
              RETURNING version",
-            &[&subject_value, &settings, &base_version],
-        )
+                &[&subject_value, &settings, &base_version],
+            )
+            .await
     };
     let saved = saved.map_err(|error| match error.code() {
         Some(code) if *code == SqlState::FOREIGN_KEY_VIOLATION => StoreError::UnknownUser,
@@ -468,7 +468,9 @@ fn write_profile(
     })?;
     match saved {
         Some(row) => Ok(PutOutcome::Saved(version_column(&row, 0)?)),
-        None => read_profile(client, subject).map(PutOutcome::Conflict),
+        None => read_profile(client, subject)
+            .await
+            .map(PutOutcome::Conflict),
     }
 }
 
@@ -518,15 +520,12 @@ fn role_from_name(name: &str) -> Result<Role, StoreError> {
 }
 
 /// A column's value, without the panic of `Row::get`.
-fn column<'a, T: postgres::types::FromSql<'a>>(
-    row: &'a postgres::Row,
-    index: usize,
-) -> Result<T, StoreError> {
+fn column<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, StoreError> {
     row.try_get(index)
         .map_err(|error| StoreError::UnexpectedData(error.to_string()))
 }
 
-fn version_column(row: &postgres::Row, index: usize) -> Result<u64, StoreError> {
+fn version_column(row: &Row, index: usize) -> Result<u64, StoreError> {
     let version: i64 = column(row, index)?;
     u64::try_from(version)
         .map_err(|_| StoreError::UnexpectedData(format!("profile version {version}")))
@@ -534,9 +533,12 @@ fn version_column(row: &postgres::Row, index: usize) -> Result<u64, StoreError> 
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::Barrier;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Instant;
 
     use serde_json::json;
     use trunker_wire::Event;
@@ -550,12 +552,12 @@ mod tests {
     struct TestSchema {
         name: String,
         url: String,
-        admin: Client,
+        admin: postgres::Client,
     }
 
     impl TestSchema {
         fn new() -> Self {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
             let base = std::env::var("TRUNKER_TEST_DATABASE_URL")
                 .expect("TRUNKER_TEST_DATABASE_URL is set: see tools/gateway_store_tests.py");
             let name = format!(
@@ -563,7 +565,9 @@ mod tests {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             );
-            let mut admin = Database::new(&base).unwrap().connect().unwrap();
+            let config: postgres::Config = base.parse().unwrap();
+            let tls = tls_connector(config.get_ssl_mode()).unwrap();
+            let mut admin = config.connect(tls).unwrap();
             admin
                 .batch_execute(&format!("CREATE SCHEMA {name}"))
                 .unwrap();
@@ -619,6 +623,68 @@ mod tests {
                 .admin
                 .batch_execute(&format!("ROLLBACK; DROP SCHEMA {} CASCADE", self.name));
         }
+    }
+
+    /// A TCP proxy in front of the database that can fall silent: it keeps
+    /// its connections up and acknowledges data, but passes nothing on.
+    struct Proxy {
+        url: String,
+        accepted: Arc<AtomicUsize>,
+        /// Connections with a lower number than this are silent for good.
+        silent_below: Arc<AtomicUsize>,
+    }
+
+    impl Proxy {
+        fn new(schema: &TestSchema) -> Self {
+            let (credentials, rest) = schema.url.split_once('@').unwrap();
+            let (server, database) = rest.split_once('/').unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let proxy = Self {
+                url: format!("{credentials}@localhost:{port}/{database}"),
+                accepted: Arc::default(),
+                silent_below: Arc::default(),
+            };
+            let (accepted, silent_below) = (proxy.accepted.clone(), proxy.silent_below.clone());
+            let server = server.to_owned();
+            thread::spawn(move || {
+                for client in listener.incoming() {
+                    let number = accepted.fetch_add(1, Ordering::SeqCst);
+                    let client = client.unwrap();
+                    let server = TcpStream::connect(&server).unwrap();
+                    for (from, to) in [(&client, &server), (&server, &client)] {
+                        let (from, to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                        let silent_below = silent_below.clone();
+                        thread::spawn(move || pump(from, to, number, &silent_below));
+                    }
+                }
+            });
+            proxy
+        }
+
+        /// Silence the connections made so far; new ones work.
+        fn silence_existing(&self) {
+            let accepted = self.accepted.load(Ordering::SeqCst);
+            self.silent_below.store(accepted, Ordering::SeqCst);
+        }
+
+        /// Silence every connection, new ones too, until
+        /// [`Self::silence_existing`].
+        fn silence_all(&self) {
+            self.silent_below.store(usize::MAX, Ordering::SeqCst);
+        }
+    }
+
+    fn pump(mut from: TcpStream, mut to: TcpStream, number: usize, silent_below: &AtomicUsize) {
+        let mut buffer = [0; 4096];
+        while let Ok(length @ 1..) = from.read(&mut buffer) {
+            if number >= silent_below.load(Ordering::SeqCst)
+                && to.write_all(&buffer[..length]).is_err()
+            {
+                break;
+            }
+        }
+        let _ = to.shutdown(Shutdown::Both);
     }
 
     /// Settings of exactly `length` bytes of compact JSON.
@@ -970,6 +1036,54 @@ mod tests {
         schema.admin.batch_execute("ROLLBACK").unwrap();
         let stored = store.profile(USER).unwrap();
         assert_eq!((stored.version, stored.settings), (1, json!("before")));
+    }
+
+    #[test]
+    #[ignore = "needs PostgreSQL: run tools/gateway_store_tests.py"]
+    fn a_connection_that_went_silent_is_replaced_within_the_call() {
+        let schema = TestSchema::new();
+        let proxy = Proxy::new(&schema);
+        let store = Store::open(&proxy.url).unwrap();
+        proxy.silence_existing();
+        assert_eq!(store.role(USER).unwrap(), None);
+        assert_eq!(proxy.accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    #[ignore = "needs PostgreSQL: run tools/gateway_store_tests.py"]
+    fn the_store_recovers_from_a_server_that_was_silent() {
+        let mut schema = TestSchema::new();
+        let proxy = Proxy::new(&schema);
+        let store = Store::open(&proxy.url).unwrap();
+        store.set_role(USER, Role::Listener).unwrap();
+
+        // Silent in the middle of a statement.
+        schema
+            .admin
+            .batch_execute("BEGIN; LOCK TABLE profiles")
+            .unwrap();
+        let result = thread::scope(|scope| {
+            let put = scope.spawn(|| store.put_profile(USER, 0, json!("cut off")));
+            schema.wait_for_blocked_statement();
+            proxy.silence_all();
+            put.join().unwrap()
+        });
+        assert!(matches!(result, Err(StoreError::Timeout)), "{result:?}");
+        schema.admin.batch_execute("ROLLBACK").unwrap();
+
+        // Silent when the store connects again, for several callers at once.
+        thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    let result = store.role(USER);
+                    assert!(matches!(result, Err(StoreError::Timeout)), "{result:?}");
+                });
+            }
+        });
+
+        proxy.silence_existing();
+        assert_eq!(store.role(USER).unwrap(), Some(Role::Listener));
+        assert_eq!(store.profile(USER).unwrap().version, 0);
     }
 
     #[test]
