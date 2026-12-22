@@ -203,3 +203,14 @@ test("a hold on a department ends when that department is merged away", () => {
   scanner.changeLibrary((library) => mergeDepartment(library, "Regional Fire", "Sheriff"), T0);
   assert.equal(scanner.mode, "scan");
 });
+
+test("another system starts without the last one's hold and table", () => {
+  const scanner = new Scanner();
+  scanner.setTalkgroups(TABLE);
+  scanner.lastTalkgroups = [101];
+  assert.ok(scanner.setMode("dept", 0));
+  scanner.setSystemLibrary(null);
+  assert.equal(scanner.mode, "scan");
+  assert.equal(scanner.talkgroups.size, 0);
+  assert.equal(scanner.libraryReady, false);
+});

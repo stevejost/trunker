@@ -570,6 +570,8 @@ goes beyond the terms above:
   list on turns Everything off.
 - The first library keeps what played before: Everything, or one list of
   the departments the user had left ticked.
+- Talkgroups without a category cannot be moved into a department yet; the
+  inbox (#262) is where they will be placed.
 - A category that appears later gets a department in no list.
 - The department editor has a filter and "select all shown", for splitting
   a category of a hundred talkgroups.

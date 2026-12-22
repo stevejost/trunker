@@ -20,6 +20,9 @@ const scanner = new ScannerStore({
   output: (store) => new AudioOutput(store.session.audio, () => store.outputChanged()),
 });
 scanner.start();
+// Another tab changed the library: follow it, or this tab's next edit
+// would undo that one's.
+window.addEventListener("storage", (event) => scanner.session.storageChanged(event.key));
 // A phone or a background tab that comes back reconnects at once, not
 // after the backoff it built up while away.
 document.addEventListener("visibilitychange", () => {

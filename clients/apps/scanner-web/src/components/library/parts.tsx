@@ -1,5 +1,6 @@
 // Pieces the Library's two editors share.
 
+import { useRef } from "react";
 import type { ReactNode } from "react";
 
 export const PANEL = "rounded-2xl border border-line bg-panel px-4 py-3.5";
@@ -19,15 +20,21 @@ export function Chip(props: { on: boolean; onClick: () => void; children: ReactN
 
 /** A name edited in place; an emptied one goes back to what it was when the field is left. */
 export function NameField(props: { label: string; name: string; onChange: (name: string) => void }) {
+  const before = useRef(props.name);
   return (
     <input
       aria-label={props.label}
       defaultValue={props.name}
       onChange={(event) => event.target.value.trim() !== "" && props.onChange(event.target.value)}
       onBlur={(event) => {
-        if (event.target.value.trim() === "") event.target.value = props.name;
+        if (event.target.value.trim() !== "") return;
+        event.target.value = before.current;
+        props.onChange(before.current);
       }}
-      onFocus={(event) => event.target.select()}
+      onFocus={(event) => {
+        before.current = props.name;
+        event.target.select();
+      }}
       className={`${INPUT} min-w-0 flex-1 text-lg font-semibold`}
     />
   );

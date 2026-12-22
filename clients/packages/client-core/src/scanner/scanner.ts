@@ -199,22 +199,29 @@ export class Scanner {
     return true;
   }
 
-  /** Use a stored library, or null for a system that has none yet: the whole table makes its first. */
-  setLibrary(library: Library | null): void {
+  /**
+   * Follow another system: use its stored library, or null when it has none
+   * yet and the whole table makes its first. The last system's hold and
+   * table go.
+   */
+  setSystemLibrary(library: Library | null): void {
+    this.setScan();
+    this.talkgroups = new Map();
     this.library = library ?? emptyLibrary();
     this.libraryReady = library !== null;
   }
 
-  /** Apply a change to the library (see library.ts). */
+  /** Apply a change to the library (see library.ts), which makes it the user's even with no table. */
   changeLibrary(change: (library: Library) => Library, now: number): void {
     this.library = change(this.library);
+    this.libraryReady = true;
     if (this.holdDept !== null && !this.library.departments.some((department) => department.id === this.holdDept)) this.setScan();
     this.reselect(now);
   }
 
   /** Replace the talkgroup table; true when that changed the library. */
   setTalkgroups(list: readonly TalkgroupInfo[]): boolean {
-    this.talkgroups.clear();
+    this.talkgroups = new Map();
     this.#addTalkgroups(list);
     return this.#tableComplete();
   }
@@ -225,7 +232,7 @@ export class Scanner {
    * True when the last part changed the library.
    */
   addTalkgroups(part: Talkgroups): boolean {
-    if (part.part === 0) this.talkgroups.clear();
+    if (part.part === 0) this.talkgroups = new Map();
     this.#addTalkgroups(part.talkgroups);
     return part.part === part.parts - 1 && this.#tableComplete();
   }

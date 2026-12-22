@@ -26,7 +26,7 @@ const rowStyle = (picked: boolean) => `${ROW} ${picked ? "border-zinc-600 bg-lin
 function useRows(store: ScannerStore): TalkgroupRow[] {
   const { scanner } = store.session;
   const never = Object.keys(scanner.settings.avoids).filter((talkgroup) => isNever(scanner, Number(talkgroup))).join();
-  return useMemo(() => talkgroupRows(scanner), [scanner, scanner.library, scanner.talkgroups.size, never]);
+  return useMemo(() => talkgroupRows(scanner), [scanner, scanner.library, scanner.talkgroups, scanner.talkgroups.size, never]);
 }
 
 /** Up and down buttons for a row the user orders. */
