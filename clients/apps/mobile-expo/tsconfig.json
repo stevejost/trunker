@@ -1,0 +1,12 @@
+// As scanner-web's, for Metro and React Native.
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "customConditions": ["react-native"],
+    "jsx": "react-jsx",
+    "types": ["react-native", "node"]
+  },
+  "include": ["index.ts", "app.config.ts", "src", "modules"]
+}

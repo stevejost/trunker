@@ -1,0 +1,26 @@
+{
+  "name": "@trunker/mobile-expo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "trunker's mobile app on Expo: for now the background audio test (#264)",
+  "license": "MIT OR Apache-2.0",
+  "main": "index.ts",
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "prebuild:android": "EXPO_NO_TELEMETRY=1 expo prebuild --platform android --no-install"
+  },
+  "dependencies": {
+    "@trunker/client-core": "workspace:*",
+    "@trunker/protocol": "workspace:*",
+    "@trunker/scanner-web": "workspace:*",
+    "expo": "~58.1.5",
+    "react": "19.3.0",
+    "react-native": "0.88.2"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.4",
+    "@types/node": "26.6.12",
+    "babel-preset-expo": "~58.0.32",
+    "typescript": "7.1.2"
+  }
+}
