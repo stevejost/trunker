@@ -11,9 +11,11 @@ ext {
     androidxBrowserVersion = '1.9.0'
     androidxCoordinatorLayoutVersion = '1.3.0'
     androidxCoreVersion = '1.19.1'
+    androidxCredentialsVersion = '1.6.0'
     androidxFragmentVersion = '1.9.1'
     androidxWebkitVersion = '1.17.1'
     androidxWindowVersion = '1.5.1'
+    clerkVersion = '1.5.3'
     testngVersion = '7.13.0'
     cordovaAndroidVersion = '15.1.0'
 }

@@ -53,6 +53,9 @@ export function isSignInCallback(url: string): boolean {
   return searchParams.has("state") && (searchParams.has("code") || searchParams.has("error"));
 }
 
+/** What an app needs of signing in to one gateway: AuthClient's, or a platform's own. */
+export type ServerAuth = Pick<AuthClient, "signIn" | "completeSignIn" | "token" | "signOut" | "revoked">;
+
 /** Signs a user in to one gateway and keeps their tokens fresh. */
 export class AuthClient {
   readonly #config: AuthConfig;
@@ -254,6 +257,12 @@ export class AuthClient {
  * telling this browser's users apart in its storage, and nothing else.
  */
 export function subjectOf(token: string): string | null {
+  const subject = unverifiedClaims(token)?.["sub"];
+  return isText(subject) ? subject : null;
+}
+
+/** The claims of a JWT, read without verifying it; null when it is not one. */
+export function unverifiedClaims(token: string): Record<string, unknown> | null {
   const payload = (token.split(".")[1] ?? "").replaceAll("-", "+").replaceAll("_", "/");
   let text: string;
   try {
@@ -262,7 +271,7 @@ export function subjectOf(token: string): string | null {
     return null; // not base64: an opaque token
   }
   const claims = parseJson(text);
-  return isObject(claims) && isText(claims["sub"]) ? claims["sub"] : null;
+  return isObject(claims) ? claims : null;
 }
 
 function parsePending(text: string | null): Pending | null {

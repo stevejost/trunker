@@ -15,6 +15,8 @@ export type ChangeServerParts = {
   confirm: (question: string) => boolean;
   /** Tell the user what went wrong. */
   alert: (message: string) => void;
+  /** Forget the native sign-in, whichever server it was for. */
+  forgetNativeSignIn: () => Promise<void>;
   forgetServer: () => void;
   reload: () => void;
   /** Resolves after `ms`. */
@@ -27,6 +29,7 @@ export async function changeServer(parts: ChangeServerParts): Promise<void> {
   if (!parts.confirm("Sign out and choose another server?")) return;
   try {
     if (app?.signIn && !(await app.signIn.signOut())) return;
+    await parts.forgetNativeSignIn(); // the running app, if any, may not have used it
     await native.stopPlayback({ why: "server changed" });
     await native.secretClear();
   } catch (error) {

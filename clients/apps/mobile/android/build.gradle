@@ -5,6 +5,8 @@ buildscript {
     }
     dependencies {
         classpath 'com.android.tools.build:gradle:9.4.1'
+        // Clerk's SDK needs a newer Kotlin than the Android plugin brings.
+        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.5.0'
     }
 }
 

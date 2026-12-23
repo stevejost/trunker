@@ -18,6 +18,8 @@ export type AuthConfig = {
   client_id: string;
   /** The gateway's URL, which its access tokens must name as their audience. */
   resource: string;
+  /** The Clerk JWT template that apps signing in with Clerk's native SDK get their tokens from; absent when the server takes none. */
+  token_template?: string;
 };
 
 /**
@@ -36,9 +38,9 @@ export async function fetchAuthConfig(url: string, fetch: Fetch = globalThis.fet
 
 function parseAuthConfig(value: unknown): AuthConfig | null {
   if (!isObject(value)) return null;
-  const { issuer, client_id, resource } = value;
+  const { issuer, client_id, resource, token_template } = value;
   if (!isText(issuer) || !isText(client_id) || !isText(resource)) return null;
-  return { issuer, client_id, resource };
+  return { issuer, client_id, resource, ...(isText(token_template) ? { token_template } : {}) };
 }
 
 /** `text` as JSON; null when there is none or it is not JSON. */

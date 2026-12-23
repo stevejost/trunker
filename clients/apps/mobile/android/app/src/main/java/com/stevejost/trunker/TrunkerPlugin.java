@@ -70,6 +70,7 @@ public final class TrunkerPlugin extends Plugin implements PlaybackService.Liste
 
     @Override
     protected void handleOnNewIntent(Intent intent) {
+        if (Intent.ACTION_MAIN.equals(intent.getAction())) ClerkSignIn.abandonSignIn();
         if (!Intent.ACTION_VIEW.equals(intent.getAction()) || intent.getData() == null) return;
         String url = intent.getData().toString();
         if (attached) notifyListeners("signInAnswer", new JSObject().put("url", url), true);
@@ -173,6 +174,37 @@ public final class TrunkerPlugin extends Plugin implements PlaybackService.Liste
                 call.reject("There is no browser to sign in with");
             }
         });
+    }
+
+    @PluginMethod
+    public void clerkSignIn(PluginCall call) {
+        ClerkSignIn.signIn(getActivity(), call.getString("publishableKey", ""), answer(call, null));
+    }
+
+    @PluginMethod
+    public void clerkToken(PluginCall call) {
+        ClerkSignIn.token(getActivity(), call.getString("publishableKey", ""), call.getString("template", ""), call.getString("replace"), answer(call, "token"));
+    }
+
+    @PluginMethod
+    public void clerkSignOut(PluginCall call) {
+        ClerkSignIn.signOut(getActivity(), call.getString("publishableKey", ""), answer(call, null));
+    }
+
+    /** Settles `call` with the value under `name`, or with nothing. */
+    private static ClerkSignIn.Answer answer(PluginCall call, String name) {
+        return new ClerkSignIn.Answer() {
+            @Override
+            public void done(String value) {
+                if (name == null) call.resolve();
+                else call.resolve(new JSObject().put(name, value == null ? JSONObject.NULL : value));
+            }
+
+            @Override
+            public void failed(String why) {
+                call.reject(why);
+            }
+        };
     }
 
     /** A use of the secret store. */

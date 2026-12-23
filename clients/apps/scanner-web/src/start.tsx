@@ -7,7 +7,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
 import { AUTH_CONFIG_PATH, AuthClient, fetchAuthConfig } from "@trunker/auth";
-import type { AuthConfig, AuthPlatform, Fetch } from "@trunker/auth";
+import type { AuthConfig, AuthPlatform, Fetch, ServerAuth } from "@trunker/auth";
 import { SIGNAL_WIRE_PATH, WireConnection, wireUrl } from "@trunker/client-core";
 
 import { App } from "./App.tsx";
@@ -25,6 +25,8 @@ export type AppHost = {
   /** Requests to the server's `/auth/config` and the sign-in provider; the browser's `fetch` by default. */
   fetch?: Fetch;
   auth: AuthPlatform;
+  /** The platform's own way to sign in to a server that says `config`; null for the provider's page, through `auth`. */
+  nativeAuth?: (config: AuthConfig) => ServerAuth | null;
   /** The sign-in answer that opened the app, or null. */
   callback: string | null;
   /** Throws when the app must not use a server that says this about signing in; `startApp` then rejects. */
@@ -56,7 +58,8 @@ export async function startApp(root: HTMLElement, host: AppHost): Promise<Starte
   );
   host.checkConfig?.(config);
   const fetchOption = host.fetch === undefined ? {} : { fetch: host.fetch };
-  const auth = config === null ? null : new AuthClient({ server: server.origin, config, platform: host.auth, ...fetchOption });
+  const auth: ServerAuth | null =
+    config === null ? null : (host.nativeAuth?.(config) ?? new AuthClient({ server: server.origin, config, platform: host.auth, ...fetchOption }));
   const signIn = auth === null ? null : new SignIn(auth, {
     save: () => scanner.session.saveNow(),
     confirm: (question) => window.confirm(question),
