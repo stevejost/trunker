@@ -1,0 +1,4 @@
+/* The web app's stylesheet, with the utilities its components use: they
+   are outside this app's folder, where Tailwind does not look by itself. */
+@import "@trunker/scanner-web/styles.css";
+@source "../../scanner-web/src";

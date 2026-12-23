@@ -12,12 +12,13 @@ in to a gateway". No React and no DOM.
   `completeSignIn(callbackUrl)` checks its answer (state, and the issuer by
   RFC 9207) and trades the code, `token()` gives a valid access token,
   refreshed when needed, and `signOut()` forgets the tokens and asks the
-  provider to revoke the refresh token. It fits client-core's
+  provider to revoke the refresh token; `revoked()` waits for that, for an
+  app about to end its page. It fits client-core's
   `TokenSource`.
 - `AuthPlatform` is what an app supplies: storage, its redirect URI, and
-  how to show the provider's page. A browser changes the page's address; a
-  Capacitor app would open the system browser, get the answer by deep link
-  and keep the tokens in the system's secure storage.
+  how to show the provider's page. A browser changes the page's address; the
+  Android app (`apps/mobile`) opens the system browser, gets the answer by
+  deep link and keeps the tokens under a key of the Android Keystore.
 
 ## Which server gets a token
 

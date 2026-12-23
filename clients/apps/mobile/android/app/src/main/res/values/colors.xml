@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The web app's colours (scanner-web/src/styles.css). -->
+<resources>
+    <color name="page">#09090B</color>
+    <color name="panel">#18181B</color>
+    <color name="ink">#F4F4F5</color>
+</resources>

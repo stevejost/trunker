@@ -4,6 +4,8 @@
 import type { AuthClient, AuthConfig } from "@trunker/auth";
 import { DEFAULT_BACKOFF, backoffDelay } from "@trunker/client-core";
 
+import type { ScannerStore } from "./scanner/store.ts";
+
 /**
  * What `read` says about signing in, asked again until the server answers:
  * a page that guessed "none" while its gateway restarts would never sign
@@ -40,6 +42,8 @@ export type SignOutSteps = {
 export class SignIn {
   /** Why the last attempt failed, in words; null when none did. */
   error: string | null = null;
+  /** How many of the provider's answers were dealt with. */
+  answers = 0;
   readonly #auth: Pick<AuthClient, "signIn" | "completeSignIn" | "signOut">;
   readonly #steps: SignOutSteps;
   #leaving = false;
@@ -55,17 +59,21 @@ export class SignIn {
   }
 
   /** Finish with the provider's answer: the route the user left, or null with `error` set. */
-  complete(callbackUrl: string): Promise<string | null> {
+  async complete(callbackUrl: string): Promise<string | null> {
     // "#/" also when they left no hash: an empty address would keep the page's.
-    return this.#try(async () => (await this.#auth.completeSignIn(callbackUrl)) || "#/");
+    const route = await this.#try(async () => (await this.#auth.completeSignIn(callbackUrl)) || "#/");
+    this.answers += 1;
+    return route;
   }
 
-  /** The user's Sign out: saves their last edits first, and asks when it cannot. */
-  async signOut(): Promise<void> {
-    if (this.#leaving) return;
+  /** The user's Sign out: saves their last edits first, and asks when it cannot. False when they stayed. */
+  async signOut(): Promise<boolean> {
+    if (this.#leaving) return false;
     this.#leaving = true;
     try {
-      if ((await this.#steps.save()) || this.#steps.confirm(UNSAVED_QUESTION)) await this.signOutNow();
+      if (!(await this.#steps.save()) && !this.#steps.confirm(UNSAVED_QUESTION)) return false;
+      await this.signOutNow();
+      return true;
     } finally {
       this.#leaving = false;
     }
@@ -92,4 +100,15 @@ export class SignIn {
       return null;
     }
   }
+}
+
+/** Finish a sign-in whose answer came while the app runs; `go` shows a route. */
+export async function completeWhileRunning(scanner: Pick<ScannerStore, "status" | "start" | "stop">, signIn: SignIn, callbackUrl: string, go: (route: string) => void): Promise<void> {
+  const route = await signIn.complete(callbackUrl);
+  if (route !== null) go(route);
+  // Signed out, the connection waits for a start. Any other state is left
+  // alone: an answer nobody asked for must not interrupt the scanner.
+  if (scanner.status.state !== "signed_out") return;
+  scanner.stop();
+  scanner.start();
 }

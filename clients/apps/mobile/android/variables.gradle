@@ -1,0 +1,19 @@
+// Capacitor 9.2's versions; its own library reads them from here too.
+ext {
+    minSdkVersion = 26
+    compileSdkVersion = 37
+    // Not 37: an app that targets Android 17 may not reach the local network
+    // without another permission, and at home the server can be there. A
+    // public build would have to target 37 and ask.
+    targetSdkVersion = 36
+    androidxActivityVersion = '1.13.0'
+    androidxAppCompatVersion = '1.8.0'
+    androidxBrowserVersion = '1.9.0'
+    androidxCoordinatorLayoutVersion = '1.3.0'
+    androidxCoreVersion = '1.19.1'
+    androidxFragmentVersion = '1.9.1'
+    androidxWebkitVersion = '1.17.1'
+    androidxWindowVersion = '1.5.1'
+    testngVersion = '7.13.0'
+    cordovaAndroidVersion = '15.1.0'
+}

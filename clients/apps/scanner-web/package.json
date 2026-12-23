@@ -5,6 +5,9 @@
   "description": "trunker's React web client, served by p25 --web under /app/ (web-ui feature): the scanner (#253) and the signal debugger (#203)",
   "license": "MIT OR Apache-2.0",
   "type": "module",
+  "exports": {
+    "./*": "./src/*"
+  },
   "scripts": {
     "dev": "vite",
     "build": "vite build",

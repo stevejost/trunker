@@ -95,15 +95,17 @@ describe("signing in", () => {
     assert.equal(isSignInCallback(`${REDIRECT_URI}#/library`), false);
   });
 
-  it("refuses an answer with another state, or to no sign-in, or given twice; no code is sent", async () => {
+  it("refuses an answer with another state, or to no sign-in, or given twice, and still takes the right one", async () => {
     const { provider, client, page } = rig();
     await assert.rejects(client().completeSignIn(callback(REDIRECT_URI, { code: "c", state: "s" })), /not to a sign-in begun here/);
     await client().signIn("#/");
     const good = provider.approve(page());
-    await assert.rejects(client().completeSignIn(provider.approve(page(), { state: "forged" })), /not to a sign-in begun here/);
-    await assert.rejects(client().completeSignIn(good), /not to a sign-in begun here/);
+    await assert.rejects(client().completeSignIn(callback(REDIRECT_URI, { code: "c", state: "forged" })), /not to a sign-in begun here/);
     assert.deepEqual(provider.posted, []);
     assert.equal(await client().token(), null);
+    assert.equal(await client().completeSignIn(good), "#/", "the forged answer did not end the sign-in");
+    await assert.rejects(client().completeSignIn(good), /not to a sign-in begun here/);
+    assert.equal(provider.posted.length, 1);
   });
 
   it("refuses an answer from another issuer, or from none when the provider always says", async () => {
@@ -229,6 +231,32 @@ describe("tokens", () => {
     assert.match(unused?.["token"] ?? "", /^refresh-/);
     assert.notEqual(unused?.["token"], revoked?.["token"], "the one the refresh brought is revoked too");
     assert.deepEqual(more, []);
+  });
+
+  it("tells when the revocations are over, the provider not asked for anything before", async () => {
+    const { provider, signedIn, client } = rig();
+    await signedIn();
+    const revocations = () => provider.posted.filter(({ path }) => path === "/revoke").length;
+    const reloaded = client();
+    await reloaded.revoked(); // nothing to wait for
+    await reloaded.signOut();
+    assert.equal(revocations(), 0, "signing out does not wait");
+    await reloaded.revoked();
+    assert.equal(revocations(), 1);
+
+    const again = await signedIn();
+    const underWay = again.token((await again.token())?.token);
+    await again.signOut();
+    await again.revoked();
+    assert.equal(revocations(), 3, "and the token a refresh under way brought");
+    assert.equal(await underWay, null);
+
+    await signedIn();
+    provider.metadata = {};
+    const cut = client();
+    await cut.signOut();
+    await cut.revoked(); // the provider cannot be asked: no error
+    assert.equal(revocations(), 3);
   });
 
   it("never puts a token in an address", async () => {

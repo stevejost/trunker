@@ -18,6 +18,8 @@ export interface Output {
   readonly running: boolean;
   /** The level of what was rendered, for the meter. */
   readonly peaks: PeakHold;
+  /** What to say while it is off; by default, that browsers need a click. */
+  readonly offText?: string;
   start(): Promise<void>;
   setGain(volume: number, muted: boolean): void;
 }
@@ -187,6 +189,12 @@ export class ScannerStore {
   /** Reconnect now if waiting to: the page came back to the foreground. */
   retryNow(): void {
     this.session.connection.retryNow();
+  }
+
+  /** Drop the connection and open another: the phone moved to another network, where the old one is dead. */
+  reconnect(): void {
+    this.session.connection.stop();
+    this.session.connection.start();
   }
 
   /** The user signed out: it ends at the sign-in panel, with nothing of theirs left here. */

@@ -44,7 +44,7 @@ export function AudioGate(props: { store: ScannerStore }) {
         Start audio
       </button>
       <span className="text-[13px] text-zinc-400">
-        {store.audioError === null ? "Browsers need a click before a page can play sound." : `Audio unavailable: ${store.audioError}`}
+        {store.audioError === null ? (store.output.offText ?? "Browsers need a click before a page can play sound.") : `Audio unavailable: ${store.audioError}`}
       </span>
     </div>
   );

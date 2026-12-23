@@ -1,0 +1,10 @@
+# Built, or written by `cap sync` (which names paths of this machine).
+.gradle/
+.kotlin/
+build/
+local.properties
+capacitor.settings.gradle
+app/capacitor.build.gradle
+capacitor-cordova-android-plugins/
+app/src/main/assets/
+app/src/main/res/xml/config.xml

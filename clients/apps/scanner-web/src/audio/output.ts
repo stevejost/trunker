@@ -52,6 +52,11 @@ export class AudioOutput {
     return this.#context?.state === "running";
   }
 
+  /** The context's state, for diagnostics; null before the first start. */
+  get state(): string | null {
+    return this.#context?.state ?? null;
+  }
+
   /** How samples are pulled, once started. */
   get backend(): OutputBackend | null {
     return this.#backend;
@@ -66,6 +71,12 @@ export class AudioOutput {
   async start(): Promise<void> {
     if (this.#context === null) await this.#create();
     await this.#context?.resume();
+    this.#onState();
+  }
+
+  /** Suspend the context: silence, and nothing is pulled, until the next `start`. */
+  async stop(): Promise<void> {
+    await this.#context?.suspend();
     this.#onState();
   }
 

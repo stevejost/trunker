@@ -1,0 +1,41 @@
+import groovy.json.JsonSlurper
+
+apply plugin: 'com.android.application'
+
+// The application ID is capacitor.config.json's, so a public build changes
+// it in one place. Signing in returns through a URI scheme made from it: a
+// scheme may not hold an underscore (RFC 3986 §3.1).
+def appId = new JsonSlurper().parse(file('../../capacitor.config.json')).appId
+def appScheme = appId.replace('_', '.')
+
+android {
+    namespace = "com.stevejost.trunker"
+    compileSdk = rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId appId
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode 1
+        versionName "0.1.0"
+        manifestPlaceholders = [appScheme: appScheme]
+        buildConfigField "String", "APP_SCHEME", "\"${appScheme}\""
+    }
+    buildFeatures {
+        buildConfig = true
+    }
+    testOptions {
+        unitTests.all {
+            useTestNG()
+        }
+    }
+}
+
+dependencies {
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.browser:browser:$androidxBrowserVersion"
+    implementation project(':capacitor-android')
+    // Not JUnit: its licence, the EPL, is not one this project takes on.
+    testImplementation "org.testng:testng:$testngVersion"
+}
+
+apply from: 'capacitor.build.gradle'

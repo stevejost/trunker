@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The web app's logo (scanner-web/src/components/Header.tsx), inside the adaptive icon's 66 dp safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="2.5"
+        android:scaleY="2.5"
+        android:translateX="24"
+        android:translateY="24">
+        <path
+            android:pathData="M10,12a2,2 0,1 0,4 0a2,2 0,1 0,-4 0M8.5,8.5a5,5 0,0 0,0 7M15.5,8.5a5,5 0,0 1,0 7M5.6,5.6a9,9 0,0 0,0 12.8M18.4,5.6a9,9 0,0 1,0 12.8"
+            android:strokeWidth="2"
+            android:strokeColor="@color/ink"
+            android:strokeLineCap="round" />
+    </group>
+</vector>
