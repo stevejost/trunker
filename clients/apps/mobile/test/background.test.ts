@@ -129,6 +129,17 @@ describe("BackgroundOutput", () => {
     assert.equal(sound.gain, 0.7);
   });
 
+  it("leaves a sound that an interruption stopped alone until the interruption ends", async () => {
+    const { store, output, sound } = rig();
+    await store.startAudio();
+    output.setInterrupted(true);
+    sound.running = false; // as iOS does
+    await output.revive();
+    assert.equal(sound.running, false);
+    output.setInterrupted(false);
+    assert.equal(sound.running, true);
+  });
+
   it("starts the sound again when it stopped by itself, but not after a stop", async () => {
     const { store, output, sound } = rig();
     await store.startAudio();

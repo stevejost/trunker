@@ -1,5 +1,5 @@
 // @trunker/auth's `fetch` over Capacitor's native HTTP. The page's origin
-// is the app's own, https://localhost, so the WebView's fetch could read a
+// is the app's own (https://localhost, on iOS capacitor://localhost), so the WebView's fetch could read a
 // server's answer only if it allowed foreign origins; native requests have
 // no such rule. Only signing in uses this, not the app's other traffic.
 

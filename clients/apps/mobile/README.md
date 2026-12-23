@@ -1,17 +1,20 @@
-# The Android app
+# The mobile app
 
-The scanner on a phone, playing with the screen locked (#247). It is the
-web app (`apps/scanner-web`) in a Capacitor WebView, plus a native media
-service that keeps it alive. The design, and what is known and not known
-about it, is in `docs/plans/2026-12-20-scanner-clients-design.md`, "Mobile".
+The scanner on a phone or tablet, playing with the screen locked. It is the
+web app (`apps/scanner-web`) in a Capacitor WebView, plus a native part for
+each system: `android/` (#247) and `ios/` (#248). The design, and what is
+known and not known about it, is in
+`docs/plans/2026-12-20-scanner-clients-design.md`, "Mobile".
 
-**No phone has run it yet.**
+**Android** plays in the background on a phone. **iOS** has run in the
+simulator only, which cannot tell whether iOS lets it play behind a locked
+screen.
 
 It needs a server with sign-in, over https: a gateway behind OIDC. A server
 without sign-in (`p25 --web`, a LAN gateway) refuses the app's connections,
 as they do not come from its own page.
 
-## Build
+## Build for Android
 
 Node and pnpm as for the other clients, JDK 21, and the Android SDK with
 platform 37. `JAVA_HOME` and `ANDROID_HOME` say where they are.
@@ -45,6 +48,24 @@ the phone and open it. A debug APK is signed with a key of the machine that
 built it: one from another machine installs only after uninstalling, which
 forgets the server and the sign-in.
 
+## Build for iOS
+
+Needs a Mac with Xcode 27 and an iOS simulator; the simulator needs no
+Apple account. The first command needs Node, but no Mac:
+
+```bash
+pnpm -C clients --filter @trunker/mobile ios:sync   # also after every change to the page
+cd clients/apps/mobile/ios/App
+xcodebuild -project App.xcodeproj -scheme App \
+  -destination 'platform=iOS Simulator,name=iPad (A16)' test
+```
+
+Or open `App.xcodeproj` in Xcode and run it. `TRUNKER_SERVER` works as for
+Android. If the two commands run on different machines, copy `ios/App` with
+its symbolic links resolved: one leads into `node_modules`.
+
+A device needs a signing team, chosen in Xcode and not checked in.
+
 ## At the sign-in provider
 
 Add this redirect URI to the client the gateway's `client_id` names, exactly:
@@ -56,10 +77,12 @@ com.stevejost.trunker.dev://signed-in
 Two slashes, because some providers refuse the one-slash form as no valid
 URL, and a dot where the application ID has an underscore, which a URI
 scheme may not hold. `REDIRECT_URI` in `TrunkerPlugin.java` and the filter in
-`AndroidManifest.xml` must match it to the letter. The client
+`AndroidManifest.xml` must match it to the letter. On iOS the bundle ID has a
+hyphen there (Apple allows no underscore), and `TrunkerPlugin.swift` makes the
+same URI from it. The client
 stays a public one with PKCE; the app needs no allowed origins.
 
-## Try it on the phone
+## Try it on an Android phone
 
 1. Enter the server and sign in: it plays by itself. Lock the phone,
    unplugged, for 35 minutes with quiet stretches. Then open Diagnostics, at the bottom of the
@@ -74,6 +97,18 @@ stays a public one with PKCE; the app needs no allowed origins.
 If the first one fails, press **Allow unrestricted battery use** in
 Diagnostics and repeat it before changing any code. **Share** there sends
 the log: states, counts and times, with no server, call or token in it.
+
+## Try it on an iPad or iPhone
+
+What #248 has to find out, and the simulator cannot:
+
+1. Sign in: it plays by itself. Lock the device, unplugged, for 35 minutes
+   with quiet stretches. Then open Diagnostics and read what happened.
+2. The lock screen names the call and its Pause and Play work, as do a
+   headset's.
+3. While it plays: a call, a timer, unplugged headphones, another app's
+   music. After a call it goes on by itself.
+4. Out of Wi-Fi's reach and back.
 
 ## Development
 
@@ -91,5 +126,7 @@ run it with `--port 8089`, then `adb reverse tcp:8089 tcp:8089`, and enter
 - Its `loggingBehavior` must stay `none`: otherwise a debug build writes
   every call to the native side to the system log, tokens included. A test
   checks it.
-- `android/` is Capacitor's template cut down, so `cap add` and
+- `android/` and `ios/` are Capacitor's templates cut down, so `cap add` and
   `cap migrate` would bring back what was left out.
+- The iOS simulator shares the Mac's `localhost`, so `tools/web_mock.mjs`
+  on the Mac is at `http://localhost:8089`.

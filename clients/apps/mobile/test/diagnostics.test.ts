@@ -16,7 +16,9 @@ function minute(change: Record<string, unknown> = {}) {
   return { e: "minute", ...FINE, ...change };
 }
 
-const says = (...lines: ({ e: string } & Record<string, unknown>)[]) => verdict(parseLog(log(...lines)));
+type Lines = ({ e: string } & Record<string, unknown>)[];
+const says = (...lines: Lines) => verdict(parseLog(log(...lines)), false);
+const iosSays = (...lines: Lines) => verdict(parseLog(log(...lines)), true);
 
 describe("verdict", () => {
   it("finds no fault in a good run, and says how it ended", () => {
@@ -30,8 +32,15 @@ describe("verdict", () => {
     assert.match(says({ e: "start" }, { e: "app" }), /no reason given/);
   });
 
+  it("names iOS on iOS, without Android's settings", () => {
+    assert.equal(iosSays({ e: "start" }, minute(), { e: "app" }), "iOS ended the app while it played (no reason given).");
+    assert.equal(iosSays({ e: "start" }, { e: "renderer" }, { e: "stop", why: "page loaded anew" }), "iOS ended the page while it played, most likely for its memory.");
+    assert.equal(iosSays({ e: "start" }, minute({ sleptMs: 240_000 })), "The device slept while the scanner played.");
+    assert.equal(iosSays({ e: "start" }, minute({ lateMs: 240_000, beatAgeMs: 240_000 })), "iOS froze the app while it played.");
+  });
+
   it("tells a sleeping phone, a frozen page, lost sound and a bad network apart", () => {
-    assert.match(says({ e: "start" }, minute({ sleptMs: 240_000, beatAgeMs: 240_000 })), /phone slept/);
+    assert.match(says({ e: "start" }, minute({ sleptMs: 240_000, beatAgeMs: 240_000 })), /device slept.*battery/);
     assert.match(says({ e: "start" }, minute(), minute({ beatAgeMs: 65_000, samples: 0 })), /page was frozen/);
     assert.match(says({ e: "start" }, minute({ audio: "suspended" })), /sound stopped/);
     assert.match(says({ e: "start" }, minute({ samples: 0 })), /sound stopped/);

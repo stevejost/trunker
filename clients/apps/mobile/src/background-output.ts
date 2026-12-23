@@ -87,7 +87,7 @@ export class BackgroundOutput implements Output {
 
   /** Start the sound again if it stopped by itself while the service runs: with the screen locked nobody can press Start audio. */
   async revive(): Promise<void> {
-    if (this.playing && !this.#sound.running) await this.#sound.start();
+    if (this.playing && !this.#interrupted && !this.#sound.running) await this.#sound.start();
   }
 
   setGain(volume: number, muted: boolean): void {
@@ -100,6 +100,7 @@ export class BackgroundOutput implements Output {
   setInterrupted(on: boolean): void {
     this.#interrupted = on;
     this.#applyGain();
+    if (!on) void this.revive().catch(() => {}); // iOS stops the sound itself; tried again at the next beat
   }
 
   #applyGain(): void {

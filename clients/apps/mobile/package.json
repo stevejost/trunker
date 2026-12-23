@@ -2,7 +2,7 @@
   "name": "@trunker/mobile",
   "version": "0.1.0",
   "private": true,
-  "description": "trunker's Android app (#247): the scanner in a Capacitor WebView, kept playing with the screen locked by a media service",
+  "description": "trunker's mobile app (#247, #248): the scanner in a Capacitor WebView, playing with the screen locked",
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "scripts": {
@@ -10,12 +10,14 @@
     "build": "vite build",
     "android:sync": "vite build && CAP_TELEMETRY_DISABLED=1 cap sync android",
     "android": "pnpm android:sync && cd android && ./gradlew assembleDebug",
+    "ios:sync": "vite build && CAP_TELEMETRY_DISABLED=1 cap sync ios",
     "typecheck": "tsc -p .",
     "test": "node --test \"test/**/*.test.ts\""
   },
   "dependencies": {
     "@capacitor/android": "9.2.0",
     "@capacitor/core": "9.2.0",
+    "@capacitor/ios": "9.2.0",
     "@trunker/auth": "workspace:*",
     "@trunker/client-core": "workspace:*",
     "@trunker/scanner-web": "workspace:*",

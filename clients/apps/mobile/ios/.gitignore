@@ -1,0 +1,11 @@
+# Built, or copied by `cap sync`.
+build/
+DerivedData/
+xcuserdata/
+.swiftpm/
+Package.resolved
+capacitor-cordova-ios-plugins/
+App/App/public/
+App/App/capacitor.config.json
+App/App/config.xml
+App/CapApp-SPM/symlinks/
