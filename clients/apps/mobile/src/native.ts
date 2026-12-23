@@ -52,6 +52,11 @@ export interface TrunkerNative {
   stopPlayback(options: { why: StopReason }): Promise<void>;
   /** Show the provider's page in the system browser. */
   openSignIn(options: { url: string }): Promise<void>;
+  /** Sign in with Google's own account picker, through Clerk's SDK (ClerkSignIn.kt). Rejects, in words for the user, when that did not work. */
+  clerkSignIn(options: { publishableKey: string }): Promise<void>;
+  /** A token from the JWT template, never `replace`; null when nobody is signed in. Rejects when it cannot be had now. */
+  clerkToken(options: { publishableKey: string; template: string; replace: string | null }): Promise<{ token: string | null }>;
+  clerkSignOut(options: { publishableKey: string }): Promise<void>;
   secretGet(options: { key: string }): Promise<{ value: string | null }>;
   secretSet(options: { key: string; value: string }): Promise<void>;
   secretRemove(options: { key: string }): Promise<void>;

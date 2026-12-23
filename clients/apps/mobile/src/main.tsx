@@ -12,6 +12,7 @@ import { startApp } from "@trunker/scanner-web/start.tsx";
 import type { StartedApp } from "@trunker/scanner-web/start.tsx";
 
 import { appAuth, signInAnswer } from "./app-auth.ts";
+import { clerkAuth } from "./clerk-auth.ts";
 import "./app.css";
 import { BackgroundOutput, CountingSource } from "./background-output.ts";
 import { changeServer } from "./change-server.ts";
@@ -19,7 +20,7 @@ import { Footer } from "./components/Footer.tsx";
 import { ServerScreen } from "./components/ServerScreen.tsx";
 import { BEAT_MS, Heart } from "./diagnostics.ts";
 import { Lifecycle, nowPlayingText, playWhenConnected } from "./lifecycle.ts";
-import { native } from "./native.ts";
+import { isIos, native } from "./native.ts";
 import { nativeFetch } from "./native-fetch.ts";
 import { declarePlayback } from "./playback-session.ts";
 import { checkConfig, parseServer, saveServer, savedServer } from "./server.ts";
@@ -88,10 +89,12 @@ async function join(app: StartedApp, output: BackgroundOutput, redirectUri: stri
 
 /** Start the web app on `server`. Rejects when its sign-in is not one the app may use. */
 async function start(root: HTMLElement, server: URL, launchUrl: string | null, redirectUri: string): Promise<StartedApp> {
-  const app = await startApp(root, {
+  const app: StartedApp = await startApp(root, {
     server,
     fetch,
     auth: appAuth(native, redirectUri),
+    // Clerk's SDK is in the Android app only, so far.
+    nativeAuth: (config) => (isIos ? null : clerkAuth(config, native, () => void app.completeSignIn(""))),
     callback: signInAnswer(launchUrl, redirectUri),
     checkConfig: (config) => checkConfig(server, config),
     output: (store) => {

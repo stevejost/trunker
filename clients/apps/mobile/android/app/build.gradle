@@ -34,6 +34,7 @@ dependencies {
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     implementation "androidx.browser:browser:$androidxBrowserVersion"
     implementation project(':capacitor-android')
+    implementation "com.clerk:clerk-android-api:$clerkVersion"
     // Not JUnit: its licence, the EPL, is not one this project takes on.
     testImplementation "org.testng:testng:$testngVersion"
 }

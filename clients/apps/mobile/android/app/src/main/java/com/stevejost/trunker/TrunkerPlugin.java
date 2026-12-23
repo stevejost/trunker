@@ -175,6 +175,37 @@ public final class TrunkerPlugin extends Plugin implements PlaybackService.Liste
         });
     }
 
+    @PluginMethod
+    public void clerkSignIn(PluginCall call) {
+        ClerkSignIn.signIn(getActivity(), call.getString("publishableKey", ""), answer(call, null));
+    }
+
+    @PluginMethod
+    public void clerkToken(PluginCall call) {
+        ClerkSignIn.token(getActivity(), call.getString("publishableKey", ""), call.getString("template", ""), call.getString("replace"), answer(call, "token"));
+    }
+
+    @PluginMethod
+    public void clerkSignOut(PluginCall call) {
+        ClerkSignIn.signOut(getActivity(), call.getString("publishableKey", ""), answer(call, null));
+    }
+
+    /** Settles `call` with the value under `name`, or with nothing. */
+    private static ClerkSignIn.Answer answer(PluginCall call, String name) {
+        return new ClerkSignIn.Answer() {
+            @Override
+            public void done(String value) {
+                if (name == null) call.resolve();
+                else call.resolve(new JSObject().put(name, value == null ? JSONObject.NULL : value));
+            }
+
+            @Override
+            public void failed(String why) {
+                call.reject(why);
+            }
+        };
+    }
+
     /** A use of the secret store. */
     private interface SecretUse {
         JSObject run() throws GeneralSecurityException, IOException;
