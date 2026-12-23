@@ -53,6 +53,11 @@ const DISCOVERY_PATH: &str = "/.well-known/openid-configuration";
 /// or ID token has another one.
 const ACCESS_TOKEN_TYPES: [&str; 2] = ["at+jwt", "application/at+jwt"];
 
+/// The `typ` of a token made from a template (RFC 7519 §5.1), in any
+/// case; see [`AuthConfig::token_template`]. The provider's ID tokens
+/// share it, and are refused for their audience, the client's ID.
+const TEMPLATE_TOKEN_TYPE: &str = "JWT";
+
 /// The OIDC provider to trust, and who is an admin.
 pub struct AuthConfig {
     /// The provider's issuer, exactly as its tokens name it in `iss`.
@@ -64,6 +69,10 @@ pub struct AuthConfig {
     pub audience: String,
     /// Subjects (`sub`) with the admin role.
     pub admin_subjects: Vec<String>,
+    /// The Clerk JWT template that apps signing in with Clerk's native
+    /// SDK get their tokens from. It must set `aud` to `audience`. Without
+    /// one only access tokens are accepted.
+    pub token_template: Option<String>,
 }
 
 /// The OIDC configuration is unusable.
@@ -75,6 +84,10 @@ pub enum AuthConfigError {
     /// A value is empty.
     #[error("the OIDC {0} is empty")]
     Empty(&'static str),
+    /// ID tokens, whose audience is the client ID, would pass for tokens
+    /// from the template.
+    #[error("with a token template the OIDC audience must differ from the client id")]
+    AudienceIsClient,
 }
 
 /// Why the provider's keys could not be fetched.
@@ -211,6 +224,14 @@ impl Verifier {
         if config.audience.is_empty() {
             return Err(AuthConfigError::Empty("audience"));
         }
+        if let Some(template) = &config.token_template {
+            if template.is_empty() {
+                return Err(AuthConfigError::Empty("token template"));
+            }
+            if config.audience == config.client_id {
+                return Err(AuthConfigError::AudienceIsClient);
+            }
+        }
         Ok(Self {
             config,
             fetch,
@@ -221,12 +242,15 @@ impl Verifier {
 
     /// What clients need to sign in, as the JSON of `GET /auth/config`.
     pub fn client_config(&self) -> String {
-        serde_json::json!({
+        let mut config = serde_json::json!({
             "issuer": self.config.issuer,
             "client_id": self.config.client_id,
             "resource": self.config.audience,
-        })
-        .to_string()
+        });
+        if let Some(template) = &self.config.token_template {
+            config["token_template"] = template.as_str().into();
+        }
+        config.to_string()
     }
 
     /// Check an access token. May fetch the provider's keys, so never
@@ -238,12 +262,7 @@ impl Verifier {
     /// [`Verifier::verify`], with `now` for the limit on key lookups.
     fn verify_at(&self, token: &str, now: Instant) -> Result<User, Refusal> {
         let header = decode_header(token).map_err(|_| Refusal::Malformed)?;
-        let is_access_token = header.typ.is_some_and(|typ| {
-            ACCESS_TOKEN_TYPES
-                .iter()
-                .any(|expected| typ.eq_ignore_ascii_case(expected))
-        });
-        if !is_access_token {
+        if !header.typ.is_some_and(|typ| self.accepts_type(&typ)) {
             return Err(Refusal::NotAccessToken);
         }
         if !matches!(header.alg, Algorithm::RS256 | Algorithm::ES256) {
@@ -268,6 +287,13 @@ impl Verifier {
             subject: claims.sub,
             expires_at: claims.exp.saturating_add(LEEWAY_S),
         })
+    }
+
+    /// Whether a token of type `typ` may be one for this gateway.
+    fn accepts_type(&self, typ: &str) -> bool {
+        let is = |expected: &str| typ.eq_ignore_ascii_case(expected);
+        ACCESS_TOKEN_TYPES.into_iter().any(is)
+            || (self.config.token_template.is_some() && is(TEMPLATE_TOKEN_TYPE))
     }
 
     /// The configured role of the user `subject`: admin when named,
@@ -454,13 +480,18 @@ mod tests {
             client_id: "app".into(),
             audience: AUDIENCE.into(),
             admin_subjects: vec!["admin-1".into()],
+            token_template: None,
         }
     }
 
     fn verifier(provider: &Arc<FakeProvider>) -> Verifier {
+        verifier_with(config(), provider)
+    }
+
+    fn verifier_with(config: AuthConfig, provider: &Arc<FakeProvider>) -> Verifier {
         let provider = Arc::clone(provider);
         let fetch = move |url: &str| provider.respond(url).ok_or(FetchError::Status(503));
-        Verifier::new(config(), Box::new(fetch)).unwrap()
+        Verifier::new(config, Box::new(fetch)).unwrap()
     }
 
     /// The reason a verifier that trusts `key` refuses `token`.
@@ -549,6 +580,53 @@ mod tests {
         }
         let no_kid = key.sign(&json!({"alg": "ES256", "typ": "at+jwt"}), &claims);
         assert_eq!(refused(&key, &no_kid), Refusal::NoKeyId);
+    }
+
+    #[test]
+    fn template_tokens_need_a_template_and_this_audience() {
+        let key = SigningKey::rsa("k");
+        let template = || AuthConfig {
+            token_template: Some("trunker".into()),
+            ..config()
+        };
+        let verifier = verifier_with(template(), &FakeProvider::with(&[&key]));
+        let sign =
+            |claims: &Value| key.sign(&json!({"alg": "RS256", "kid": "k", "typ": "JWT"}), claims);
+        let admin = verifier.verify(&sign(&claims("admin-1", 60))).ok();
+        assert_eq!(admin.expect("accepted").role, Role::Admin);
+        assert!(verifier.verify(&key.token(&claims("user-1", 60))).is_ok());
+        // A plain session token has no audience; an ID token has the client's.
+        for audience in [Value::Null, json!("app"), json!("https://other.example")] {
+            let refusal = verifier.verify(&sign(&claims_with("aud", audience.clone())));
+            assert_eq!(refusal.err(), Some(Refusal::Audience), "{audience}");
+        }
+        let expired = verifier.verify(&sign(&claims("user-1", -60)));
+        assert_eq!(expired.err(), Some(Refusal::Expired));
+        let no_type = key.sign(&json!({"alg": "RS256", "kid": "k"}), &claims("user-1", 60));
+        assert_eq!(
+            verifier.verify(&no_type).err(),
+            Some(Refusal::NotAccessToken)
+        );
+
+        let told: Value = serde_json::from_str(&verifier.client_config()).unwrap();
+        assert_eq!(told["token_template"], "trunker");
+    }
+
+    #[test]
+    fn a_token_template_that_would_let_id_tokens_in_is_refused() {
+        let new = |audience: &str, template: &str| {
+            let config = AuthConfig {
+                audience: audience.into(),
+                token_template: Some(template.into()),
+                ..config()
+            };
+            Verifier::new(config, Box::new(|_| Err(FetchError::Status(503)))).err()
+        };
+        assert!(matches!(
+            new("app", "t"),
+            Some(AuthConfigError::AudienceIsClient)
+        ));
+        assert!(matches!(new(AUDIENCE, ""), Some(AuthConfigError::Empty(_))));
     }
 
     #[test]

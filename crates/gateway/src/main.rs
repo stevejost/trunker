@@ -62,6 +62,12 @@ struct Cli {
     #[arg(long, value_name = "SUB", requires = "oidc_issuer")]
     admin_subject: Vec<String>,
 
+    /// Also accept tokens from this Clerk JWT template, for apps that
+    /// sign in with Clerk's native SDK. The template must set `aud` to
+    /// the --oidc-audience.
+    #[arg(long, value_name = "NAME", requires = "oidc_issuer")]
+    clerk_token_template: Option<String>,
+
     /// File holding the URL of the PostgreSQL database for users' roles
     /// and profiles: postgres://USER:PASSWORD@HOST:PORT/DATABASE. Without
     /// it the URL is read from the TRUNKER_DATABASE_URL environment
@@ -86,6 +92,7 @@ impl Cli {
             client_id,
             audience,
             admin_subjects: std::mem::take(&mut self.admin_subject),
+            token_template: self.clerk_token_template.take(),
         };
         Ok(Some(Verifier::new(config, Box::new(fetch_https))?))
     }
