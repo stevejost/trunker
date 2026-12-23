@@ -4,6 +4,7 @@
   "compilerOptions": {
     "module": "esnext",
     "moduleResolution": "bundler",
+    "lib": ["esnext", "dom", "dom.iterable"],
     "customConditions": ["react-native"],
     "jsx": "react-jsx",
     "types": ["react-native", "node"]

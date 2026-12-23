@@ -4,3 +4,8 @@
 packages:
   - "apps/*"
   - "packages/*"
+
+# Install scripts that need not run: both only print a notice (@clerk/clerk-js brings them).
+allowBuilds:
+  browser-tabs-lock: false
+  core-js: false
