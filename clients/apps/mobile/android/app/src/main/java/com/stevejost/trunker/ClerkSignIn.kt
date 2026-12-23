@@ -13,12 +13,14 @@ import com.clerk.api.network.serialization.errorMessage
 import com.clerk.api.session.GetTokenOptions
 import com.clerk.api.sso.OAuthProvider
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -46,20 +48,25 @@ internal object ClerkSignIn {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var configured = false
-    /** Held while a sign-in is on the screen. */
-    private val signingIn = Mutex()
+    /** The last sign-in begun. */
+    @Volatile private var signingIn: Job? = null
 
-    /** Shows Google's account picker; on a phone that has none, Google's page in the browser. */
+    /** Shows Google's account picker; on a phone that has none, Google's page in the browser. Takes the place of a sign-in still open. */
     @JvmStatic
-    fun signIn(activity: Activity, publishableKey: String, answer: Answer) = request(answer) {
-        if (!signingIn.tryLock()) throw Failure("another sign-in is still open")
-        try {
+    fun signIn(activity: Activity, publishableKey: String, answer: Answer) {
+        val older = signingIn
+        signingIn = request(answer) {
+            older?.cancelAndJoin()
             ready(activity, publishableKey)
             showSignIn(activity)
-        } finally {
-            signingIn.unlock()
+            null
         }
-        null
+    }
+
+    /** The user came back by the app's icon, which closes the browser over the app: the SDK does not notice, and would wait for ever. */
+    @JvmStatic
+    fun abandonSignIn() {
+        signingIn?.cancel()
     }
 
     private suspend fun showSignIn(activity: Activity) {
@@ -99,6 +106,7 @@ internal object ClerkSignIn {
             if (Clerk.session == null) return@request null
             throw failure
         }
+        if (Clerk.session == null) return@request null
         val result = Clerk.auth.signOut()
         if (result is ClerkResult.Failure && Clerk.session != null) throw Failure(words(result))
         try {
@@ -111,18 +119,19 @@ internal object ClerkSignIn {
     }
 
     /** Runs `work` and always answers: the page waits for it. */
-    private fun request(answer: Answer, work: suspend () -> String?) {
+    private fun request(answer: Answer, work: suspend () -> String?): Job =
         scope.launch {
             val value = try {
                 work()
             } catch (failure: Failure) {
                 return@launch answer.failed(failure.message ?: "")
+            } catch (cancelled: CancellationException) {
+                return@launch answer.failed("it was not finished")
             } catch (error: Exception) { // whatever the SDK throws must not end the app, and the sound
                 return@launch answer.failed("the sign-in service failed (${error.javaClass.simpleName})")
             }
             answer.done(value)
         }
-    }
 
     /** The SDK, set up for `publishableKey` and with its session read. */
     private suspend fun ready(activity: Activity, publishableKey: String) {

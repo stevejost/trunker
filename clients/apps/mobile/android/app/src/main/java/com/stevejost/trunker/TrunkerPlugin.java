@@ -70,6 +70,7 @@ public final class TrunkerPlugin extends Plugin implements PlaybackService.Liste
 
     @Override
     protected void handleOnNewIntent(Intent intent) {
+        if (Intent.ACTION_MAIN.equals(intent.getAction())) ClerkSignIn.abandonSignIn();
         if (!Intent.ACTION_VIEW.equals(intent.getAction()) || intent.getData() == null) return;
         String url = intent.getData().toString();
         if (attached) notifyListeners("signInAnswer", new JSObject().put("url", url), true);

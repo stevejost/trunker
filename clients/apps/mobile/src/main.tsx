@@ -97,7 +97,7 @@ function nativeAuth(server: URL, config: AuthConfig, redirectUri: string, signed
   const auth = clerkAuth(config, clerkIssuer, native, signedIn);
   if (auth !== null) {
     const browser = new AuthClient({ server: server.origin, config, platform: appAuth(native, redirectUri), fetch });
-    void browser.signOut().catch(() => {}); // tried again at the next start
+    void browser.signOut().catch(() => {}); // the secure storage failed: tried again at the next start
   }
   return auth;
 }
@@ -149,7 +149,6 @@ while (app === null) {
     app = await start(root, server, launchUrl, redirectUri);
   } catch (error) {
     root.textContent = "";
-    await forgetNativeSignIn().catch(() => {}); // a token is only ever sent to the server it names
     server = await chooseServer(root, server.origin, error instanceof Error ? error.message : String(error));
   }
 }

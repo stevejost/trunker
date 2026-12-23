@@ -29,7 +29,7 @@ export async function changeServer(parts: ChangeServerParts): Promise<void> {
   if (!parts.confirm("Sign out and choose another server?")) return;
   try {
     if (app?.signIn && !(await app.signIn.signOut())) return;
-    if (app === null) await parts.forgetNativeSignIn(); // else signing out did
+    await parts.forgetNativeSignIn(); // the running app, if any, may not have used it
     await native.stopPlayback({ why: "server changed" });
     await native.secretClear();
   } catch (error) {

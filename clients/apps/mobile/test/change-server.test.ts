@@ -33,7 +33,7 @@ function rig(change: Partial<ChangeServerParts> = {}) {
   return { done, parts, native };
 }
 
-const ALL = ["sign out", "stop: server changed", "secrets", "server"];
+const ALL = ["sign out", "native sign-in", "stop: server changed", "secrets", "server"];
 
 describe("changeServer", () => {
   it("signs out, forgets everything, and reloads once the sign-in is revoked", async () => {
@@ -57,7 +57,7 @@ describe("changeServer", () => {
     for (const app of [null, { signIn: null, revoked: async () => {} }]) {
       const { done, parts } = rig({ app });
       await changeServer(parts);
-      assert.deepEqual(done, [...(app === null ? ["native sign-in"] : []), ...ALL.slice(1), "reload"]);
+      assert.deepEqual(done, [...ALL.slice(1), "reload"]);
     }
   });
 
@@ -74,7 +74,7 @@ describe("changeServer", () => {
     const fail = () => Promise.reject(new Error("The phone's secure storage failed"));
     const { done, parts, native } = rig();
     await changeServer({ ...parts, native: { ...native, secretClear: fail } });
-    assert.deepEqual(done, ["sign out", "stop: server changed", "The server was not changed: The phone's secure storage failed"]);
+    assert.deepEqual(done, ["sign out", "native sign-in", "stop: server changed", "The server was not changed: The phone's secure storage failed"]);
     const early = rig({ app: { signIn: { signOut: fail }, revoked: async () => {} } });
     await changeServer(early.parts);
     assert.deepEqual(early.done, ["The server was not changed: The phone's secure storage failed"]);
