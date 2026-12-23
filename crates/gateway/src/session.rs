@@ -339,6 +339,7 @@ mod tests {
             client_id: "app".into(),
             audience: AUDIENCE.into(),
             admin_subjects: Vec::new(),
+            token_template: None,
         };
         let fetch = Box::new(|_: &str| Err(FetchError::Status(503)));
         ClientSession {

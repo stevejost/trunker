@@ -75,6 +75,7 @@ fn verifier(key: &SigningKey) -> Verifier {
         client_id: "app".into(),
         audience: AUDIENCE.into(),
         admin_subjects: vec!["admin-1".into()],
+        token_template: None,
     };
     Verifier::new(config, Box::new(fetch)).unwrap()
 }
