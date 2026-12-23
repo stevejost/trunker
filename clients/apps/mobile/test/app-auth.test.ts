@@ -80,6 +80,17 @@ describe("the Android manifest", () => {
   });
 });
 
+describe("the iOS project", () => {
+  it("answers at Android's redirect URI, the only one registered", () => {
+    const project = readFileSync(new URL("../ios/App/App.xcodeproj/project.pbxproj", import.meta.url), "utf8");
+    const ids = [...project.matchAll(/PRODUCT_BUNDLE_IDENTIFIER = "([^"]*)"/g)].map(([, id]) => id ?? "").filter((id) => !id.endsWith(".tests"));
+    const { appId } = JSON.parse(readFileSync(new URL("../capacitor.config.json", import.meta.url), "utf8")) as { appId: string };
+    assert.equal(ids.length, 2); // Debug and Release
+    // build.gradle and TrunkerPlugin.swift each make the URI's scheme this way.
+    for (const id of ids) assert.equal(id.replaceAll("-", "."), appId.replaceAll("_", "."));
+  });
+});
+
 describe("the Capacitor configuration", () => {
   it("logs nothing: a debug build would write each plugin call to the system log, tokens included", () => {
     const config = JSON.parse(readFileSync(new URL("../capacitor.config.json", import.meta.url), "utf8")) as { loggingBehavior?: string };

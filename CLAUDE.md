@@ -57,6 +57,7 @@ The first target system is Sacramento SRRCS: P25 Phase 1, CQPSK simulcast, NAC 0
   - `packages/protocol`: types generated from `crates/wire` by ts-rs, the frame codec, and golden frames from the Rust side.
   - `packages/client-core`: what every client shares, without React or the DOM; the `/wire` connection and scanner session, the scanner logic, the library (departments and scan lists, #255), audio playout with the Opus decoders (libopus in WASM first, WebCodecs as fallback, #249), and settings storage (#252).
   - `packages/auth`: signing in to a gateway (OIDC with PKCE), without React or the DOM (#204).
+  - `apps/mobile`: the Capacitor app (#247 Android, #248 iOS): the scanner page plus each system's native part (`android/`, Java; `ios/`, Swift). Its README has the builds, and the native checks to run after a change to it.
   - `apps/scanner-web`: the React app (Vite, Tailwind); the scanner (`#/`, #253), the library (`#/library`, #255) and the signal debugger (`#/signal`, #203). `p25` embeds its `dist/` with the `web-ui` feature and serves it at `/app/`, where `/` redirects.
 
 ## Build and test

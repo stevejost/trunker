@@ -1,4 +1,4 @@
-// The Android app's page: choose a server once, then the web app's own
+// The app's page, on Android and iOS: choose a server once, then the web app's own
 // screens, joined to the phone: the media service, the lock screen, the
 // system browser for signing in, and the network.
 
@@ -21,6 +21,7 @@ import { BEAT_MS, Heart } from "./diagnostics.ts";
 import { Lifecycle, nowPlayingText, playWhenConnected } from "./lifecycle.ts";
 import { native } from "./native.ts";
 import { nativeFetch } from "./native-fetch.ts";
+import { declarePlayback } from "./playback-session.ts";
 import { checkConfig, parseServer, saveServer, savedServer } from "./server.ts";
 
 /** The build's TRUNKER_SERVER, or "" (vite.config.ts). */
@@ -103,6 +104,7 @@ async function start(root: HTMLElement, server: URL, launchUrl: string | null, r
   return app;
 }
 
+declarePlayback(navigator);
 const root = element("root");
 const { launchUrl, redirectUri } = await native.attach();
 let app: StartedApp | null = null;

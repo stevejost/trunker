@@ -1,6 +1,7 @@
-// The app's own native plugin (android/.../TrunkerPlugin.java), typed.
+// The app's own native plugin (android/.../TrunkerPlugin.java and
+// ios/.../TrunkerPlugin.swift), typed.
 
-import { registerPlugin } from "@capacitor/core";
+import { Capacitor, registerPlugin } from "@capacitor/core";
 import type { PluginListenerHandle } from "@capacitor/core";
 
 /** What the notification and the lock screen show. */
@@ -44,7 +45,7 @@ export type NativeEvents = {
 export interface TrunkerNative {
   /** A page begins: ends what an earlier page left playing. `launchUrl` is the sign-in answer that opened the app. */
   attach(): Promise<{ launchUrl: string | null; redirectUri: string }>;
-  /** Start the media service, or update it when it runs. Rejects when Android does not allow it. */
+  /** Start the media service, or update it when it runs. Rejects when the system does not allow it. */
   startPlayback(now: NowPlaying): Promise<void>;
   updatePlayback(now: NowPlaying): Promise<void>;
   /** Stop the service; no `stopped` event follows. */
@@ -62,10 +63,13 @@ export interface TrunkerNative {
   clearDiagnostics(): Promise<void>;
   /** Offer the log to other apps. */
   shareDiagnostics(): Promise<void>;
-  /** Ask the user to exempt the app from battery optimisation. */
+  /** Android only: ask the user to exempt the app from battery optimisation. */
   askBatteryExemption(): Promise<void>;
   addListener<K extends keyof NativeEvents>(event: K, listener: (data: NativeEvents[K]) => void): Promise<PluginListenerHandle>;
 }
+
+/** Whether this is the iOS app. */
+export const isIos = Capacitor.getPlatform() === "ios";
 
 export const native = registerPlugin<TrunkerNative>("Trunker", {
   // `vite` in a desktop browser, to work on the screens; not in the build.

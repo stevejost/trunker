@@ -1,6 +1,6 @@
 // @trunker/auth's platform in the app: the provider's page opens in the
 // system browser and answers through the app's own URI scheme; tokens are
-// kept encrypted with a key of the Android Keystore (SecretStore.java).
+// kept in the system's secure storage (SecretStore.java, SecretStore.swift).
 
 import { isSignInCallback } from "@trunker/auth";
 import type { AuthPlatform } from "@trunker/auth";
@@ -16,7 +16,7 @@ export function appAuth(native: Pick<TrunkerNative, "openSignIn" | "secretGet" |
         try {
           return (await native.secretGet({ key })).value;
         } catch {
-          return null; // the Keystore failed: signed out now, and read again at the next start
+          return null; // the secure storage failed: signed out now, and read again at the next start
         }
       },
       set: (key, value) => native.secretSet({ key, value }),

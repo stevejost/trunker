@@ -634,6 +634,28 @@ Three things can stop it, and each has one answer:
   after a long silence is lost while the sound device opens. **Known gap:**
   the Library's Backup download probably does nothing in a WebView.
 
+#### iOS (#248, built; simulator only)
+
+The same page and the same plugin interface (`native.ts`), with the native
+side in Swift. **It has not run on a device, so the question of #248 is still
+open.** What is there:
+
+- The `audio` background mode, an `AVAudioSession` of category playback, Now
+  Playing and the lock screen's buttons.
+- The page declares its sound as playback (`navigator.audioSession`), because
+  Web Audio is otherwise ambient sound to iOS, which locking the screen stops.
+- Tokens in the Keychain, readable while locked, and cleared at the first
+  start after installing, since the Keychain outlives a deleted app.
+- Signing in through `ASWebAuthenticationSession`, with Android's redirect URI.
+- The same log and Diagnostics as Android.
+
+A device can fail in ways Android does not:
+
+| What may stop it | What to try next |
+|---|---|
+| WebKit suspends a hidden page's process that makes no sound, and a scanner is silent between calls. Unlike on Android, an app cannot tell its web view that it is still visible. | Keep the output just above silence, below hearing. If the page still stops: socket, scanner logic, Opus and `AVAudioEngine` in Swift, a far larger job. |
+| WebKit plays from a process of its own, so iOS may not take the app for the one playing: no lock screen controls, or none that work. | A native output fed by the page. |
+
 ## Library, scan lists and re-import
 
 Terms, as the desktop mockups use them:
