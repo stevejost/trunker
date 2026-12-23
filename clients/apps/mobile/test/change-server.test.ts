@@ -24,6 +24,7 @@ function rig(change: Partial<ChangeServerParts> = {}) {
     native,
     confirm: () => true,
     alert: (message) => done.push(message),
+    forgetNativeSignIn: step("native sign-in"),
     forgetServer: () => done.push("server"),
     reload: () => done.push("reload"),
     wait: () => new Promise(() => {}), // for ever
@@ -56,7 +57,7 @@ describe("changeServer", () => {
     for (const app of [null, { signIn: null, revoked: async () => {} }]) {
       const { done, parts } = rig({ app });
       await changeServer(parts);
-      assert.deepEqual(done, [...ALL.slice(1), "reload"]);
+      assert.deepEqual(done, [...(app === null ? ["native sign-in"] : []), ...ALL.slice(1), "reload"]);
     }
   });
 

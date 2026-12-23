@@ -16,16 +16,23 @@ export function publishableKey(issuer: string): string {
   return `${host.endsWith(DEVELOPMENT_DOMAIN) ? "pk_test_" : "pk_live_"}${btoa(`${host}$`)}`;
 }
 
-/** Signs in to the server that says `config`, or null when it takes no tokens from the SDK. `signedIn` runs after each sign-in. */
+/**
+ * Signs in to the server that says `config`; null when it takes no tokens
+ * from the SDK, or its Clerk instance is not at `issuer`, the one this app
+ * was built for. The SDK sends the instance the user's Google ID token and
+ * its own lasting credential, so a server must not choose it. `signedIn`
+ * runs after each sign-in.
+ */
 export function clerkAuth(
   config: AuthConfig,
+  issuer: string,
   native: Pick<TrunkerNative, "clerkSignIn" | "clerkToken" | "clerkSignOut">,
   signedIn: () => void,
   now: () => number = Date.now,
 ): ServerAuth | null {
   const template = config.token_template;
-  if (template === undefined) return null;
-  const key = { publishableKey: publishableKey(config.issuer) };
+  if (template === undefined || issuer === "" || config.issuer !== issuer) return null;
+  const key = { publishableKey: publishableKey(issuer) };
   let route = "";
   return {
     signIn: async (returnTo) => {

@@ -28,10 +28,23 @@ The APK is `clients/apps/mobile/android/app/build/outputs/apk/debug/app-debug.ap
 To have the server's address filled in on the first screen:
 
 ```bash
-TRUNKER_SERVER=https://scanner.example pnpm -C clients --filter @trunker/mobile android
+TRUNKER_SERVER=https://scanner.example TRUNKER_CLERK_ISSUER=https://clerk.scanner.example pnpm -C clients --filter @trunker/mobile android
 ```
 
 The address is then inside the APK, so do not pass that one on.
+
+`TRUNKER_CLERK_ISSUER` is for a gateway whose sign-in provider is Clerk: it
+turns on Google's own account picker, through Clerk's Android SDK, for that
+one Clerk instance and no other. Without it signing in is in the browser.
+It needs, once:
+
+- in Clerk, under Native applications: the Native API, and this app's
+  package name and signing certificate (SHA-256);
+- in the Google project of Clerk's Google connection: an OAuth client of
+  type Android, with the package name and the certificate's SHA-1;
+- in Clerk, a JWT template whose claims are `{"aud": "<the gateway's
+  --oidc-audience>"}`, with a lifetime of an hour, say;
+- the gateway started with `--clerk-token-template <its name>`.
 
 `pnpm -r typecheck`, `test` and `build` need no Java and no Android SDK.
 The Android checks are, in `android/`, after `pnpm android:sync` has run
