@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use trunker_wire::{CallEndReason, CallId, ClearTheAir, Event, Patch};
 
+use crate::content::for_listener;
 use crate::{SharedFrame, event_frame};
 
 /// A call in progress.
@@ -19,6 +20,8 @@ struct OpenCall {
     start: Event,
     /// `start` encoded, replayed to clients that join late.
     frame: SharedFrame,
+    /// The same for a listener, without the unit ID.
+    listener_frame: Option<SharedFrame>,
     /// The system it is on.
     system: String,
     /// Its talkgroup, then its patch's members when it is on a supergroup:
@@ -72,11 +75,12 @@ impl Book {
                 self.patches.remove(&patch.supergroup);
             }
             Event::ClearTheAirStarted(alert) => {
-                let open = OpenAlert {
-                    alert: alert.clone(),
-                    frame: frame.clone(),
-                };
-                self.alerts.insert(alert.talkgroup, open);
+                // Encoded here, not the engine's bytes: listeners get it too.
+                if let Some(frame) = event_frame(event) {
+                    let alert = alert.clone();
+                    self.alerts
+                        .insert(alert.talkgroup, OpenAlert { alert, frame });
+                }
             }
             Event::ClearTheAirEnded(alert) => {
                 self.alerts.remove(&alert.talkgroup);
@@ -101,13 +105,18 @@ impl Book {
     }
 
     /// What a client that joins now is replayed, in order: the patches,
-    /// the alerts, then the calls.
-    pub fn replay(&self) -> impl Iterator<Item = &SharedFrame> {
+    /// the alerts, then the calls, with their unit IDs only if `unit_ids`.
+    pub fn replay(&self, unit_ids: bool) -> impl Iterator<Item = &SharedFrame> {
         let patches = self.patches.values().map(|open| &open.frame);
         let alerts = self.alerts.values().map(|open| &open.frame);
-        patches
-            .chain(alerts)
-            .chain(self.calls.values().map(|call| &call.frame))
+        let calls = self.calls.values().filter_map(move |call| {
+            if unit_ids {
+                Some(&call.frame)
+            } else {
+                call.listener_frame.as_ref()
+            }
+        });
+        patches.chain(alerts).chain(calls)
     }
 
     /// Number of open calls.
@@ -160,6 +169,7 @@ impl Book {
         let call = OpenCall {
             start: start.clone(),
             frame: frame.clone(),
+            listener_frame: listener_frame(start),
             system: system.clone(),
             talkgroups,
             encrypted: *encrypted,
@@ -198,6 +208,7 @@ impl Book {
         if let Some(frame) = event_frame(&call.start) {
             call.frame = frame;
         }
+        call.listener_frame = listener_frame(&call.start);
         true
     }
 
@@ -217,6 +228,11 @@ impl Book {
                 .insert(patch.supergroup, OpenPatch { patch, frame });
         }
     }
+}
+
+/// `event` encoded as a listener may have it.
+fn listener_frame(event: &Event) -> Option<SharedFrame> {
+    for_listener(event).as_ref().and_then(event_frame)
 }
 
 #[cfg(test)]
@@ -257,7 +273,7 @@ mod tests {
     }
 
     fn replayed(book: &Book) -> Vec<Event> {
-        book.replay().map(decoded).collect()
+        book.replay(true).map(decoded).collect()
     }
 
     fn update(call_id: u64, source: Option<u32>, encrypted: Option<bool>) -> Event {
@@ -278,6 +294,8 @@ mod tests {
             panic!();
         };
         assert_eq!(*source, Some(UNIT));
+        let listener: Vec<Event> = book.replay(false).map(decoded).collect();
+        assert_eq!(listener, [start(1, 100, vec![])], "no unit ID");
         let end = Event::CallEnd {
             call_id: CallId(1),
             reason: CallEndReason::Terminator,

@@ -7,7 +7,8 @@
 //! trunker-wire exactly as to `p25 --web`'s `/wire`: the engine's hello
 //! and talkgroup table, the replay of what is open, then every event, and
 //! audio for what each subscribes to. The gateway relays the engine's
-//! frames byte for byte, so audio is encoded once, by the engine.
+//! audio byte for byte, so it is encoded once, by the engine; so are
+//! events, except to listeners, who never get unit IDs ([`content`], #258).
 //!
 //! What the gateway keeps for clients that join late, and how it ends
 //! calls when the engine goes away, is in [`state`]; the open calls,
@@ -35,6 +36,7 @@
 pub mod app;
 pub mod auth;
 pub mod book;
+pub mod content;
 pub mod http;
 pub mod profiles;
 pub mod server;

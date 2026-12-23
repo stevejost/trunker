@@ -29,6 +29,7 @@ use trunker_wire::{
 };
 
 use crate::book::Book;
+use crate::content::{for_listener, sees_unit_ids};
 use crate::{SharedFrame, encode, event_frame};
 
 /// Most clients connected at once; more are refused with 503.
@@ -205,7 +206,7 @@ impl Gateway {
         };
         let greeted = engine.greeted;
         match frame.kind {
-            FrameKind::Hello if !greeted => self.engine_hello(frame, bytes),
+            FrameKind::Hello if !greeted => self.engine_hello(frame),
             FrameKind::Event if greeted => {
                 match frame.json::<Event>(FrameKind::Event) {
                     Ok(event) => self.engine_event(&event, bytes),
@@ -259,10 +260,10 @@ impl Gateway {
             return None;
         }
         let greeted = match role {
-            Some(_) => self
+            Some(role) => self
                 .greeting
                 .iter()
-                .chain(self.book.replay())
+                .chain(self.book.replay(sees_unit_ids(role)))
                 .all(|frame| outlet.send(frame)),
             None => self.greeting.iter().take(1).all(|hello| outlet.send(hello)),
         };
@@ -292,7 +293,8 @@ impl Gateway {
         };
         let first = client.role.replace(role).is_none();
         client.subject = Some(subject.to_owned());
-        let rest = self.greeting.iter().skip(1).chain(self.book.replay());
+        let replay = self.book.replay(sees_unit_ids(role));
+        let rest = self.greeting.iter().skip(1).chain(replay);
         let sent = event_frame(&Event::SignedIn { role })
             .is_some_and(|signed_in| client.outlet.send(&signed_in))
             && (!first || rest.into_iter().all(|frame| client.outlet.send(frame)));
@@ -379,7 +381,7 @@ impl Gateway {
     /// The engine's hello: check it, and greet clients with it from now
     /// on. A hello unlike the one clients were greeted with closes them,
     /// so they reconnect to the new one.
-    fn engine_hello(&mut self, frame: &Frame, bytes: SharedFrame) -> bool {
+    fn engine_hello(&mut self, frame: &Frame) -> bool {
         let hello = match frame.json::<Hello>(FrameKind::Hello) {
             Ok(hello) if compatible(&hello) => hello,
             Ok(hello) => {
@@ -405,8 +407,10 @@ impl Gateway {
             .map(|system| system.name.as_str())
             .collect();
         tracing::info!(?systems, "engine said hello");
+        // Encoded here, not the engine's bytes: it goes to clients who have
+        // not signed in.
+        self.greeting = encode(FrameKind::Hello, &hello).into_iter().collect();
         self.hello = Some(hello);
-        self.greeting = vec![bytes];
         if let Some(engine) = self.engine.as_mut() {
             engine.greeted = true;
         }
@@ -423,8 +427,11 @@ impl Gateway {
                 if table.part == 0 {
                     self.greeting.truncate(1);
                 }
-                self.greeting.push(bytes.clone());
-                self.broadcast(&bytes);
+                // Encoded here, not the engine's bytes: listeners get it too.
+                if let Some(table) = event_frame(event) {
+                    self.greeting.push(table.clone());
+                    self.broadcast(&table);
+                }
             }
             Event::InvestigateReply(reply) => self.investigate_answered(reply.call_id, bytes),
             Event::Unsupported { command } if command == "investigate" => {
@@ -432,7 +439,7 @@ impl Gateway {
                     self.reply(client, Some(bytes));
                 }
             }
-            _ if self.book.record(event, &bytes) => self.broadcast(&bytes),
+            _ if self.book.record(event, &bytes) => self.relay_event(event, &bytes),
             _ => tracing::debug!("dropping an engine event the gateway does not relay"),
         }
     }
@@ -548,8 +555,22 @@ impl Gateway {
         }
     }
 
+    /// Send an engine event to every signed-in client: the engine's own
+    /// `bytes` to those who may see unit IDs, and to the others what
+    /// [`for_listener`] leaves of it.
+    fn relay_event(&mut self, event: &Event, bytes: &SharedFrame) {
+        let listeners = for_listener(event).as_ref().and_then(event_frame);
+        self.clients.retain(|_, client| {
+            if client.role.is_some_and(sees_unit_ids) {
+                client.relay(bytes)
+            } else {
+                listeners.as_ref().is_none_or(|frame| client.relay(frame))
+            }
+        });
+    }
+
     /// Send a frame to every signed-in client, dropping any that cannot
-    /// take it.
+    /// take it. Only for frames that every role may have.
     fn broadcast(&mut self, frame: &SharedFrame) {
         self.clients.retain(|_, client| client.relay(frame));
     }

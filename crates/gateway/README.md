@@ -215,8 +215,8 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
   patches, clear-the-air alerts and calls. Before any engine has said
   hello, `/wire` answers `503` and the client retries.
 - **Events** go to every client; **audio** only for what each subscribes
-  to (`subscribe`, `subscribe_all`; all by default). The engine's frames
-  are relayed byte for byte: Opus is encoded once, by the engine.
+  to (`subscribe`, `subscribe_all`; all by default). The engine's audio
+  is relayed byte for byte: Opus is encoded once, by the engine.
   Encrypted calls never carry audio here either.
 - **Slow clients:** each client has a bounded queue (240 frames, as the
   engine's); a client that fills it is dropped, and nothing else waits.
@@ -253,8 +253,13 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
   and `signal_subscribe` is refused `not_enabled`), and any event type or
   frame kind newer than the gateway: it relays only what it can vet, so a
   gateway must be at least as new as its engine.
-- Unit IDs go to every client, as on `p25 --web`: the content rules that
-  hide them from listeners are still to come (#258).
+- **Unit IDs** go to operators and admins only (#258). A listener's
+  `call_start` has no `source`, and a `call_update` that only names the
+  talker is not sent to it. Its events are encoded by the gateway from the
+  fields it knows, never the engine's bytes. A changed role applies from the
+  client's next sign-in or fresh token; calls already open gain their unit
+  IDs with the next talker or connection. Where there is no signing in,
+  everyone on the LAN is an admin, as on `p25 --web`.
 
 ## Limits
 
