@@ -17,9 +17,9 @@ use trunker_gateway::store::Store;
 use trunker_gateway::{GatewayConfig, RunningGateway, lock, start};
 use trunker_wire::engine_link::EngineCredential;
 use trunker_wire::{
-    AudioFormat, AudioPacket, CallEndReason, CallId, Command, Event, Frame, FrameKind, Hello,
-    InvestigateInfo, InvestigateReply, PROTOCOL_NAME, PROTOCOL_VERSION, Patch, Role, SignalEvent,
-    SignalRefusal, SystemInfo, TalkgroupInfo, Talkgroups, Target, write_frame,
+    AudioFormat, AudioPacket, CallEndReason, CallId, ClearTheAir, Command, Event, Frame, FrameKind,
+    Hello, InvestigateInfo, InvestigateReply, PROTOCOL_NAME, PROTOCOL_VERSION, Patch, Role,
+    SignalEvent, SignalRefusal, SystemInfo, TalkgroupInfo, Talkgroups, Target, write_frame,
 };
 use tungstenite::client::IntoClientRequest;
 use tungstenite::{Message, WebSocket};
@@ -150,6 +150,15 @@ fn call_start(call_id: u64, talkgroup: u32) -> Event {
         priority: None,
         patched_talkgroups: Vec::new(),
     }
+}
+
+/// [`call_start`] as a listener gets it: without the unit ID.
+fn listener_call_start(call_id: u64, talkgroup: u32) -> Event {
+    let mut start = call_start(call_id, talkgroup);
+    if let Event::CallStart { source, .. } = &mut start {
+        *source = None;
+    }
+    start
 }
 
 fn call_end(call_id: u64) -> Event {
@@ -753,7 +762,7 @@ fn nothing_but_the_hello_comes_before_signing_in_and_then_everything_once() {
     assert_eq!(client.event(), listener);
     assert_eq!(client.event(), table());
     assert_eq!(client.event(), Event::PatchStarted(patch()));
-    assert_eq!(client.event(), call_start(1, 100));
+    assert_eq!(client.event(), listener_call_start(1, 100));
     engine.send_audio(1, 1, vec![1; 20]);
     assert_eq!(client.audio().sequence, 1, "the early subscribe is ignored");
     client.sync();
@@ -778,7 +787,7 @@ fn signing_in_during_a_stream_of_calls_misses_and_repeats_nothing() {
     });
     assert!(matches!(client.event(), Event::SignedIn { .. }));
     for call_id in 0..CALLS {
-        assert_eq!(client.event(), call_start(call_id, 100));
+        assert_eq!(client.event(), listener_call_start(call_id, 100));
     }
     drop(sender.join().unwrap());
     setup.gateway.shutdown();
@@ -906,7 +915,7 @@ fn an_expired_token_ends_the_connection_and_a_fresh_one_extends_it() {
         client.next();
         client.authenticate(key.token(&expiring_in("user-1", 2)));
         assert!(matches!(client.event(), Event::SignedIn { .. }));
-        assert_eq!(client.event(), call_start(1, 100));
+        assert_eq!(client.event(), listener_call_start(1, 100));
     }
     refreshed.authenticate(key.token(&claims("user-1", 60)));
     assert!(matches!(refreshed.event(), Event::SignedIn { .. }));
@@ -931,6 +940,86 @@ fn a_fresh_token_for_another_user_is_refused() {
     client.authenticate(key.token(&claims("admin-1", 60)));
     assert!(matches!(client.event(), Event::AuthFailed { .. }));
     assert!(client.next().is_none(), "closed");
+    setup.gateway.shutdown();
+}
+
+/// `event` as an engine newer than the gateway might send it, with the unit
+/// ID in a field the gateway does not know as well.
+fn with_unknown_field(event: &Event) -> Vec<u8> {
+    let mut json = serde_json::to_value(event).unwrap();
+    json["talker"] = UNIT.into();
+    serde_json::to_vec(&json).unwrap()
+}
+
+#[test]
+fn a_listener_never_receives_a_unit_id_and_an_admin_does() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let mut engine = setup.engine(&hello(false));
+    let update = |call_id, source, encrypted| Event::CallUpdate {
+        call_id: CallId(call_id),
+        source,
+        emergency: None,
+        encrypted,
+    };
+    let alert = Event::ClearTheAirStarted(ClearTheAir {
+        system: "demo".into(),
+        talkgroup: 300,
+        beeps: 1,
+        timestamp_ms: 900,
+    });
+    // Open before the clients come: replayed.
+    engine.send(FrameKind::Event, &with_unknown_field(&table()));
+    engine.send(FrameKind::Event, &with_unknown_field(&alert));
+    engine.send(FrameKind::Event, &with_unknown_field(&call_start(1, 100)));
+    engine.send_event(&update(1, Some(UNIT + 1), None));
+
+    let sign_in = |subject| {
+        let mut client = setup.client();
+        client.next();
+        client.authenticate(key.token(&claims(subject, 60)));
+        assert!(matches!(client.event(), Event::SignedIn { .. }));
+        client
+    };
+    let mut admin = sign_in("admin-1");
+    let mut listener = sign_in("user-1");
+    let mut replayed = call_start(1, 100);
+    if let Event::CallStart { source, .. } = &mut replayed {
+        *source = Some(UNIT + 1);
+    }
+
+    // Then live: a start, a new talker, a new talker on a call that turns
+    // encrypted, and an end.
+    let live = [
+        call_start(2, 200),
+        update(2, Some(UNIT + 1), None),
+        update(2, Some(UNIT + 1), Some(true)),
+        call_end(2),
+    ];
+    for event in &live {
+        engine.send(FrameKind::Event, &with_unknown_field(event));
+    }
+
+    for expected in [&[table(), alert.clone(), replayed], &live[..]].concat() {
+        assert_eq!(admin.event(), expected);
+    }
+    let expected = [
+        table(),
+        alert,
+        listener_call_start(1, 100),
+        listener_call_start(2, 200),
+        update(2, None, Some(true)),
+        call_end(2),
+    ];
+    for expected in expected {
+        let frame = listener.next().expect("connection open");
+        let text = String::from_utf8(frame.payload.to_vec()).unwrap();
+        for unit in [UNIT, UNIT + 1] {
+            assert!(!text.contains(&unit.to_string()), "{text}");
+        }
+        assert_eq!(frame.json::<Event>(FrameKind::Event).unwrap(), expected);
+    }
+    assert!(listener.hears_nothing());
     setup.gateway.shutdown();
 }
 

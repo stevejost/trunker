@@ -744,7 +744,8 @@ them, not just the clients:
   never unit aliases.
 - **Unit IDs only to operators and admins.** For a listener's socket the
   gateway sends `call_start` with `source` cleared and drops any
-  `call_update` whose only change is `source`. Clients never hide unit IDs
+  `call_update` whose only change is `source` (built, #258: the gateway
+  encodes a listener's events itself, from the fields it knows). Clients never hide unit IDs
   themselves: a listener's client never receives them.
 - Admin and debug data (signal page, raw IQ) only to the admin role.
 

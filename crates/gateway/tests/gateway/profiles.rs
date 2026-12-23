@@ -238,7 +238,7 @@ fn a_client_that_asks_in_a_loop_is_refused_and_then_dropped_alone() {
     }
     assert!(looping.next().is_none(), "closed");
     engine.send_event(&call_start(1, 100));
-    assert_eq!(other.event(), call_start(1, 100));
+    assert_eq!(other.event(), listener_call_start(1, 100));
 
     let mut signing_in = other;
     for _ in 0..100 {
@@ -517,11 +517,20 @@ fn roles_come_from_the_store_except_for_configured_admins() {
     // So that taking the option away takes the role away.
     assert_eq!(stored("admin-1"), "listener");
 
+    // The unit ID (#258) follows the role, on the open connection too.
+    engine.send_event(&call_start(1, 100));
+    assert_eq!(user.event(), listener_call_start(1, 100));
+    engine.send_event(&call_end(1));
+    assert_eq!(user.event(), call_end(1));
     for (name, role) in [("operator", Role::Operator), ("admin", Role::Admin)] {
         database.sql(&format!(
             "UPDATE users SET role = '{name}' WHERE subject = 'user-1'"
         ));
         assert_eq!(user.sign_in(&key, "user-1"), role, "with a fresh token");
+        engine.send_event(&call_start(2, 100));
+        assert_eq!(user.event(), call_start(2, 100));
+        engine.send_event(&call_end(2));
+        assert_eq!(user.event(), call_end(2));
         assert_eq!(setup.signed_in(&key, "user-1").1, role);
     }
     let investigate = Command::Investigate { call_id: CallId(5) };
@@ -533,6 +542,12 @@ fn roles_come_from_the_store_except_for_configured_admins() {
     assert_eq!(setup.signed_in(&key, "admin-1").1, Role::Admin);
     drop(outage);
     assert_eq!(setup.signed_in(&key, "user-1").1, Role::Admin);
+
+    database.sql("UPDATE users SET role = 'listener' WHERE subject = 'user-1'");
+    let (mut demoted, role) = setup.signed_in(&key, "user-1");
+    assert_eq!(role, Role::Listener);
+    engine.send_event(&call_start(3, 100));
+    assert_eq!(demoted.event(), listener_call_start(3, 100));
     setup.gateway.shutdown();
 }
 
