@@ -346,13 +346,62 @@ test("listen is a manual pick: it plays a call, resists P1, not emergency", () =
   assert.equal(s.currentId, 4);
 });
 
-test("listen while holding moves the hold to that talkgroup", () => {
+test("listen while holding plays that call to its end, then the hold resumes", () => {
+  const s = new Scanner({ ...defaultSettings(), delaySeconds: 2 });
+  s.setTalkgroups(TABLE);
+  start(s, 1, 5201, T0);
+  s.setMode("hold", T0);
+  start(s, 2, 4101, T0 + 10);
+  s.listen(2, T0 + 20);
+  assert.equal(s.currentId, 2);
+  assert.ok(s.isVisiting());
+  assert.equal(s.holdTalkgroup, 5201);
+  end(s, 1, T0 + 30);
+  start(s, 3, 5201, T0 + 40);
+  assert.equal(s.currentId, 2, "the held talkgroup does not cut the picked call off");
+  end(s, 2, T0 + 50);
+  assert.equal(s.currentId, 3, "back to the hold at once, with no Delay on the picked talkgroup");
+  assert.equal(s.isVisiting(), false);
+  end(s, 3, T0 + 60);
+  start(s, 4, 4101, T0 + 70);
+  s.tick(T0 + 5000);
+  assert.equal(s.currentId, null, "the picked talkgroup's next call is outside the hold again");
+});
+
+test("listen while holding: the hold's talkgroup stays the one Hold, Replay and Hold dept. mean", () => {
   const s = scanner();
   start(s, 1, 5201, T0);
   s.setMode("hold", T0);
   start(s, 2, 4101, T0 + 10);
   s.listen(2, T0 + 20);
-  assert.equal(s.holdTalkgroup, 4101);
+  end(s, 1, T0 + 30);
+  end(s, 2, T0 + 40);
+  assert.equal(s.holdCandidate(), 5201);
+  assert.equal(s.deptCandidate(), "Fire");
+});
+
+test("skip on a picked call returns to the hold; releasing the hold keeps the call", () => {
+  const s = scanner();
+  start(s, 1, 5201, T0);
+  s.setMode("hold", T0);
+  start(s, 2, 4101, T0 + 10);
+  s.listen(2, T0 + 20);
+  s.continueScan(T0 + 30);
+  assert.equal(s.mode, "hold");
+  assert.equal(s.currentId, 1);
+  s.continueScan(T0 + 40);
+  assert.equal(s.mode, "scan", "skip on the held talkgroup still ends the hold");
+
+  const r = scanner();
+  start(r, 1, 5201, T0);
+  r.setMode("hold", T0);
+  start(r, 2, 4101, T0 + 10);
+  r.listen(2, T0 + 20);
+  end(r, 1, T0 + 25);
+  r.setMode("scan", T0 + 30);
+  assert.equal(r.currentId, 2);
+  end(r, 2, T0 + 40);
+  assert.equal(r.holdCandidate(), 4101, "it played last");
 });
 
 test("reconnect rebuilds calls from the snapshot", () => {
@@ -748,19 +797,25 @@ test("hold dept.: switching between Hold and Hold dept. swaps the hold", () => {
   assert.equal(s.holdDept, "Fire");
 });
 
-test("hold dept.: listen moves the hold to that call's department; the reply delay stays inside it", () => {
+test("hold dept.: listen outside the department returns to it; inside it, the reply delay applies", () => {
   const s = new Scanner({ ...defaultSettings(), delaySeconds: 2 });
   s.setTalkgroups(TABLE);
   start(s, 1, 5201, T0);
   s.setMode("dept", T0);
   start(s, 2, 4101, T0 + 10);
   s.listen(2, T0 + 20);
-  assert.equal(s.holdDept, "Sheriff");
+  assert.equal(s.currentId, 2);
+  assert.equal(s.holdDept, "Fire");
   start(s, 3, 4102, T0 + 30);
   end(s, 2, T0 + 40);
-  assert.equal(s.currentId, null, "delay waits on 4101");
-  s.tick(T0 + 2040);
-  assert.equal(s.currentId, 3, "then another sheriff talkgroup, not fire");
+  assert.equal(s.currentId, 1, "back to fire, not another sheriff talkgroup");
+  start(s, 4, 5205, T0 + 50);
+  s.listen(4, T0 + 60);
+  assert.equal(s.isVisiting(), false, "the same department");
+  end(s, 4, T0 + 70);
+  assert.equal(s.currentId, null, "delay waits on 5205");
+  s.tick(T0 + 2070);
+  assert.equal(s.currentId, 1);
 });
 
 // ---------- supergroup patches (#174) ----------
@@ -843,10 +898,10 @@ test("patch: Hold dept. takes the department of the first member that has one", 
   assert.equal(s.deptCandidate(), "Fire", "from the call that played last");
   start(s, 2, 4101, T0 + 20);
   s.listen(2, T0 + 30);
-  assert.equal(s.holdDept, "Sheriff");
+  assert.ok(s.isVisiting());
   start(s, 3, 7001, T0 + 40, { patched_talkgroups: [7001, 5205] });
   s.listen(3, T0 + 50);
-  assert.equal(s.holdDept, "Fire", "listen moves the hold to the patched call's department");
+  assert.equal(s.isVisiting(), false, "a patched call with a member in the department is inside the hold");
 });
 
 test("patch: avoiding any of its talkgroups keeps a patched call silent", () => {

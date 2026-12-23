@@ -173,6 +173,7 @@ export function whyText(scanner: Scanner, now: number, clipLabel: string | null)
   if (call !== null) {
     const list = listText(scanner, call.talkgroups);
     if (call.emergency) return `Emergency · cuts in over everything${list}`;
+    if (scanner.isVisiting()) return "You picked this call · your hold resumes after it";
     if (scanner.manual) return `You picked this call${list}`;
     if (scanner.mode === "hold") return `Holding on ${scanner.label(scanner.holdTalkgroup ?? call.talkgroup)}`;
     if (scanner.mode === "dept") return `Holding on department ${scanner.holdDeptName()}`;

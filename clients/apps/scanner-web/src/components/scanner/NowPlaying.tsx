@@ -201,7 +201,7 @@ export function NowPlaying(props: { store: ScannerStore; role: Role; toast: stri
   const skip = () => {
     const name = call !== null ? scanner.callLabel(call.talkgroups) : wait !== null ? scanner.callLabel(wait.talkgroups) : null;
     store.act((t) => scanner.continueScan(t));
-    if (name !== null) say(`Skipped ${name} for ${scanner.settings.continueSeconds} s · back to scanning.`);
+    if (name !== null) say(`Skipped ${name} for ${scanner.settings.continueSeconds} s · back to ${scanner.mode === "scan" ? "scanning" : "your hold"}.`);
   };
   const hold = () => {
     if (scanner.mode === "hold") {

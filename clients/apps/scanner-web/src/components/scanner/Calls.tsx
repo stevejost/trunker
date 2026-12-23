@@ -137,7 +137,7 @@ export function ActiveCalls(props: { store: ScannerStore; say: (text: string) =>
   const summary = store.connected ? activeSummary([...scanner.calls.values()]) : "Not connected";
   const listen = (row: ActiveRow) => {
     store.act((t) => scanner.listen(row.call.id, t));
-    say(`Listening to ${row.title}. Skip returns you to scanning.`);
+    say(`Listening to ${row.title}. ${scanner.isVisiting() ? "Your hold resumes after it." : "Skip returns you to scanning."}`);
   };
   return (
     <CollapsiblePanel
