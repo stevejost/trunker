@@ -128,7 +128,10 @@ export class Scanner {
   holdTalkgroup: number | null = null;
   /** Department (its id) held in 'dept' mode, else null. */
   holdDept: string | null = null;
-  /** Every talkgroup of the call that last played (see callTalkgroups). */
+  /**
+   * Every talkgroup of the call that last played (see callTalkgroups); while
+   * holding, of the last one inside the hold.
+   */
   lastTalkgroups: number[] = [];
   /** Delay after a played call ends, or null. */
   wait: Wait | null = null;
@@ -399,12 +402,13 @@ export class Scanner {
   endCall(event: CallEnd, now: number): boolean {
     const call = this.calls.get(event.call_id);
     if (!call) return false;
+    const visited = this.isVisiting();
     this.calls.delete(call.id);
     this.dismissed.delete(call.id);
     this.acknowledged.delete(call.key);
     if (this.currentId === call.id) {
       this.stop();
-      this.startWait(call, now);
+      if (!visited) this.startWait(call, now); // else straight back to the hold
     }
     this.observeServerTime(event.timestamp_ms, now);
     const endMs = isFiniteNumber(event.timestamp_ms) ? event.timestamp_ms : this.serverNow(now);
@@ -436,9 +440,20 @@ export class Scanner {
     if (call.encrypted || this.dismissed.has(call.id)) return false;
     if (!this.isCallScannable(call.talkgroups, now)) return false;
     if (call.emergency) return true; // emergencies bust either hold
-    if (this.mode === "hold") return this.holdTalkgroup !== null && call.talkgroups.includes(this.holdTalkgroup);
-    if (this.mode === "dept") return call.talkgroups.some((talkgroup) => this.deptOf(talkgroup) === this.holdDept);
+    return this.isInHold(call.talkgroups);
+  }
+
+  /** Whether the hold lets a call with these talkgroups play; always true while scanning. */
+  isInHold(talkgroups: readonly number[]): boolean {
+    if (this.mode === "hold") return this.holdTalkgroup !== null && talkgroups.includes(this.holdTalkgroup);
+    if (this.mode === "dept") return talkgroups.some((talkgroup) => this.deptOf(talkgroup) === this.holdDept);
     return true;
+  }
+
+  /** Whether a call picked with Listen from outside the hold plays; the hold resumes after it. */
+  isVisiting(): boolean {
+    const call = this.current();
+    return call !== null && this.manual && !this.isInHold(call.talkgroups);
   }
 
   /**
@@ -536,7 +551,7 @@ export class Scanner {
     this.wait = null;
     this.currentId = call.id;
     this.manual = manual;
-    this.lastTalkgroups = call.talkgroups;
+    if (this.isInHold(call.talkgroups)) this.lastTalkgroups = call.talkgroups;
   }
 
   stop(): void {
@@ -544,15 +559,16 @@ export class Scanner {
     this.manual = false;
   }
 
-  /** Listen button: play this call now. Never plays an encrypted call. */
+  /**
+   * Listen button: play this call now. Never plays an encrypted call. A hold
+   * stays as it is: a call from outside it plays to its end, then the hold
+   * resumes.
+   */
   listen(callId: number, now: number): boolean {
     const call = this.calls.get(callId);
     if (!call || call.encrypted) return false;
     this.dismissed.delete(callId);
     this.play(call, true);
-    if (this.mode === "hold") this.holdTalkgroup = call.talkgroup;
-    const dept = this.deptOfCall(call.talkgroups);
-    if (this.mode === "dept" && dept !== null) this.holdDept = dept;
     this.reselect(now);
     return true;
   }
@@ -560,12 +576,13 @@ export class Scanner {
   /**
    * Continue: stop this call, skip its talkgroups for a while, scan on.
    * A talkgroup hold ends; a department hold stays, so Continue moves on to
-   * the department's other talkgroups.
+   * the department's other talkgroups. Either stays when the call was only
+   * visited (see isVisiting).
    */
   continueScan(now: number): void {
     const playing = this.current();
     const waiting = this.activeWait(now);
-    if (this.mode === "hold") this.setScan();
+    if (this.mode === "hold" && !this.isVisiting()) this.setScan();
     this.wait = null;
     const until = now + this.settings.continueSeconds * MS_PER_SECOND;
     for (const talkgroup of playing?.talkgroups ?? waiting?.talkgroups ?? []) this.skips.set(talkgroup, until);
@@ -601,6 +618,7 @@ export class Scanner {
   }
 
   setScan(): void {
+    this.lastTalkgroups = this.current()?.talkgroups ?? this.lastTalkgroups; // a visited call is an ordinary one now
     this.mode = "scan";
     this.holdTalkgroup = null;
     this.holdDept = null;

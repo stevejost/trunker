@@ -145,6 +145,10 @@ describe("Now playing", () => {
     assert.equal(whyText(scanner, T0, null), "Playing first: P1 talkgroup · Everything");
     scanner.listen(1, T0);
     assert.equal(whyText(scanner, T0, null), "You picked this call · Everything");
+    scanner.setMode("hold", T0);
+    scanner.listen(2, T0);
+    assert.equal(whyText(scanner, T0, null), "You picked this call · your hold resumes after it");
+    scanner.setMode("scan", T0);
     scanner.handleEvent(start(3, 6101, T0, { emergency: true }), T0);
     assert.equal(whyText(scanner, T0, null), "Emergency · cuts in over everything · Everything");
     assert.equal(whyText(scanner, T0, "the last 10 s of Medic 1"), "Replaying the last 10 s of Medic 1");
