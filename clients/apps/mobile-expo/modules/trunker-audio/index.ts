@@ -1,4 +1,4 @@
-// The app's native module (TrunkerAudioModule.kt), typed.
+// The app's native module (TrunkerAudioModule.kt and .swift), typed.
 
 import { NativeModule, requireNativeModule } from "expo";
 
@@ -14,7 +14,7 @@ type Events = {
   interrupted: (event: { on: boolean }) => void;
   /** The media service ended by itself. */
   stopped: (event: { why: string }) => void;
-  /** The phone moved to another network. */
+  /** The phone moved to another network, or iOS had suspended the app: the connection is dead. */
   network: (event: Record<string, never>) => void;
 };
 
@@ -28,7 +28,7 @@ declare class TrunkerAudio extends NativeModule<Events> {
   setVolume(volume: number): void;
   push(samples: Float32Array): void;
   soundRunning(): boolean;
-  /** Start the media service, which keeps the app alive with the screen locked. Rejects when Android does not allow it. */
+  /** Start the media service, which keeps the app alive with the screen locked. Rejects when the system does not allow it. */
   startPlayback(title: string, text: string, muted: boolean): Promise<void>;
   updatePlayback(title: string, text: string, muted: boolean): void;
   stopPlayback(why: string): void;
@@ -36,6 +36,8 @@ declare class TrunkerAudio extends NativeModule<Events> {
   holdTimers(ms: number): void;
   /** For the log's line each minute; returns the underruns since the last beat. */
   beat(lateMs: number, page: string, wire: string, reconnects: number, samples: number): number;
+  /** Log that JavaScript failed, and where: never the error's own text. */
+  noteError(from: string): void;
   readLog(): string;
   shareLog(): void;
   clearLog(): void;

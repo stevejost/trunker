@@ -94,6 +94,7 @@ class TrunkerAudioModule : Module(), PlaybackService.Listener {
             main.post { PlaybackService.beat(beat) }
             beat.underruns()
         }
+        Function("noteError") { from: String -> Diagnostics.log(context, "error", "from", from) }
         Function("readLog") { -> Diagnostics.read(context) }
         Function("shareLog") { ->
             val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, Diagnostics.read(context))

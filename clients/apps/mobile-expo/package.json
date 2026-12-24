@@ -8,6 +8,7 @@
   "scripts": {
     "typecheck": "tsc -p .",
     "prebuild:android": "EXPO_NO_TELEMETRY=1 expo prebuild --platform android --no-install",
+    "prebuild:ios": "EXPO_NO_TELEMETRY=1 expo prebuild --platform ios --no-install",
     "test": "node --test \"test/**/*.test.ts\""
   },
   "dependencies": {
@@ -46,5 +47,12 @@
     "babel-preset-expo": "~58.0.32",
     "typescript": "7.1.2"
   },
-  "type": "module"
+  "type": "module",
+  "expo": {
+    "autolinking": {
+      "ios": {
+        "exclude": ["@clerk/expo-google-signin"]
+      }
+    }
+  }
 }

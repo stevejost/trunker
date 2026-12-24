@@ -6,3 +6,5 @@ expo-env.d.ts
 # Left by the native build
 .cxx/
 /modules/*/android/build/
+/modules/*/ios/opus/
+/modules/*/ios/.build/

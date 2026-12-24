@@ -10,7 +10,9 @@ const UNUSED_PERMISSIONS = ["android.permission.SYSTEM_ALERT_WINDOW", "android.p
 
 /** The audio test connects to a server on the LAN over plain ws. */
 function withPlainHttp(config: ExpoConfig): ExpoConfig {
-  return withAndroidManifest(config, (step) => {
+  const { ios } = config;
+  const plain = { ...config, ios: { ...ios, infoPlist: { ...ios?.infoPlist, NSAppTransportSecurity: { NSAllowsArbitraryLoads: true } } } };
+  return withAndroidManifest(plain, (step) => {
     const application = step.modResults.manifest.application?.[0];
     if (application) application.$["android:usesCleartextTraffic"] = "true";
     return step;
@@ -33,8 +35,11 @@ function withOwnDebugKey(config: ExpoConfig): ExpoConfig {
 export default (_: ConfigContext): ExpoConfig => {
   const env = (name: string) => process.env[name] ?? "";
   const androidPackage = env("TRUNKER_ANDROID_PACKAGE") || DEFAULT_ANDROID_PACKAGE;
+  const iosBundle = env("TRUNKER_IOS_BUNDLE") || DEFAULT_IOS_BUNDLE;
+  // Where the browser gives a sign-in back. A URI scheme cannot hold "_", and Android's package no "-": one address serves both.
+  const scheme = (id: string) => id.replaceAll(/[_-]/g, ".");
   const config: ExpoConfig = {
-    name: androidPackage === DEFAULT_ANDROID_PACKAGE ? "trunker expo test" : "trunker dev",
+    name: androidPackage === DEFAULT_ANDROID_PACKAGE && iosBundle === DEFAULT_IOS_BUNDLE ? "trunker expo test" : "trunker dev",
     slug: "trunker-expo-test",
     version: "0.1.0",
     platforms: ["android", "ios"],
@@ -42,8 +47,7 @@ export default (_: ConfigContext): ExpoConfig => {
     backgroundColor: "#09090B",
     // Drawn from assets/icon.svg.
     icon: "./assets/icon.png",
-    // Where the browser gives a sign-in back. A URI scheme cannot hold "_".
-    scheme: androidPackage.replaceAll("_", "."),
+    scheme: scheme(iosBundle === DEFAULT_IOS_BUNDLE ? androidPackage : iosBundle),
     // The version code is above the Capacitor app's, which a build with its package replaces.
     android: {
       package: androidPackage,
@@ -52,8 +56,19 @@ export default (_: ConfigContext): ExpoConfig => {
       blockedPermissions: UNUSED_PERMISSIONS,
       adaptiveIcon: { foregroundImage: "./assets/icon-foreground.png", monochromeImage: "./assets/icon-monochrome.png", backgroundColor: "#18181B" },
     },
-    ios: { bundleIdentifier: env("TRUNKER_IOS_BUNDLE") || DEFAULT_IOS_BUNDLE, supportsTablet: true, usesAppleSignIn: true },
-    plugins: ["expo-router", "expo-sqlite", "expo-status-bar", "expo-sharing", "expo-secure-store", "expo-web-browser", "expo-apple-authentication", "@clerk/expo", "@clerk/expo-google-signin"],
+    ios: {
+      bundleIdentifier: iosBundle,
+      // App Store Connect takes each number once.
+      buildNumber: env("TRUNKER_IOS_BUILD") || "1",
+      supportsTablet: true,
+      usesAppleSignIn: true,
+      config: { usesNonExemptEncryption: false }, // iOS's own TLS and hashes only
+      infoPlist: {
+        UIBackgroundModes: ["audio"], // to play with the screen locked
+        NSLocalNetworkUsageDescription: "To reach a scanner server on your own network.",
+      },
+    },
+    plugins: ["expo-router", "expo-sqlite", "expo-status-bar", "expo-sharing", ["expo-secure-store", { faceIDPermission: false }], "expo-web-browser", "expo-apple-authentication", "@clerk/expo", "@clerk/expo-google-signin"],
     // Read by Clerk's SDK: the Google client its ID tokens are for.
     extra: { EXPO_PUBLIC_CLERK_GOOGLE_WEB_CLIENT_ID: env("TRUNKER_GOOGLE_CLIENT_ID") },
   };

@@ -1,1 +1,5 @@
-{ "platforms": ["android"], "android": { "modules": ["expo.modules.trunkeraudio.TrunkerAudioModule"] } }
+{
+  "platforms": ["android", "apple"],
+  "android": { "modules": ["expo.modules.trunkeraudio.TrunkerAudioModule"] },
+  "apple": { "modules": ["TrunkerAudioModule"] }
+}
