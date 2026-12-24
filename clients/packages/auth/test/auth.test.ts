@@ -14,6 +14,7 @@ const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolv
 describe("PKCE", () => {
   it("makes RFC 7636 appendix B's challenge from its verifier", async () => {
     assert.equal(await codeChallenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    assert.equal(await codeChallenge("any", async () => new Uint8Array([1, 2, 3]).buffer), "AQID", "the platform's own digest");
   });
 
   it("makes verifiers of the allowed length and characters, never twice the same", () => {

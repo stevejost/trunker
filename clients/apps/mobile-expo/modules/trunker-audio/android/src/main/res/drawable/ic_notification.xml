@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- trunker's icon for the status bar, where only the shape shows: three bars that make a T. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:pathData="M3.37,4.21a2.21,2.21 0,0 1,4.42 0v3.21a2.21,2.21 0,0 1,-4.42 0zM9.79,4.21a2.21,2.21 0,0 1,4.42 0v15.58a2.21,2.21 0,0 1,-4.42 0zM16.21,4.21a2.21,2.21 0,0 1,4.42 0v3.21a2.21,2.21 0,0 1,-4.42 0z"
+        android:fillColor="#FFFFFF" />
+</vector>
