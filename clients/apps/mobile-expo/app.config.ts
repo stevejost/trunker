@@ -5,6 +5,9 @@ import { withAndroidManifest, withAppBuildGradle } from "expo/config-plugins";
 const DEFAULT_ANDROID_PACKAGE = "com.stevejost.trunker_expo";
 const DEFAULT_IOS_BUNDLE = "com.stevejost.trunker-expo";
 
+/** Asked for by libraries, for uses the app does not have: drawing over other apps, and all of the phone's files. */
+const UNUSED_PERMISSIONS = ["android.permission.SYSTEM_ALERT_WINDOW", "android.permission.READ_EXTERNAL_STORAGE", "android.permission.WRITE_EXTERNAL_STORAGE", "android.permission.VIBRATE"];
+
 /** The audio test connects to a server on the LAN over plain ws. */
 function withPlainHttp(config: ExpoConfig): ExpoConfig {
   return withAndroidManifest(config, (step) => {
@@ -36,12 +39,13 @@ export default (_: ConfigContext): ExpoConfig => {
     version: "0.1.0",
     platforms: ["android", "ios"],
     userInterfaceStyle: "dark",
+    backgroundColor: "#09090B",
     // Where the browser gives a sign-in back. A URI scheme cannot hold "_".
     scheme: androidPackage.replaceAll("_", "."),
     // The version code is above the Capacitor app's, which a build with its package replaces.
-    android: { package: androidPackage, versionCode: 100, allowBackup: false },
+    android: { package: androidPackage, versionCode: 101, allowBackup: false, blockedPermissions: UNUSED_PERMISSIONS },
     ios: { bundleIdentifier: env("TRUNKER_IOS_BUNDLE") || DEFAULT_IOS_BUNDLE, supportsTablet: true, usesAppleSignIn: true },
-    plugins: ["expo-secure-store", "expo-web-browser", "expo-apple-authentication", "@clerk/expo", "@clerk/expo-google-signin"],
+    plugins: ["expo-router", "expo-sqlite", "expo-status-bar", "expo-sharing", "expo-secure-store", "expo-web-browser", "expo-apple-authentication", "@clerk/expo", "@clerk/expo-google-signin"],
     // Read by Clerk's SDK: the Google client its ID tokens are for.
     extra: { EXPO_PUBLIC_CLERK_GOOGLE_WEB_CLIENT_ID: env("TRUNKER_GOOGLE_CLIENT_ID") },
   };

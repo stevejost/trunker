@@ -11,15 +11,23 @@ export function randomString(): string {
   return base64Url(crypto.getRandomValues(new Uint8Array(RANDOM_BYTES)));
 }
 
+/** The SHA-256 digest of `bytes`. */
+export type Sha256 = (bytes: Uint8Array<ArrayBuffer>) => Promise<ArrayBuffer>;
+
 /**
- * The S256 challenge of `verifier` (RFC 7636 §4.2). Throws
- * `INSECURE_CONTEXT` without WebCrypto; it never falls back to `plain`.
+ * The S256 challenge of `verifier` (RFC 7636 §4.2), with the platform's own
+ * `sha256` where there is no WebCrypto. Throws `INSECURE_CONTEXT` with
+ * neither; it never falls back to `plain`.
  */
-export async function codeChallenge(verifier: string): Promise<string> {
+export async function codeChallenge(verifier: string, sha256: Sha256 = webSha256): Promise<string> {
+  return base64Url(new Uint8Array(await sha256(new TextEncoder().encode(verifier))));
+}
+
+async function webSha256(bytes: Uint8Array<ArrayBuffer>): Promise<ArrayBuffer> {
   // Typed as always there, but absent outside a secure context.
   const subtle = globalThis.crypto?.subtle as SubtleCrypto | undefined;
   if (subtle === undefined) throw new Error(INSECURE_CONTEXT);
-  return base64Url(new Uint8Array(await subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
+  return subtle.digest("SHA-256", bytes);
 }
 
 /** Base64url without padding (RFC 7636 appendix A). */

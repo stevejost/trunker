@@ -36,6 +36,11 @@ declare class TrunkerAudio extends NativeModule<Events> {
   beat(lateMs: number, page: string, wire: string, reconnects: number, samples: number): number;
   readLog(): string;
   shareLog(): void;
+  clearLog(): void;
+  /** Whether Android lets the app use the battery unrestricted. */
+  batteryExempt(): boolean;
+  /** Ask the user to allow that; false when the phone has no such question. */
+  askBatteryExemption(): boolean;
 }
 
 export const native = requireNativeModule<TrunkerAudio>("TrunkerAudio");

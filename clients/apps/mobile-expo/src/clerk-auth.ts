@@ -23,18 +23,6 @@ export function publishableKey(issuer: string): string {
 }
 
 /**
- * Throws, in words for the user, when the app must not sign in to `server`,
- * which says `config` about it (null: it needs none).
- */
-export function checkConfig(server: URL, config: AuthConfig | null): asserts config is AuthConfig {
-  if (config === null) throw new Error("This server has no sign-in, and the app needs one that has");
-  // As RFC 9728 §3.3: any server can answer with a copy of another's
-  // configuration, and would then be sent tokens the other one accepts.
-  const resource = URL.canParse(config.resource) ? new URL(config.resource).origin : null;
-  if (resource !== server.origin) throw new Error("This server's sign-in is for another server");
-}
-
-/**
  * Signs in to the server that says `config`; null when it takes no tokens
  * from the SDK, or its Clerk instance is not at `issuer`, the one this app
  * was built for. The SDK sends the instance the user's Google or Apple ID

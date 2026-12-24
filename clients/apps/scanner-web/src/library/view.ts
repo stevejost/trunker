@@ -9,15 +9,15 @@ import { isNever } from "../scanner/view.ts";
 /** What the Library's middle column edits. */
 export type Picked = { kind: "everything" } | { kind: "list" | "department"; id: string };
 
-/** Where the library is saved, and what keeps edits from being saved, or null. */
-export function backupText(status: ProfileStatus): { about: string; problem: string | null } {
+/** Where the library is saved, and what keeps edits from being saved, or null. `here` is what the app runs in. */
+export function backupText(status: ProfileStatus, here = "browser"): { about: string; problem: string | null } {
   if (status.state === "device") {
-    return { about: "Your library is saved in this browser only. Export it to keep a copy or move it to another device. Never listen is not included.", problem: null };
+    return { about: `Your library is saved in this ${here} only. Export it to keep a copy or move it to another device. Never listen is not included.`, problem: null };
   }
   const about = "Your library, priorities, avoids and times are saved to your account, for every device you sign in on. Export the library to keep a copy; Never listen is not in the file.";
   switch (status.state) {
     case "loading":
-      return { about, problem: "Your account has not answered yet. Changes are kept in this browser until it does." };
+      return { about, problem: `Your account has not answered yet. Changes are kept in this ${here} until it does.` };
     case "unsaved":
       return { about, problem: "Changes are not saved to your account yet." };
     case "failed":

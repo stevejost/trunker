@@ -1,10 +1,10 @@
-// The adapter from Clerk's session to the shared sign-in, and what the app accepts of a server.
+// The adapter from Clerk's session to the shared sign-in, and what a build may be made for.
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import { readBuild } from "../src/build.ts";
-import { checkConfig, clerkAuth, publishableKey } from "../src/clerk-auth.ts";
+import { clerkAuth, publishableKey } from "../src/clerk-auth.ts";
 
 const CONFIG = { issuer: "https://clerk.scanner.example", client_id: "app", resource: "https://scanner.example", token_template: "trunker" };
 
@@ -61,28 +61,17 @@ describe("clerkAuth", () => {
   });
 });
 
-describe("checkConfig", () => {
-  const server = new URL("https://scanner.example");
-
-  it("takes the server's own configuration only", () => {
-    checkConfig(server, CONFIG);
-    for (const resource of ["https://other.example", "http://scanner.example", "nonsense"]) {
-      assert.throws(() => checkConfig(server, { ...CONFIG, resource }), /another server/, resource);
-    }
-    assert.throws(() => checkConfig(server, null), /no sign-in/);
-  });
-});
-
 describe("readBuild", () => {
   const values = { wireUrl: "", server: "https://scanner.example", issuer: CONFIG.issuer };
 
-  it("is for a server with its Clerk instance, or for the audio test", () => {
-    assert.deepEqual(readBuild(values), { kind: "server", server: new URL(values.server), issuer: CONFIG.issuer });
+  it("may name a first server and a Clerk instance, or is for the audio test", () => {
+    assert.deepEqual(readBuild(values), { kind: "app", server: values.server, issuer: CONFIG.issuer });
+    assert.deepEqual(readBuild({ wireUrl: "", server: "", issuer: "" }), { kind: "app", server: "", issuer: "" });
     assert.deepEqual(readBuild({ wireUrl: "ws://lan.example/wire", server: "", issuer: "" }), { kind: "wire", url: "ws://lan.example/wire" });
   });
 
   it("refuses what would go wrong on the phone", () => {
-    for (const change of [{ server: "" }, { issuer: "" }, { server: "http://scanner.example" }, { issuer: `${CONFIG.issuer}/` }, { wireUrl: "ws://lan.example/wire" }]) {
+    for (const change of [{ server: "http://scanner.example" }, { issuer: `${CONFIG.issuer}/` }, { wireUrl: "ws://lan.example/wire" }]) {
       assert.throws(() => readBuild({ ...values, ...change }), /EXPO_PUBLIC/, JSON.stringify(change));
     }
   });

@@ -74,6 +74,7 @@ internal class Sound(private val pull: (samples: Int) -> Unit) {
             if (track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING) < 0) break
         }
         track.release()
+        if (thread === Thread.currentThread()) thread = null // the output failed: it can be started again
     }
 
     private fun fill(out: FloatArray) = synchronized(lock) {

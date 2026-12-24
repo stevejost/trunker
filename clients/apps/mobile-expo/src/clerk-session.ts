@@ -26,6 +26,7 @@ export type ClerkObject = {
   readonly client?: { readonly id?: string | undefined } | undefined;
   /** Null when nobody is signed in, undefined while that changes or is not known. */
   readonly session?: { getToken(options: { template: string; skipCache?: boolean }): Promise<string | null> } | null | undefined;
+  readonly user?: { readonly fullName?: string | null; readonly primaryEmailAddress?: { readonly emailAddress: string } | null } | null | undefined;
   setActive(options: { session: string }): Promise<unknown>;
   signOut(): Promise<unknown>;
 };

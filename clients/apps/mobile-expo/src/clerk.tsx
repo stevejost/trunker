@@ -9,7 +9,6 @@ import { tokenCache } from "@clerk/expo/token-cache";
 import { requireOptionalNativeModule } from "expo";
 import * as SecureStore from "expo-secure-store";
 import { useEffect } from "react";
-import type { ReactNode } from "react";
 import { Platform } from "react-native";
 
 import { ClerkSession } from "./clerk-session.ts";
@@ -20,13 +19,16 @@ import { presented, withGoogle } from "./present.ts";
 /** Where the SDK keeps its lasting credential in the token cache (its constants.ts). */
 const CREDENTIAL_KEY = "__clerk_client_jwt";
 
+/** Where the SDK keeps who was signed in, by publishable key, for a start without a network (its cache/). */
+const CLIENT_CACHE_KEY = "__clerk_cache_client";
+
 /** The SDK's Google module, which its public API offers no sign-out of. */
 const googlePicker = requireOptionalNativeModule<{ signOut(): Promise<void> }>("ClerkGoogleSignIn");
 
 /** What the hooks of the last render lend out; null until the provider is on the screen. */
 let hooks: { clerk: ClerkObject; present: (provider: Provider) => Promise<Presented> } | null = null;
 
-/** Why Google's account picker last failed, for the test's screen. */
+/** Why Google's account picker last failed, for whoever set the build up. */
 export let pickerProblem: string | null = null;
 
 function Lend(): null {
@@ -48,8 +50,8 @@ function Lend(): null {
   return null;
 }
 
-/** Runs the SDK for the instance at `issuer` around `children`. */
-export function Clerk({ issuer, children }: { issuer: string; children: ReactNode }) {
+/** Runs the SDK for the instance at `issuer`; shows nothing. */
+export function Clerk({ issuer }: { issuer: string }) {
   return (
     <ClerkProvider
       publishableKey={publishableKey(issuer)}
@@ -60,9 +62,14 @@ export function Clerk({ issuer, children }: { issuer: string; children: ReactNod
       updateRequiredViewEnabled={false}
     >
       <Lend />
-      {children}
     </ClerkProvider>
   );
+}
+
+/** How the signed-in user is known to Clerk: their email address, or name; null while not known. */
+export function accountName(): string | null {
+  const user = hooks?.clerk.user;
+  return user?.primaryEmailAddress?.emailAddress ?? user?.fullName ?? null;
 }
 
 /** The one session with the instance at `issuer`. */
@@ -75,7 +82,11 @@ export function clerkSession(issuer: string): ClerkSession {
       return hooks.present(provider);
     },
     hasCredential: async () => !!(await tokenCache?.getToken(CREDENTIAL_KEY)),
-    forgetCredential: async () => tokenCache?.clearToken?.(CREDENTIAL_KEY),
+    forgetCredential: async () => {
+      await tokenCache?.clearToken?.(CREDENTIAL_KEY);
+      // Empty is what the SDK itself writes to delete; the user's name and address go too.
+      await resourceCache().set(`${CLIENT_CACHE_KEY}_${publishableKey(issuer).replaceAll("=", "")}`, "");
+    },
     forgetAccount: async () => googlePicker?.signOut(),
     signedOut: {
       get: async () => (await SecureStore.getItemAsync(signedOutKey, SECURE)) !== null,

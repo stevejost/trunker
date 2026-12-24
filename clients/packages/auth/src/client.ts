@@ -5,6 +5,7 @@
 import { isObject, isText, parseJson } from "./config.ts";
 import type { AuthConfig, Fetch } from "./config.ts";
 import { codeChallenge, randomString } from "./pkce.ts";
+import type { Sha256 } from "./pkce.ts";
 import { GrantRefused, discover, requestGrant, revoke } from "./provider.ts";
 import type { Grant, Provider } from "./provider.ts";
 
@@ -25,6 +26,8 @@ export interface AuthPlatform {
   readonly redirectUri: string;
   /** Show the provider's page at `url`. */
   open(url: string): void | Promise<void>;
+  /** For an app whose JavaScript has no WebCrypto; that by default. */
+  readonly sha256?: Sha256;
 }
 
 /** An access token and what is left of it. */
@@ -90,7 +93,7 @@ export class AuthClient {
   /** Send the user to the provider's sign-in page; `completeSignIn` gives `returnTo` back. */
   async signIn(returnTo: string): Promise<void> {
     const pending: Pending = { state: randomString(), verifier: randomString(), returnTo };
-    const challenge = await codeChallenge(pending.verifier);
+    const challenge = await codeChallenge(pending.verifier, this.#platform.sha256);
     const provider = await this.#discover();
     await this.#platform.storage.set(this.#pendingKey, JSON.stringify(pending));
     const url = new URL(provider.authorizationEndpoint);

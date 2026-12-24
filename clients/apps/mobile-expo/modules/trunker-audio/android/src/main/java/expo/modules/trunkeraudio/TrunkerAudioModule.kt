@@ -1,8 +1,13 @@
 package expo.modules.trunkeraudio
 
+import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.ReactContext
 import com.facebook.react.jstasks.HeadlessJsTaskConfig
@@ -88,6 +93,10 @@ class TrunkerAudioModule : Module(), PlaybackService.Listener {
             appContext.currentActivity?.startActivity(Intent.createChooser(send, null))
             Unit
         }
+        Function("clearLog") { -> Diagnostics.clear(context) }
+
+        Function("batteryExempt") { -> context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName) }
+        Function("askBatteryExemption") { -> askBatteryExemption() }
 
         OnDestroy {
             main.post {
@@ -98,6 +107,19 @@ class TrunkerAudioModule : Module(), PlaybackService.Listener {
             sound.stop()
             decoders.values.forEach(OpusDecoder::destroy)
             decoders.clear()
+        }
+    }
+
+    /** Playing for hours with the screen off is what Android's exemption is for; it shows the question itself. */
+    @SuppressLint("BatteryLife")
+    private fun askBatteryExemption(): Boolean {
+        val activity = appContext.currentActivity ?: return false
+        val ask = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.fromParts("package", context.packageName, null))
+        return try {
+            activity.startActivity(ask)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
         }
     }
 
