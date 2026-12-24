@@ -14,16 +14,16 @@ const LINK = "rounded-lg px-3.5 py-2 no-underline";
 const CURRENT = `${LINK} bg-line font-semibold text-zinc-50`;
 const OTHER = `${LINK} font-medium text-zinc-400 hover:text-zinc-50`;
 
-/** The logo: radio waves and the name. */
+/** The logo: the app icon's bars (mobile-expo's assets/icon.svg) and the name. */
 function Logo() {
   return (
     <div className="flex items-center gap-2.5">
-      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#F4F4F5" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
-        <circle cx="12" cy="12" r="2" />
-        <path d="M8.5 8.5a5 5 0 0 0 0 7" />
-        <path d="M15.5 8.5a5 5 0 0 1 0 7" />
-        <path d="M5.6 5.6a9 9 0 0 0 0 12.8" />
-        <path d="M18.4 5.6a9 9 0 0 1 0 12.8" />
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="#F4F4F5" aria-hidden="true">
+        <rect x="1.5" y="2" width="3" height="5.5" rx="1.5" />
+        <rect x="6" y="2" width="3" height="8.5" rx="1.5" />
+        <rect x="10.5" y="2" width="3" height="20" rx="1.5" fill="#4ADE80" />
+        <rect x="15" y="2" width="3" height="8.5" rx="1.5" />
+        <rect x="19.5" y="2" width="3" height="5.5" rx="1.5" />
       </svg>
       <span className="text-lg font-bold tracking-tight">trunker</span>
     </div>
