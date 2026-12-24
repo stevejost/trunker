@@ -40,10 +40,18 @@ export default (_: ConfigContext): ExpoConfig => {
     platforms: ["android", "ios"],
     userInterfaceStyle: "dark",
     backgroundColor: "#09090B",
+    // Drawn from assets/icon.svg.
+    icon: "./assets/icon.png",
     // Where the browser gives a sign-in back. A URI scheme cannot hold "_".
     scheme: androidPackage.replaceAll("_", "."),
     // The version code is above the Capacitor app's, which a build with its package replaces.
-    android: { package: androidPackage, versionCode: 101, allowBackup: false, blockedPermissions: UNUSED_PERMISSIONS },
+    android: {
+      package: androidPackage,
+      versionCode: 102,
+      allowBackup: false,
+      blockedPermissions: UNUSED_PERMISSIONS,
+      adaptiveIcon: { foregroundImage: "./assets/icon-foreground.png", monochromeImage: "./assets/icon-monochrome.png", backgroundColor: "#18181B" },
+    },
     ios: { bundleIdentifier: env("TRUNKER_IOS_BUNDLE") || DEFAULT_IOS_BUNDLE, supportsTablet: true, usesAppleSignIn: true },
     plugins: ["expo-router", "expo-sqlite", "expo-status-bar", "expo-sharing", "expo-secure-store", "expo-web-browser", "expo-apple-authentication", "@clerk/expo", "@clerk/expo-google-signin"],
     // Read by Clerk's SDK: the Google client its ID tokens are for.
