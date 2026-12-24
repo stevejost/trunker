@@ -23,7 +23,7 @@ export type Provider = "google" | "apple";
 /** The parts of the SDK's Clerk object used here. */
 export type ClerkObject = {
   readonly loaded: boolean;
-  readonly client?: { readonly id?: string | undefined } | undefined;
+  readonly client?: { readonly id?: string | undefined; readonly signedInSessions?: readonly unknown[] | undefined } | undefined;
   /** Null when nobody is signed in, undefined while that changes or is not known. */
   readonly session?: { getToken(options: { template: string; skipCache?: boolean }): Promise<string | null> } | null | undefined;
   readonly user?: { readonly fullName?: string | null; readonly primaryEmailAddress?: { readonly emailAddress: string } | null } | null | undefined;
@@ -42,7 +42,7 @@ export type ClerkPlatform = {
   present(provider: Provider): Promise<Presented>;
   /** Whether the phone holds the SDK's lasting credential. */
   hasCredential(): Promise<boolean>;
-  /** Delete that credential, whether or not Clerk hears of it. */
+  /** Delete that credential and what the SDK caches of the user, whether or not Clerk hears of it. */
   forgetCredential(): Promise<void>;
   /** Let the phone's account picker forget the choice: else the next sign-in may take the same account without asking. */
   forgetAccount(): Promise<void>;
@@ -58,6 +58,8 @@ export class ClerkSession {
   readonly #platform: ClerkPlatform;
   /** Counts sign-ins begun and sign-outs: an older sign-in that ends late must do nothing. */
   #turn = 0;
+  /** Whether the last of these was a sign-out. */
+  #left = false;
 
   constructor(platform: ClerkPlatform) {
     this.#platform = platform;
@@ -67,20 +69,25 @@ export class ClerkSession {
   async signIn(): Promise<void> {
     const { provider } = this;
     const turn = ++this.#turn;
+    this.#left = false;
     const clerk = await this.#ready();
     if (clerk === null) throw new Error("the sign-in service does not answer");
-    // One that ended here without Clerk hearing of it: Clerk allows no second one beside it.
-    if (clerk.session) await this.#end(clerk);
+    // One Clerk still has, though it was never activated or has ended here: Clerk allows no second one beside it.
+    if (hasSession(clerk)) await this.#end(clerk);
     let presented: Presented;
     try {
       presented = await this.#platform.present(provider);
     } catch (error) {
       throw new Error(words(error));
     }
-    if (turn !== this.#turn) throw new Error("it was not finished");
+    if (turn !== this.#turn) return this.#tooLate(clerk);
     if ("why" in presented) throw new Error(presented.why === "cancelled" ? "it was cancelled" : "the account needs another step, which this app does not offer");
-    await this.#limit(clerk.setActive({ session: presented.sessionId }));
-    if (turn !== this.#turn) throw new Error("it was not finished");
+    try {
+      await this.#limit(clerk.setActive({ session: presented.sessionId }));
+    } catch (error) {
+      throw new Error(words(error));
+    }
+    if (turn !== this.#turn) return this.#tooLate(clerk);
     await this.#platform.signedOut.set(false);
   }
 
@@ -116,20 +123,28 @@ export class ClerkSession {
   /** Works without a network too: the session then ends on the phone only. */
   async signOut(): Promise<void> {
     this.#turn += 1;
+    this.#left = true;
     await this.#platform.signedOut.set(true);
     const clerk = this.#platform.clerk();
-    if (clerk?.loaded && clerk.session) await this.#end(clerk);
+    if (clerk?.loaded && hasSession(clerk)) await this.#end(clerk);
     else await this.#platform.forgetCredential();
     await this.#platform.forgetAccount().catch(() => {}); // it only spares a tap next time
   }
 
-  /** End the session at Clerk or, when that cannot be done now, on the phone. */
+  /** A sign-in ended after another or a sign-out took its place. After a sign-out, the session it made ends too. */
+  async #tooLate(clerk: ClerkObject): Promise<never> {
+    if (this.#left) await this.#end(clerk);
+    throw new Error("it was not finished");
+  }
+
+  /**
+   * End the session at Clerk if that can be done now, and on the phone in
+   * any case: without a network the SDK's signOut resolves as if it had
+   * worked, and keeps the credential.
+   */
   async #end(clerk: ClerkObject): Promise<void> {
-    try {
-      await this.#limit(clerk.signOut());
-    } catch {
-      await this.#platform.forgetCredential();
-    }
+    await this.#limit(clerk.signOut()).catch(() => {});
+    await this.#platform.forgetCredential();
   }
 
   #expires(token: string): boolean {
@@ -154,6 +169,11 @@ export class ClerkSession {
   }
 }
 
+/** Whether Clerk has a session for this phone, active here or not: `session` alone does not say. */
+function hasSession(clerk: ClerkObject): boolean {
+  return !!clerk.session || (clerk.client?.signedInSessions?.length ?? 0) > 0;
+}
+
 /** Whether the SDK has only the client it made up: it could not ask who is signed in. */
 function nobodyAsked(clerk: ClerkObject): boolean {
   return !clerk.session && (clerk.client?.id === undefined || clerk.client.id === MADE_UP_CLIENT);
@@ -161,7 +181,9 @@ function nobodyAsked(clerk: ClerkObject): boolean {
 
 /** An SDK error in words for the user, to follow "Could not sign in: ". */
 function words(error: unknown): string {
-  const first = (error as { errors?: { longMessage?: string; message?: string }[] } | null)?.errors?.[0];
+  const { code, errors } = (error ?? {}) as { code?: unknown; errors?: { longMessage?: string; message?: string }[] };
+  if (code === "network_error") return "the sign-in service does not answer"; // the SDK's own words hold whole addresses
+  const first = errors?.[0];
   const text = first?.longMessage ?? first?.message ?? (error instanceof Error ? error.message : "");
   return text.trim().replace(/\.$/, "") || "the sign-in service failed";
 }

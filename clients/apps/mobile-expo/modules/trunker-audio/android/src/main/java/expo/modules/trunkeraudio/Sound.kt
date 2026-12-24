@@ -21,22 +21,23 @@ internal class Sound(private val pull: (samples: Int) -> Unit) {
 
     @Volatile private var thread: Thread? = null
 
-    @Volatile private var track: AudioTrack? = null
+    /** Null once it is released; under [lock], as it is released on the sound's own thread. */
+    private var track: AudioTrack? = null
 
     val running get() = thread != null
 
     fun start() {
         if (thread != null) return
         val track = open()
-        track.setVolume(volume)
         synchronized(lock) {
+            track.setVolume(volume)
+            this.track = track
             queue.clear()
             offset = 0
             queued = 0
             requested = 0
             underruns = 0
         }
-        this.track = track
         thread = Thread({ play(track) }, "trunker-sound").also { it.start() }
     }
 
@@ -44,12 +45,12 @@ internal class Sound(private val pull: (samples: Int) -> Unit) {
         val playing = thread ?: return
         thread = null
         playing.join()
-        track = null
     }
 
-    fun setVolume(volume: Float) {
+    fun setVolume(volume: Float) = synchronized(lock) {
         this.volume = volume
         track?.setVolume(volume)
+        Unit
     }
 
     /** What JavaScript rendered for a [pull]. */
@@ -73,6 +74,7 @@ internal class Sound(private val pull: (samples: Int) -> Unit) {
             ask()
             if (track.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING) < 0) break
         }
+        synchronized(lock) { this.track = null }
         track.release()
         if (thread === Thread.currentThread()) thread = null // the output failed: it can be started again
     }

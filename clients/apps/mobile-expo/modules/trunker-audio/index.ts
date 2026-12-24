@@ -32,6 +32,8 @@ declare class TrunkerAudio extends NativeModule<Events> {
   startPlayback(title: string, text: string, muted: boolean): Promise<void>;
   updatePlayback(title: string, text: string, muted: boolean): void;
   stopPlayback(why: string): void;
+  /** Keep JavaScript's timers going for `ms`, also with the app hidden and no media service. */
+  holdTimers(ms: number): void;
   /** For the log's line each minute; returns the underruns since the last beat. */
   beat(lateMs: number, page: string, wire: string, reconnects: number, samples: number): number;
   readLog(): string;

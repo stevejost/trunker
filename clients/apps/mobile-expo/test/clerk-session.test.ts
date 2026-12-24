@@ -14,7 +14,7 @@ function jwt(exp: number, id = 0): string {
   return `h.${Buffer.from(JSON.stringify({ exp, id })).toString("base64url")}.s`;
 }
 
-type Phone = { session: ClerkObject["session"]; client: { id: string } | undefined; loaded: boolean; started: boolean; credential: boolean; signedOut: boolean; accountForgotten: boolean };
+type Phone = { session: ClerkObject["session"]; client: { id: string; signedInSessions?: unknown[] } | undefined; loaded: boolean; started: boolean; credential: boolean; signedOut: boolean; accountForgotten: boolean };
 
 /** A phone signed in, with a clock that jumps instead of waiting. */
 function rig(change: Partial<Phone> = {}) {
@@ -26,16 +26,17 @@ function rig(change: Partial<Phone> = {}) {
   const steps = {
     present: async (): Promise<Presented> => ({ sessionId: "s2" }),
     signOut: async () => void (phone.session = null),
+    setActive: async (session: string) => {
+      activated.push(session);
+      phone.session = { getToken: async () => jwt(3600, 3) };
+    },
   };
   const activated: string[] = [];
   const clerk: ClerkObject = {
     get loaded() { return phone.loaded; },
     get client() { return phone.client; },
     get session() { return phone.session; },
-    setActive: async ({ session }) => {
-      activated.push(session);
-      phone.session = { getToken: async () => jwt(3600, 3) };
-    },
+    setActive: ({ session }) => steps.setActive(session),
     signOut: () => steps.signOut(),
   };
   const session = new ClerkSession({
@@ -142,6 +143,30 @@ describe("ClerkSession.signOut", () => {
     }
   });
 
+  it("forgets the credential when the SDK, without a network, only seems to sign out", async () => {
+    const { session, phone, steps } = rig({ client: { id: "client_1", signedInSessions: ["s1"] } });
+    await session.signOut(); // the session is null after it, and the client still has it
+    assert.deepEqual([phone.session, phone.credential, phone.signedOut], [null, false, true]);
+    let ended = 0;
+    steps.signOut = async () => void (ended += 1);
+    await session.signIn();
+    assert.equal(ended, 1, "the one Clerk still has goes first");
+    assert.equal(await session.token("trunker", null), jwt(3600, 3));
+  });
+
+  it("ends the session of a sign-in that comes in after it", async () => {
+    const { session, phone, steps, activated } = rig({ session: null });
+    let late!: (result: Presented) => void;
+    steps.present = () => new Promise((resolve) => (late = resolve));
+    const signIn = session.signIn();
+    while (late === undefined) await new Promise((resolve) => setImmediate(resolve));
+    await session.signOut();
+    Object.assign(phone, { credential: true, client: { id: "client_1", signedInSessions: ["late"] } });
+    late({ sessionId: "late" });
+    await assert.rejects(signIn, /not finished/);
+    assert.deepEqual([activated, phone.credential, phone.signedOut], [[], false, true]);
+  });
+
   it("forgets the credential when the SDK has not loaded", async () => {
     const { session, phone } = rig({ loaded: false });
     await session.signOut();
@@ -167,6 +192,25 @@ describe("ClerkSession.signIn", () => {
     steps.present = () => Promise.reject({ errors: [{ longMessage: "This account may not sign in." }] });
     await assert.rejects(session.signIn(), /^Error: This account may not sign in$/);
     assert.deepEqual([activated, phone.signedOut], [[], true]);
+  });
+
+  it("can be tried again when the new session could not be activated", async () => {
+    const { session, steps, phone, activated } = rig({ session: null, signedOut: true });
+    const { setActive } = steps;
+    steps.setActive = async () => {
+      phone.client = { id: "client_1", signedInSessions: ["s2"] };
+      throw Object.assign(new Error("Network error at https://id.example/v1/client?x=1"), { code: "network_error" });
+    };
+    await assert.rejects(session.signIn(), /^Error: the sign-in service does not answer$/);
+    assert.equal(phone.signedOut, true);
+    steps.setActive = setActive;
+    steps.signOut = async () => void (phone.client = { id: "client_1", signedInSessions: [] });
+    steps.present = async () => {
+      assert.deepEqual(phone.client?.signedInSessions, [], "Clerk allows no second session");
+      return { sessionId: "s3" };
+    };
+    await session.signIn();
+    assert.deepEqual([activated, phone.signedOut], [["s3"], false]);
   });
 
   it("does not wait for ever for an SDK that never loads", async () => {

@@ -8,7 +8,7 @@ import { ScannerStore } from "@trunker/scanner-web/scanner/store.ts";
 
 import { native } from "../modules/trunker-audio";
 import { BEAT_MS, Heart } from "./diagnostics.ts";
-import { Lifecycle, nowPlayingText, playWhenConnected } from "./lifecycle.ts";
+import { AutoPlay, Lifecycle, nowPlayingText } from "./lifecycle.ts";
 import { createNativeOpusDecoder } from "./opus.ts";
 import { PhoneOutput } from "./output.ts";
 import type { PhoneStorage } from "./storage.ts";
@@ -41,11 +41,11 @@ export function createScanner(url: string, storage: PhoneStorage, tokens?: Token
 function join(store: ScannerStore, output: PhoneOutput): void {
   const lifecycle = new Lifecycle(store, output, native);
   const heart = new Heart(() => performance.now());
-  const play = playWhenConnected(store, () => AppState.currentState === "active");
+  const autoPlay = new AutoPlay(store, () => AppState.currentState === "active");
   store.subscribe(() => {
     heart.wire(store.status.state);
     lifecycle.changed();
-    play();
+    autoPlay.changed();
   });
   setInterval(() => {
     native.beat(heart.beat(), AppState.currentState ?? "unknown", store.status.state, heart.reconnects, output.takePulled());
@@ -58,11 +58,14 @@ function join(store: ScannerStore, output: PhoneOutput): void {
   native.addListener("pull", ({ samples }) => output.pull(samples));
   native.addListener("control", ({ play: on }) => lifecycle.control(on));
   native.addListener("interrupted", ({ on }) => output.setInterrupted(on));
-  native.addListener("stopped", () => lifecycle.serviceStopped());
+  native.addListener("stopped", ({ why }) => {
+    lifecycle.serviceStopped();
+    autoPlay.serviceStopped(why);
+  });
   native.addListener("network", () => lifecycle.networkChanged());
   AppState.addEventListener("change", (state) => {
     if (state === "inactive") return; // iOS: under a notification or the app switcher, still in sight
     lifecycle.setVisible(state === "active");
-    play();
+    autoPlay.changed();
   });
 }

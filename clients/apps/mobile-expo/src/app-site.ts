@@ -47,7 +47,7 @@ async function run(server: URL, config: AuthConfig): Promise<RunningSite> {
   // Before the scanner is made: whatever fails must not leave one behind.
   const launch = signInAnswer(await Linking.getInitialURL().catch(() => null), redirectUri);
   const clerk = build.kind === "app" && session !== null ? clerkAuth(config, build.issuer, session) : null;
-  const auth = clerk ?? new AuthClient({
+  const browser = new AuthClient({
     server: server.origin,
     config,
     platform: browserAuth({
@@ -58,6 +58,9 @@ async function run(server: URL, config: AuthConfig): Promise<RunningSite> {
       sha256: (bytes) => Crypto.digest(Crypto.CryptoDigestAlgorithm.SHA256, bytes),
     }),
   });
+  // A sign-in made in the browser, before this server offered the SDK's. If the storage fails: again at the next start.
+  if (clerk !== null) void browser.signOut().catch(() => {});
+  const auth = clerk ?? browser;
   const store = createScanner(wireUrl(server), storage, auth);
   const signIn = new SignIn(auth, {
     save: () => store.session.saveNow(),

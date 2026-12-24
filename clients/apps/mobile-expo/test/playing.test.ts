@@ -9,7 +9,7 @@ import { MemoryStorage } from "@trunker/client-core";
 import { ScannerStore } from "@trunker/scanner-web/scanner/store.ts";
 
 import { FakeSocket, FakeTimers, eventMessage, helloMessage, sentCommands } from "../../../packages/client-core/test/fakes.ts";
-import { Lifecycle, nowPlayingText, playWhenConnected } from "../src/lifecycle.ts";
+import { AutoPlay, Lifecycle, nowPlayingText } from "../src/lifecycle.ts";
 import { PhoneOutput } from "../src/output.ts";
 import type { NowPlaying } from "../src/output.ts";
 
@@ -20,6 +20,7 @@ class FakeNative {
   readonly calls: string[] = [];
   readonly shown: NowPlaying[] = [];
   readonly pushed: Float32Array[] = [];
+  readonly held: number[] = [];
   volume = 1;
   sounding = false;
   refuse = false;
@@ -47,6 +48,9 @@ class FakeNative {
   }
   setVolume(volume: number): void {
     this.volume = volume;
+  }
+  holdTimers(ms: number): void {
+    this.held.push(ms);
   }
   push(samples: Float32Array): void {
     this.pushed.push(samples);
@@ -154,6 +158,16 @@ describe("PhoneOutput", () => {
     assert.equal(native.sounding, false);
   });
 
+  it("is off after a stop, though the sound card fails then", async () => {
+    const { store, output, native } = rig();
+    await store.startAudio();
+    native.setVolume = () => {
+      throw new Error("released");
+    };
+    assert.throws(() => output.stopped(), /released/);
+    assert.equal(output.playing, false);
+  });
+
   it("gives the sound card what it asks for, and counts it", () => {
     const { output, native } = rig();
     output.pull(200);
@@ -185,7 +199,7 @@ describe("Lifecycle", () => {
   });
 
   it("saves an edit before it stops, hidden, and stays when it is seen again meanwhile", async () => {
-    const { store, lifecycle, timers, sockets, open } = rig({ user: "user-1" });
+    const { store, lifecycle, native, timers, sockets, open } = rig({ user: "user-1" });
     await settle();
     const socket = open();
     socket?.receive(eventMessage({ type: "signed_in", role: "listener" }));
@@ -207,6 +221,7 @@ describe("Lifecycle", () => {
     lifecycle.setVisible(false);
     await settle();
     assert.equal(store.status.state, "open", "it waits for the save");
+    assert.equal(native.held.length, 2, "with its timers kept going each time");
     timers.advance(0);
     assert.equal(puts(), 2);
     socket?.receive(eventMessage({ type: "profile_saved", version: 2 }));
@@ -264,24 +279,25 @@ describe("Lifecycle", () => {
   });
 });
 
-describe("playWhenConnected", () => {
+describe("AutoPlay", () => {
   it("starts once connected and seen, and not again after Stop", async () => {
     const { store, lifecycle, calls, open } = rig();
     let seen = false;
-    const play = playWhenConnected(store, () => seen);
-    store.subscribe(play);
+    const autoPlay = new AutoPlay(store, () => seen);
+    store.subscribe(autoPlay.changed);
     seen = true;
-    play();
+    autoPlay.changed();
     assert.deepEqual(calls, [], "not connected");
     seen = false;
     const socket = open();
     assert.deepEqual(calls, [], "not seen");
     seen = true;
-    play();
+    autoPlay.changed();
     await settle();
     assert.deepEqual(calls, ["start"]);
     assert.equal(store.output.running, true);
     lifecycle.serviceStopped();
+    autoPlay.serviceStopped("stop button");
     socket?.serverClose(1006);
     store.retryNow();
     open();
@@ -290,9 +306,31 @@ describe("playWhenConnected", () => {
     assert.deepEqual(calls, ["start"]);
   });
 
+  it("starts again when the user opens the app they swiped away", async () => {
+    const { store, lifecycle, calls, open } = rig();
+    let seen = true;
+    const autoPlay = new AutoPlay(store, () => seen);
+    store.subscribe(autoPlay.changed);
+    open();
+    await settle();
+    assert.deepEqual(calls, ["start"]);
+    seen = false;
+    lifecycle.setVisible(false);
+    lifecycle.serviceStopped();
+    autoPlay.serviceStopped("swiped away");
+    await settle();
+    assert.equal(store.status.state, "stopped");
+    assert.deepEqual(calls, ["start"]);
+    seen = true;
+    lifecycle.setVisible(true);
+    open();
+    await settle();
+    assert.deepEqual(calls, ["start", "start"]);
+  });
+
   it("starts again after the next sign-in", async () => {
     const { store, calls, open, signIn, signOut } = rig({ signedOut: true });
-    store.subscribe(playWhenConnected(store, () => true));
+    store.subscribe(new AutoPlay(store, () => true).changed);
     await settle();
     assert.equal(store.status.state, "signed_out");
     const enter = async () => {

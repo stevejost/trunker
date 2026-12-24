@@ -82,6 +82,13 @@ class TrunkerAudioModule : Module(), PlaybackService.Listener {
             }
             Unit
         }
+        Function("holdTimers") { ms: Int ->
+            main.post {
+                // React Native ends the task after its time, whatever JavaScript does.
+                reactTasks()?.startTask(timersTask(ms.toLong()))
+            }
+            Unit
+        }
         Function("beat") { lateMs: Int, page: String, wire: String, reconnects: Int, samples: Int ->
             val beat = MinuteReport.Beat(lateMs, page, wire, reconnects, if (sound.running) "running" else "none", samples, sound.takeUnderruns())
             main.post { PlaybackService.beat(beat) }
@@ -126,14 +133,19 @@ class TrunkerAudioModule : Module(), PlaybackService.Listener {
     /** React Native stops every timer while the app is not on the screen, unless a headless task runs. */
     private fun keepTimers(keep: Boolean) {
         if (keep == (timers != null)) return
-        val tasks = HeadlessJsTaskContext.getInstance(appContext.reactContext as? ReactContext ?: return)
+        val tasks = reactTasks() ?: return
         timers = if (keep) {
-            tasks.startTask(HeadlessJsTaskConfig(TIMERS_TASK, Arguments.createMap(), 0, true))
+            tasks.startTask(timersTask(0))
         } else {
             timers?.let(tasks::finishTask)
             null
         }
     }
+
+    private fun reactTasks() = (appContext.reactContext as? ReactContext)?.let(HeadlessJsTaskContext::getInstance)
+
+    /** Ends after [timeout] ms, or only when told to if that is 0. */
+    private fun timersTask(timeout: Long) = HeadlessJsTaskConfig(TIMERS_TASK, Arguments.createMap(), timeout, true)
 
     override fun onStarted(error: String?) {
         keepTimers(error == null)

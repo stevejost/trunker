@@ -81,10 +81,11 @@ export class PhoneOutput implements Output {
 
   /** The service has ended: so does the sound. */
   stopped(): void {
+    // First, as the native calls may fail: the user must be able to start it again.
+    this.#setPlaying(false);
     this.#interrupted = false;
     this.#options.native.stopSound();
     this.#applyVolume();
-    this.#setPlaying(false);
   }
 
   /** Start the sound again if it stopped by itself while the service runs: with the screen locked nobody can press Start audio. */

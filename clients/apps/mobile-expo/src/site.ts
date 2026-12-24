@@ -108,9 +108,11 @@ export class SiteStore {
   }
 
   /**
-   * The user's Change server: signs out, forgets everything kept for the
-   * old server and starts the app anew, at the first screen. When they
-   * decline, or the phone cannot forget the sign-in, the server stays.
+   * The user's Change server: signs out, forgets every sign-in and the
+   * server's address, and starts the app anew, at the first screen. When
+   * they decline, or the phone cannot forget the sign-in, the server stays.
+   * A server that has not answered yet leaves the user's settings and edits
+   * on the phone: nothing could save them, and the user was not asked.
    */
   async changeServer(): Promise<void> {
     await this.#leave("The server was not changed", async () => {

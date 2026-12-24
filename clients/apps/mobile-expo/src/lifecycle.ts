@@ -9,7 +9,17 @@ import { nowPlaying } from "@trunker/scanner-web/scanner/view.ts";
 import type { NowPlaying, PhoneOutput } from "./output.ts";
 
 /** The part of the native module used here. */
-type Notification = { updatePlayback(title: string, text: string, muted: boolean): void };
+type Phone = {
+  updatePlayback(title: string, text: string, muted: boolean): void;
+  /** Keep JavaScript's timers going for `ms`, though hidden: React Native stops them otherwise. Ends by itself. */
+  holdTimers(ms: number): void;
+};
+
+/** Why the media service stopped when the user swiped the app away (PlaybackService.java). */
+const SWIPED_AWAY = "swiped away";
+
+/** Enough for `saveNow`, which gives up sooner, in ms. */
+const SAVE_MS = 10_000;
 
 /**
  * The notification's two lines. Never a unit ID, which NowView.meta holds:
@@ -25,25 +35,38 @@ export function nowPlayingText(store: ScannerStore): NowPlaying {
 
 /**
  * Start the audio by itself, once `store` is connected and `seen`: Android
- * lets the media service start only then. Call the result after every
- * change. Once per run of the app and once per sign-in, so that Stop on the
- * lock screen stays stopped.
+ * lets the media service start only then. Once each time the user opens the
+ * app and once per sign-in, so that Stop on the lock screen stays stopped.
  */
-export function playWhenConnected(store: ScannerStore, seen: () => boolean): () => void {
-  let started = false;
-  return () => {
-    const { state } = store.status;
-    if (state === "signed_out") started = false;
-    if (started || state !== "open" || !seen()) return;
-    started = true;
-    void store.startAudio();
+export class AutoPlay {
+  readonly #store: ScannerStore;
+  readonly #seen: () => boolean;
+  #started = false;
+
+  constructor(store: ScannerStore, seen: () => boolean) {
+    this.#store = store;
+    this.#seen = seen;
+  }
+
+  /** Something in the store changed, or the app came into sight. */
+  readonly changed = (): void => {
+    const { state } = this.#store.status;
+    if (state === "signed_out") this.#started = false;
+    if (this.#started || state !== "open" || !this.#seen()) return;
+    this.#started = true;
+    void this.#store.startAudio();
   };
+
+  /** The media service ended by itself. The app may outlive being swiped away: the user then opens it anew. */
+  serviceStopped(why: string): void {
+    if (why === SWIPED_AWAY) this.#started = false;
+  }
 }
 
 export class Lifecycle {
   readonly #store: ScannerStore;
   readonly #output: PhoneOutput;
-  readonly #native: Notification;
+  readonly #native: Phone;
   #visible = true;
   #running = true;
   /** Saving the last edits before the scanner stops. */
@@ -52,7 +75,7 @@ export class Lifecycle {
   #shown = "";
 
   /** `store` has been started, by an app the user sees. */
-  constructor(store: ScannerStore, output: PhoneOutput, native: Notification) {
+  constructor(store: ScannerStore, output: PhoneOutput, native: Phone) {
     this.#store = store;
     this.#output = output;
     this.#native = native;
@@ -83,6 +106,7 @@ export class Lifecycle {
   async #leave(): Promise<void> {
     if (this.#leaving) return;
     this.#leaving = true;
+    this.#native.holdTimers(SAVE_MS);
     await this.#store.session.saveNow();
     this.#leaving = false;
     if (this.#visible || this.#output.playing || this.#store.status.state === "signed_out") return;

@@ -11,6 +11,7 @@ import * as SecureStore from "expo-secure-store";
 import { useEffect } from "react";
 import { Platform } from "react-native";
 
+import { forgetClerkCache } from "./clerk-cache.ts";
 import { ClerkSession } from "./clerk-session.ts";
 import type { ClerkObject, Presented, Provider } from "./clerk-session.ts";
 import { publishableKey } from "./clerk-auth.ts";
@@ -18,9 +19,6 @@ import { presented, withGoogle } from "./present.ts";
 
 /** Where the SDK keeps its lasting credential in the token cache (its constants.ts). */
 const CREDENTIAL_KEY = "__clerk_client_jwt";
-
-/** Where the SDK keeps who was signed in, by publishable key, for a start without a network (its cache/). */
-const CLIENT_CACHE_KEY = "__clerk_cache_client";
 
 /** The SDK's Google module, which its public API offers no sign-out of. */
 const googlePicker = requireOptionalNativeModule<{ signOut(): Promise<void> }>("ClerkGoogleSignIn");
@@ -72,6 +70,8 @@ export function accountName(): string | null {
   return user?.primaryEmailAddress?.emailAddress ?? user?.fullName ?? null;
 }
 
+const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
 /** The one session with the instance at `issuer`. */
 export function clerkSession(issuer: string): ClerkSession {
   const signedOutKey = `trunker.signed-out.${new URL(issuer).host.replaceAll(":", "_")}`;
@@ -84,15 +84,14 @@ export function clerkSession(issuer: string): ClerkSession {
     hasCredential: async () => !!(await tokenCache?.getToken(CREDENTIAL_KEY)),
     forgetCredential: async () => {
       await tokenCache?.clearToken?.(CREDENTIAL_KEY);
-      // Empty is what the SDK itself writes to delete; the user's name and address go too.
-      await resourceCache().set(`${CLIENT_CACHE_KEY}_${publishableKey(issuer).replaceAll("=", "")}`, "");
+      await forgetClerkCache(SecureStore, publishableKey(issuer), wait);
     },
     forgetAccount: async () => googlePicker?.signOut(),
     signedOut: {
       get: async () => (await SecureStore.getItemAsync(signedOutKey, SECURE)) !== null,
       set: (on) => (on ? SecureStore.setItemAsync(signedOutKey, "1", SECURE) : SecureStore.deleteItemAsync(signedOutKey, SECURE)),
     },
-    wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    wait,
     now: Date.now,
   });
 }
