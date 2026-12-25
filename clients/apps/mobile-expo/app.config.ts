@@ -47,7 +47,7 @@ export default (_: ConfigContext): ExpoConfig => {
     // The version code is above the Capacitor app's, which a build with its package replaces.
     android: {
       package: androidPackage,
-      versionCode: 102,
+      versionCode: 103,
       allowBackup: false,
       blockedPermissions: UNUSED_PERMISSIONS,
       adaptiveIcon: { foregroundImage: "./assets/icon-foreground.png", monochromeImage: "./assets/icon-monochrome.png", backgroundColor: "#18181B" },
