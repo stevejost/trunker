@@ -285,8 +285,22 @@ variant, which older peers skip, so the protocol version stays 1:
     ignores the rest, so the order of replies and pushes does not matter.
   - `profile_failed { reason, retry }`: it could not be done.
   - The settings are the clients' JSON; the gateway checks only their size.
+- **An admin and other users' libraries (maintainer, 2026-12-25; website
+  only for now):** the Library page's "Whose library" menu.
+  - `users_get` is answered `users`: everyone but the admin, by the
+    provider's subject and the name an admin gave them (`user_name`, at most
+    40 characters, empty for none). The name is typed by an admin, never
+    taken from the provider; only admins get it.
+  - `user_profile_get` and `user_profile_put` are answered `user_profile`,
+    `user_profile_saved` as the user's own are, and the user's connections
+    then get `profile`. So an admin's save is one more device's save: it
+    names itself in `saves`, and everyone's edits merge.
+  - `user_failed { reason }` answers what could not be done, and everything
+    here from a client that is no admin. The gateway checks the role on
+    each command; it follows the user's latest token.
 - **Who gets an event:** `investigate_reply`, `unsupported`, `signed_in`,
-  `auth_failed`, `auth_expired`, `profile_saved` and `profile_failed` go to
+  `auth_failed`, `auth_expired`, `profile_saved`, `profile_failed`, `users`
+  and the `user_...` events go to
   the one client they are about. `profile` goes to the client that asked
   and, after a save, to the same user's other connections. Every other
   event goes to every client.

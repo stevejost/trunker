@@ -44,7 +44,7 @@ export function App(props: { scanner: ScannerStore; signal: () => SignalFeed; si
   const role = pageRole(signIn !== null, scanner.session.connection.role);
   const mayGo = useCallback(
     (to: Route) => {
-      if (to === "library" || scanner.draft === null) return true;
+      if (to === "library" || !scanner.libraryUnsaved) return true;
       if (!window.confirm("Leave the Library without saving? Your changes will be lost.")) return false;
       scanner.discardLibrary();
       return true;

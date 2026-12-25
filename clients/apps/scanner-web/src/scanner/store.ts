@@ -5,7 +5,7 @@
 // DOM, so the tests drive it with a fake socket and a fake output.
 
 import { ScannerSession } from "@trunker/client-core";
-import type { ConnectionStatus, KeyValueStorage, Library, ScannerCall, ScannerSessionOptions, TokenSource } from "@trunker/client-core";
+import type { ConnectionStatus, KeyValueStorage, Library, OtherLibrary, Scanner, ScannerCall, ScannerSessionOptions, TokenSource } from "@trunker/client-core";
 
 import type { PeakHold } from "../audio/pull.ts";
 import { draftNever, editDraft, isUnchanged, mergeDraft, newDraft, renameInDraft } from "../library/draft.ts";
@@ -62,7 +62,7 @@ export class ScannerStore {
   picked: Picked | null = null;
   /** The Library's unsaved edits; null when there are none. */
   draft: LibraryDraft | null = null;
-  /** Whose library `draft` is of: the system and the user. */
+  /** Whose library `draft` is of: the system, the user signed in, and the one whose it is if another. */
   #draftOf = "";
   /** Why audio could not start, in words; null when it did or was not tried. */
   audioError: string | null = null;
@@ -80,10 +80,9 @@ export class ScannerStore {
       onChange: () => this.#changed(),
       onStatus: (status) => this.#status(status),
       onRenumbered: (ids) => {
-        // The draft keeps its own ids until it is saved.
-        if (this.draft === null) this.#renumberPicked(ids);
-        else this.draft = renameInDraft(this.draft, ids);
+        if (this.other === null) this.#renumbered(ids);
       },
+      onOtherRenumbered: (ids) => this.#renumbered(ids),
       ...(options.tokens === undefined ? {} : { tokens: options.tokens }),
       ...(options.onSignedOutElsewhere === undefined ? {} : { onSignedOutElsewhere: options.onSignedOutElsewhere }),
       ...options.session,
@@ -154,10 +153,38 @@ export class ScannerStore {
     this.#changed();
   };
 
+  /** The other user whose library the Library screen shows; null for the user's own. */
+  get other(): OtherLibrary | null {
+    return this.session.others.open;
+  }
+
+  /** The scanner with the library that the Library screen shows. */
+  get libraryScanner(): Scanner {
+    return this.other?.scanner ?? this.session.scanner;
+  }
+
   /** The library as the Library screen shows it, unsaved edits included. */
   get library(): Library {
-    return this.draft?.library ?? this.session.scanner.library;
+    return this.draft?.library ?? this.libraryScanner.library;
   }
+
+  /** Whether leaving the Library now would lose edits. */
+  get libraryUnsaved(): boolean {
+    return this.draft !== null || this.other?.unsaved === true;
+  }
+
+  /** Show another user's library, for an admin; null for the user's own. Unsaved edits are dropped. */
+  readonly showLibraryOf = (user: string | null): void => {
+    this.draft = null;
+    this.picked = null;
+    this.session.showOther(user);
+  };
+
+  /** Name another user, for an admin. */
+  readonly nameUser = (user: string, name: string): void => {
+    this.session.others.name(user, name);
+    this.#changed();
+  };
 
   /** Edit the library on the Library screen: it plays once saved. */
   readonly editLibrary = (edit: (library: Library) => Library): void => {
@@ -166,29 +193,32 @@ export class ScannerStore {
 
   /** Put a talkgroup on Never listen, or take it off, once saved. */
   readonly editNever = (talkgroup: number, never: boolean): void => {
-    this.#setDraft(draftNever(this.#openDraft(), talkgroup, never, isNever(this.session.scanner, talkgroup)));
+    this.#setDraft(draftNever(this.#openDraft(), talkgroup, never, isNever(this.libraryScanner, talkgroup)));
   };
 
   /** Save the Library's edits: they play from now on. */
   readonly saveLibrary = (): void => {
-    const { draft } = this;
-    if (draft === null) return;
-    const { scanner } = this.session;
-    const { library, renumbered } = mergeDraft(draft, scanner.library);
-    this.draft = null;
-    this.#renumberPicked(renumbered);
-    this.act((now) => {
+    const { draft, libraryScanner: scanner } = this;
+    if (draft !== null) {
+      const { library, renumbered } = mergeDraft(draft, scanner.library);
+      this.draft = null;
+      this.#renumberPicked(renumbered);
+      const now = this.#now();
       scanner.changeLibrary(() => library, now);
       for (const [talkgroup, never] of draft.never) {
         if (never) scanner.avoid(talkgroup, "always", now);
         else scanner.unavoid(talkgroup, now);
       }
-    });
+    }
+    if (this.other !== null) this.session.others.save();
+    this.act(() => {}); // stores the user's own, and redraws
   };
 
   /** Drop the Library's unsaved edits. */
   readonly discardLibrary = (): void => {
-    const { draft } = this;
+    const { draft, other } = this;
+    // Edits that could not be saved are dropped by reading what is stored.
+    if (other?.unsaved === true) return this.showLibraryOf(other.user);
     if (draft === null) return;
     this.draft = null;
     this.#renumberPicked(draft.renamed);
@@ -198,7 +228,7 @@ export class ScannerStore {
   #openDraft(): LibraryDraft {
     if (this.draft !== null) return this.draft;
     this.#draftOf = this.#libraryOwner();
-    return newDraft(this.session.scanner.library);
+    return newDraft(this.libraryScanner.library);
   }
 
   #setDraft(draft: LibraryDraft): void {
@@ -210,7 +240,13 @@ export class ScannerStore {
   }
 
   #libraryOwner(): string {
-    return JSON.stringify([this.session.systemName, this.session.connection.user]);
+    return JSON.stringify([this.session.systemName, this.session.connection.user, this.other?.user ?? null]);
+  }
+
+  /** The library shown got new ids; a draft keeps its own until it is saved. */
+  #renumbered(ids: ReadonlyMap<string, string>): void {
+    if (this.draft === null) this.#renumberPicked(ids);
+    else this.draft = renameInDraft(this.draft, ids);
   }
 
   /** Keep editing the same thing, not what now has its old id. */

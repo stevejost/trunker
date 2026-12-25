@@ -50,7 +50,7 @@ describe("a profile", () => {
     assert.deepEqual(device.server.commands().map((command) => command.type), ["authenticate", "subscribe_all", "profile_get"]);
     assert.deepEqual(status(device), { state: "loading" });
     device.server.send({ type: "signed_in", role: "admin" });
-    assert.equal(device.waiting.length, 3);
+    assert.equal(device.waiting.filter((command) => command.type === "profile_get").length, 1);
     device.drop();
     await device.connect();
     assert.deepEqual(device.waiting.at(-1), { type: "profile_get" });

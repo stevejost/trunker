@@ -56,6 +56,9 @@ pub const PROTOCOL_NAME: &str = "trunker";
 /// gateway speaks this protocol unchanged, as the server of a `/wire`
 /// connection; the link adds only a WebSocket path and the credential in
 /// the upgrade's `Authorization` header ([`crate::engine_link`]).
+///
+/// Still 1 after an admin's commands about users: new commands and events
+/// again, and an old gateway's silence means that it has none.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// How long a server lets a connection go without a frame before it sends
@@ -401,6 +404,37 @@ pub enum Event {
         /// themselves cannot be stored.
         retry: bool,
     },
+    /// Every user but the one asking, in answer to an admin's `users_get`
+    /// or `user_name`.
+    Users {
+        /// The users, by name, those without one last.
+        users: Vec<crate::UserInfo>,
+    },
+    /// Another user's stored profile, in answer to an admin's
+    /// `user_profile_get`, or to a `user_profile_put` whose base version is
+    /// no longer the stored one.
+    UserProfile {
+        /// The user it is of.
+        user: String,
+        /// What is stored.
+        #[serde(flatten)]
+        profile: crate::Profile,
+    },
+    /// An admin's `user_profile_put` was stored; the user's own connections
+    /// get `profile`.
+    UserProfileSaved {
+        /// The user it is of.
+        user: String,
+        /// The version it is stored as.
+        version: u64,
+    },
+    /// An admin's command about users could not be carried out, or the
+    /// client is no admin. Answers come in the order of the commands. As
+    /// with `profile_failed`, a save may have been stored all the same.
+    UserFailed {
+        /// Why, in words for the user.
+        reason: String,
+    },
     /// An event type this version does not know; its fields are dropped.
     /// Servers never send it.
     #[serde(other)]
@@ -473,6 +507,33 @@ pub enum Command {
     ProfilePut {
         /// The profile version these settings were edited from, for
         /// conflict detection.
+        base_version: u64,
+        /// The new settings.
+        #[cfg_attr(test, ts(type = "unknown"))]
+        settings: serde_json::Value,
+    },
+    /// For a gateway, from an admin: list the other users. This and the
+    /// user commands below are answered `user_failed` for anyone else, and
+    /// `unsupported` by an engine.
+    UsersGet,
+    /// For a gateway, from an admin: name a user. Answered `users`.
+    UserName {
+        /// The user, from `users`.
+        user: String,
+        /// The name, at most 40 characters; empty for none.
+        name: String,
+    },
+    /// For a gateway, from an admin: ask for another user's profile.
+    UserProfileGet {
+        /// The user, from `users`.
+        user: String,
+    },
+    /// For a gateway, from an admin: replace another user's profile, as
+    /// that user's `profile_put` does.
+    UserProfilePut {
+        /// The user, from `users`.
+        user: String,
+        /// The profile version these settings were edited from.
         base_version: u64,
         /// The new settings.
         #[cfg_attr(test, ts(type = "unknown"))]

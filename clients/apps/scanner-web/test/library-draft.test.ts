@@ -6,11 +6,11 @@ import { afterEach, describe, it } from "node:test";
 
 import { MemoryStorage, addList, copyList, enableList, removeList, splitList, updateDepartment, updateList } from "@trunker/client-core";
 import type { Library, SocketLike, TokenSource } from "@trunker/client-core";
-import { FRAME_KIND, encodeFrame } from "@trunker/protocol";
-import type { Hello } from "@trunker/protocol";
+import { FRAME_KIND, encodeFrame, frameFromMessage } from "@trunker/protocol";
+import type { Command, Hello } from "@trunker/protocol";
 
 import { PeakHold } from "../src/audio/pull.ts";
-import { listRows, talkgroupRows } from "../src/library/view.ts";
+import { listRows, talkgroupRows, userLabel } from "../src/library/view.ts";
 import { ScannerStore } from "../src/scanner/store.ts";
 
 const T0 = Date.UTC(2026, 0, 15, 12, 0, 0);
@@ -24,7 +24,11 @@ class Socket implements SocketLike {
   onmessage: ((event: { data: unknown }) => void) | null = null;
   onclose: ((event: { code: number; reason: string }) => void) | null = null;
   onerror: ((event: unknown) => void) | null = null;
-  send(): void {}
+  send(data: Uint8Array): void {
+    const frame = frameFromMessage(data);
+    if (frame.kind === FRAME_KIND.command) this.sent.push(JSON.parse(new TextDecoder().decode(frame.payload)) as Command);
+  }
+  sent: Command[] = [];
   close(): void {
     this.readyState = 3;
   }
@@ -161,6 +165,42 @@ describe("the Library's draft", () => {
     store.reconnect();
     greet("Another");
     assert.equal(store.draft, null);
+  });
+});
+
+describe("another user's library on the Library screen", () => {
+  it("is shown and saved in place of the admin's own", async () => {
+    const { store, event, lists, sockets } = await rig({ token: async () => ({ token: "t", expiresInMs: null, subject: "admin-1" }) });
+    event({ type: "signed_in", role: "admin" });
+    event({ type: "users", users: [{ user: "user-1", name: "Kitchen" }] });
+    store.showLibraryOf("user-1");
+    assert.equal(store.other?.stored, null, "nothing to edit yet");
+    const theirs = addList({ ...store.session.scanner.library, lists: [] }, "Theirs");
+    event({ type: "user_profile", user: "user-1", version: 4, settings: { version: 1, systems: { [SYSTEM]: { library: theirs.library } } } });
+    assert.deepEqual(store.library.lists.map((list) => list.name), ["Theirs"]);
+    store.pick({ kind: "list", id: theirs.id });
+    store.editLibrary((library) => updateList(library, theirs.id, { name: "Edited" }));
+    store.editNever(401, true);
+    assert.equal(sockets.at(-1)!.sent.some((command) => command.type === "user_profile_put"), false, "not before Save");
+    store.saveLibrary();
+    const put = sockets.at(-1)!.sent.at(-1);
+    assert.ok(put?.type === "user_profile_put");
+    assert.deepEqual([put.user, put.base_version], ["user-1", 4]);
+    const { library, avoids } = (put.settings as { systems: Record<string, { library: Library; avoids: unknown }> }).systems[SYSTEM]!;
+    assert.deepEqual([library.lists.map((list) => list.name), avoids], [["Edited"], { 401: null }]);
+    assert.equal(store.libraryUnsaved, true, "until the server says so");
+    event({ type: "user_failed", reason: "try again" });
+    assert.deepEqual(store.library.lists.map((list) => list.name), ["Edited"]);
+    store.discardLibrary();
+    assert.equal(store.other?.stored, null, "Cancel reads what is stored");
+    store.showLibraryOf(null);
+    assert.deepEqual([store.library.lists.map((list) => list.name), lists()], [["Local"], ["Local"]], "the admin's own never changed");
+    assert.equal(store.session.scanner.settings.avoids[401], undefined);
+  });
+
+  it("names a user by what the admin calls them, or by the end of their id", () => {
+    assert.equal(userLabel({ user: "user_abc123XYZ", name: "Kitchen" }), "Kitchen");
+    assert.equal(userLabel({ user: "user_abc123XYZ" }), "Unnamed (…123XYZ)");
   });
 });
 

@@ -238,6 +238,10 @@ describe("forward compatibility", () => {
         case "profile":
         case "profile_saved":
         case "profile_failed":
+        case "users":
+        case "user_profile":
+        case "user_profile_saved":
+        case "user_failed":
           labels.push(event.type);
           break;
         default: {

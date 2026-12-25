@@ -13,7 +13,7 @@
 //! - the `investigate` command asks to save a call's conversation, and
 //!   the [`InvestigateReply`] event answers the client that asked.
 //!
-//! A server answers `authenticate`, `profile_get` and `profile_put` with
+//! A server answers `authenticate` and the profile and user commands with
 //! an `unsupported` event until it implements them.
 
 use serde::{Deserialize, Serialize};
@@ -139,6 +139,19 @@ pub struct Profile {
     /// the clients define them.
     #[cfg_attr(test, ts(type = "unknown"))]
     pub settings: serde_json::Value,
+}
+
+/// A user, as an admin sees them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct UserInfo {
+    /// The sign-in provider's subject for the user: names them in the
+    /// commands, and in the provider's own list of users.
+    pub user: String,
+    /// What an admin calls them; absent until one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub name: Option<String>,
 }
 
 #[cfg(test)]
@@ -274,6 +287,26 @@ mod tests {
                 settings: json!({"scan_lists": ["Sheriff"]}),
             }),
             Event::ProfileSaved { version: 4 },
+            Event::Users {
+                users: vec![UserInfo {
+                    user: "user-1".into(),
+                    name: None,
+                }],
+            },
+            Event::UserProfile {
+                user: "user-1".into(),
+                profile: Profile {
+                    version: 3,
+                    settings: json!({"scan_lists": ["Sheriff"]}),
+                },
+            },
+            Event::UserProfileSaved {
+                user: "user-1".into(),
+                version: 4,
+            },
+            Event::UserFailed {
+                reason: "only an admin can do this".into(),
+            },
             Event::ProfileFailed {
                 reason: "try again later".into(),
                 retry: true,
@@ -295,6 +328,19 @@ mod tests {
                 token: "header.payload.signature".into(),
             },
             Command::ProfileGet,
+            Command::UsersGet,
+            Command::UserName {
+                user: "user-1".into(),
+                name: "Kitchen".into(),
+            },
+            Command::UserProfileGet {
+                user: "user-1".into(),
+            },
+            Command::UserProfilePut {
+                user: "user-1".into(),
+                base_version: 3,
+                settings: json!({"volume": 0.5}),
+            },
             Command::ProfilePut {
                 base_version: 3,
                 settings: json!({"volume": 0.5}),

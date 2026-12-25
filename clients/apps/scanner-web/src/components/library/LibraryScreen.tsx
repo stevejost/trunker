@@ -15,6 +15,7 @@ import { Chevron, RemoveButton, SECONDARY, SMALL } from "../scanner/bits.tsx";
 import { DepartmentEditor } from "./DepartmentEditor.tsx";
 import { ListEditor } from "./ListEditor.tsx";
 import { Backup } from "./Backup.tsx";
+import { WhoseLibrary, libraryState } from "./WhoseLibrary.tsx";
 import { PANEL } from "./parts.tsx";
 
 const ROW = "flex w-full min-w-0 items-start gap-2 rounded-[10px] border px-2.5 py-2 text-left";
@@ -22,8 +23,7 @@ const rowStyle = (picked: boolean) => `${ROW} ${picked ? "border-zinc-600 bg-lin
 
 /** The rows, made again only when something in them may have changed: the page renders on every call event. */
 function useRows(store: ScannerStore): TalkgroupRow[] {
-  const { draft } = store;
-  const { scanner } = store.session;
+  const { draft, libraryScanner: scanner } = store;
   const never = Object.keys(scanner.settings.avoids).filter((talkgroup) => isNever(scanner, Number(talkgroup))).join();
   return useMemo(() => talkgroupRows(scanner, draft), [scanner, draft, scanner.library, scanner.talkgroups, scanner.talkgroups.size, never]);
 }
@@ -45,7 +45,7 @@ function Order(props: { name: string; first: boolean; last: boolean; onMove: (by
 
 function Lists(props: { store: ScannerStore; picked: Picked; pick: (picked: Picked) => void; change: (change: (library: Library) => Library) => void }) {
   const { store, picked, pick } = props;
-  const rows = scanListRows(store.session.scanner, store.library);
+  const rows = scanListRows(store.libraryScanner, store.library);
   const add = () => {
     const { library, id } = addList(store.library, "New scan list");
     props.change(() => library);
@@ -164,17 +164,17 @@ function Everything(props: { on: boolean; onToggle: () => void }) {
 /** What the user's edits wait for: always in sight, so that Save is never looked for. */
 function SaveBar(props: { store: ScannerStore }) {
   const { store } = props;
-  const unsaved = store.draft !== null;
+  const { text, alert, canSave, canCancel } = libraryState(store);
   return (
     <div className="sticky bottom-0 z-10 mt-auto border-t border-line bg-page/95 px-6 py-3">
       <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-end gap-2.5">
-        <span role="status" className={`mr-auto text-[13px] ${unsaved ? "font-semibold text-[#FBBF24]" : "text-zinc-400"}`}>
-          {unsaved ? "Not saved yet" : "No unsaved changes"}
+        <span role="status" className={`mr-auto text-[13px] ${alert ? "font-semibold text-[#FBBF24]" : "text-zinc-400"}`}>
+          {text}
         </span>
-        <button type="button" disabled={!unsaved} onClick={store.discardLibrary} aria-label="Cancel changes" className={SECONDARY}>
+        <button type="button" disabled={!canCancel} onClick={store.discardLibrary} aria-label="Cancel changes" className={SECONDARY}>
           Cancel
         </button>
-        <button type="button" disabled={!unsaved} onClick={store.saveLibrary} className="rounded-[10px] border border-zinc-50 bg-zinc-50 px-5 py-[9px] font-semibold text-zinc-950 disabled:opacity-45">
+        <button type="button" disabled={!canSave} onClick={store.saveLibrary} className="rounded-[10px] border border-zinc-50 bg-zinc-50 px-5 py-[9px] font-semibold text-zinc-950 disabled:opacity-45">
           Save
         </button>
       </div>
@@ -184,10 +184,10 @@ function SaveBar(props: { store: ScannerStore }) {
 
 export function LibraryScreen(props: { store: ScannerStore }) {
   const { store } = props;
-  const { library, pick, editLibrary: change } = store;
+  const { library, other, pick, showLibraryOf, editLibrary: change } = store;
   const rows = useRows(store);
-  useEffect(() => () => pick(null), [pick]); // the next visit starts at the first list
-  const unsaved = store.draft !== null;
+  useEffect(() => () => showLibraryOf(null), [showLibraryOf]); // the next visit starts at the first list of the user's own
+  const unsaved = store.libraryUnsaved;
   useEffect(() => {
     if (!unsaved) return;
     const ask = (event: BeforeUnloadEvent) => event.preventDefault(); // the browser asks before the tab closes
@@ -199,13 +199,24 @@ export function LibraryScreen(props: { store: ScannerStore }) {
   const picked = store.picked ?? first;
   const list: ScanList | undefined = picked.kind === "list" ? library.lists.find((other) => other.id === picked.id) : undefined;
   const department = picked.kind === "department" ? library.departments.find((other) => other.id === picked.id) : undefined;
+  if (other !== null && other.stored === null) {
+    return (
+      <>
+        <WhoseLibrary store={store} />
+        <p role="status" className="mx-auto w-full max-w-[1440px] px-6 py-5 text-zinc-400">
+          {other.state.at === "failed" ? `This library could not be read: ${other.state.reason}.` : "Loading…"}
+        </p>
+      </>
+    );
+  }
   return (
     <>
+      <WhoseLibrary store={store} />
       <div className="mx-auto box-border flex w-full max-w-[1440px] flex-wrap items-start gap-5 px-6 py-5">
         <div className="flex max-w-[340px] min-w-0 flex-[1_1_280px] flex-col gap-3">
           <Lists store={store} picked={picked} pick={pick} change={change} />
           <NeverListen rows={rows} onListen={(talkgroup) => store.editNever(talkgroup, false)} />
-          <Backup store={store} change={change} />
+          {other === null && <Backup store={store} change={change} />}
         </div>
         <main className="min-w-0 flex-[999_1_520px]">
           {list !== undefined && <ListEditor key={list.id} store={store} list={list} rows={rows} pick={pick} />}

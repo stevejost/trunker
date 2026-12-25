@@ -14,6 +14,7 @@ export * from "./platform/storage.ts";
 export * from "./platform/tokens.ts";
 export { ASIDE_PREFIX } from "./profile/device.ts";
 export * from "./profile/merge.ts";
+export * from "./profile/others.ts";
 export * from "./profile/settings.ts";
 export * from "./profile/sync.ts";
 export * from "./scanner/avoid.ts";

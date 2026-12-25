@@ -3,6 +3,7 @@
 
 import { departmentOf, typeOf } from "@trunker/client-core";
 import type { Library, ProfileStatus, ScanList, Scanner } from "@trunker/client-core";
+import type { UserInfo } from "@trunker/protocol";
 
 import { isNever } from "../scanner/view.ts";
 import type { LibraryDraft } from "./draft.ts";
@@ -39,6 +40,11 @@ export type TalkgroupRow = {
   type: string;
   never: boolean;
 };
+
+/** What to call another user: the name an admin gave them, or the end of their id, as the sign-in provider lists it. */
+export function userLabel({ user, name }: UserInfo): string {
+  return name ?? `Unnamed (…${user.slice(-6)})`;
+}
 
 /** Every talkgroup of the table, and any other the user placed, by number; with the edits of `draft`, if any. */
 export function talkgroupRows(scanner: Scanner, draft: Pick<LibraryDraft, "library" | "never"> | null = null): TalkgroupRow[] {
