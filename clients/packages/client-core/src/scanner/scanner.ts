@@ -13,9 +13,9 @@ import {
   departmentName,
   departmentOf,
   emptyLibrary,
+  enableList,
   firstLibrary,
   listPlays,
-  updateList,
 } from "../library/library.ts";
 import type { Library, ScanList } from "../library/library.ts";
 import { same } from "../profile/settings.ts";
@@ -698,7 +698,7 @@ export class Scanner {
    * turns Everything off, which would otherwise hide what the list does.
    */
   setListEnabled(id: string, enabled: boolean, now: number): void {
-    this.changeLibrary((library) => ({ ...updateList(library, id, { enabled }), everything: library.everything && !enabled }), now);
+    this.changeLibrary((library) => enableList(library, id, enabled), now);
   }
 
   /** Turn the Everything list on or off. */

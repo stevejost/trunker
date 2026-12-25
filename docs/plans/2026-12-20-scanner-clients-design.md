@@ -697,6 +697,13 @@ goes beyond the terms above:
 - A category that appears later gets a department in no list.
 - The department editor has a filter and "select all shown", for splitting
   a category of a hundred talkgroups.
+- Edits are a draft until Save (maintainer, 2026-12-24): what plays changes
+  only then, and leaving with unsaved edits asks first. Saving merges the
+  draft as two devices' edits are merged. In the app this covers the list
+  and department screens; order, on or off, and import on the Library's
+  first screen apply at once.
+- A scan list splits as a department does: the picked talkgroups move to a
+  new list beside it, and the original leaves them out.
 
 **RadioReference import (maintainer, 2026-12-20):** the web service takes the
 application's API key plus the user's own RadioReference credentials (#206).

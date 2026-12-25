@@ -81,7 +81,7 @@ export function SignalScreen(props: { store: SignalStore }) {
   // with its filters and tabs) under the message, rather than blanking it.
   const screen = state.info !== null && state.feed !== "not_enabled";
   return (
-    <main className="mx-auto box-border flex max-w-[1440px] flex-col gap-5 px-6 py-5">
+    <main className="mx-auto box-border flex w-full max-w-[1440px] flex-col gap-5 px-6 py-5">
       <h1 className="sr-only">Signal debugger</h1>
       {!live && <FeedMessage store={store} state={state} />}
       {screen && (

@@ -293,9 +293,8 @@ export function avoidRows(scanner: Scanner, now: number): { timed: AvoidRow[]; n
 /** One scan list toggle; `silent` is a list that is on but has no department, so it plays nothing. */
 export type ScanListRow = { id: string; name: string; enabled: boolean; rule: string; count: string; silent: boolean };
 
-/** The scan lists in the user's order: what each is made of, and how many talkgroups it plays. */
-export function scanListRows(scanner: Scanner): ScanListRow[] {
-  const { library } = scanner;
+/** The scan lists of `library` in the user's order: what each is made of, and how many talkgroups it plays. */
+export function scanListRows(scanner: Scanner, library = scanner.library): ScanListRow[] {
   const names = new Map(library.departments.map((department) => [department.id, department.name]));
   return library.lists.map((list) => {
     const departments = list.departments.map((id) => names.get(id) ?? "Not in a department");
