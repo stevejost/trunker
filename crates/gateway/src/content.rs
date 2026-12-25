@@ -51,6 +51,7 @@ pub fn for_listener(event: &Event) -> Option<Event> {
         | Event::ProfileFailed { .. }
         | Event::Users { .. }
         | Event::GatewayStatus(_)
+        | Event::GatewayHistory(_)
         | Event::UserProfile { .. }
         | Event::UserProfileSaved { .. }
         | Event::UserFailed { .. } => {}

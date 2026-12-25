@@ -16,6 +16,7 @@ export type * from "./FrameCell.ts";
 export type * from "./FrameCounts.ts";
 export type * from "./FrameStrip.ts";
 export type * from "./Frequency.ts";
+export type * from "./GatewayHistory.ts";
 export type * from "./GatewayStatus.ts";
 export type * from "./Hello.ts";
 export type * from "./InspectState.ts";

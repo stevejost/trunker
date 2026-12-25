@@ -68,4 +68,4 @@ base_version: number,
 /**
  * The new settings.
  */
-settings: unknown, } | { "type": "gateway_status_get" };
+settings: unknown, } | { "type": "gateway_status_get" } | { "type": "gateway_history_get" };

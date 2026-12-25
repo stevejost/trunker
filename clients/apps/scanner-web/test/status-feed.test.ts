@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 import type { Timers } from "@trunker/client-core";
 import type { GatewayStatus } from "@trunker/protocol";
 
-import { ASK_MS, StatusFeed } from "../src/status/feed.ts";
+import { ASK_MS, HISTORY_ASKS, StatusFeed } from "../src/status/feed.ts";
 import { bitRate } from "../src/status/format.ts";
 
 /** The server's answer after `seconds`, with `kilobytes` sent to the one connection, open all along. */
@@ -32,8 +32,9 @@ function made() {
     },
     clear: (handle) => void due.splice(due.indexOf(handle as () => void), 1),
   };
-  const counts = { asked: 0, changed: 0 };
-  const feed = new StatusFeed({ send: () => (counts.asked += 1) > 0, onChange: () => (counts.changed += 1), timers });
+  const counts = { asked: 0, history: 0, changed: 0 };
+  const send = (command: string) => void (command === "gateway_status_get" ? (counts.asked += 1) : (counts.history += 1));
+  const feed = new StatusFeed({ send, now: () => 1_000_000, onChange: () => (counts.changed += 1), timers });
   return { feed, due, counts };
 }
 
@@ -56,6 +57,26 @@ describe("the gateway's status", () => {
     assert.equal(due.length, 0);
     feed.take(answer(105, 2));
     assert.equal(feed.latest, null, "an answer after the screen closed");
+  });
+
+  it("asks for the history until it has it, then once a minute", () => {
+    const { feed, due, counts } = made();
+    const history = { step_ms: 60_000, age_ms: 5_000, connections: [2], audio: [1], sent_bytes: [900] };
+    feed.start();
+    due.shift()?.();
+    assert.equal(counts.history, 2);
+    feed.takeHistory(history);
+    assert.deepEqual(feed.samples, [{ at: 995_000, ms: 60_000, bytes: 900, audio: 1, connections: 2 }]);
+    for (let ask = 0; ask < HISTORY_ASKS; ask += 1) due.shift()?.();
+    assert.equal(counts.history, 2);
+    due.shift()?.();
+    assert.equal(counts.history, 3);
+    feed.take(answer(100, 1));
+    feed.take(answer(3, 1));
+    assert.equal(feed.samples, null, "the server was restarted");
+    feed.stop();
+    feed.takeHistory(history);
+    assert.equal(feed.samples, null, "an answer after the screen closed");
   });
 
   it("gives rates over the last half minute", () => {

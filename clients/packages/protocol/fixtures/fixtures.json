@@ -399,6 +399,29 @@
       }
     },
     {
+      "file": "event_gateway_history.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 124,
+      "message": {
+        "age_ms": 12000,
+        "audio": [
+          0,
+          2
+        ],
+        "connections": [
+          1,
+          3
+        ],
+        "sent_bytes": [
+          4000,
+          2900000
+        ],
+        "step_ms": 60000,
+        "type": "gateway_history"
+      }
+    },
+    {
       "file": "event_gateway_status.bin",
       "kind": "event",
       "kind_byte": 2,
@@ -563,6 +586,15 @@
       "length": 25,
       "message": {
         "type": "users_get"
+      }
+    },
+    {
+      "file": "command_gateway_history_get.bin",
+      "kind": "command",
+      "kind_byte": 4,
+      "length": 35,
+      "message": {
+        "type": "gateway_history_get"
       }
     },
     {

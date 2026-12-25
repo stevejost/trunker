@@ -1,46 +1,17 @@
 // Who is connected to the server and how much it sends, for an admin
-// (#259). It asks while it shows; the server counts since it started and
-// keeps no history. What a user listens to is not shown, and not known.
+// (#259). It asks while it shows; the server counts since it started, and
+// per user it keeps no history. What a user listens to is not shown, and not known.
 
 import { useEffect } from "react";
-import type { ReactNode } from "react";
 
 import { userLabel } from "../library/view.ts";
 import type { ScannerStore } from "../scanner/store.ts";
 import { bytes, seconds } from "../signal/format.ts";
 import { bitRate } from "../status/format.ts";
-import { Panel, PanelHeading, Tile } from "./ui.tsx";
+import { HistoryPanel } from "./HistoryPanel.tsx";
+import { Panel, PanelHeading, Table, Tile } from "./ui.tsx";
 
 const duration = (ms: number) => seconds(ms / 1000);
-
-function Table(props: { heads: readonly string[]; rows: readonly { key: string | number; cells: readonly ReactNode[] }[] }) {
-  return (
-    <div className="overflow-x-auto">
-      <table className="w-full border-collapse text-left text-[13px]">
-        <thead>
-          <tr className="text-xs text-zinc-400">
-            {props.heads.map((head) => (
-              <th key={head} scope="col" className="whitespace-nowrap py-1.5 pr-5 font-medium">
-                {head}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {props.rows.map((row) => (
-            <tr key={row.key} className="border-t border-line">
-              {row.cells.map((cell, index) => (
-                <td key={props.heads[index]} className={`whitespace-nowrap py-2 pr-5 ${index === 0 ? "font-semibold" : "font-mono text-zinc-300"}`}>
-                  {cell}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
 
 export function StatusScreen(props: { store: ScannerStore }) {
   const { gateway: feed, session, connected } = props.store;
@@ -86,6 +57,7 @@ export function StatusScreen(props: { store: ScannerStore }) {
           }))}
         />
       </Panel>
+      <HistoryPanel feed={feed} now={props.store.now()} />
       <Panel label="Since the server started">
         <PanelHeading title="Since the server started" note={`${duration(status.uptime_ms)} ago. A restart sets these back to zero.`} />
         <div className="mb-3 flex flex-wrap gap-2">

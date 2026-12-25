@@ -8,7 +8,7 @@
 // `scanner` and `audio` whenever `onChange` fires, and calls the actions.
 
 import { AUDIO_FRAME_MS } from "@trunker/protocol";
-import type { AudioPacket, Event, GatewayStatus, Hello, Message } from "@trunker/protocol";
+import type { AudioPacket, Event, GatewayHistory, GatewayStatus, Hello, Message } from "@trunker/protocol";
 
 import { ScannerAudio } from "../audio/scanner-audio.ts";
 import type { ScannerAudioOptions } from "../audio/scanner-audio.ts";
@@ -71,6 +71,8 @@ export type ScannerSessionOptions = {
   onOtherRenumbered?: (ids: Renumbered) => void;
   /** An answer to `gateway_status_get`; null when the server has none for this user. */
   onGatewayStatus?: (status: GatewayStatus | null) => void;
+  /** An answer to `gateway_history_get`. */
+  onGatewayHistory?: (history: GatewayHistory) => void;
   /** The user signed out in another tab of this browser: sign this one out too. */
   onSignedOutElsewhere?: () => void;
   /** The local clock in epoch ms; `Date.now` by default. */
@@ -327,6 +329,8 @@ export class ScannerSession {
       if (this.scanner.libraryReady) this.#release();
     } else if (event.type === "gateway_status") {
       return this.#options.onGatewayStatus?.(event);
+    } else if (event.type === "gateway_history") {
+      return this.#options.onGatewayHistory?.(event);
     } else if (event.type === "unsupported" && event.command === "gateway_status_get") {
       return this.#options.onGatewayStatus?.(null);
     } else if (event.type === "profile" || event.type === "profile_saved" || event.type === "profile_failed" || event.type === "unsupported") {

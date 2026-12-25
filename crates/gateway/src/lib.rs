@@ -25,8 +25,9 @@
 //! ([`profiles`]); otherwise they are `unsupported`. Calls and audio never
 //! depend on the database.
 //!
-//! An admin can ask who is connected and what is sent (`usage`): counted in
-//! memory since the start, and written nowhere.
+//! An admin can ask who is connected and what is sent (`usage`), and for
+//! the last day's counts (`history`): kept in memory, and written nowhere.
+//! [`metrics`] gives the totals to Prometheus.
 //!
 //! **LAN only.** There is no TLS and there are no connection limits yet
 //! (#259), so the gateway listens only on loopback or LAN addresses and
@@ -40,7 +41,9 @@ pub mod app;
 pub mod auth;
 pub mod book;
 pub mod content;
+mod history;
 pub mod http;
+pub mod metrics;
 pub mod profiles;
 pub mod server;
 pub mod session;

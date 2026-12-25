@@ -87,12 +87,16 @@ export class ScannerStore {
       },
       onOtherRenumbered: (ids) => this.#renumbered(ids),
       onGatewayStatus: (status) => this.gateway.take(status),
+      onGatewayHistory: (history) => this.gateway.takeHistory(history),
       ...(options.tokens === undefined ? {} : { tokens: options.tokens }),
       ...(options.onSignedOutElsewhere === undefined ? {} : { onSignedOutElsewhere: options.onSignedOutElsewhere }),
       ...options.session,
     });
     this.gateway = new StatusFeed({
-      send: () => this.session.connection.ready && this.session.connection.send({ type: "gateway_status_get" }),
+      send: (type) => {
+        if (this.session.connection.ready) this.session.connection.send({ type });
+      },
+      now: this.#now,
       onChange: () => this.#changed(),
       ...(options.session?.timers === undefined ? {} : { timers: options.session.timers }),
     });

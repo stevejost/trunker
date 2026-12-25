@@ -185,6 +185,25 @@ pub struct GatewayStatus {
     pub usage: Vec<UsageStatus>,
 }
 
+/// How many clients a gateway had, and what it sent, over the last day or
+/// since it started: a sample every `step_ms`, oldest first, in lists of
+/// one length. Counts only, kept in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct GatewayHistory {
+    /// Time from one sample to the next, in milliseconds.
+    pub step_ms: u64,
+    /// How long ago the last one was taken, in milliseconds.
+    pub age_ms: u64,
+    /// Signed-in clients at each sample.
+    pub connections: Vec<u32>,
+    /// Of those, the ones subscribed to audio.
+    pub audio: Vec<u32>,
+    /// Sent in the step before each sample, in bytes as in
+    /// [`GatewayStatus`].
+    pub sent_bytes: Vec<u64>,
+}
+
 /// The receiver linked to a gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -382,6 +401,13 @@ mod tests {
             Event::UserFailed {
                 reason: "only an admin can do this".into(),
             },
+            Event::GatewayHistory(GatewayHistory {
+                step_ms: 60_000,
+                age_ms: 0,
+                connections: vec![],
+                audio: vec![],
+                sent_bytes: vec![],
+            }),
             Event::GatewayStatus(GatewayStatus {
                 user: None,
                 uptime_ms: 5_000,
@@ -415,6 +441,7 @@ mod tests {
             Command::ProfileGet,
             Command::UsersGet,
             Command::GatewayStatusGet,
+            Command::GatewayHistoryGet,
             Command::UserName {
                 user: "user-1".into(),
                 name: "Kitchen".into(),
