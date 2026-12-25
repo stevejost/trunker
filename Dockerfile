@@ -9,7 +9,16 @@ FROM node:24-trixie-slim AS app
 WORKDIR /src/clients
 RUN npm install --global pnpm@12.16.1
 COPY clients .
+# Reports errors to this Sentry project, when given one, as this version.
+ARG SENTRY_DSN=""
+ARG SENTRY_RELEASE=""
 RUN pnpm install --frozen-lockfile && pnpm --filter @trunker/scanner-web build
+# Source maps are for Sentry, not for the image.
+RUN cp -r apps/scanner-web/dist /with-maps && find apps/scanner-web/dist -name '*.map' -delete
+
+# `docker build --target source-maps --output DIR .` gets them out to upload.
+FROM scratch AS source-maps
+COPY --from=app /with-maps /
 
 FROM rust:1-trixie AS gateway
 WORKDIR /src

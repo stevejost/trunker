@@ -6,6 +6,7 @@
 // which is what p25's same-origin check compares, so neither is
 // rewritten.
 
+import { sentryVitePlugin } from "@sentry/bundler-plugins/vite";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
@@ -16,9 +17,20 @@ const BASE = "/app/";
 /** The p25 --web address the dev server forwards /wire to. */
 const ENGINE = process.env["TRUNKER_WEB"] ?? "127.0.0.1:8080";
 
+/** The Sentry project the page reports errors to; without one it holds no Sentry at all. */
+const SENTRY_DSN = process.env["SENTRY_DSN"] ?? "";
+const RELEASE = process.env["SENTRY_RELEASE"] ?? "";
+
+/**
+ * Marks each file and its source map with an ID by which Sentry pairs
+ * them. The maps are uploaded apart from the build, which needs no token.
+ */
+const markFiles = () => sentryVitePlugin({ telemetry: false, sourcemaps: { disable: "disable-upload" }, release: { create: false, inject: false } });
+
 export default defineConfig({
   base: BASE,
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), ...(SENTRY_DSN === "" ? [] : [markFiles()])],
+  define: { __SENTRY_DSN__: JSON.stringify(SENTRY_DSN), __RELEASE__: JSON.stringify(RELEASE) },
   server: {
     proxy: {
       "/wire": { target: `ws://${ENGINE}`, ws: true },
@@ -28,5 +40,7 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    // Beside the files but not named in them: not for the server to serve.
+    sourcemap: SENTRY_DSN === "" ? false : "hidden",
   },
 });
