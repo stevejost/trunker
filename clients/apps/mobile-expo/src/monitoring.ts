@@ -5,12 +5,15 @@
 // types: no request bodies, headers, console lines or touches, no replay
 // and no screenshots.
 
-import { breadcrumbsIntegration, captureException, init, setUser } from "@sentry/react-native";
+import { breadcrumbsIntegration, captureException, init, reactNavigationIntegration, setUser } from "@sentry/react-native";
 
 import type { ScannerStore } from "@trunker/scanner-web/scanner/store.ts";
 
 /** Metro puts the value in where it is named in full. */
 const dsn = process.env["EXPO_PUBLIC_SENTRY_DSN"] ?? "";
+
+/** Times each screen. The SDK's own link to Expo Router does not know version 58, so followScreens makes it. */
+const navigation = reactNavigationIntegration();
 
 if (dsn !== "") {
   init({
@@ -19,11 +22,16 @@ if (dsn !== "") {
     sendDefaultPii: false,
     // The one part of it that is wanted: the address a report comes from.
     _metadata: { sdk: { settings: { infer_ip: "auto" } } },
-    integrations: (defaults) => [...defaults.filter(({ name }) => name !== "Breadcrumbs"), breadcrumbsIntegration({ console: false, dom: false })],
+    integrations: (defaults) => [...defaults.filter(({ name }) => name !== "Breadcrumbs"), breadcrumbsIntegration({ console: false, dom: false }), navigation],
     tracesSampleRate: 1, // a few users
     tracePropagationTargets: [], // the sign-in provider gets no headers it does not know
     enableStallTracking: false, // a timer that never rests, for an app that plays for hours
   });
+}
+
+/** Follow the screens of the router whose container `ref` is. */
+export function followScreens(ref: unknown): void {
+  if (dsn !== "") navigation.registerNavigationContainer(ref);
 }
 
 /** Report an error that was dealt with. */

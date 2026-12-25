@@ -1,7 +1,7 @@
 // The whole app: the first run's screens, then the three tabs in the
 // phone's own tab bar.
 
-import { DarkTheme, ThemeProvider } from "expo-router";
+import { DarkTheme, ThemeProvider, useNavigationContainerRef } from "expo-router";
 import type { ErrorBoundaryProps } from "expo-router";
 import { NativeTabs } from "expo-router/native-tabs";
 import { StatusBar } from "expo-status-bar";
@@ -9,7 +9,7 @@ import { useEffect, useSyncExternalStore } from "react";
 
 import { begin, build, siteStore } from "../app-site.ts";
 import { Clerk } from "../clerk.tsx";
-import { report } from "../monitoring.ts";
+import { followScreens, report } from "../monitoring.ts";
 import type { RunningSite } from "../site.ts";
 import { ConnectingScreen } from "../start/ConnectingScreen.tsx";
 import { FailedScreen } from "../start/FailedScreen.tsx";
@@ -29,6 +29,8 @@ export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
 export default function RootLayout() {
   const stage = useSyncExternalStore(siteStore.subscribe, siteStore.getSnapshot);
   useEffect(begin, []);
+  const router = useNavigationContainerRef();
+  useEffect(() => followScreens(router), [router]);
   const site = stage.at === "running" ? stage.site : null;
   return (
     <ThemeProvider value={THEME}>
