@@ -54,6 +54,10 @@ docker build -t trunker-gateway .
 - It runs as user 65532, needs no writable files and no capabilities, and
   serves the app by itself. Every other option goes after the image name.
 - `TRUNKER_ENGINE_CREDENTIAL` and `TRUNKER_DATABASE_URL` carry the secrets.
+- Errors in the page can go to a [Sentry](https://sentry.io) project of your
+  own: `--build-arg SENTRY_DSN=… --build-arg SENTRY_RELEASE=…`. Without them
+  the page holds no Sentry. What a report holds is in
+  `clients/apps/scanner-web/README.md`.
 - It must listen on the container's own address, as `0.0.0.0` is refused: in
   Kubernetes `--listen=$(POD_IP):7360`, with `POD_IP` from
   `status.podIP`; in Docker a fixed `--ip` on a network of your own.
