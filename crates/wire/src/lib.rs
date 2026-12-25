@@ -71,6 +71,7 @@ pub use message::{
 };
 pub use service::{
     InvestigateInfo, InvestigateReply, Profile, Role, SystemInfo, TalkgroupInfo, Talkgroups,
+    UserInfo,
 };
 pub use signal::{
     C4FM_LEVEL_UNIT, CONSTELLATION_UNIT, ChannelRole, ChannelRow, CompareSide,

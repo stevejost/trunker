@@ -457,6 +457,10 @@ fn handle_event(
             | Event::Profile(_)
             | Event::ProfileSaved { .. }
             | Event::ProfileFailed { .. }
+            | Event::Users { .. }
+            | Event::UserProfile { .. }
+            | Event::UserProfileSaved { .. }
+            | Event::UserFailed { .. }
             | Event::Unknown,
         ) => {}
         Err(error) => tracing::warn!(%error, "ignoring malformed event"),

@@ -1,6 +1,6 @@
 // The Library screen, laid out as the Library board: scan lists on the
 // left, the picked list or department in the middle, departments on the
-// right. Edits apply at once, to what plays too.
+// right. Edits are a draft: they play once saved.
 
 import { useEffect, useMemo } from "react";
 
@@ -10,11 +10,12 @@ import type { Library, ScanList } from "@trunker/client-core";
 import { talkgroupRows } from "../../library/view.ts";
 import type { Picked, TalkgroupRow } from "../../library/view.ts";
 import type { ScannerStore } from "../../scanner/store.ts";
-import { avoidRows, isNever, scanListRows } from "../../scanner/view.ts";
-import { Chevron, RemoveButton, SMALL } from "../scanner/bits.tsx";
+import { isNever, scanListRows } from "../../scanner/view.ts";
+import { Chevron, RemoveButton, SECONDARY, SMALL } from "../scanner/bits.tsx";
 import { DepartmentEditor } from "./DepartmentEditor.tsx";
 import { ListEditor } from "./ListEditor.tsx";
 import { Backup } from "./Backup.tsx";
+import { WhoseLibrary, libraryState } from "./WhoseLibrary.tsx";
 import { PANEL } from "./parts.tsx";
 
 const ROW = "flex w-full min-w-0 items-start gap-2 rounded-[10px] border px-2.5 py-2 text-left";
@@ -22,9 +23,9 @@ const rowStyle = (picked: boolean) => `${ROW} ${picked ? "border-zinc-600 bg-lin
 
 /** The rows, made again only when something in them may have changed: the page renders on every call event. */
 function useRows(store: ScannerStore): TalkgroupRow[] {
-  const { scanner } = store.session;
+  const { draft, libraryScanner: scanner } = store;
   const never = Object.keys(scanner.settings.avoids).filter((talkgroup) => isNever(scanner, Number(talkgroup))).join();
-  return useMemo(() => talkgroupRows(scanner), [scanner, scanner.library, scanner.talkgroups, scanner.talkgroups.size, never]);
+  return useMemo(() => talkgroupRows(scanner, draft), [scanner, draft, scanner.library, scanner.talkgroups, scanner.talkgroups.size, never]);
 }
 
 /** Up and down buttons for a row the user orders. */
@@ -44,10 +45,9 @@ function Order(props: { name: string; first: boolean; last: boolean; onMove: (by
 
 function Lists(props: { store: ScannerStore; picked: Picked; pick: (picked: Picked) => void; change: (change: (library: Library) => Library) => void }) {
   const { store, picked, pick } = props;
-  const { scanner } = store.session;
-  const rows = scanListRows(scanner);
+  const rows = scanListRows(store.libraryScanner, store.library);
   const add = () => {
-    const { library, id } = addList(scanner.library, "New scan list");
+    const { library, id } = addList(store.library, "New scan list");
     props.change(() => library);
     pick({ kind: "list", id });
   };
@@ -81,7 +81,7 @@ function Lists(props: { store: ScannerStore; picked: Picked; pick: (picked: Pick
             <span className="min-w-0 flex-1">
               <span className="block font-semibold">
                 Everything
-                {scanner.library.everything && <span className="ml-2 text-[11px] font-semibold text-[#4ADE80]">ON</span>}
+                {store.library.everything && <span className="ml-2 text-[11px] font-semibold text-[#4ADE80]">ON</span>}
               </span>
               <span className="block text-xs text-zinc-400">Every call, unknown talkgroups included</span>
             </span>
@@ -92,9 +92,8 @@ function Lists(props: { store: ScannerStore; picked: Picked; pick: (picked: Pick
   );
 }
 
-function NeverListen(props: { store: ScannerStore }) {
-  const { store } = props;
-  const { never } = avoidRows(store.session.scanner, store.now());
+function NeverListen(props: { rows: readonly TalkgroupRow[]; onListen: (talkgroup: number) => void }) {
+  const never = props.rows.filter((row) => row.never);
   return (
     <section aria-label="Never listen" className={PANEL}>
       <h2 className="m-0 text-[15px] font-semibold">Never listen</h2>
@@ -103,7 +102,7 @@ function NeverListen(props: { store: ScannerStore }) {
       {never.map((row) => (
         <div key={row.talkgroup} className="flex items-center gap-2 border-t border-line py-1.5">
           <span className="min-w-0 flex-1">{row.name}</span>
-          <RemoveButton label={`Listen to ${row.name} again`} onClick={() => store.act((now) => store.session.scanner.unavoid(row.talkgroup, now))} />
+          <RemoveButton label={`Listen to ${row.name} again`} onClick={() => props.onListen(row.talkgroup)} />
         </div>
       ))}
     </section>
@@ -162,34 +161,73 @@ function Everything(props: { on: boolean; onToggle: () => void }) {
   );
 }
 
+/** What the user's edits wait for: always in sight, so that Save is never looked for. */
+function SaveBar(props: { store: ScannerStore }) {
+  const { store } = props;
+  const { text, alert, canSave, canCancel } = libraryState(store);
+  return (
+    <div className="sticky bottom-0 z-10 mt-auto border-t border-line bg-page/95 px-6 py-3">
+      <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-end gap-2.5">
+        <span role="status" className={`mr-auto text-[13px] ${alert ? "font-semibold text-[#FBBF24]" : "text-zinc-400"}`}>
+          {text}
+        </span>
+        <button type="button" disabled={!canCancel} onClick={store.discardLibrary} aria-label="Cancel changes" className={SECONDARY}>
+          Cancel
+        </button>
+        <button type="button" disabled={!canSave} onClick={store.saveLibrary} className="rounded-[10px] border border-zinc-50 bg-zinc-50 px-5 py-[9px] font-semibold text-zinc-950 disabled:opacity-45">
+          Save
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function LibraryScreen(props: { store: ScannerStore }) {
   const { store } = props;
-  const { scanner } = store.session;
-  const { library } = scanner;
+  const { library, other, pick, showLibraryOf, editLibrary: change } = store;
   const rows = useRows(store);
-  const { pick } = store;
-  useEffect(() => () => pick(null), [pick]); // the next visit starts at the first list
-  const change = (edit: (library: Library) => Library) => store.act((now) => scanner.changeLibrary(edit, now));
+  useEffect(() => () => showLibraryOf(null), [showLibraryOf]); // the next visit starts at the first list of the user's own
+  const unsaved = store.libraryUnsaved;
+  useEffect(() => {
+    if (!unsaved) return;
+    const ask = (event: BeforeUnloadEvent) => event.preventDefault(); // the browser asks before the tab closes
+    window.addEventListener("beforeunload", ask);
+    return () => window.removeEventListener("beforeunload", ask);
+  }, [unsaved]);
 
   const first: Picked = library.lists[0] === undefined ? { kind: "everything" } : { kind: "list", id: library.lists[0].id };
   const picked = store.picked ?? first;
   const list: ScanList | undefined = picked.kind === "list" ? library.lists.find((other) => other.id === picked.id) : undefined;
   const department = picked.kind === "department" ? library.departments.find((other) => other.id === picked.id) : undefined;
+  if (other !== null && other.stored === null) {
+    return (
+      <>
+        <WhoseLibrary store={store} />
+        <p role="status" className="mx-auto w-full max-w-[1440px] px-6 py-5 text-zinc-400">
+          {other.state.at === "failed" ? `This library could not be read: ${other.state.reason}.` : "Loading…"}
+        </p>
+      </>
+    );
+  }
   return (
-    <div className="mx-auto box-border flex max-w-[1440px] flex-wrap items-start gap-5 px-6 py-5">
-      <div className="flex max-w-[340px] min-w-0 flex-[1_1_280px] flex-col gap-3">
-        <Lists store={store} picked={picked} pick={pick} change={change} />
-        <NeverListen store={store} />
-        <Backup store={store} change={change} />
+    <>
+      <WhoseLibrary store={store} />
+      <div className="mx-auto box-border flex w-full max-w-[1440px] flex-wrap items-start gap-5 px-6 py-5">
+        <div className="flex max-w-[340px] min-w-0 flex-[1_1_280px] flex-col gap-3">
+          <Lists store={store} picked={picked} pick={pick} change={change} />
+          <NeverListen rows={rows} onListen={(talkgroup) => store.editNever(talkgroup, false)} />
+          {other === null && <Backup store={store} change={change} />}
+        </div>
+        <main className="min-w-0 flex-[999_1_520px]">
+          {list !== undefined && <ListEditor key={list.id} store={store} list={list} rows={rows} pick={pick} />}
+          {department !== undefined && <DepartmentEditor key={department.id} department={department} library={library} rows={rows} change={change} pick={pick} />}
+          {list === undefined && department === undefined && <Everything on={library.everything} onToggle={() => change((now) => ({ ...now, everything: !now.everything }))} />}
+        </main>
+        <div className="max-w-[360px] min-w-0 flex-[1_1_280px]">
+          <Departments library={library} rows={rows} picked={picked} pick={pick} change={change} />
+        </div>
       </div>
-      <main className="min-w-0 flex-[999_1_520px]">
-        {list !== undefined && <ListEditor key={list.id} store={store} list={list} rows={rows} change={change} pick={pick} />}
-        {department !== undefined && <DepartmentEditor key={department.id} department={department} library={library} rows={rows} change={change} pick={pick} />}
-        {list === undefined && department === undefined && <Everything on={library.everything} onToggle={() => store.act((now) => scanner.setEverything(!library.everything, now))} />}
-      </main>
-      <div className="max-w-[360px] min-w-0 flex-[1_1_280px]">
-        <Departments library={library} rows={rows} picked={picked} pick={pick} change={change} />
-      </div>
-    </div>
+      <SaveBar store={store} />
+    </>
   );
 }

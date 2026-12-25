@@ -48,7 +48,11 @@ pub fn for_listener(event: &Event) -> Option<Event> {
         | Event::AuthExpired
         | Event::Profile(_)
         | Event::ProfileSaved { .. }
-        | Event::ProfileFailed { .. } => {}
+        | Event::ProfileFailed { .. }
+        | Event::Users { .. }
+        | Event::UserProfile { .. }
+        | Event::UserProfileSaved { .. }
+        | Event::UserFailed { .. } => {}
         Event::Unknown => return None,
     }
     Some(event)

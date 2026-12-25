@@ -4,7 +4,7 @@
 // it chooses every order, and what a dropped connection swallows. Synthetic
 // users, talkgroups and names only.
 
-import type { Command, Event, TalkgroupInfo } from "@trunker/protocol";
+import type { Command, Event, Role, TalkgroupInfo } from "@trunker/protocol";
 
 import { MemoryStorage, SILENCE_TIMEOUT_MS, ScannerSession, followingSettings } from "../src/index.ts";
 import type { KeyValueStorage, SystemSettings } from "../src/index.ts";
@@ -71,7 +71,30 @@ export class FakeGateway {
     if (profile !== undefined) this.profiles.set("user-1", profile);
   }
 
+  /** The names an admin gave users. */
+  readonly names = new Map<string, string>();
+
+  /** What an admin asks about other users. */
+  #admin(device: Device, command: Command): Event | null {
+    if (command.type === "user_name") this.names.set(command.user, command.name);
+    if (command.type === "users_get" || command.type === "user_name") {
+      const users = [...new Set([...this.devices.map(({ user }) => user), ...this.profiles.keys()])].filter((user) => user !== device.user);
+      return { type: "users", users: users.map((user) => ({ user, ...(this.names.get(user) ? { name: this.names.get(user)! } : {}) })) };
+    }
+    if (command.type === "user_profile_put" && command.base_version === this.profile(command.user).version) {
+      this.store(command.settings, command.user);
+      return { type: "user_profile_saved", user: command.user, version: this.profile(command.user).version };
+    }
+    if (command.type === "user_profile_get" || command.type === "user_profile_put") return { type: "user_profile", user: command.user, ...this.profile(command.user) };
+    return null;
+  }
+
   handle(device: Device, command: Command): void {
+    if (command.type.startsWith("user")) {
+      const answer = device.role === "admin" ? (this.instead?.(command) ?? this.#admin(device, command)) : { type: "user_failed" as const, reason: "only an admin can do this" };
+      if (answer !== null) device.inbox.push(answer);
+      return;
+    }
     if (command.type !== "profile_get" && command.type !== "profile_put") return;
     if (command.type === "profile_put") this.puts.push(command);
     if (this.instead !== null) return void device.inbox.push(this.instead(command));
@@ -114,6 +137,7 @@ let pages = 0;
 export class Device {
   readonly session: ScannerSession;
   readonly user: string;
+  role: Role = "listener";
   readonly server = new FakeServer([{ name: SYSTEM }]);
   /** Events the gateway sent, on their way. */
   inbox: Event[] = [];
@@ -123,6 +147,8 @@ export class Device {
   /** Whether the page was told that the user signed out in another tab. */
   signedOutElsewhere = false;
   readonly renumbered: [string, string][] = [];
+  /** The same, in the library of another user. */
+  readonly otherRenumbered: [string, string][] = [];
   readonly #gateway: FakeGateway;
   readonly #browser: Browser;
   /** The latest socket's commands already taken. */
@@ -147,6 +173,7 @@ export class Device {
         this.signedOutElsewhere = true;
       },
       onRenumbered: (ids) => this.renumbered.push(...ids),
+      onOtherRenumbered: (ids) => this.otherRenumbered.push(...ids),
     });
     gateway.devices.push(this);
     browser.tabs.push(this);
@@ -173,7 +200,7 @@ export class Device {
     this.#taken = 0;
     this.server.accept();
     this.signedIn = true;
-    this.server.send({ type: "signed_in", role: "listener" });
+    this.server.send({ type: "signed_in", role: this.role });
     if (table !== null) this.sendTable(table);
   }
 

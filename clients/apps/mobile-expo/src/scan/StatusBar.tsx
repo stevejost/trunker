@@ -1,5 +1,5 @@
-// The top of the Scanner tab: the system and its connection, mute and
-// volume; under them the strips for an emergency, audio that is off and a
+// The top of the Scanner tab: the system and its connection, stop,
+// mute and volume; under them the strips for an emergency, audio that is off and a
 // lost connection.
 
 import Slider from "@react-native-community/slider";
@@ -45,6 +45,7 @@ export function StatusBar({ store }: { store: ScannerStore }) {
           </Say>
         </View>
       </View>
+      {store.output.running && <IconButton icon="stop" label="Stop listening" colour={COLOUR.text} onPress={() => store.stopAudio()} />}
       <IconButton icon={muted ? "muted" : "sound"} label="Mute all audio" on={muted} colour={muted ? COLOUR.danger : COLOUR.text} onPress={() => store.toggleMuted()} />
       <Slider
         accessibilityLabel="Volume"
@@ -125,10 +126,10 @@ export function ConnectionStrip({ store }: { store: ScannerStore }) {
 
 const styles = StyleSheet.create({
   bar: { flexDirection: "row", alignItems: "center", paddingLeft: 16, paddingRight: 8, minHeight: 60, backgroundColor: COLOUR.bar, borderBottomWidth: 1, borderBottomColor: COLOUR.line },
-  system: { flex: 1, minWidth: 0 },
+  system: { flex: 1, minWidth: 140 },
   state: { flexDirection: "row", alignItems: "center", gap: 6 },
   dot: { width: 8, height: 8, borderRadius: 4 },
-  volume: { width: 130, height: 48 },
+  volume: { width: 130, flexShrink: 1, height: 48 }, // gives way on a narrow phone
   strip: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10, paddingHorizontal: 16, paddingVertical: 10, borderBottomWidth: 1 },
   stripText: { flexGrow: 1, flexShrink: 1, flexBasis: 180 },
   stripButtons: { flexDirection: "row", gap: 8 },

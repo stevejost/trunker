@@ -1,26 +1,26 @@
 // The scan list editor: its departments, its types when the talkgroup
 // table gives any, and the talkgroups that makes, each with a tick to
-// leave it out.
+// leave it out, or to pick it for a new list.
 
 import { memo, useCallback, useMemo, useState } from "react";
 
-import { OTHER_DEPARTMENT, copyList, departmentName, removeList, updateList } from "@trunker/client-core";
+import { OTHER_DEPARTMENT, copyList, departmentName, enableList, removeList, splitList, updateList } from "@trunker/client-core";
 import type { Library, ScanList } from "@trunker/client-core";
 
-import { filterRows, listRows, listSentence, tableTypes, toggled } from "../../library/view.ts";
+import { count, filterRows, listRows, listSentence, tableTypes, toggled } from "../../library/view.ts";
 import type { Picked, TalkgroupRow } from "../../library/view.ts";
 import type { ScannerStore } from "../../scanner/store.ts";
-import { SMALL } from "../scanner/bits.tsx";
+import { SECONDARY, SMALL } from "../scanner/bits.tsx";
 import { CELL, Chip, HEAD, INPUT, NameField, PANEL, TableBox, TalkgroupName } from "./parts.tsx";
 
 /** The list's talkgroups. Memoised: the page renders on every call event, and a list may hold hundreds. */
-const Talkgroups = memo(function Talkgroups(props: { rows: readonly TalkgroupRow[]; list: ScanList; library: Library; onToggle: (talkgroup: number) => void; onNever: (talkgroup: number, never: boolean) => void }) {
-  const { list, library } = props;
+const Talkgroups = memo(function Talkgroups(props: { rows: readonly TalkgroupRow[]; list: ScanList; library: Library; splitting: ReadonlySet<number> | null; onToggle: (talkgroup: number) => void; onNever: (talkgroup: number, never: boolean) => void }) {
+  const { list, library, splitting } = props;
   return (
     <table className="w-full border-separate border-spacing-0 text-[13px]">
       <thead>
         <tr>
-          <th className={HEAD}>In list</th>
+          <th className={HEAD}>{splitting === null ? "In list" : "Move"}</th>
           <th className={HEAD}>TG</th>
           <th className={HEAD}>Talkgroup</th>
           <th className={HEAD}>Department</th>
@@ -35,7 +35,7 @@ const Talkgroups = memo(function Talkgroups(props: { rows: readonly TalkgroupRow
           return (
             <tr key={row.talkgroup} className={on ? "" : "text-zinc-500"}>
               <td className={CELL}>
-                <input type="checkbox" checked={on} disabled={row.never} onChange={() => props.onToggle(row.talkgroup)} aria-label={`Include ${row.name} in this list`} className="h-4 w-4 accent-zinc-50" />
+                <input type="checkbox" checked={splitting === null ? on : splitting.has(row.talkgroup)} disabled={splitting === null && row.never} onChange={() => props.onToggle(row.talkgroup)} aria-label={splitting === null ? `Include ${row.name} in this list` : `Move ${row.name} to the new list`} className="h-4 w-4 accent-zinc-50" />
               </td>
               <td className={`${CELL} font-mono text-xs`}>{row.talkgroup}</td>
               <td className={CELL}>
@@ -58,22 +58,30 @@ const Talkgroups = memo(function Talkgroups(props: { rows: readonly TalkgroupRow
   );
 });
 
-export function ListEditor(props: { store: ScannerStore; list: ScanList; rows: readonly TalkgroupRow[]; change: (change: (library: Library) => Library) => void; pick: (picked: Picked) => void }) {
-  const { store, list, rows, change } = props;
-  const { scanner } = store.session;
-  const { library } = scanner;
+export function ListEditor(props: { store: ScannerStore; list: ScanList; rows: readonly TalkgroupRow[]; pick: (picked: Picked) => void }) {
+  const { store, list, rows } = props;
+  const { library, editLibrary: change, editNever } = store;
   const [filter, setFilter] = useState("");
   const [removing, setRemoving] = useState(false);
+  /** The talkgroups picked for a new list; null while none is being made. */
+  const [splitting, setSplitting] = useState<ReadonlySet<number> | null>(null);
   const matched = useMemo(() => listRows(library, list, rows), [library, list, rows]);
   const shown = useMemo(() => filterRows(matched, filter), [matched, filter]);
   const types = useMemo(() => [...new Set([...tableTypes(rows), ...list.types])], [rows, list.types]);
   const id = list.id;
   const onToggle = useCallback(
-    (talkgroup: number) =>
-      store.act((now) => scanner.changeLibrary((current) => updateList(current, id, { out: toggled(current.lists.find((other) => other.id === id)?.out ?? [], talkgroup) }), now)),
-    [store, scanner, id],
+    (talkgroup: number) => change((current) => updateList(current, id, { out: toggled(current.lists.find((other) => other.id === id)?.out ?? [], talkgroup) })),
+    [change, id],
   );
-  const onNever = useCallback((talkgroup: number, never: boolean) => store.act((now) => (never ? scanner.avoid(talkgroup, "always", now) : scanner.unavoid(talkgroup, now))), [store, scanner]);
+  const onPick = useCallback((talkgroup: number) => setSplitting((before) => new Set(toggled([...(before ?? [])], talkgroup))), []);
+  const moving = splitting === null ? [] : matched.filter((row) => splitting.has(row.talkgroup)).map((row) => row.talkgroup);
+  const allShown = shown.length > 0 && shown.every((row) => splitting?.has(row.talkgroup));
+  const pickShown = () => setSplitting(new Set(allShown ? moving.filter((talkgroup) => !shown.some((row) => row.talkgroup === talkgroup)) : [...moving, ...shown.map((row) => row.talkgroup)]));
+  const split = () => {
+    const made = splitList(library, id, moving, matched, `${list.name} (split)`);
+    change(() => made.library);
+    props.pick({ kind: "list", id: made.id });
+  };
   const copy = () => {
     const copied = copyList(library, id);
     change(() => copied.library);
@@ -88,7 +96,7 @@ export function ListEditor(props: { store: ScannerStore; list: ScanList; rows: r
     <section aria-label={`Scan list ${list.name}`} className={PANEL}>
       <div className="flex flex-wrap items-center gap-2">
         <NameField label="Scan list name" name={list.name} onChange={(name) => change((current) => updateList(current, id, { name }))} />
-        <button type="button" aria-pressed={list.enabled} onClick={() => store.act((now) => scanner.setListEnabled(id, !list.enabled, now))} className={SMALL}>
+        <button type="button" aria-pressed={list.enabled} onClick={() => change((current) => enableList(current, id, !list.enabled))} className={SMALL}>
           {list.enabled ? "Turn off" : "Turn on"}
         </button>
         <button type="button" onClick={copy} title="Start a wider or narrower list from this one" className={SMALL}>
@@ -131,8 +139,31 @@ export function ListEditor(props: { store: ScannerStore; list: ScanList; rows: r
       {matched.length > 0 && (
         <>
           <input type="search" value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Find a talkgroup in this list" aria-label="Find a talkgroup in this list" className={`${INPUT} mt-3 box-border w-full`} />
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            {splitting === null ? (
+              <button type="button" onClick={() => setSplitting(new Set())} className={SMALL}>
+                Split into a new list…
+              </button>
+            ) : (
+              <>
+                <span className="text-xs text-zinc-400" role="status">
+                  {moving.length === 0 ? "Tick the talkgroups to move to a new list" : `${moving.length} of ${matched.length} picked`}
+                </span>
+                <span className="flex-1" />
+                <button type="button" disabled={shown.length === 0} onClick={pickShown} className={SMALL}>
+                  {allShown ? "Clear" : "Pick"} all {shown.length} shown
+                </button>
+                <button type="button" onClick={() => setSplitting(null)} className={SMALL}>
+                  Don't split
+                </button>
+                <button type="button" disabled={moving.length === 0} onClick={split} title="They leave this list and start a new one" className={SECONDARY}>
+                  Move {count(moving.length, "talkgroup")} to a new list
+                </button>
+              </>
+            )}
+          </div>
           <TableBox>
-            <Talkgroups rows={shown} list={list} library={library} onToggle={onToggle} onNever={onNever} />
+            <Talkgroups rows={shown} list={list} library={library} splitting={splitting} onToggle={splitting === null ? onToggle : onPick} onNever={editNever} />
           </TableBox>
         </>
       )}

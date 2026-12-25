@@ -3,8 +3,10 @@
 
 import { departmentOf, typeOf } from "@trunker/client-core";
 import type { Library, ProfileStatus, ScanList, Scanner } from "@trunker/client-core";
+import type { UserInfo } from "@trunker/protocol";
 
 import { isNever } from "../scanner/view.ts";
+import type { LibraryDraft } from "./draft.ts";
 
 /** What the Library's middle column edits. */
 export type Picked = { kind: "everything" } | { kind: "list" | "department"; id: string };
@@ -39,9 +41,15 @@ export type TalkgroupRow = {
   never: boolean;
 };
 
-/** Every talkgroup of the table, and any other the user placed, by number. */
-export function talkgroupRows(scanner: Scanner): TalkgroupRow[] {
-  const numbers = new Set([...scanner.talkgroups.keys(), ...Object.keys(scanner.library.moved).map(Number)]);
+/** What to call another user: the name an admin gave them, or the end of their id, as the sign-in provider lists it. */
+export function userLabel({ user, name }: UserInfo): string {
+  return name ?? `Unnamed (…${user.slice(-6)})`;
+}
+
+/** Every talkgroup of the table, and any other the user placed, by number; with the edits of `draft`, if any. */
+export function talkgroupRows(scanner: Scanner, draft: Pick<LibraryDraft, "library" | "never"> | null = null): TalkgroupRow[] {
+  const library = draft?.library ?? scanner.library;
+  const numbers = new Set([...scanner.talkgroups.keys(), ...Object.keys(library.moved).map(Number)]);
   return [...numbers]
     .sort((a, b) => a - b)
     .map((talkgroup) => {
@@ -50,9 +58,9 @@ export function talkgroupRows(scanner: Scanner): TalkgroupRow[] {
         talkgroup,
         name: scanner.label(talkgroup),
         description: info?.description.trim() ?? "",
-        department: departmentOf(scanner.library, talkgroup, info),
+        department: departmentOf(library, talkgroup, info),
         type: typeOf(info),
-        never: isNever(scanner, talkgroup),
+        never: draft?.never.get(talkgroup) ?? isNever(scanner, talkgroup),
       };
     });
 }

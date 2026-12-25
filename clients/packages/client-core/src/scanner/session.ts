@@ -19,6 +19,7 @@ import type { Library } from "../library/library.ts";
 import { LIBRARY_PREFIX, loadLibrary, saveLibrary } from "../library/storage.ts";
 import { saveDeviceOnly } from "../profile/device.ts";
 import type { Renumbered } from "../profile/merge.ts";
+import { OtherUsers } from "../profile/others.ts";
 import { followingSettings, sameLibrary } from "../profile/settings.ts";
 import { ProfileSync } from "../profile/sync.ts";
 import type { ProfileStatus } from "../profile/sync.ts";
@@ -63,6 +64,8 @@ export type ScannerSessionOptions = {
   onStatus?: (status: ConnectionStatus) => void;
   /** Lists and departments got new ids, by their old ones (another device had taken those). */
   onRenumbered?: (ids: Renumbered) => void;
+  /** The same, in the open library of another user (see `others`). */
+  onOtherRenumbered?: (ids: Renumbered) => void;
   /** The user signed out in another tab of this browser: sign this one out too. */
   onSignedOutElsewhere?: () => void;
   /** The local clock in epoch ms; `Date.now` by default. */
@@ -88,6 +91,8 @@ export class ScannerSession {
   readonly store = new AudioStore();
   readonly audio: ScannerAudio;
   readonly connection: WireConnection;
+  /** The other users of the server and their libraries, for an admin. */
+  readonly others: OtherUsers;
   /** The system followed, as the last hello named it; null before any hello. */
   systemName: string | null = null;
   readonly #options: ScannerSessionOptions;
@@ -122,6 +127,12 @@ export class ScannerSession {
       ...pick(options, ["createSocket", "timers", "backoff", "random", "tokens"]),
     });
     this.scanner.settings = loadSettings(options.storage, null);
+    this.others = new OtherUsers({
+      now: this.#now,
+      random: options.random ?? Math.random,
+      send: (command) => this.connection.send(command),
+      onRenumbered: (ids) => options.onOtherRenumbered?.(ids),
+    });
   }
 
   /** Connect, and start the scanner's clock. */
@@ -138,6 +149,12 @@ export class ScannerSession {
     this.#tickTimer = null;
     this.#waitTimer = null;
     this.audio.close();
+  }
+
+  /** Open another user's library, for an admin; null goes back to the user's own. */
+  showOther(user: string | null): void {
+    if (this.systemName !== null) this.others.show(user, this.systemName, [...this.scanner.talkgroups.values()]);
+    this.#changed();
   }
 
   /** Run a user action on the scanner (given the local time), then save settings, re-sync audio and render. */
@@ -186,6 +203,7 @@ export class ScannerSession {
     this.#profile?.signedOut();
     this.#profile = null;
     this.#user = null;
+    this.others.close();
     this.systemName = null;
     this.scanner.settings = loadSettings(this.#options.storage, null);
     this.scanner.setSystemLibrary(null);
@@ -254,6 +272,7 @@ export class ScannerSession {
     const name = this.#eventSystem || UNNAMED_SYSTEM;
     const { user } = this.connection;
     if (name !== this.systemName || user !== this.#user) {
+      this.others.close();
       this.systemName = name;
       this.scanner.settings = loadSettings(this.#options.storage, name);
       this.scanner.setSystemLibrary(loadLibrary(this.#options.storage, name));
@@ -308,7 +327,9 @@ export class ScannerSession {
       const active = this.#profile?.active;
       this.#profile?.handleEvent(event);
       if (active && !this.#profile?.active) this.#save(); // the device keeps them, as without signing in
-    } else if (event.type !== "signed_in") {
+    } else if (event.type === "signed_in") {
+      this.others.signedIn(event.role === "admin");
+    } else if (!this.others.handleEvent(event)) {
       // Call events matter; an investigate_reply is answered through
       // WireConnection.investigate, and the rest are not the scanner's.
       if (event.type === "call_start" && !this.#ours(event.system)) return;
@@ -353,6 +374,8 @@ export class ScannerSession {
       this.scanner.resetCalls();
       this.scanner.setInvestigate(null);
       this.#profile?.disconnected();
+      this.others.disconnected();
+      if (status.state === "signed_out") this.others.close();
       this.#held = null;
       void this.audio.endAll(); // what is queued plays out
     }

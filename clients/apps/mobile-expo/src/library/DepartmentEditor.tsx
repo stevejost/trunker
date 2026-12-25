@@ -2,7 +2,7 @@
 // talkgroups, merge it into another.
 
 import { useMemo, useState } from "react";
-import { StyleSheet, View } from "react-native";
+import { Alert, StyleSheet, View } from "react-native";
 
 import { DEPARTMENT_SERVICES, canRemoveDepartment, mergeDepartment, moveTalkgroups, removeDepartment, splitDepartment, updateDepartment } from "@trunker/client-core";
 import type { Department } from "@trunker/client-core";
@@ -14,13 +14,12 @@ import { SERVICE_LABEL } from "@trunker/scanner-web/scanner/view.ts";
 import { Button, Chip, Field, Panel, Say, Sheet, SheetRow } from "../ui/kit.tsx";
 import { NameField } from "./NameField.tsx";
 import { TalkgroupTable, TickRow } from "./TalkgroupTable.tsx";
-import { changeOf, useRows } from "./use-library.ts";
+import { useRows } from "./use-library.ts";
 
-/** `onGone`: the department was deleted. */
-export function DepartmentEditor({ store, department, onGone }: { store: ScannerStore; department: Department; onGone: () => void }) {
-  const { library } = store.session.scanner;
+/** `onSave`: save the edits and go back. */
+export function DepartmentEditor({ store, department, onSave }: { store: ScannerStore; department: Department; onSave: () => void }) {
+  const { library, editLibrary: change } = store;
   const { id, name } = department;
-  const change = changeOf(store);
   const rows = useRows(store);
   const [filter, setFilter] = useState("");
   const [ticked, setTicked] = useState<readonly number[]>([]);
@@ -52,10 +51,11 @@ export function DepartmentEditor({ store, department, onGone }: { store: Scanner
     change(() => made.library);
     store.pick({ kind: "department", id: made.id });
   };
-  const remove = () => {
-    onGone();
-    change((current) => removeDepartment(current, id));
-  };
+  const remove = () =>
+    Alert.alert("Delete this department?", `${name} is empty.${store.draft === null ? "" : " Your other changes are saved too."}`, [
+      { text: "Keep it", style: "cancel" },
+      { text: "Delete", style: "destructive", onPress: () => (change((current) => removeDepartment(current, id)), onSave()) },
+    ]);
 
   const header = (
     <Panel style={styles.space}>

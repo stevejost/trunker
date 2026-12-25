@@ -31,6 +31,7 @@ const ICONS = {
   save: { ios: "magnifyingglass", android: "search" },
   skip: { ios: "forward.end.fill", android: "skip_next" },
   sound: { ios: "speaker.wave.2.fill", android: "volume_up" },
+  stop: { ios: "stop.fill", android: "stop" },
   star: { ios: "star.fill", android: "star" },
   up: { ios: "chevron.up", android: "keyboard_arrow_up" },
 } as const satisfies Record<string, SymbolViewProps["name"]>;

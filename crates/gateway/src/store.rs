@@ -1,7 +1,8 @@
 //! Users' roles and profiles in PostgreSQL (#260).
 //!
 //! A user is the sign-in provider's subject and a role; a profile is the
-//! user's settings with a version. Nothing else personal is stored.
+//! user's settings with a version. Nothing else personal is stored, but for
+//! the name an admin may give a user to tell them apart.
 //! Backups are `pg_dump`'s job.
 //!
 //! **One connection, used by one call at a time.** Profile calls are rare
@@ -48,7 +49,7 @@ use tokio_postgres::error::{Severity, SqlState};
 use tokio_postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{Client, Config, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
-use trunker_wire::{MAX_FRAME_LENGTH, Profile, Role};
+use trunker_wire::{MAX_FRAME_LENGTH, Profile, Role, UserInfo};
 
 /// Room kept in a wire frame for what surrounds the settings: the frame
 /// kind and the message's own fields.
@@ -73,7 +74,17 @@ const STATEMENT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The schema's migrations, oldest first; a schema's version is how many
 /// have been applied. Append only: never edit one that has been released.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_users_and_profiles.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_users_and_profiles.sql"),
+    include_str!("../migrations/0002_user_names.sql"),
+];
+
+/// Longest name an admin may give a user, in characters, as migration 2
+/// has it.
+const MAX_NAME_CHARACTERS: usize = 40;
+
+/// Most users listed for an admin, so that the list fits a wire frame.
+const MAX_USERS_LISTED: i64 = 500;
 
 /// Advisory lock that makes gateways starting together migrate in turn.
 /// An arbitrary number, the same in every version.
@@ -134,6 +145,12 @@ pub enum StoreError {
     /// A profile needs its user first: see [`Store::sign_in`].
     #[error("cannot save a profile for a user without a role")]
     UnknownUser,
+    /// An admin asked for something of a user there is not.
+    #[error("there is no such user")]
+    NoSuchUser,
+    /// A name that is too long, or that cannot be shown on one line.
+    #[error("a name has at most {MAX_NAME_CHARACTERS} characters, all on one line")]
+    BadName,
     /// [`Role::Unknown`] is for reading newer messages, not for storing.
     #[error("cannot store an unknown role")]
     UnknownRole,
@@ -310,6 +327,48 @@ impl Store {
                     &[&Redacted(subject), &name],
                 )
                 .await?;
+            Ok(())
+        })
+    }
+
+    /// The users, by name, those without one last; at most
+    /// [`MAX_USERS_LISTED`].
+    pub fn users(&self) -> Result<Vec<UserInfo>, StoreError> {
+        self.call(CALL_TIMEOUT, async |client| {
+            let rows = client
+                .query(
+                    "SELECT subject, name FROM users
+                     ORDER BY lower(name) NULLS LAST, subject LIMIT $1",
+                    &[&MAX_USERS_LISTED],
+                )
+                .await?;
+            rows.iter()
+                .map(|row| {
+                    Ok(UserInfo {
+                        user: column(row, 0)?,
+                        name: column(row, 1)?,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// Name a known user, for admins to tell users apart; empty for none.
+    pub fn set_name(&self, subject: &str, name: &str) -> Result<(), StoreError> {
+        if name.chars().count() > MAX_NAME_CHARACTERS || name.chars().any(char::is_control) {
+            return Err(StoreError::BadName);
+        }
+        let name = (!name.is_empty()).then_some(name);
+        self.call(CALL_TIMEOUT, async |client| {
+            let named = client
+                .execute(
+                    "UPDATE users SET name = $2 WHERE subject = $1",
+                    &[&Redacted(subject), &Redacted(name)],
+                )
+                .await?;
+            if named == 0 {
+                return Err(StoreError::NoSuchUser);
+            }
             Ok(())
         })
     }
@@ -1069,6 +1128,79 @@ mod tests {
 
     #[test]
     #[ignore = "needs PostgreSQL: run tools/gateway_store_tests.py"]
+    fn users_are_listed_by_the_names_they_were_given() {
+        let schema = TestSchema::new();
+        let store = schema.store();
+        for subject in ["user-1", "user-2", "user-3"] {
+            store.set_role(subject, Role::Listener).unwrap();
+        }
+        let listed = || -> Vec<(String, Option<String>)> {
+            let users = store.users().unwrap();
+            users
+                .into_iter()
+                .map(|user| (user.user, user.name))
+                .collect()
+        };
+        store.set_name("user-3", "attic").unwrap();
+        store.set_name("user-2", "Kitchen").unwrap();
+        let of = |subject: &str, name: Option<&str>| (subject.into(), name.map(Into::into));
+        assert_eq!(
+            listed(),
+            [
+                of("user-3", Some("attic")),
+                of("user-2", Some("Kitchen")),
+                of("user-1", None)
+            ]
+        );
+        store.set_name("user-3", "").unwrap();
+        assert_eq!(listed()[1], of("user-1", None));
+        store
+            .set_name("user-1", &"é".repeat(MAX_NAME_CHARACTERS))
+            .unwrap();
+        for bad in [
+            "x".repeat(MAX_NAME_CHARACTERS + 1),
+            "a\nb".into(),
+            "a\0".into(),
+        ] {
+            assert!(matches!(
+                store.set_name("user-1", &bad),
+                Err(StoreError::BadName)
+            ));
+        }
+        assert!(matches!(
+            store.set_name("nobody", "x"),
+            Err(StoreError::NoSuchUser)
+        ));
+        // Signing in again keeps the name.
+        store.sign_in("user-2", CALL_TIMEOUT).unwrap();
+        assert_eq!(listed()[0], of("user-2", Some("Kitchen")));
+    }
+
+    #[test]
+    #[ignore = "needs PostgreSQL: run tools/gateway_store_tests.py"]
+    fn a_database_from_before_names_keeps_its_users() {
+        let mut schema = TestSchema::new();
+        schema
+            .admin
+            .batch_execute(&format!(
+                "CREATE TABLE schema_migrations (version integer PRIMARY KEY,
+                 applied_at timestamptz NOT NULL DEFAULT now());
+                 INSERT INTO schema_migrations (version) VALUES (1);
+                 {}
+                 INSERT INTO users VALUES ('user-1', 'operator');
+                 INSERT INTO profiles VALUES ('user-1', 7, '\"kept\"');",
+                MIGRATIONS[0]
+            ))
+            .unwrap();
+        let store = schema.store();
+        assert_eq!(store.role("user-1").unwrap(), Some(Role::Operator));
+        let kept = store.profile("user-1").unwrap();
+        assert_eq!((kept.version, kept.settings), (7, json!("kept")));
+        assert_eq!(store.users().unwrap()[0].name, None);
+    }
+
+    #[test]
+    #[ignore = "needs PostgreSQL: run tools/gateway_store_tests.py"]
     fn users_never_see_each_others_data() {
         let schema = TestSchema::new();
         let store = schema.store();
@@ -1103,7 +1235,7 @@ mod tests {
         let error = open_store(&schema.url).err().unwrap();
         assert_eq!(
             error.to_string(),
-            "the database schema is version 999, but this gateway knows only up to 1"
+            "the database schema is version 999, but this gateway knows only up to 2"
         );
     }
 

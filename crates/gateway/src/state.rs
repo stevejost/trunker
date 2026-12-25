@@ -312,9 +312,9 @@ impl Gateway {
             .retain(|client_id, client| *client_id != id || client.outlet.send(frame));
     }
 
-    /// Queue `frame`, the profile client `saver` saved, for the other
-    /// connections of its user, `subject`. One that cannot take it is
-    /// dropped, and reads the profile when it reconnects.
+    /// Queue `frame`, a profile that was saved, for the connections of its
+    /// user, `subject`, but for `saver`, which knows. One that cannot take
+    /// it is dropped, and reads the profile when it reconnects.
     pub fn push_profile(&mut self, saver: ClientId, subject: &str, frame: &SharedFrame) {
         self.clients.retain(|id, client| {
             *id == saver || client.subject.as_deref() != Some(subject) || client.outlet.send(frame)
@@ -351,6 +351,10 @@ impl Gateway {
             Command::Authenticate { .. } => self.unsupported(id, "authenticate"),
             Command::ProfileGet => self.unsupported(id, "profile_get"),
             Command::ProfilePut { .. } => self.unsupported(id, "profile_put"),
+            Command::UsersGet => self.unsupported(id, "users_get"),
+            Command::UserName { .. } => self.unsupported(id, "user_name"),
+            Command::UserProfileGet { .. } => self.unsupported(id, "user_profile_get"),
+            Command::UserProfilePut { .. } => self.unsupported(id, "user_profile_put"),
             Command::SignalUnsubscribe | Command::Unknown => {}
         }
     }

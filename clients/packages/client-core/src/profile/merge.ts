@@ -53,6 +53,13 @@ export function mergeSettings(base: SystemSettings, mine: SystemSettings, theirs
   return { settings, saved, renumbered };
 }
 
+/** `mergeSettings` for the library alone. */
+export function mergeLibraries(base: Library, mine: Library, theirs: Library, renamed: Renumbered = new Map()): { library: Library; renumbered: Renumbered } {
+  const only = (library: Library): SystemSettings => ({ library, priorities: {}, avoids: {}, continueSeconds: 0, delaySeconds: 0 });
+  const { settings, renumbered } = mergeSettings(only(base), only(mine), only(theirs), 0, renamed);
+  return { library: settings.library, renumbered };
+}
+
 /**
  * `mergeSettings` when `base` and `mine` never came from `theirs`, so that
  * the same "#n" names different things: those of `mine` all get new ones.
