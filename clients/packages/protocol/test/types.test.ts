@@ -106,6 +106,17 @@ const events: Record<string, Event> = {
   "event_user_profile.bin": { type: "user_profile", user: "user-2", version: 3, settings },
   "event_user_profile_saved.bin": { type: "user_profile_saved", user: "user-2", version: 4 },
   "event_user_failed.bin": { type: "user_failed", reason: "only an admin can do this" },
+  "event_gateway_status.bin": {
+    type: "gateway_status",
+    user: "user-1",
+    uptime_ms: 7_200_000,
+    sent_bytes: 90_000_000,
+    most_connections: 3,
+    too_slow: 1,
+    engine: { linked_ms: 7_100_000, received_bytes: 80_000_000 },
+    connections: [{ id: 4, user: "user-2", connected_ms: 60_000, audio: true, sent_bytes: 1_500_000 }],
+    usage: [{ user: "user-2", connected_ms: 3_600_000, audio_ms: 3_000_000, sent_bytes: 75_000_000 }],
+  },
 };
 
 const commands: Record<string, Command> = {
@@ -127,6 +138,7 @@ const commands: Record<string, Command> = {
   "command_profile_get.bin": { type: "profile_get" },
   "command_profile_put.bin": { type: "profile_put", base_version: 3, settings },
   "command_users_get.bin": { type: "users_get" },
+  "command_gateway_status_get.bin": { type: "gateway_status_get" },
   "command_user_name.bin": { type: "user_name", user: "user-2", name: "Kitchen" },
   "command_user_profile_get.bin": { type: "user_profile_get", user: "user-2" },
   "command_user_profile_put.bin": { type: "user_profile_put", user: "user-2", base_version: 3, settings },

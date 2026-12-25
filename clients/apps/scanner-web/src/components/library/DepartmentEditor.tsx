@@ -1,5 +1,5 @@
 // The department editor: rename it, set its service, move or split off
-// talkgroups, merge it into another. The filter and "select all shown"
+// talkgroups, merge it into another. The filter and Select all
 // make splitting a category of a hundred talkgroups a matter of a word.
 
 import { memo, useCallback, useMemo, useState } from "react";
@@ -7,11 +7,11 @@ import { memo, useCallback, useMemo, useState } from "react";
 import { DEPARTMENT_SERVICES, canRemoveDepartment, mergeDepartment, moveTalkgroups, removeDepartment, splitDepartment, updateDepartment } from "@trunker/client-core";
 import type { Department, Library } from "@trunker/client-core";
 
-import { count, filterRows } from "../../library/view.ts";
+import { count, filterRows, withRows } from "../../library/view.ts";
 import type { Picked, TalkgroupRow } from "../../library/view.ts";
 import { SERVICE_LABEL } from "../../scanner/view.ts";
 import { SECONDARY, SMALL } from "../scanner/bits.tsx";
-import { CELL, Chip, HEAD, INPUT, NameField, PANEL, TableBox, TalkgroupName } from "./parts.tsx";
+import { CELL, Chip, HEAD, INPUT, NameField, PANEL, SelectButtons, TableBox, TalkgroupName } from "./parts.tsx";
 
 /** The department's talkgroups, each with a tick; memoised as the list editor's. */
 const Talkgroups = memo(function Talkgroups(props: { rows: readonly TalkgroupRow[]; ticked: ReadonlySet<number>; onTick: (talkgroup: number) => void }) {
@@ -83,8 +83,6 @@ export function DepartmentEditor(props: { department: Department; library: Libra
   const selected = mine.filter((row) => ticked.has(row.talkgroup)).map((row) => row.talkgroup);
   const others = library.departments.filter((other) => other.id !== id);
   const users = library.lists.filter((list) => list.departments.includes(id)).map((list) => list.name);
-  const allShown = shown.length > 0 && shown.every((row) => ticked.has(row.talkgroup));
-  const tickShown = () => setTicked(new Set(allShown ? selected.filter((talkgroup) => !shown.some((row) => row.talkgroup === talkgroup)) : [...selected, ...shown.map((row) => row.talkgroup)]));
   const move = (to: string) => {
     change((current) => moveTalkgroups(current, selected, to));
     setTicked(new Set());
@@ -130,9 +128,7 @@ export function DepartmentEditor(props: { department: Department; library: Libra
         <>
           <div className="flex flex-wrap items-center gap-2">
             <input type="search" value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Filter, such as: tac b" aria-label="Filter talkgroups" className={`${INPUT} min-w-[180px] flex-1`} />
-            <button type="button" disabled={shown.length === 0} onClick={tickShown} className={SMALL}>
-              {allShown ? "Clear" : "Select"} all {shown.length} shown
-            </button>
+            <SelectButtons shown={shown.length} filter={filter} onSelect={(on) => setTicked(new Set(withRows(selected, shown, on)))} />
           </div>
           <div className="mt-2.5 flex flex-wrap items-center gap-2">
             <span className="text-xs text-zinc-400" role="status">

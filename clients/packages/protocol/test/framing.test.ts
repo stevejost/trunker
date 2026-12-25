@@ -242,6 +242,7 @@ describe("forward compatibility", () => {
         case "user_profile":
         case "user_profile_saved":
         case "user_failed":
+        case "gateway_status":
           labels.push(event.type);
           break;
         default: {

@@ -20,17 +20,20 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{Shutdown, TcpStream};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Sender, TrySendError};
 use trunker_wire::{
-    AudioFormat, AudioPacket, CallId, Command, Event, Frame, FrameKind, Hello, InvestigateReply,
-    PROTOCOL_NAME, PROTOCOL_VERSION, Role, SignalEvent, SignalRefusal, Target,
+    AudioFormat, AudioPacket, CallId, Command, EngineStatus, Event, Frame, FrameKind,
+    GatewayStatus, Hello, InvestigateReply, PROTOCOL_NAME, PROTOCOL_VERSION, Role, SignalEvent,
+    SignalRefusal, Target,
 };
 
 use crate::book::Book;
 use crate::content::{for_listener, sees_unit_ids};
-use crate::{SharedFrame, encode, event_frame};
+use crate::usage::{Meter, Totals, millis, network_bytes};
+use crate::{SharedFrame, encode, event_frame, lock};
 
 /// Most clients connected at once; more are refused with 503.
 pub const MAX_CLIENTS: usize = 64;
@@ -75,6 +78,11 @@ impl AudioFilter {
                 .any(|target| target.system == system && talkgroups.contains(&target.talkgroup)),
         }
     }
+
+    /// Whether no call passes.
+    fn is_silent(&self) -> bool {
+        matches!(self, Self::Targets(targets) if targets.is_empty())
+    }
 }
 
 /// A connection's outgoing side: its queue, and its socket to cut it off.
@@ -116,16 +124,26 @@ struct Client {
     /// What the user may do; `None` until signed in, and until then the
     /// client gets nothing but the hello.
     role: Option<Role>,
-    /// The provider's subject for the signed-in user, for profiles (#260);
-    /// `None` where there is no signing in. Never logged.
-    subject: Option<String>,
+    /// Whose it is, and what is sent.
+    meter: Meter,
 }
 
 impl Client {
+    /// Queue `frame`; false if the queue is full or gone.
+    fn send(&self, frame: &SharedFrame) -> bool {
+        let sent = self.outlet.send(frame);
+        if sent {
+            self.meter.sent(frame.len());
+        } else if self.outlet.sender.is_full() {
+            self.meter.too_slow.set(true);
+        }
+        sent
+    }
+
     /// Queue what everyone gets, if signed in; false if the queue is full
     /// or gone.
     fn relay(&self, frame: &SharedFrame) -> bool {
-        self.role.is_none() || self.outlet.send(frame)
+        self.role.is_none() || self.send(frame)
     }
 }
 
@@ -135,6 +153,9 @@ struct Engine {
     outlet: Outlet,
     /// Whether its hello has arrived.
     greeted: bool,
+    linked: Instant,
+    /// Received from it, in network bytes.
+    received_bytes: u64,
 }
 
 /// Why a client cannot connect now.
@@ -149,8 +170,12 @@ pub enum ClientRefusal {
 }
 
 /// The gateway's state.
-#[derive(Default)]
 pub struct Gateway {
+    started: Instant,
+    /// What the ended connections came to.
+    ended: Arc<Mutex<Totals>>,
+    /// Most clients signed in at once.
+    most_connections: usize,
     engine: Option<Engine>,
     next_engine_id: u64,
     /// The engine's hello, as clients are greeted with it.
@@ -163,6 +188,25 @@ pub struct Gateway {
     /// Investigations sent to the engine, oldest first, with who asked.
     pending: VecDeque<(CallId, ClientId)>,
     closed: bool,
+}
+
+impl Default for Gateway {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            ended: Arc::default(),
+            most_connections: 0,
+            engine: None,
+            next_engine_id: 0,
+            hello: None,
+            greeting: Vec::new(),
+            book: Book::default(),
+            clients: BTreeMap::new(),
+            next_client_id: 0,
+            pending: VecDeque::new(),
+            closed: false,
+        }
+    }
 }
 
 impl Gateway {
@@ -182,6 +226,8 @@ impl Gateway {
             id,
             outlet,
             greeted: false,
+            linked: Instant::now(),
+            received_bytes: 0,
         });
         id
     }
@@ -204,6 +250,7 @@ impl Gateway {
         let Some(engine) = self.engine.as_mut().filter(|engine| engine.id == id) else {
             return false;
         };
+        engine.received_bytes += network_bytes(bytes.len());
         let greeted = engine.greeted;
         match frame.kind {
             FrameKind::Hello if !greeted => self.engine_hello(frame),
@@ -259,27 +306,28 @@ impl Gateway {
             outlet.cut();
             return None;
         }
+        let client = Client {
+            outlet,
+            audio: AudioFilter::All,
+            role,
+            meter: Meter::new(&self.ended),
+        };
         let greeted = match role {
             Some(role) => self
                 .greeting
                 .iter()
                 .chain(self.book.replay(sees_unit_ids(role)))
-                .all(|frame| outlet.send(frame)),
-            None => self.greeting.iter().take(1).all(|hello| outlet.send(hello)),
+                .all(|frame| client.send(frame)),
+            None => self.greeting.iter().take(1).all(|hello| client.send(hello)),
         };
         if !greeted {
             return None;
         }
-        tracing::info!(peer = %outlet.peer, open_calls = self.book.call_count(), "client connected");
+        tracing::info!(peer = %client.outlet.peer, open_calls = self.book.call_count(), "client connected");
         let id = ClientId(self.next_client_id);
         self.next_client_id += 1;
-        let client = Client {
-            outlet,
-            audio: AudioFilter::All,
-            role,
-            subject: None,
-        };
         self.clients.insert(id, client);
+        self.count_signed_in();
         Some(id)
     }
 
@@ -292,15 +340,56 @@ impl Gateway {
             return;
         };
         let first = client.role.replace(role).is_none();
-        client.subject = Some(subject.to_owned());
-        let replay = self.book.replay(sees_unit_ids(role));
-        let rest = self.greeting.iter().skip(1).chain(replay);
+        client.meter.user = Some(subject.to_owned());
         let sent = event_frame(&Event::SignedIn { role })
-            .is_some_and(|signed_in| client.outlet.send(&signed_in))
-            && (!first || rest.into_iter().all(|frame| client.outlet.send(frame)));
+            .is_some_and(|signed_in| client.send(&signed_in))
+            && (!first
+                || self
+                    .greeting
+                    .iter()
+                    .skip(1)
+                    .chain(self.book.replay(sees_unit_ids(role)))
+                    .all(|frame| client.send(frame)));
         tracing::info!(peer = %client.outlet.peer, ?role, first, "client signed in");
         if !sent {
             self.clients.remove(&id);
+        }
+        self.count_signed_in();
+    }
+
+    fn count_signed_in(&mut self) {
+        let signed_in = self.clients.values().filter(|client| client.role.is_some());
+        self.most_connections = self.most_connections.max(signed_in.count());
+    }
+
+    /// Who is connected and what is sent, for client `id`.
+    fn status(&self, id: ClientId) -> GatewayStatus {
+        let mut totals = lock(&self.ended).clone();
+        for client in self.clients.values() {
+            totals.add(&client.meter);
+        }
+        let engine = self.engine.as_ref().map(|engine| EngineStatus {
+            linked_ms: millis(engine.linked.elapsed()),
+            received_bytes: engine.received_bytes,
+        });
+        let signed_in = self
+            .clients
+            .iter()
+            .filter(|(_, client)| client.role.is_some());
+        GatewayStatus {
+            user: self
+                .clients
+                .get(&id)
+                .and_then(|client| client.meter.user.clone()),
+            uptime_ms: millis(self.started.elapsed()),
+            sent_bytes: totals.sent_bytes,
+            most_connections: u32::try_from(self.most_connections).unwrap_or(u32::MAX),
+            too_slow: totals.too_slow,
+            engine,
+            connections: signed_in
+                .map(|(id, client)| client.meter.status(id.0))
+                .collect(),
+            usage: totals.users(),
         }
     }
 
@@ -309,7 +398,7 @@ impl Gateway {
     /// for ever; it asks again when it reconnects.
     pub fn profile_reply(&mut self, id: ClientId, frame: &SharedFrame) {
         self.clients
-            .retain(|client_id, client| *client_id != id || client.outlet.send(frame));
+            .retain(|client_id, client| *client_id != id || client.send(frame));
     }
 
     /// Queue `frame`, a profile that was saved, for the connections of its
@@ -317,7 +406,7 @@ impl Gateway {
     /// it is dropped, and reads the profile when it reconnects.
     pub fn push_profile(&mut self, saver: ClientId, subject: &str, frame: &SharedFrame) {
         self.clients.retain(|id, client| {
-            *id == saver || client.subject.as_deref() != Some(subject) || client.outlet.send(frame)
+            *id == saver || client.meter.user.as_deref() != Some(subject) || client.send(frame)
         });
     }
 
@@ -348,6 +437,11 @@ impl Gateway {
                 };
                 self.reply(id, encode(FrameKind::SignalEvent, &refused));
             }
+            Command::GatewayStatusGet if role == Role::Admin => {
+                let status = event_frame(&Event::GatewayStatus(self.status(id)));
+                self.reply(id, status);
+            }
+            Command::GatewayStatusGet => self.unsupported(id, "gateway_status_get"),
             Command::Authenticate { .. } => self.unsupported(id, "authenticate"),
             Command::ProfileGet => self.unsupported(id, "profile_get"),
             Command::ProfilePut { .. } => self.unsupported(id, "profile_put"),
@@ -547,6 +641,7 @@ impl Gateway {
     fn set_audio(&mut self, id: ClientId, filter: AudioFilter) {
         if let Some(client) = self.clients.get_mut(&id) {
             tracing::info!(peer = %client.outlet.peer, ?filter, "client changed audio subscription");
+            client.meter.set_audio(!filter.is_silent());
             client.audio = filter;
         }
     }
@@ -554,8 +649,10 @@ impl Gateway {
     /// Queue a reply for one client. A reply that does not fit is dropped
     /// and never drops the client: it can ask again.
     fn reply(&mut self, id: ClientId, frame: Option<SharedFrame>) {
-        if let (Some(client), Some(frame)) = (self.clients.get(&id), frame) {
-            let _ = client.outlet.sender.try_send(frame);
+        if let (Some(client), Some(frame)) = (self.clients.get(&id), frame)
+            && client.outlet.sender.try_send(frame.clone()).is_ok()
+        {
+            client.meter.sent(frame.len());
         }
     }
 

@@ -13,8 +13,8 @@
 //! - the `investigate` command asks to save a call's conversation, and
 //!   the [`InvestigateReply`] event answers the client that asked.
 //!
-//! A server answers `authenticate` and the profile and user commands with
-//! an `unsupported` event until it implements them.
+//! A server answers `authenticate` and the profile, user and status
+//! commands with an `unsupported` event until it implements them.
 
 use serde::{Deserialize, Serialize};
 
@@ -152,6 +152,81 @@ pub struct UserInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub name: Option<String>,
+}
+
+/// Who is connected to a gateway and what it sends, for an admin. All of
+/// it is since the gateway started, and kept nowhere. Users are named by
+/// the sign-in provider's subject, as in [`UserInfo`]; no addresses.
+///
+/// Bytes are an estimate of what the network carries, with the overhead of
+/// WebSocket, TLS and TCP/IP on every message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct GatewayStatus {
+    /// The user asking; absent where there is no signing in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub user: Option<String>,
+    /// How long the gateway has run, in milliseconds.
+    pub uptime_ms: u64,
+    /// Sent to clients, in bytes.
+    pub sent_bytes: u64,
+    /// Most clients signed in at once.
+    pub most_connections: u32,
+    /// Connections dropped because the client could not keep up.
+    pub too_slow: u32,
+    /// The receiver; absent while none is linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub engine: Option<EngineStatus>,
+    /// Every signed-in client, the one connected longest first.
+    pub connections: Vec<ConnectionStatus>,
+    /// What each user came to, connections still open included.
+    pub usage: Vec<UsageStatus>,
+}
+
+/// The receiver linked to a gateway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct EngineStatus {
+    /// How long it has been linked, in milliseconds.
+    pub linked_ms: u64,
+    /// Received from it since, in bytes.
+    pub received_bytes: u64,
+}
+
+/// One client of a gateway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ConnectionStatus {
+    /// Tells it from the others; unique per gateway run.
+    pub id: u64,
+    /// Whose it is; absent where there is no signing in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub user: Option<String>,
+    /// How long it has been connected, in milliseconds.
+    pub connected_ms: u64,
+    /// Whether it is subscribed to any audio. Whether anyone hears it, the
+    /// gateway cannot tell.
+    pub audio: bool,
+    /// Sent to it, in bytes.
+    pub sent_bytes: u64,
+}
+
+/// What one user came to, over all their connections: two devices at once
+/// count twice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct UsageStatus {
+    /// The user.
+    pub user: String,
+    /// Time connected, in milliseconds.
+    pub connected_ms: u64,
+    /// Of that, time subscribed to audio, in milliseconds.
+    pub audio_ms: u64,
+    /// Sent to them, in bytes.
+    pub sent_bytes: u64,
 }
 
 #[cfg(test)]
@@ -307,6 +382,16 @@ mod tests {
             Event::UserFailed {
                 reason: "only an admin can do this".into(),
             },
+            Event::GatewayStatus(GatewayStatus {
+                user: None,
+                uptime_ms: 5_000,
+                sent_bytes: 0,
+                most_connections: 0,
+                too_slow: 0,
+                engine: None,
+                connections: vec![],
+                usage: vec![],
+            }),
             Event::ProfileFailed {
                 reason: "try again later".into(),
                 retry: true,
@@ -329,6 +414,7 @@ mod tests {
             },
             Command::ProfileGet,
             Command::UsersGet,
+            Command::GatewayStatusGet,
             Command::UserName {
                 user: "user-1".into(),
                 name: "Kitchen".into(),

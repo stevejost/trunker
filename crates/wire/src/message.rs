@@ -58,7 +58,8 @@ pub const PROTOCOL_NAME: &str = "trunker";
 /// the upgrade's `Authorization` header ([`crate::engine_link`]).
 ///
 /// Still 1 after an admin's commands about users: new commands and events
-/// again, and an old gateway's silence means that it has none.
+/// again, and an old gateway's silence means that it has none. So too with
+/// `gateway_status_get`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// How long a server lets a connection go without a frame before it sends
@@ -435,6 +436,9 @@ pub enum Event {
         /// Why, in words for the user.
         reason: String,
     },
+    /// Who is connected to a gateway and what it sends, in answer to an
+    /// admin's `gateway_status_get`.
+    GatewayStatus(crate::GatewayStatus),
     /// An event type this version does not know; its fields are dropped.
     /// Servers never send it.
     #[serde(other)]
@@ -539,6 +543,10 @@ pub enum Command {
         #[cfg_attr(test, ts(type = "unknown"))]
         settings: serde_json::Value,
     },
+    /// For a gateway, from an admin: ask who is connected and what is sent.
+    /// Answered `gateway_status`, and `unsupported` for anyone else and by
+    /// an engine.
+    GatewayStatusGet,
     /// A command this version does not know; servers ignore it. Clients
     /// never send it.
     #[serde(other)]

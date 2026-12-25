@@ -3,17 +3,18 @@
 // is the landing screen (#253).
 
 /** A screen of the app. */
-export type Route = "scanner" | "library" | "signal";
+export type Route = "scanner" | "library" | "signal" | "status";
 
 /** The address of each screen, relative to the app's index. */
 export const ROUTE_HREF: Readonly<Record<Route, string>> = {
   scanner: "#/",
   library: "#/library",
   signal: "#/signal",
+  status: "#/status",
 };
 
 /** The screen a location hash names; anything unknown is the scanner. */
 export function routeOf(hash: string): Route {
   const path = hash.replace(/^#\/?/, "").split(/[/?]/)[0] ?? "";
-  return path === "signal" || path === "library" ? path : "scanner";
+  return path === "signal" || path === "library" || path === "status" ? path : "scanner";
 }

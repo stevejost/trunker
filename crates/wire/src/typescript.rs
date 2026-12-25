@@ -265,6 +265,10 @@ fn every_message_type_has_a_binding() {
         "Profile.ts",
         "Role.ts",
         "UserInfo.ts",
+        "GatewayStatus.ts",
+        "EngineStatus.ts",
+        "ConnectionStatus.ts",
+        "UsageStatus.ts",
     ] {
         assert!(
             files.contains_key(name),

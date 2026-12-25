@@ -11,7 +11,8 @@ import { ScannerHeaderControls, ScannerPill } from "./components/scanner/HeaderC
 import { ScannerScreen } from "./components/scanner/ScannerScreen.tsx";
 import { SignalPill, SignalScreen } from "./components/SignalScreen.tsx";
 import { SignInPanel } from "./components/SignInPanel.tsx";
-import { pageRole, seesSignal } from "./role.ts";
+import { StatusScreen } from "./components/StatusScreen.tsx";
+import { pageRole, seesSignal, seesStatus } from "./role.ts";
 import { ROUTE_HREF, routeOf } from "./routes.ts";
 import type { Route } from "./routes.ts";
 import type { ScannerStore } from "./scanner/store.ts";
@@ -52,7 +53,9 @@ export function App(props: { scanner: ScannerStore; signal: () => SignalFeed; si
     [scanner],
   );
   const requested = useRoute(mayGo);
-  const route = requested === "signal" && !seesSignal(role) ? "scanner" : requested;
+  const status = seesStatus(signIn !== null, role);
+  const hidden = (requested === "signal" && !seesSignal(role)) || (requested === "status" && !status);
+  const route = hidden ? "scanner" : requested;
   const feed = route === "signal" ? props.signal() : null;
   useEffect(() => {
     if (feed === null) return;
@@ -81,7 +84,7 @@ export function App(props: { scanner: ScannerStore; signal: () => SignalFeed; si
 
   return (
     <div className="flex min-h-screen flex-col">
-      <Header route={route} role={role} onHistory={showHistory} pill={feed !== null ? <SignalPill store={feed.store} /> : <ScannerPill store={scanner} />}>
+      <Header route={route} role={role} status={status} onHistory={showHistory} pill={feed !== null ? <SignalPill store={feed.store} /> : <ScannerPill store={scanner} />}>
         {feed !== null ? (
           <span className="rounded-md border border-edge px-2.5 py-1 text-xs font-semibold tracking-wider text-zinc-300">ADMIN ONLY</span>
         ) : (
@@ -90,6 +93,7 @@ export function App(props: { scanner: ScannerStore; signal: () => SignalFeed; si
       </Header>
       {feed !== null && <SignalScreen store={feed.store} />}
       {route === "library" && <LibraryScreen store={scanner} />}
+      {route === "status" && <StatusScreen store={scanner} />}
       {route === "scanner" && <ScannerScreen store={scanner} role={role} />}
     </div>
   );
