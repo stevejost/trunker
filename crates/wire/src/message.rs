@@ -59,7 +59,7 @@ pub const PROTOCOL_NAME: &str = "trunker";
 ///
 /// Still 1 after an admin's commands about users: new commands and events
 /// again, and an old gateway's silence means that it has none. So too with
-/// `gateway_status_get`.
+/// `gateway_status_get` and `gateway_history_get`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// How long a server lets a connection go without a frame before it sends
@@ -439,6 +439,9 @@ pub enum Event {
     /// Who is connected to a gateway and what it sends, in answer to an
     /// admin's `gateway_status_get`.
     GatewayStatus(crate::GatewayStatus),
+    /// How many clients a gateway had and what it sent over the last day, in
+    /// answer to an admin's `gateway_history_get`.
+    GatewayHistory(crate::GatewayHistory),
     /// An event type this version does not know; its fields are dropped.
     /// Servers never send it.
     #[serde(other)]
@@ -547,6 +550,9 @@ pub enum Command {
     /// Answered `gateway_status`, and `unsupported` for anyone else and by
     /// an engine.
     GatewayStatusGet,
+    /// For a gateway, from an admin: ask for the last day's counts. Answered
+    /// `gateway_history`, and `unsupported` as `gateway_status_get` is.
+    GatewayHistoryGet,
     /// A command this version does not know; servers ignore it. Clients
     /// never send it.
     #[serde(other)]

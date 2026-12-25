@@ -23,13 +23,14 @@ use serde_json::{Value, json};
 use trunker_wire::{
     AudioFormat, AudioPacket, CallEndReason, CallId, ChannelRole, ChannelRow, ClearTheAir, Command,
     CompareSide, ConnectionStatus, EngineStatus, Event, EyeTrace, FrameCell, FrameCounts,
-    FrameKind, FrameStrip, GatewayStatus, HEARTBEAT_INTERVAL_MS, Hello, InspectState,
-    InvestigateBuffer, InvestigateInfo, InvestigateReply, Knob, KnobKind, KnobScale, KnobSet,
-    KnobValue, LogEntry, LogKind, LoopProfile, LoopReadouts, PROTOCOL_NAME, PROTOCOL_VERSION,
-    Patch, Profile, ReceiverStrip, Role, ShadowCompare, ShadowInspect, ShadowSession, ShadowState,
-    SignalData, SignalEvent, SignalInfo, SignalInspect, SignalModulation, SignalRefusal,
-    SignalTable, SignalWindow, SpectrumAxis, SpectrumRow, SyncReadout, SyncState, SystemInfo,
-    TalkgroupInfo, Talkgroups, Target, UsageStatus, UserInfo, write_frame,
+    FrameKind, FrameStrip, GatewayHistory, GatewayStatus, HEARTBEAT_INTERVAL_MS, Hello,
+    InspectState, InvestigateBuffer, InvestigateInfo, InvestigateReply, Knob, KnobKind, KnobScale,
+    KnobSet, KnobValue, LogEntry, LogKind, LoopProfile, LoopReadouts, PROTOCOL_NAME,
+    PROTOCOL_VERSION, Patch, Profile, ReceiverStrip, Role, ShadowCompare, ShadowInspect,
+    ShadowSession, ShadowState, SignalData, SignalEvent, SignalInfo, SignalInspect,
+    SignalModulation, SignalRefusal, SignalTable, SignalWindow, SpectrumAxis, SpectrumRow,
+    SyncReadout, SyncState, SystemInfo, TalkgroupInfo, Talkgroups, Target, UsageStatus, UserInfo,
+    write_frame,
 };
 
 /// Set to regenerate the fixtures instead of checking them.
@@ -292,6 +293,16 @@ fn events() -> Vec<Fixture> {
             },
         ),
         event(
+            "event_gateway_history",
+            Event::GatewayHistory(GatewayHistory {
+                step_ms: 60_000,
+                age_ms: 12_000,
+                connections: vec![1, 3],
+                audio: vec![0, 2],
+                sent_bytes: vec![4_000, 2_900_000],
+            }),
+        ),
+        event(
             "event_gateway_status",
             Event::GatewayStatus(GatewayStatus {
                 user: Some("user-1".into()),
@@ -401,6 +412,11 @@ fn commands() -> Vec<Fixture> {
             },
         ),
         json_fixture("command_users_get", FrameKind::Command, &Command::UsersGet),
+        json_fixture(
+            "command_gateway_history_get",
+            FrameKind::Command,
+            &Command::GatewayHistoryGet,
+        ),
         json_fixture(
             "command_gateway_status_get",
             FrameKind::Command,

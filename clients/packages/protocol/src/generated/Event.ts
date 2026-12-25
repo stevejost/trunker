@@ -3,6 +3,7 @@ import type { CallEndReason } from "./CallEndReason.ts";
 import type { CallId } from "./CallId.ts";
 import type { ClearTheAir } from "./ClearTheAir.ts";
 import type { Frequency } from "./Frequency.ts";
+import type { GatewayHistory } from "./GatewayHistory.ts";
 import type { GatewayStatus } from "./GatewayStatus.ts";
 import type { InvestigateReply } from "./InvestigateReply.ts";
 import type { Patch } from "./Patch.ts";
@@ -162,4 +163,4 @@ version: number, } | { "type": "user_failed",
 /**
  * Why, in words for the user.
  */
-reason: string, } | { "type": "gateway_status" } & GatewayStatus;
+reason: string, } | { "type": "gateway_status" } & GatewayStatus | { "type": "gateway_history" } & GatewayHistory;

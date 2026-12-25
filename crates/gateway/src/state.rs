@@ -32,6 +32,8 @@ use trunker_wire::{
 
 use crate::book::Book;
 use crate::content::{for_listener, sees_unit_ids};
+use crate::history::{Counts, History};
+use crate::metrics::Metrics;
 use crate::usage::{Meter, Totals, millis, network_bytes};
 use crate::{SharedFrame, encode, event_frame, lock};
 
@@ -176,6 +178,11 @@ pub struct Gateway {
     ended: Arc<Mutex<Totals>>,
     /// Most clients signed in at once.
     most_connections: usize,
+    history: History,
+    /// Times an engine linked.
+    engine_links: u64,
+    /// Received from all engines, in network bytes.
+    received_bytes: u64,
     engine: Option<Engine>,
     next_engine_id: u64,
     /// The engine's hello, as clients are greeted with it.
@@ -196,6 +203,9 @@ impl Default for Gateway {
             started: Instant::now(),
             ended: Arc::default(),
             most_connections: 0,
+            history: History::default(),
+            engine_links: 0,
+            received_bytes: 0,
             engine: None,
             next_engine_id: 0,
             hello: None,
@@ -221,6 +231,7 @@ impl Gateway {
         }
         let id = EngineId(self.next_engine_id);
         self.next_engine_id += 1;
+        self.engine_links += 1;
         tracing::info!(peer = %outlet.peer, "engine linked");
         self.engine = Some(Engine {
             id,
@@ -250,7 +261,9 @@ impl Gateway {
         let Some(engine) = self.engine.as_mut().filter(|engine| engine.id == id) else {
             return false;
         };
-        engine.received_bytes += network_bytes(bytes.len());
+        let received = network_bytes(bytes.len());
+        engine.received_bytes += received;
+        self.received_bytes += received;
         let greeted = engine.greeted;
         match frame.kind {
             FrameKind::Hello if !greeted => self.engine_hello(frame),
@@ -362,12 +375,46 @@ impl Gateway {
         self.most_connections = self.most_connections.max(signed_in.count());
     }
 
-    /// Who is connected and what is sent, for client `id`.
-    fn status(&self, id: ClientId) -> GatewayStatus {
+    /// What all connections came to, open ones included.
+    fn totals(&self) -> Totals {
         let mut totals = lock(&self.ended).clone();
         for client in self.clients.values() {
             totals.add(&client.meter);
         }
+        totals
+    }
+
+    /// The totals for Prometheus.
+    pub fn metrics(&self) -> Metrics {
+        let totals = self.totals();
+        let count = |wanted: fn(&Client) -> bool| {
+            let clients = self.clients.values().filter(|client| wanted(client));
+            u32::try_from(clients.count()).unwrap_or(u32::MAX)
+        };
+        Metrics {
+            counts: Counts {
+                connections: count(|client| client.role.is_some()),
+                audio: count(|client| client.role.is_some() && !client.audio.is_silent()),
+                sent_bytes: totals.sent_bytes,
+            },
+            too_slow: totals.too_slow,
+            engine_linked: self.engine_ready(),
+            engine_links: self.engine_links,
+            received_bytes: self.received_bytes,
+            open_calls: self.book.call_count(),
+            started_at: (unix_millis() / 1000).saturating_sub(self.started.elapsed().as_secs()),
+        }
+    }
+
+    /// Add this moment to the history.
+    pub fn sample(&mut self) {
+        let counts = self.metrics().counts;
+        self.history.sample(counts);
+    }
+
+    /// Who is connected and what is sent, for client `id`.
+    fn status(&self, id: ClientId) -> GatewayStatus {
+        let totals = self.totals();
         let engine = self.engine.as_ref().map(|engine| EngineStatus {
             linked_ms: millis(engine.linked.elapsed()),
             received_bytes: engine.received_bytes,
@@ -441,6 +488,11 @@ impl Gateway {
                 let status = event_frame(&Event::GatewayStatus(self.status(id)));
                 self.reply(id, status);
             }
+            Command::GatewayHistoryGet if role == Role::Admin => {
+                let history = event_frame(&Event::GatewayHistory(self.history.message()));
+                self.reply(id, history);
+            }
+            Command::GatewayHistoryGet => self.unsupported(id, "gateway_history_get"),
             Command::GatewayStatusGet => self.unsupported(id, "gateway_status_get"),
             Command::Authenticate { .. } => self.unsupported(id, "authenticate"),
             Command::ProfileGet => self.unsupported(id, "profile_get"),

@@ -311,6 +311,13 @@ variant, which older peers skip, so the protocol version stays 1:
     while its sound is off. With it on it still gets every call (Listen,
     priorities and Replay need them), so a client costs as much as the
     system is busy.
+  - Over time (maintainer, 2026-12-25): the gateway notes once a minute how
+    many are connected, how many have their sound on and what it sent, for
+    everyone together, and keeps a day of it in memory. The page asks
+    `gateway_history_get` once a minute and draws the last hour or day.
+  - For Prometheus and Grafana, `--metrics-listen` serves the same kind of
+    totals on a port of its own, so that a proxy which passes on the whole
+    web port does not publish them.
 - **Who gets an event:** `investigate_reply`, `unsupported`, `signed_in`,
   `auth_failed`, `auth_expired`, `profile_saved`, `profile_failed`, `users`
   and the `user_...` events go to

@@ -72,3 +72,33 @@ export function Readout(props: { label: string; value: ReactNode; tone?: "warn" 
     </div>
   );
 }
+
+/** A plain table; the first column names the row. */
+export function Table(props: { heads: readonly string[]; rows: readonly { key: string | number; cells: readonly ReactNode[] }[] }) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full border-collapse text-left text-[13px]">
+        <thead>
+          <tr className="text-xs text-zinc-400">
+            {props.heads.map((head) => (
+              <th key={head} scope="col" className="whitespace-nowrap py-1.5 pr-5 font-medium">
+                {head}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {props.rows.map((row) => (
+            <tr key={row.key} className="border-t border-line">
+              {row.cells.map((cell, index) => (
+                <td key={props.heads[index]} className={`whitespace-nowrap py-2 pr-5 ${index === 0 ? "font-semibold" : "font-mono text-zinc-300"}`}>
+                  {cell}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}

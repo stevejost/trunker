@@ -17,6 +17,7 @@ use tungstenite::protocol::Role as SocketRole;
 
 use crate::app::AppFiles;
 use crate::auth::{Verifier, keep_keys_fresh};
+use crate::history::STEP;
 use crate::http::{self, Peer, Route, Status};
 use crate::lock;
 use crate::profiles::SharedStore;
@@ -89,6 +90,8 @@ pub struct RunningGateway {
     listener: TcpListener,
     /// Dropped to stop the thread that refreshes the sign-in keys.
     _refresh_keys: Option<Sender<()>>,
+    /// Dropped to stop the thread that samples the history.
+    _sample: Sender<()>,
 }
 
 /// What every connection's thread shares.
@@ -108,17 +111,22 @@ struct Auth {
     client_config: String,
 }
 
-/// Check that `address` is LAN only, bind it and start accepting.
-pub fn start(config: GatewayConfig) -> Result<RunningGateway, StartError> {
-    let address = config.listen;
+/// Check that `address` is LAN only, and bind it.
+pub(crate) fn listen(address: SocketAddr) -> Result<TcpListener, StartError> {
     if address.ip().is_unspecified() {
         return Err(StartError::Unspecified(address));
     }
     if !is_lan_address(address.ip()) {
         return Err(StartError::NotLan(address));
     }
+    TcpListener::bind(address).map_err(|source| StartError::Listen { address, source })
+}
+
+/// Listen where `config` says, a LAN address, and start accepting.
+pub fn start(config: GatewayConfig) -> Result<RunningGateway, StartError> {
+    let address = config.listen;
     let listen_error = |source| StartError::Listen { address, source };
-    let listener = TcpListener::bind(address).map_err(listen_error)?;
+    let listener = listen(address)?;
     let accept_listener = listener.try_clone().map_err(listen_error)?;
     let state = Arc::new(Mutex::new(Gateway::default()));
     let store = config.store.map(|store| Arc::new(SharedStore::new(store)));
@@ -132,6 +140,7 @@ pub fn start(config: GatewayConfig) -> Result<RunningGateway, StartError> {
         .map(|auth| spawn_key_refresh(&auth.verifier))
         .transpose()
         .map_err(listen_error)?;
+    let sample = spawn_sampling(&state).map_err(listen_error)?;
     let shared = Arc::new(Shared {
         state: Arc::clone(&state),
         credential: config.credential,
@@ -148,6 +157,7 @@ pub fn start(config: GatewayConfig) -> Result<RunningGateway, StartError> {
         accept,
         listener,
         _refresh_keys: refresh_keys,
+        _sample: sample,
     })
 }
 
@@ -159,6 +169,25 @@ fn spawn_key_refresh(verifier: &Arc<Verifier>) -> io::Result<Sender<()>> {
     thread::Builder::new()
         .name("gateway-keys".into())
         .spawn(move || keep_keys_fresh(&verifier, &stop))?;
+    Ok(running)
+}
+
+/// Start the thread that samples the history until the returned sender is
+/// dropped.
+fn spawn_sampling(state: &Arc<Mutex<Gateway>>) -> io::Result<Sender<()>> {
+    let (running, stop) = bounded::<()>(0);
+    let state = Arc::clone(state);
+    thread::Builder::new()
+        .name("gateway-history".into())
+        .spawn(move || {
+            let every = crossbeam_channel::tick(STEP);
+            loop {
+                crossbeam_channel::select! {
+                    recv(stop) -> _ => return,
+                    recv(every) -> _ => lock(&state).sample(),
+                }
+            }
+        })?;
     Ok(running)
 }
 

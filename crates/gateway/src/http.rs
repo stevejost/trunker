@@ -306,6 +306,11 @@ pub fn write_auth_config(stream: &mut impl Write, config: &str) -> io::Result<()
     )
 }
 
+/// Answer `200` with `text` of `content_type`, and close.
+pub fn write_text(stream: &mut impl Write, content_type: &str, text: &str) -> io::Result<()> {
+    write_response(stream, "200 OK", content_type, "", text.as_bytes())
+}
+
 /// Answer with an error status, or the redirect to the app, and close.
 pub fn write_status(stream: &mut impl Write, status: Status) -> io::Result<()> {
     let line = status.line();

@@ -70,8 +70,8 @@ pub use message::{
     HEARTBEAT_INTERVAL_MS, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, Patch, Target,
 };
 pub use service::{
-    ConnectionStatus, EngineStatus, GatewayStatus, InvestigateInfo, InvestigateReply, Profile,
-    Role, SystemInfo, TalkgroupInfo, Talkgroups, UsageStatus, UserInfo,
+    ConnectionStatus, EngineStatus, GatewayHistory, GatewayStatus, InvestigateInfo,
+    InvestigateReply, Profile, Role, SystemInfo, TalkgroupInfo, Talkgroups, UsageStatus, UserInfo,
 };
 pub use signal::{
     C4FM_LEVEL_UNIT, CONSTELLATION_UNIT, ChannelRole, ChannelRow, CompareSide,
