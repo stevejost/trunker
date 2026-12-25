@@ -1,7 +1,7 @@
 // The shared header: logo, the system pill, the main navigation and the
 // screen's own controls on the right. Scanner is the landing screen;
 // History jumps to its Recent calls; Library holds the scan lists and
-// departments (#255); Signal is admin only (#203).
+// departments (#255); Signal (#203) and Status are admin only.
 
 import type { MouseEvent, ReactNode } from "react";
 
@@ -40,7 +40,7 @@ export function SystemPill(props: { dot: string; pulse: boolean; children: React
   );
 }
 
-export function Header(props: { route: Route; role: Role; pill: ReactNode; onHistory: () => void; children?: ReactNode }) {
+export function Header(props: { route: Route; role: Role; status: boolean; pill: ReactNode; onHistory: () => void; children?: ReactNode }) {
   const { route } = props;
   const history = (event: MouseEvent<HTMLAnchorElement>) => {
     event.preventDefault();
@@ -50,7 +50,7 @@ export function Header(props: { route: Route; role: Role; pill: ReactNode; onHis
     <header className="flex flex-wrap items-center gap-5 border-b border-line bg-header px-6 py-3">
       <Logo />
       {props.pill}
-      <nav aria-label="Main" className="flex gap-0.5">
+      <nav aria-label="Main" className="flex flex-wrap gap-0.5">
         <a href={ROUTE_HREF.scanner} aria-current={route === "scanner" ? "page" : undefined} className={route === "scanner" ? CURRENT : OTHER}>
           Scanner
         </a>
@@ -63,6 +63,11 @@ export function Header(props: { route: Route; role: Role; pill: ReactNode; onHis
         {seesSignal(props.role) && (
           <a href={ROUTE_HREF.signal} aria-current={route === "signal" ? "page" : undefined} className={route === "signal" ? CURRENT : OTHER}>
             Signal
+          </a>
+        )}
+        {props.status && (
+          <a href={ROUTE_HREF.status} aria-current={route === "status" ? "page" : undefined} className={route === "status" ? CURRENT : OTHER}>
+            Status
           </a>
         )}
       </nav>

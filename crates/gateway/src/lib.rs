@@ -25,6 +25,9 @@
 //! ([`profiles`]); otherwise they are `unsupported`. Calls and audio never
 //! depend on the database.
 //!
+//! An admin can ask who is connected and what is sent (`usage`): counted in
+//! memory since the start, and written nowhere.
+//!
 //! **LAN only.** There is no TLS and there are no connection limits yet
 //! (#259), so the gateway listens only on loopback or LAN addresses and
 //! says so at start-up.
@@ -47,6 +50,7 @@ pub mod store;
 #[cfg(test)]
 #[path = "../tests/support/tokens.rs"]
 mod tokens;
+mod usage;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 

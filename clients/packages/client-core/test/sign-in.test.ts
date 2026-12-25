@@ -84,7 +84,7 @@ describe("a session with a token source", () => {
     assert.equal(session.connection.role, null);
     server.send(SIGNED_IN);
     server.send(CALL);
-    assert.deepEqual(server.commands(), [authenticate("t1"), { type: "subscribe_all" }]);
+    assert.deepEqual(server.commands(), [authenticate("t1"), { type: "subscribe", targets: [] }]);
     assert.equal(statuses.at(-1)?.state, "open");
     assert.equal(session.connection.role, "operator");
     assert.equal(session.scanner.currentId, 1);
@@ -107,7 +107,7 @@ describe("a session with a token source", () => {
     assert.equal(session.connection.role, "listener");
     assert.ok(changes() > before, "the screen hears of the role");
     assert.equal(session.scanner.currentId, 1, "calls go on");
-    assert.equal(server.commands().filter((command) => command.type === "subscribe_all").length, 1);
+    assert.equal(server.commands().filter((command) => command.type === "subscribe").length, 1);
     assert.equal(statuses.filter((status) => status.state === "open").length, 1);
     await pass(LIFETIME_MS - TOKEN_MARGIN_MS);
     assert.deepEqual(server.commands().at(-1), authenticate("t3"), "and again");
@@ -234,7 +234,7 @@ describe("a session without a token source", () => {
     server.socket.open();
     assert.equal(statuses.at(-1)?.state, "open", "before the hello, as ever");
     server.accept();
-    assert.deepEqual(server.commands(), [{ type: "subscribe_all" }]);
+    assert.deepEqual(server.commands(), [{ type: "subscribe", targets: [] }]);
     server.send({ type: "auth_failed", reason: "sign in" });
     assert.equal(server.socket.closed, null);
     assert.equal(session.connection.role, null);

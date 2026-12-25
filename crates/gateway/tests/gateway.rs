@@ -1078,3 +1078,73 @@ fn the_auth_config_is_public_where_clients_sign_in() {
     );
     setup.gateway.shutdown();
 }
+
+#[test]
+fn an_admin_sees_who_is_connected_and_what_is_sent() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let mut engine = setup.engine(&hello(false));
+    let sign_in = |subject: &str| {
+        let mut client = setup.client();
+        client.next();
+        client.authenticate(key.token(&claims(subject, 60)));
+        assert!(matches!(client.event(), Event::SignedIn { .. }));
+        client
+    };
+    let status = |admin: &mut Peer| {
+        admin.send_command(&Command::GatewayStatusGet);
+        match admin.event() {
+            Event::GatewayStatus(status) => status,
+            other => panic!("expected the status, got {other:?}"),
+        }
+    };
+    let mut admin = sign_in("admin-1");
+    let silent = Command::Subscribe { targets: vec![] };
+    admin.send_command(&silent);
+    let mut listener = sign_in("user-2");
+    engine.send_event(&call_start(1, 4101));
+    admin.event();
+    listener.event();
+
+    let before = status(&mut admin);
+    assert_eq!(before.user.as_deref(), Some("admin-1"));
+    assert_eq!(before.most_connections, 2);
+    assert!(
+        before
+            .engine
+            .is_some_and(|engine| engine.received_bytes > 0)
+    );
+    let seen: Vec<_> = before
+        .connections
+        .iter()
+        .map(|connection| (connection.user.as_deref(), connection.audio))
+        .collect();
+    assert_eq!(seen, [(Some("admin-1"), false), (Some("user-2"), true)]);
+
+    engine.send_audio(1, 0, vec![1; 30]);
+    listener.audio();
+    let after = status(&mut admin);
+    // Length prefix, kind, call id, sequence and the 30 bytes; then the
+    // network's 76 (`usage::MESSAGE_OVERHEAD_BYTES`).
+    let sent = after.connections[1].sent_bytes - before.connections[1].sent_bytes;
+    assert_eq!(sent, 4 + 1 + 8 + 4 + 30 + 76);
+
+    // What a user came to outlives the connection.
+    drop(listener);
+    setup.wait_for("the listener to go", |state| state.client_count() == 1);
+    let gone = status(&mut admin);
+    assert_eq!(gone.connections.len(), 1);
+    assert_eq!(gone.usage.len(), 2);
+    assert_eq!(gone.usage[1].user, "user-2");
+    assert_eq!(gone.usage[1].sent_bytes, after.connections[1].sent_bytes);
+    assert_eq!(gone.most_connections, 2);
+
+    let mut listener = sign_in("user-2");
+    listener.event(); // the call that is open
+    listener.send_command(&Command::GatewayStatusGet);
+    let refused = Event::Unsupported {
+        command: "gateway_status_get".into(),
+    };
+    assert_eq!(listener.event(), refused);
+    setup.gateway.shutdown();
+}

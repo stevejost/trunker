@@ -8,7 +8,7 @@
 // `scanner` and `audio` whenever `onChange` fires, and calls the actions.
 
 import { AUDIO_FRAME_MS } from "@trunker/protocol";
-import type { AudioPacket, Event, Hello, Message } from "@trunker/protocol";
+import type { AudioPacket, Event, GatewayStatus, Hello, Message } from "@trunker/protocol";
 
 import { ScannerAudio } from "../audio/scanner-audio.ts";
 import type { ScannerAudioOptions } from "../audio/scanner-audio.ts";
@@ -44,11 +44,14 @@ export const TABLE_WAIT_MS = 10_000;
 export const REPLAY_TAIL_BLOCKS = 10_000 / AUDIO_FRAME_MS;
 
 /**
- * The scanner's audio subscription: every call. The scanner may switch to
+ * The scanner's audio subscription while its sound is on: every call. The scanner may switch to
  * any call at once (priority, emergency, Listen) and Replay works for any
  * clear call heard, as on web protocol v1, where every client got all audio.
  */
 export const SCANNER_SUBSCRIPTION: SubscriptionCommand = { type: "subscribe_all" };
+
+/** While its sound is off: no audio, which would be sent for nothing. */
+export const SILENT_SUBSCRIPTION: SubscriptionCommand = { type: "subscribe", targets: [] };
 
 /** What a session needs. */
 export type ScannerSessionOptions = {
@@ -66,6 +69,8 @@ export type ScannerSessionOptions = {
   onRenumbered?: (ids: Renumbered) => void;
   /** The same, in the open library of another user (see `others`). */
   onOtherRenumbered?: (ids: Renumbered) => void;
+  /** An answer to `gateway_status_get`; null when the server has none for this user. */
+  onGatewayStatus?: (status: GatewayStatus | null) => void;
   /** The user signed out in another tab of this browser: sign this one out too. */
   onSignedOutElsewhere?: () => void;
   /** The local clock in epoch ms; `Date.now` by default. */
@@ -123,7 +128,7 @@ export class ScannerSession {
       url: options.url,
       onMessage: (message) => this.#message(message),
       onStatus: (status) => this.#status(status),
-      subscription: SCANNER_SUBSCRIPTION,
+      subscription: SILENT_SUBSCRIPTION,
       ...pick(options, ["createSocket", "timers", "backoff", "random", "tokens"]),
     });
     this.scanner.settings = loadSettings(options.storage, null);
@@ -224,6 +229,7 @@ export class ScannerSession {
 
   /** The app's audio output started or stopped (e.g. the AudioContext's state changed). */
   setAudioRunning(running: boolean): void {
+    if (running !== this.audio.running) this.connection.subscribe(running ? SCANNER_SUBSCRIPTION : SILENT_SUBSCRIPTION);
     this.audio.running = running;
     this.#changed();
   }
@@ -319,6 +325,10 @@ export class ScannerSession {
         this.#save();
       }
       if (this.scanner.libraryReady) this.#release();
+    } else if (event.type === "gateway_status") {
+      return this.#options.onGatewayStatus?.(event);
+    } else if (event.type === "unsupported" && event.command === "gateway_status_get") {
+      return this.#options.onGatewayStatus?.(null);
     } else if (event.type === "profile" || event.type === "profile_saved" || event.type === "profile_failed" || event.type === "unsupported") {
       if (event.type === "profile" && this.#holds()) {
         this.#held = { event, until: this.#held?.until ?? this.#now() + TABLE_WAIT_MS };

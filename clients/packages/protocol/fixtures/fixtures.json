@@ -399,6 +399,41 @@
       }
     },
     {
+      "file": "event_gateway_status.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 367,
+      "message": {
+        "connections": [
+          {
+            "audio": true,
+            "connected_ms": 60000,
+            "id": 4,
+            "sent_bytes": 1500000,
+            "user": "user-2"
+          }
+        ],
+        "engine": {
+          "linked_ms": 7100000,
+          "received_bytes": 80000000
+        },
+        "most_connections": 3,
+        "sent_bytes": 90000000,
+        "too_slow": 1,
+        "type": "gateway_status",
+        "uptime_ms": 7200000,
+        "usage": [
+          {
+            "audio_ms": 3000000,
+            "connected_ms": 3600000,
+            "sent_bytes": 75000000,
+            "user": "user-2"
+          }
+        ],
+        "user": "user-1"
+      }
+    },
+    {
       "file": "command_subscribe.bin",
       "kind": "command",
       "kind_byte": 4,
@@ -528,6 +563,15 @@
       "length": 25,
       "message": {
         "type": "users_get"
+      }
+    },
+    {
+      "file": "command_gateway_status_get.bin",
+      "kind": "command",
+      "kind_byte": 4,
+      "length": 34,
+      "message": {
+        "type": "gateway_status_get"
       }
     },
     {

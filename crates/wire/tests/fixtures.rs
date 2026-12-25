@@ -22,14 +22,14 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use trunker_wire::{
     AudioFormat, AudioPacket, CallEndReason, CallId, ChannelRole, ChannelRow, ClearTheAir, Command,
-    CompareSide, Event, EyeTrace, FrameCell, FrameCounts, FrameKind, FrameStrip,
-    HEARTBEAT_INTERVAL_MS, Hello, InspectState, InvestigateBuffer, InvestigateInfo,
-    InvestigateReply, Knob, KnobKind, KnobScale, KnobSet, KnobValue, LogEntry, LogKind,
-    LoopProfile, LoopReadouts, PROTOCOL_NAME, PROTOCOL_VERSION, Patch, Profile, ReceiverStrip,
-    Role, ShadowCompare, ShadowInspect, ShadowSession, ShadowState, SignalData, SignalEvent,
-    SignalInfo, SignalInspect, SignalModulation, SignalRefusal, SignalTable, SignalWindow,
-    SpectrumAxis, SpectrumRow, SyncReadout, SyncState, SystemInfo, TalkgroupInfo, Talkgroups,
-    Target, UserInfo, write_frame,
+    CompareSide, ConnectionStatus, EngineStatus, Event, EyeTrace, FrameCell, FrameCounts,
+    FrameKind, FrameStrip, GatewayStatus, HEARTBEAT_INTERVAL_MS, Hello, InspectState,
+    InvestigateBuffer, InvestigateInfo, InvestigateReply, Knob, KnobKind, KnobScale, KnobSet,
+    KnobValue, LogEntry, LogKind, LoopProfile, LoopReadouts, PROTOCOL_NAME, PROTOCOL_VERSION,
+    Patch, Profile, ReceiverStrip, Role, ShadowCompare, ShadowInspect, ShadowSession, ShadowState,
+    SignalData, SignalEvent, SignalInfo, SignalInspect, SignalModulation, SignalRefusal,
+    SignalTable, SignalWindow, SpectrumAxis, SpectrumRow, SyncReadout, SyncState, SystemInfo,
+    TalkgroupInfo, Talkgroups, Target, UsageStatus, UserInfo, write_frame,
 };
 
 /// Set to regenerate the fixtures instead of checking them.
@@ -291,6 +291,33 @@ fn events() -> Vec<Fixture> {
                 reason: "only an admin can do this".into(),
             },
         ),
+        event(
+            "event_gateway_status",
+            Event::GatewayStatus(GatewayStatus {
+                user: Some("user-1".into()),
+                uptime_ms: 7_200_000,
+                sent_bytes: 90_000_000,
+                most_connections: 3,
+                too_slow: 1,
+                engine: Some(EngineStatus {
+                    linked_ms: 7_100_000,
+                    received_bytes: 80_000_000,
+                }),
+                connections: vec![ConnectionStatus {
+                    id: 4,
+                    user: Some("user-2".into()),
+                    connected_ms: 60_000,
+                    audio: true,
+                    sent_bytes: 1_500_000,
+                }],
+                usage: vec![UsageStatus {
+                    user: "user-2".into(),
+                    connected_ms: 3_600_000,
+                    audio_ms: 3_000_000,
+                    sent_bytes: 75_000_000,
+                }],
+            }),
+        ),
     ]
 }
 
@@ -374,6 +401,11 @@ fn commands() -> Vec<Fixture> {
             },
         ),
         json_fixture("command_users_get", FrameKind::Command, &Command::UsersGet),
+        json_fixture(
+            "command_gateway_status_get",
+            FrameKind::Command,
+            &Command::GatewayStatusGet,
+        ),
         json_fixture(
             "command_user_name",
             FrameKind::Command,
