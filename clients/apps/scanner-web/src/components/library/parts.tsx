@@ -3,6 +3,9 @@
 import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
 
+import { selectLabels } from "../../library/view.ts";
+import { SMALL } from "../scanner/bits.tsx";
+
 export const PANEL = "rounded-2xl border border-line bg-panel px-4 py-3.5";
 export const INPUT = "rounded-lg border border-edge bg-page px-3 py-2 text-zinc-100 placeholder:text-zinc-500";
 export const CELL = "border-b border-line px-2.5 py-2 align-middle";
@@ -59,4 +62,19 @@ export function TalkgroupName(props: { name: string; description: string }) {
 /** The scrolling box around a talkgroup table: long ones must not push the page down. */
 export function TableBox(props: { children: ReactNode }) {
   return <div className="mt-3 max-h-[60vh] overflow-y-auto rounded-xl border border-line [scrollbar-width:thin]">{props.children}</div>;
+}
+
+/** Select all and Select none, for the talkgroups the filter shows. */
+export function SelectButtons(props: { shown: number; filter: string; onSelect: (on: boolean) => void }) {
+  const { all, none } = selectLabels(props.shown, props.filter);
+  return (
+    <span className="flex gap-1.5">
+      <button type="button" disabled={props.shown === 0} onClick={() => props.onSelect(true)} className={SMALL}>
+        {all}
+      </button>
+      <button type="button" disabled={props.shown === 0} onClick={() => props.onSelect(false)} className={SMALL}>
+        {none}
+      </button>
+    </span>
+  );
 }
