@@ -9,6 +9,7 @@ import { useEffect, useSyncExternalStore } from "react";
 
 import { begin, build, siteStore } from "../app-site.ts";
 import { Clerk } from "../clerk.tsx";
+import { report } from "../monitoring.ts";
 import type { RunningSite } from "../site.ts";
 import { ConnectingScreen } from "../start/ConnectingScreen.tsx";
 import { FailedScreen } from "../start/FailedScreen.tsx";
@@ -20,7 +21,8 @@ import { SiteContext } from "../ui/use-site.tsx";
 const THEME = { ...DarkTheme, colors: { ...DarkTheme.colors, background: COLOUR.page, card: COLOUR.bar, border: COLOUR.line, text: COLOUR.text, primary: COLOUR.bright } };
 
 /** In place of the screens when drawing one failed; the sound goes on. */
-export function ErrorBoundary({ retry }: ErrorBoundaryProps) {
+export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
+  useEffect(() => report(error), [error]);
   return <FailedScreen onRetry={() => void retry()} />;
 }
 

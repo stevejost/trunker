@@ -5,7 +5,8 @@ packages:
   - "apps/*"
   - "packages/*"
 
-# Install scripts that need not run: both only print a notice (@clerk/clerk-js brings them).
+# Install scripts that need not run: the first two only print a notice (@clerk/clerk-js brings them).
 allowBuilds:
   browser-tabs-lock: false
   core-js: false
+  "@sentry/cli": false # would download a program to upload source maps with; see mobile-expo/README.md

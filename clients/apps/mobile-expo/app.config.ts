@@ -72,6 +72,8 @@ export default (_: ConfigContext): ExpoConfig => {
     // Read by Clerk's SDK: the Google client its ID tokens are for.
     extra: { EXPO_PUBLIC_CLERK_GOOGLE_WEB_CLIENT_ID: env("TRUNKER_GOOGLE_CLIENT_ID") },
   };
+  // Marks the build's files for Sentry; without a project the build has none of it.
+  if (env("EXPO_PUBLIC_SENTRY_DSN") !== "") config.plugins?.push("@sentry/react-native/expo");
   const signed = androidPackage === DEFAULT_ANDROID_PACKAGE ? config : withOwnDebugKey(config);
   return env("EXPO_PUBLIC_WIRE_URL") === "" ? signed : withPlainHttp(signed);
 };

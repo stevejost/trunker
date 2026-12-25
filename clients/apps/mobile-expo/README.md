@@ -15,6 +15,11 @@ repository:
 - `TRUNKER_GOOGLE_CLIENT_ID`: Google's account picker, on Android.
 - `TRUNKER_ANDROID_PACKAGE`, `TRUNKER_IOS_BUNDLE`: the app's ID.
 - `TRUNKER_IOS_BUILD`: the build number; App Store Connect takes each once.
+- `EXPO_PUBLIC_SENTRY_DSN`: a [Sentry](https://sentry.io) project to report
+  errors, crashes and load times to; without it nothing is sent. What a
+  report holds is in `src/monitoring.ts`. Build with
+  `SENTRY_DISABLE_AUTO_UPLOAD=true` too, then upload the source maps with
+  `sentry sourcemap upload`.
 - `EXPO_PUBLIC_WIRE_URL`, instead of the server: a `/wire` address without
   sign-in, for testing the sound with `tools/web_mock.mjs`.
 

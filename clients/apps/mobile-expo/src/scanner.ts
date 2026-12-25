@@ -9,6 +9,7 @@ import { ScannerStore } from "@trunker/scanner-web/scanner/store.ts";
 import { native } from "../modules/trunker-audio";
 import { BEAT_MS, Heart } from "./diagnostics.ts";
 import { AutoPlay, Lifecycle, nowPlayingText } from "./lifecycle.ts";
+import { followUser } from "./monitoring.ts";
 import { createNativeOpusDecoder } from "./opus.ts";
 import { PhoneOutput } from "./output.ts";
 import type { PhoneStorage } from "./storage.ts";
@@ -34,6 +35,7 @@ export function createScanner(url: string, storage: PhoneStorage, tokens?: Token
     ...(tokens === undefined ? {} : { tokens }),
   });
   join(store, output);
+  followUser(store);
   return store;
 }
 
