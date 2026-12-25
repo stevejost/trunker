@@ -7,11 +7,11 @@ import { memo, useCallback, useMemo, useState } from "react";
 import { OTHER_DEPARTMENT, copyList, departmentName, enableList, removeList, splitList, updateList } from "@trunker/client-core";
 import type { Library, ScanList } from "@trunker/client-core";
 
-import { count, filterRows, listRows, listSentence, tableTypes, toggled } from "../../library/view.ts";
+import { count, filterRows, listRows, listSentence, tableTypes, toggled, withRows } from "../../library/view.ts";
 import type { Picked, TalkgroupRow } from "../../library/view.ts";
 import type { ScannerStore } from "../../scanner/store.ts";
 import { SECONDARY, SMALL } from "../scanner/bits.tsx";
-import { CELL, Chip, HEAD, INPUT, NameField, PANEL, TableBox, TalkgroupName } from "./parts.tsx";
+import { CELL, Chip, HEAD, INPUT, NameField, PANEL, SelectButtons, TableBox, TalkgroupName } from "./parts.tsx";
 
 /** The list's talkgroups. Memoised: the page renders on every call event, and a list may hold hundreds. */
 const Talkgroups = memo(function Talkgroups(props: { rows: readonly TalkgroupRow[]; list: ScanList; library: Library; splitting: ReadonlySet<number> | null; onToggle: (talkgroup: number) => void; onNever: (talkgroup: number, never: boolean) => void }) {
@@ -75,8 +75,11 @@ export function ListEditor(props: { store: ScannerStore; list: ScanList; rows: r
   );
   const onPick = useCallback((talkgroup: number) => setSplitting((before) => new Set(toggled([...(before ?? [])], talkgroup))), []);
   const moving = splitting === null ? [] : matched.filter((row) => splitting.has(row.talkgroup)).map((row) => row.talkgroup);
-  const allShown = shown.length > 0 && shown.every((row) => splitting?.has(row.talkgroup));
-  const pickShown = () => setSplitting(new Set(allShown ? moving.filter((talkgroup) => !shown.some((row) => row.talkgroup === talkgroup)) : [...moving, ...shown.map((row) => row.talkgroup)]));
+  /** Tick or untick what is shown: in this list, or for the new one. */
+  const select = (on: boolean) => {
+    if (splitting !== null) return setSplitting(new Set(withRows(moving, shown, on)));
+    change((current) => updateList(current, id, { out: withRows(list.out, shown.filter((row) => !row.never), !on) }));
+  };
   const split = () => {
     const made = splitList(library, id, moving, matched, `${list.name} (split)`);
     change(() => made.library);
@@ -140,19 +143,20 @@ export function ListEditor(props: { store: ScannerStore; list: ScanList; rows: r
         <>
           <input type="search" value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Find a talkgroup in this list" aria-label="Find a talkgroup in this list" className={`${INPUT} mt-3 box-border w-full`} />
           <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            <SelectButtons shown={shown.length} filter={filter} onSelect={select} />
             {splitting === null ? (
-              <button type="button" onClick={() => setSplitting(new Set())} className={SMALL}>
-                Split into a new list…
-              </button>
+              <>
+                <span className="flex-1" />
+                <button type="button" onClick={() => setSplitting(new Set())} className={SMALL}>
+                  Split into a new list…
+                </button>
+              </>
             ) : (
               <>
                 <span className="text-xs text-zinc-400" role="status">
                   {moving.length === 0 ? "Tick the talkgroups to move to a new list" : `${moving.length} of ${matched.length} picked`}
                 </span>
                 <span className="flex-1" />
-                <button type="button" disabled={shown.length === 0} onClick={pickShown} className={SMALL}>
-                  {allShown ? "Clear" : "Pick"} all {shown.length} shown
-                </button>
                 <button type="button" onClick={() => setSplitting(null)} className={SMALL}>
                   Don't split
                 </button>

@@ -117,3 +117,19 @@ export function count(number: number, noun: string): string {
 export function toggled<T>(items: readonly T[], item: T): T[] {
   return items.includes(item) ? items.filter((other) => other !== item) : [...items, item];
 }
+
+/** `numbers` with the talkgroups of `rows` added (`on`) or removed: Select all and Select none. */
+export function withRows(numbers: Iterable<number>, rows: readonly TalkgroupRow[], on: boolean): number[] {
+  const next = new Set(numbers);
+  for (const { talkgroup } of rows) {
+    if (on) next.add(talkgroup);
+    else next.delete(talkgroup);
+  }
+  return [...next];
+}
+
+/** What Select all and Select none are called: with a filter they act on what it shows. */
+export function selectLabels(shown: number, filter: string): { all: string; none: string } {
+  if (filter.trim() === "") return { all: "Select all", none: "Select none" };
+  return { all: `Select ${shown} shown`, none: `Unselect ${shown} shown` };
+}

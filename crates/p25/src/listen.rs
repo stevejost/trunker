@@ -458,6 +458,8 @@ fn handle_event(
             | Event::ProfileSaved { .. }
             | Event::ProfileFailed { .. }
             | Event::Users { .. }
+            | Event::GatewayStatus(_)
+            | Event::GatewayHistory(_)
             | Event::UserProfile { .. }
             | Event::UserProfileSaved { .. }
             | Event::UserFailed { .. }

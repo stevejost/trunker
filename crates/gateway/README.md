@@ -177,6 +177,34 @@ happened, and so does signing in:
 - `profile_get` and `profile_put` are answered `profile_failed` with
   `retry` true, within about 8 s each.
 
+## Metrics
+
+`--metrics-listen=192.168.1.10:7361` serves `http://192.168.1.10:7361/metrics`
+in Prometheus's text format, for Grafana to draw. It is off by default, on a
+port of its own, and anyone who reaches that port can read it: keep it on
+the LAN, and out of what the TLS proxy forwards. It holds totals only, with
+no users, addresses, talkgroups or units.
+
+| `trunker_gateway_…` | |
+|---|---|
+| `connections`, `audio_connections` | clients now, and those subscribed to audio |
+| `sent_bytes_total` | sent to clients, network overhead included |
+| `slow_disconnects_total` | clients dropped because they could not keep up |
+| `engine_linked`, `engine_links_total` | whether a receiver is linked, and how often one linked |
+| `engine_received_bytes_total` | received from receivers |
+| `open_calls` | calls in progress |
+| `start_time_seconds` | when the gateway started |
+
+```yaml
+scrape_configs:
+  - job_name: trunker-gateway
+    static_configs:
+      - targets: ["192.168.1.10:7361"]
+```
+
+The data rate in bits per second is
+`rate(trunker_gateway_sent_bytes_total[5m]) * 8`.
+
 ## The engine link
 
 The engine opens a WebSocket to `/engine` with

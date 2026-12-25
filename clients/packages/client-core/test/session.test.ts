@@ -81,6 +81,20 @@ describe("ScannerSession", () => {
     assert.equal(session.scanner.investigateAvailable(), true);
   });
 
+  it("asks for audio only while its sound is on, on a new connection too", () => {
+    const { server, timers, session } = rig();
+    const none = { type: "subscribe", targets: [] };
+    server.accept();
+    session.setAudioRunning(true); // no change
+    session.setAudioRunning(false);
+    assert.deepEqual(server.commands(), [{ type: "subscribe_all" }, none]);
+    server.drop();
+    timers.advance(DEFAULT_BACKOFF.initialMs);
+    server.accept();
+    session.setAudioRunning(true);
+    assert.deepEqual(server.commands(), [none, { type: "subscribe_all" }]);
+  });
+
   it("assembles the talkgroup table from its parts, for its own system only", () => {
     const { server, session } = rig();
     server.accept();

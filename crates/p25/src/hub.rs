@@ -228,6 +228,8 @@ impl Subscriptions {
             Command::Authenticate { .. } => return self.unsupported("authenticate", peer),
             Command::ProfileGet => return self.unsupported("profile_get", peer),
             Command::ProfilePut { .. } => return self.unsupported("profile_put", peer),
+            Command::GatewayHistoryGet => return self.unsupported("gateway_history_get", peer),
+            Command::GatewayStatusGet => return self.unsupported("gateway_status_get", peer),
             Command::UsersGet => return self.unsupported("users_get", peer),
             Command::UserName { .. } => return self.unsupported("user_name", peer),
             Command::UserProfileGet { .. } => return self.unsupported("user_profile_get", peer),

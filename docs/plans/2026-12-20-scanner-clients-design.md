@@ -298,6 +298,26 @@ variant, which older peers skip, so the protocol version stays 1:
   - `user_failed { reason }` answers what could not be done, and everything
     here from a client that is no admin. The gateway checks the role on
     each command; it follows the user's latest token.
+- **Who is connected (maintainer, 2026-12-25; website only):** an admin's
+  Status page, `#/status`, asks `gateway_status_get` every 5 s while it
+  shows and is answered `gateway_status`; anyone else gets `unsupported`.
+  - Per connection: the user, how long, whether it is subscribed to audio,
+    bytes sent. Per user: the sums since the gateway started. Nothing is
+    stored, and there are no addresses and nothing about what a user
+    listens to.
+  - Bytes include the network's overhead (76 bytes a message), more than
+    half of an audio frame's cost: a call is about 49 kbps, not Opus's 12.
+  - So that "subscribed" means something, a client subscribes to no audio
+    while its sound is off. With it on it still gets every call (Listen,
+    priorities and Replay need them), so a client costs as much as the
+    system is busy.
+  - Over time (maintainer, 2026-12-25): the gateway notes once a minute how
+    many are connected, how many have their sound on and what it sent, for
+    everyone together, and keeps a day of it in memory. The page asks
+    `gateway_history_get` once a minute and draws the last hour or day.
+  - For Prometheus and Grafana, `--metrics-listen` serves the same kind of
+    totals on a port of its own, so that a proxy which passes on the whole
+    web port does not publish them.
 - **Who gets an event:** `investigate_reply`, `unsupported`, `signed_in`,
   `auth_failed`, `auth_expired`, `profile_saved`, `profile_failed`, `users`
   and the `user_...` events go to

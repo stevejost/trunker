@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { OTHER_DEPARTMENT, Scanner, addList, moveTalkgroups, updateList } from "@trunker/client-core";
 import type { TalkgroupInfo } from "@trunker/protocol";
 
-import { backupText, filterRows, listRows, listSentence, tableTypes, talkgroupRows, toggled } from "../src/library/view.ts";
+import { backupText, filterRows, listRows, listSentence, selectLabels, tableTypes, talkgroupRows, toggled, withRows } from "../src/library/view.ts";
 import { routeOf } from "../src/routes.ts";
 
 const info = (talkgroup: number, alpha_tag: string, description: string, category: string, tag = ""): TalkgroupInfo => ({ talkgroup, alpha_tag, description, tag, category, mode: "D" });
@@ -80,4 +80,12 @@ test("the Backup panel says where the library is, and what is not saved", () => 
     assert.equal(problem === null, state === "saved", state);
   }
   assert.equal(backupText({ state: "failed", reason: "the settings are too large" }).problem, "Changes could not be saved to your account: the settings are too large.");
+});
+
+test("Select all and Select none act on what the filter shows, and leave the rest", () => {
+  const shown = [{ talkgroup: 2 }, { talkgroup: 3 }].map((row) => ({ ...row, name: "", description: "", department: "", type: "", never: false }));
+  assert.deepEqual(withRows([1, 2], shown, true), [1, 2, 3]);
+  assert.deepEqual(withRows([1, 2], shown, false), [1]);
+  assert.deepEqual(selectLabels(9, " "), { all: "Select all", none: "Select none" });
+  assert.deepEqual(selectLabels(2, "tac"), { all: "Select 2 shown", none: "Unselect 2 shown" });
 });

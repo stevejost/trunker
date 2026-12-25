@@ -52,8 +52,9 @@ export function mhz(hz: number | null | undefined, digits?: number): string {
   return (hz / 1e6).toFixed(fifth ? 5 : 4);
 }
 
-/** A byte count in kB or MB. */
+/** A byte count in kB, MB or GB. */
 export function bytes(value: number): string {
+  if (value >= 1e9) return `${(value / 1e9).toFixed(1)} GB`;
   if (value >= 1e6) return `${(value / 1e6).toFixed(1)} MB`;
   return `${Math.round(value / 1e3)} kB`;
 }

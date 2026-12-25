@@ -33,6 +33,11 @@ export function seesSignal(role: Role): boolean {
   return role === "admin";
 }
 
+/** Whether the role sees who is connected; only a gateway that people sign in to can tell. */
+export function seesStatus(needsSignIn: boolean, role: Role): boolean {
+  return needsSignIn && role === "admin";
+}
+
 /** Whether the role may ask the server to save a conversation (#236): a debugging aid, admin only. */
 export function mayInvestigate(role: Role): boolean {
   return role === "admin";

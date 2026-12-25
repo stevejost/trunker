@@ -11,6 +11,7 @@ import type { PeakHold } from "../audio/pull.ts";
 import { draftNever, editDraft, isUnchanged, mergeDraft, newDraft, renameInDraft } from "../library/draft.ts";
 import type { LibraryDraft } from "../library/draft.ts";
 import type { Picked } from "../library/view.ts";
+import { StatusFeed } from "../status/feed.ts";
 import { Layout } from "./layout.ts";
 import type { Section } from "./layout.ts";
 import { CallSlots } from "./slots.ts";
@@ -66,6 +67,8 @@ export class ScannerStore {
   #draftOf = "";
   /** Why audio could not start, in words; null when it did or was not tried. */
   audioError: string | null = null;
+  /** Who is connected to the server, for an admin; it asks while the Status screen shows. */
+  readonly gateway: StatusFeed;
   readonly #now: () => number;
   readonly #listeners = new Set<() => void>();
   #version = 0;
@@ -83,9 +86,19 @@ export class ScannerStore {
         if (this.other === null) this.#renumbered(ids);
       },
       onOtherRenumbered: (ids) => this.#renumbered(ids),
+      onGatewayStatus: (status) => this.gateway.take(status),
+      onGatewayHistory: (history) => this.gateway.takeHistory(history),
       ...(options.tokens === undefined ? {} : { tokens: options.tokens }),
       ...(options.onSignedOutElsewhere === undefined ? {} : { onSignedOutElsewhere: options.onSignedOutElsewhere }),
       ...options.session,
+    });
+    this.gateway = new StatusFeed({
+      send: (type) => {
+        if (this.session.connection.ready) this.session.connection.send({ type });
+      },
+      now: this.#now,
+      onChange: () => this.#changed(),
+      ...(options.session?.timers === undefined ? {} : { timers: options.session.timers }),
     });
     this.output = options.output(this);
     this.#syncGain();

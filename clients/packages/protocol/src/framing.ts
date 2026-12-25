@@ -96,6 +96,8 @@ const KNOWN_EVENT_TYPES: Record<Event["type"], true> = {
   user_profile: true,
   user_profile_saved: true,
   user_failed: true,
+  gateway_status: true,
+  gateway_history: true,
 };
 
 /** Every signal event type this package knows. tsc checks it against `SignalEvent`. */
@@ -303,6 +305,8 @@ function commandJson(command: Command): string {
     case "signal_tune_reset":
     case "profile_get":
     case "users_get":
+    case "gateway_status_get":
+    case "gateway_history_get":
       return JSON.stringify({ type: command.type });
     case "investigate": {
       const { type, call_id } = command;

@@ -6,13 +6,14 @@ import { Alert, StyleSheet, View } from "react-native";
 
 import { DEPARTMENT_SERVICES, canRemoveDepartment, mergeDepartment, moveTalkgroups, removeDepartment, splitDepartment, updateDepartment } from "@trunker/client-core";
 import type { Department } from "@trunker/client-core";
-import { count, filterRows, toggled } from "@trunker/scanner-web/library/view.ts";
+import { count, filterRows, toggled, withRows } from "@trunker/scanner-web/library/view.ts";
 import type { TalkgroupRow } from "@trunker/scanner-web/library/view.ts";
 import type { ScannerStore } from "@trunker/scanner-web/scanner/store.ts";
 import { SERVICE_LABEL } from "@trunker/scanner-web/scanner/view.ts";
 
 import { Button, Chip, Field, Panel, Say, Sheet, SheetRow } from "../ui/kit.tsx";
 import { NameField } from "./NameField.tsx";
+import { SelectButtons } from "./SelectButtons.tsx";
 import { TalkgroupTable, TickRow } from "./TalkgroupTable.tsx";
 import { useRows } from "./use-library.ts";
 
@@ -31,9 +32,6 @@ export function DepartmentEditor({ store, department, onSave }: { store: Scanner
   const selected = mine.filter((row) => ticked.includes(row.talkgroup)).map((row) => row.talkgroup);
   const others = library.departments.filter((other) => other.id !== id);
   const users = library.lists.filter((list) => list.departments.includes(id)).map((list) => list.name);
-  const shownNumbers = shown.map((row) => row.talkgroup);
-  const allShown = shown.length > 0 && shownNumbers.every((talkgroup) => ticked.includes(talkgroup));
-  const tickShown = () => setTicked(allShown ? selected.filter((talkgroup) => !shownNumbers.includes(talkgroup)) : [...new Set([...selected, ...shownNumbers])]);
 
   const choose = (other: Department) => {
     setChoosing(null);
@@ -80,8 +78,8 @@ export function DepartmentEditor({ store, department, onSave }: { store: Scanner
           <Say kind="small" accessibilityLiveRegion="polite">
             {said !== "" && selected.length === 0 ? said : `${selected.length} of ${mine.length} selected`}
           </Say>
+          <SelectButtons shown={shown.length} filter={filter} onSelect={(on) => setTicked(withRows(selected, shown, on))} />
           <View style={styles.wrap}>
-            <Button label={`${allShown ? "Clear" : "Select"} all ${shown.length} shown`} disabled={shown.length === 0} onPress={tickShown} />
             <Button label="Move selected to…" disabled={selected.length === 0 || others.length === 0} onPress={() => setChoosing("move")} />
             <Button label="Split into new department" hint="They stay in every scan list that has this department" disabled={selected.length === 0} onPress={split} />
           </View>

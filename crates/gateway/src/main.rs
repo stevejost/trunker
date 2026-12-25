@@ -4,13 +4,14 @@
 use std::env::VarError;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use trunker_gateway::app::AppFiles;
 use trunker_gateway::auth::{AuthConfig, Verifier, fetch_https};
 use trunker_gateway::store::{Store, StoreError};
-use trunker_gateway::{GatewayConfig, start};
+use trunker_gateway::{GatewayConfig, metrics, start};
 use trunker_wire::engine_link::{ENGINE_LINK_PATH, EngineCredential};
 
 /// The environment variable that holds the database URL when no file is
@@ -75,6 +76,12 @@ struct Cli {
     /// --oidc-issuer.
     #[arg(long, value_name = "FILE", requires = "oidc_issuer")]
     database_url_file: Option<PathBuf>,
+
+    /// Serve metrics for Prometheus at http://ADDR/metrics: totals only,
+    /// no users. A loopback or LAN address, on a port that the proxy in
+    /// front of the web app does not pass on. Off by default.
+    #[arg(long, value_name = "ADDR")]
+    metrics_listen: Option<SocketAddr>,
 }
 
 impl Cli {
@@ -185,6 +192,10 @@ fn main() -> Result<()> {
     );
     if !sign_in {
         tracing::warn!("no --oidc-issuer: everyone on the LAN can listen and save conversations");
+    }
+    if let Some(address) = cli.metrics_listen {
+        let address = metrics::serve(address, Arc::clone(gateway.state()))?;
+        tracing::info!(%address, "serving metrics for Prometheus at /metrics");
     }
     gateway.wait();
     Ok(())

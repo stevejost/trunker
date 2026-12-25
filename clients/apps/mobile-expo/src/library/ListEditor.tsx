@@ -7,13 +7,14 @@ import { Alert, StyleSheet, View } from "react-native";
 
 import { OTHER_DEPARTMENT, copyList, departmentName, enableList, removeList, splitList, updateList } from "@trunker/client-core";
 import type { ScanList } from "@trunker/client-core";
-import { count, filterRows, listRows, listSentence, tableTypes, toggled } from "@trunker/scanner-web/library/view.ts";
+import { count, filterRows, listRows, listSentence, tableTypes, toggled, withRows } from "@trunker/scanner-web/library/view.ts";
 import type { TalkgroupRow } from "@trunker/scanner-web/library/view.ts";
 import type { ScannerStore } from "@trunker/scanner-web/scanner/store.ts";
 
 import { Button, Chip, Field, Panel, Say } from "../ui/kit.tsx";
 import { COLOUR } from "../ui/theme.ts";
 import { NameField } from "./NameField.tsx";
+import { SelectButtons } from "./SelectButtons.tsx";
 import { TalkgroupTable, TickRow } from "./TalkgroupTable.tsx";
 import { useRows } from "./use-library.ts";
 
@@ -37,9 +38,11 @@ export function ListEditor({ store, list, onSave }: { store: ScannerStore; list:
     store.pick({ kind: "list", id: copied.id });
   };
   const moving = splitting === null ? [] : matched.filter((row) => splitting.includes(row.talkgroup)).map((row) => row.talkgroup);
-  const shownNumbers = shown.map((row) => row.talkgroup);
-  const allShown = shown.length > 0 && shownNumbers.every((talkgroup) => moving.includes(talkgroup));
-  const pickShown = () => setSplitting(allShown ? moving.filter((talkgroup) => !shownNumbers.includes(talkgroup)) : [...new Set([...moving, ...shownNumbers])]);
+  /** Tick or untick what is shown: in this list, or for the new one. */
+  const select = (on: boolean) => {
+    if (splitting !== null) return setSplitting(withRows(moving, shown, on));
+    update({ out: withRows(list.out, shown.filter((row) => !row.never), !on) });
+  };
   const split = () => {
     const made = splitList(library, id, moving, matched, `${list.name} (split)`);
     change(() => made.library);
@@ -86,12 +89,10 @@ export function ListEditor({ store, list, onSave }: { store: ScannerStore; list:
           <Say kind="small" colour={COLOUR.text} accessibilityLiveRegion="polite">
             {moving.length === 0 ? "Tick the talkgroups below to move them to a new list." : `${moving.length} of ${matched.length} picked`}
           </Say>
-          <View style={styles.wrap}>
-            <Button label={`${allShown ? "Clear" : "Pick"} all ${shown.length} shown`} disabled={shown.length === 0} onPress={pickShown} />
-            <Button label="Don't split" onPress={() => setSplitting(null)} />
-          </View>
+          <Button label="Don't split" onPress={() => setSplitting(null)} />
         </>
       )}
+      {matched.length > 0 && <SelectButtons shown={shown.length} filter={filter} onSelect={select} />}
     </Panel>
   );
 
