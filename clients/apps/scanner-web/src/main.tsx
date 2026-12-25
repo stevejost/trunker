@@ -12,12 +12,18 @@ if (root === null) throw new Error("index.html has no #root element");
 // First of all, a code the provider sent the user back with leaves the
 // address bar.
 const callback = takeCallback(window);
+// Only then the reports, which hold addresses. A content blocker may stop
+// this file from loading; the scanner works without it.
+const monitoring = __SENTRY_DSN__ === "" ? null : await import("./platform/monitoring.ts").catch(() => null);
+monitoring?.startMonitoring(__SENTRY_DSN__, __RELEASE__);
 const { scanner } = await startApp(root, {
   server: new URL(window.location.origin),
   auth: browserAuth(window),
   callback,
   output: (store) => new AudioOutput(store.session.audio, () => store.outputChanged()),
 });
+
+monitoring?.followUser(scanner);
 
 // Another tab changed the library or the user's copy of their profile:
 // follow it, or this tab's next edit would undo that one's.

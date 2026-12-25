@@ -72,6 +72,19 @@ cargo build --release -p p25                           # embeds dist/
 `web-ui` feature is on by default; without `dist/` the build stops and
 names the command above. Builds without the feature never need Node.
 
+## Error reports
+
+A build with `SENTRY_DSN` set reports errors and load times to that
+[Sentry](https://sentry.io) project, as version `SENTRY_RELEASE`; any other
+build holds no Sentry code. A report has the signed-in user's ID, the IP
+address, the browser, the screen shown, and the addresses of requests
+without their queries. It leaves out headers, cookies, bodies, console
+lines and clicks, and there is no replay and no screenshot
+(`src/platform/monitoring.ts`).
+
+`dist/` then holds source maps (`*.map`). Upload them and do not serve
+them: `sentry sourcemap upload ORG/PROJECT dist`, then delete them.
+
 ## Try it without a radio
 
 `tools/web_mock.mjs` serves the built app at `/app/`, with a loop of synthetic calls (an emergency, an encrypted
