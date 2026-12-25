@@ -55,7 +55,7 @@ function Site({ site }: { site: RunningSite }) {
 
 function Tabs() {
   return (
-    <NativeTabs backgroundColor={COLOUR.bar} tintColor={COLOUR.bright} iconColor={{ default: COLOUR.dim, selected: COLOUR.bright }} labelStyle={{ default: { color: COLOUR.dim }, selected: { color: COLOUR.bright } }} indicatorColor={COLOUR.edge} rippleColor={COLOUR.edge} labelVisibilityMode="labeled" sidebarAdaptable>
+    <NativeTabs backgroundColor={COLOUR.bar} tintColor={COLOUR.bright} iconColor={{ default: COLOUR.dim, selected: COLOUR.bright }} labelStyle={{ default: { color: COLOUR.dim }, selected: { color: COLOUR.bright } }} indicatorColor={COLOUR.edge} rippleColor={COLOUR.edge} labelVisibilityMode="labeled">
       <NativeTabs.Trigger name="index">
         <NativeTabs.Trigger.Icon sf="dot.radiowaves.left.and.right" md="radio" />
         <NativeTabs.Trigger.Label>Scanner</NativeTabs.Trigger.Label>

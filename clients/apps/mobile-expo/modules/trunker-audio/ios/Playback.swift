@@ -55,7 +55,13 @@ final class Playback {
     /// The network in use, by its interface's name; nil before the first is known.
     private var interface: String?
     private var networkLost = false
-    private lazy var artwork = UIImage(named: "AppIcon").map { icon in MPMediaItemArtwork(boundsSize: icon.size) { _ in icon } }
+    private lazy var artwork: MPMediaItemArtwork? = {
+        // The icon's file, as made for each kind of device: the icon set itself is not to be had by name.
+        let icons = ["CFBundleIcons~ipad", "CFBundleIcons"].compactMap { Bundle.main.infoDictionary?[$0] as? [String: Any] }
+        let files = icons.compactMap { ($0["CFBundlePrimaryIcon"] as? [String: Any])?["CFBundleIconFiles"] as? [String] }.joined()
+        guard let icon = files.reversed().lazy.compactMap({ UIImage(named: $0) }).first else { return nil }
+        return MPMediaItemArtwork(boundsSize: icon.size) { _ in icon }
+    }()
 
     init(sound: Sound, tell: @escaping (Event) -> Void) {
         self.sound = sound
@@ -183,6 +189,7 @@ final class Playback {
         ]
         info[MPMediaItemPropertyArtwork] = artwork
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = now.muted ? .paused : model.interrupted ? .interrupted : .playing
     }
 
     private func limitPause() {

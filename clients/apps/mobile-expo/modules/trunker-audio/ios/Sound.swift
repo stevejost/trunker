@@ -1,4 +1,5 @@
 import AudioToolbox
+import CoreAudio
 
 /// The sound output: iOS's own output unit, playing what JavaScript renders, as the web app's
 /// AudioWorklet does (pull.ts). It asks for more through `pull`.

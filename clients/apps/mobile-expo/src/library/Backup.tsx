@@ -39,7 +39,7 @@ export function Backup({ store }: { store: ScannerStore }) {
   const [said, say] = useState("");
   const [replaced, setReplaced] = useState<Library | null>(null);
   if (systemName === null) return null;
-  const { about, problem } = backupText(profileStatus, "phone");
+  const { about, problem } = backupText(profileStatus, "device");
   const load = async () => {
     const file = await pick();
     if (file === null) return;

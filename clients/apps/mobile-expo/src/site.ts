@@ -97,7 +97,7 @@ export class SiteStore {
     try {
       saveServer(this.#parts.storage, server);
     } catch {
-      this.#parts.tell("This server was not saved", "The phone's storage is full or damaged, so the app will ask for the server again next time.");
+      this.#parts.tell("This server was not saved", "This device's storage is full or damaged, so the app will ask for the server again next time.");
     }
     this.show({ at: "running", site });
   }
