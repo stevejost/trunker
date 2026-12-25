@@ -21,6 +21,8 @@ export interface Output {
   /** What to say while it is off; by default, that browsers need a click. */
   readonly offText?: string;
   start(): Promise<void>;
+  /** Stop it, where the user can; a log may say `why`. */
+  stop?(why: string): void;
   setGain(volume: number, muted: boolean): void;
 }
 
@@ -126,6 +128,12 @@ export class ScannerStore {
       this.audioError = error instanceof Error ? error.message : String(error);
     }
     this.outputChanged();
+  }
+
+  /** The user's Stop: silent until they start the audio again, which must then be heard. */
+  stopAudio(): void {
+    if (this.session.scanner.settings.muted) this.toggleMuted();
+    this.output.stop?.("stop button");
   }
 
   /** The output started or stopped: the session plays only while it runs. */

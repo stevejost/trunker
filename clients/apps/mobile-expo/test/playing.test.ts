@@ -245,6 +245,30 @@ describe("Lifecycle", () => {
     assert.equal(store.output.running, false);
   });
 
+  it("stops at the app's own Stop, stays stopped, and ends the connection once hidden", async () => {
+    const { store, lifecycle, native, calls, open } = rig();
+    store.subscribe(new AutoPlay(store, () => true).changed);
+    open();
+    await settle();
+    store.toggleMuted();
+    store.stopAudio();
+    await settle();
+    assert.deepEqual(calls, ["start", "stop: stop button"]);
+    assert.equal(store.output.running, false);
+    assert.equal(native.sounding, false);
+    assert.equal(store.session.scanner.settings.muted, false, "the next start is heard");
+    assert.equal(store.status.state, "open", "still seen");
+    lifecycle.setVisible(false); // swiped home, or away
+    await settle();
+    assert.equal(store.status.state, "stopped");
+    lifecycle.setVisible(true);
+    open();
+    await settle();
+    assert.deepEqual(calls, ["start", "stop: stop button"], "only the user starts it again");
+    await store.startAudio();
+    assert.equal(store.output.running, true);
+  });
+
   it("opens a new connection at once on another network, and none when stopped", async () => {
     const { lifecycle, sockets, open } = rig();
     open();
