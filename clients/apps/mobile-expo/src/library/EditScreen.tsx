@@ -1,8 +1,10 @@
 // The list, the department or Everything the user opened in the Library.
+// Edits to a list or department are a draft until Save; leaving with some
+// asks first, by Back or by another tab.
 
-import { Stack, useFocusEffect, useRouter } from "expo-router";
+import { Stack, useFocusEffect, usePreventRemove, useRouter } from "expo-router";
 import { useCallback, useRef } from "react";
-import { ScrollView, StyleSheet } from "react-native";
+import { Alert, ScrollView, StyleSheet, View } from "react-native";
 
 import type { ScannerStore } from "@trunker/scanner-web/scanner/store.ts";
 
@@ -11,6 +13,7 @@ import { COLOUR, COLUMN } from "../ui/theme.ts";
 import { useScanner } from "../ui/use-site.tsx";
 import { DepartmentEditor } from "./DepartmentEditor.tsx";
 import { ListEditor } from "./ListEditor.tsx";
+import { SaveBar } from "./SaveBar.tsx";
 
 function Everything({ store }: { store: ScannerStore }) {
   const { scanner } = store.session;
@@ -26,11 +29,25 @@ function Everything({ store }: { store: ScannerStore }) {
   );
 }
 
+/** Ask what becomes of the unsaved edits; `then` once they are saved or dropped. */
+function askToSave(store: ScannerStore, then: () => void, stay: () => void): void {
+  Alert.alert(
+    "Save your changes?",
+    "They play once they are saved.",
+    [
+      { text: "Keep editing", style: "cancel", onPress: stay },
+      { text: "Discard", style: "destructive", onPress: () => (store.discardLibrary(), then()) },
+      { text: "Save", onPress: () => (store.saveLibrary(), then()) },
+    ],
+    { cancelable: false },
+  );
+}
+
 export function EditScreen() {
   const store = useScanner();
   const router = useRouter();
-  const { library } = store.session.scanner;
-  const { picked } = store;
+  const { library, picked } = store;
+  const unsaved = store.draft !== null;
   const list = picked?.kind === "list" ? library.lists.find((other) => other.id === picked.id) : undefined;
   const department = picked?.kind === "department" ? library.departments.find((other) => other.id === picked.id) : undefined;
   const found = picked?.kind === "everything" || list !== undefined || department !== undefined;
@@ -44,13 +61,40 @@ export function EditScreen() {
   }, [router]);
   useFocusEffect(useCallback(() => (found ? undefined : back()), [found, back]));
 
+  const allowLeaving = usePreventRemove(unsaved, ({ repeat }) => {
+    const go = () => {
+      left.current = true; // a new list that is dropped would go back once more
+      repeat();
+    };
+    askToSave(store, go, () => {});
+  });
+  const leave = (settle: () => void) => {
+    allowLeaving();
+    settle();
+    back();
+  };
+  // Another tab: this screen stays as it was behind it, so the question comes there.
+  useFocusEffect(
+    useCallback(
+      () => () => {
+        if (store.draft !== null && !left.current) askToSave(store, () => {}, () => router.navigate("/library/edit"));
+      },
+      [store, router],
+    ),
+  );
+
   const title = list !== undefined ? "Scan list" : department !== undefined ? "Department" : "Everything";
   return (
     <>
       <Stack.Screen options={{ title: found ? title : "" }} />
       {picked?.kind === "everything" && <Everything store={store} />}
-      {list !== undefined && <ListEditor key={list.id} store={store} list={list} onGone={back} />}
-      {department !== undefined && <DepartmentEditor key={department.id} store={store} department={department} onGone={back} />}
+      {(list !== undefined || department !== undefined) && (
+        <View style={styles.page}>
+          {list !== undefined && <ListEditor key={list.id} store={store} list={list} onSave={() => leave(store.saveLibrary)} />}
+          {department !== undefined && <DepartmentEditor key={department.id} store={store} department={department} onSave={() => leave(store.saveLibrary)} />}
+          <SaveBar unsaved={unsaved} onSave={() => leave(store.saveLibrary)} onCancel={() => leave(store.discardLibrary)} />
+        </View>
+      )}
     </>
   );
 }

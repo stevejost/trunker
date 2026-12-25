@@ -11,6 +11,7 @@ import type { TalkgroupId } from "./TalkgroupId.ts";
 import type { Talkgroups } from "./Talkgroups.ts";
 import type { TimestampMs } from "./TimestampMs.ts";
 import type { UnitId } from "./UnitId.ts";
+import type { UserInfo } from "./UserInfo.ts";
 
 /**
  * A server-to-client event. Call, patch and clear-the-air events go to
@@ -130,4 +131,34 @@ reason: string,
  * Whether trying again later may work; false when the settings
  * themselves cannot be stored.
  */
-retry: boolean, };
+retry: boolean, } | { "type": "users", 
+/**
+ * The users, by name, those without one last.
+ */
+users: Array<UserInfo>, } | { "type": "user_profile", 
+/**
+ * The user it is of.
+ */
+user: string, 
+/**
+ * The stored version, which a `profile_put` names as its base so
+ * that edits from two devices are not silently lost.
+ */
+version: number, 
+/**
+ * The settings: library, scan lists, priorities and the like, as
+ * the clients define them.
+ */
+settings: unknown, } | { "type": "user_profile_saved", 
+/**
+ * The user it is of.
+ */
+user: string, 
+/**
+ * The version it is stored as.
+ */
+version: number, } | { "type": "user_failed", 
+/**
+ * Why, in words for the user.
+ */
+reason: string, };

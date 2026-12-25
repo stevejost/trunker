@@ -65,8 +65,8 @@ function Lists({ store, open }: PartProps) {
   const change = changeOf(store);
   const rows = scanListRows(scanner);
   const add = () => {
-    const { library, id } = addList(scanner.library, "New scan list");
-    change(() => library);
+    const { library, id } = addList(store.library, "New scan list");
+    store.editLibrary(() => library);
     open({ kind: "list", id });
   };
   return (
@@ -98,8 +98,8 @@ function Departments({ store, open }: PartProps) {
   const counts = new Map<string, number>();
   for (const row of useRows(store)) counts.set(row.department, (counts.get(row.department) ?? 0) + 1);
   const add = () => {
-    const added = addDepartment(library, "New department");
-    change(() => added.library);
+    const added = addDepartment(store.library, "New department");
+    store.editLibrary(() => added.library);
     open({ kind: "department", id: added.id });
   };
   const last = library.departments.length - 1;

@@ -29,7 +29,7 @@ use trunker_wire::{
     Role, ShadowCompare, ShadowInspect, ShadowSession, ShadowState, SignalData, SignalEvent,
     SignalInfo, SignalInspect, SignalModulation, SignalRefusal, SignalTable, SignalWindow,
     SpectrumAxis, SpectrumRow, SyncReadout, SyncState, SystemInfo, TalkgroupInfo, Talkgroups,
-    Target, write_frame,
+    Target, UserInfo, write_frame,
 };
 
 /// Set to regenerate the fixtures instead of checking them.
@@ -253,6 +253,44 @@ fn events() -> Vec<Fixture> {
                 settings: json!({"scan_lists": ["County"], "volume": 0.8}),
             }),
         ),
+        event(
+            "event_users",
+            Event::Users {
+                users: vec![
+                    UserInfo {
+                        user: "user-2".into(),
+                        name: Some("Kitchen".into()),
+                    },
+                    UserInfo {
+                        user: "user-3".into(),
+                        name: None,
+                    },
+                ],
+            },
+        ),
+        event(
+            "event_user_profile",
+            Event::UserProfile {
+                user: "user-2".into(),
+                profile: Profile {
+                    version: 3,
+                    settings: json!({"scan_lists": ["County"], "volume": 0.8}),
+                },
+            },
+        ),
+        event(
+            "event_user_profile_saved",
+            Event::UserProfileSaved {
+                user: "user-2".into(),
+                version: 4,
+            },
+        ),
+        event(
+            "event_user_failed",
+            Event::UserFailed {
+                reason: "only an admin can do this".into(),
+            },
+        ),
     ]
 }
 
@@ -331,6 +369,31 @@ fn commands() -> Vec<Fixture> {
             "command_profile_put",
             FrameKind::Command,
             &Command::ProfilePut {
+                base_version: 3,
+                settings: json!({"scan_lists": ["County"], "volume": 0.8}),
+            },
+        ),
+        json_fixture("command_users_get", FrameKind::Command, &Command::UsersGet),
+        json_fixture(
+            "command_user_name",
+            FrameKind::Command,
+            &Command::UserName {
+                user: "user-2".into(),
+                name: "Kitchen".into(),
+            },
+        ),
+        json_fixture(
+            "command_user_profile_get",
+            FrameKind::Command,
+            &Command::UserProfileGet {
+                user: "user-2".into(),
+            },
+        ),
+        json_fixture(
+            "command_user_profile_put",
+            FrameKind::Command,
+            &Command::UserProfilePut {
+                user: "user-2".into(),
                 base_version: 3,
                 settings: json!({"scan_lists": ["County"], "volume": 0.8}),
             },

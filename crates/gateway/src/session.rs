@@ -17,7 +17,7 @@ use trunker_wire::{Command, Event, Frame, FrameKind, Role};
 use tungstenite::Message;
 
 use crate::auth::{Refusal, User, Verifier};
-use crate::profiles::{ProfileQueue, ProfileWorker, SharedStore};
+use crate::profiles::{AdminJob, ProfileQueue, ProfileWorker, SharedStore};
 use crate::socket::{Protocol, Reply};
 use crate::state::{ClientId, EngineId, Gateway, unix_millis};
 use crate::{SharedFrame, event_frame, lock};
@@ -156,6 +156,25 @@ impl ClientSession {
                 },
                 Some(profiles),
             ) => profiles.put(base_version, settings),
+            (Command::UsersGet, Some(profiles)) => profiles.admin(AdminJob::Users),
+            (Command::UserName { user, name }, Some(profiles)) => {
+                profiles.admin(AdminJob::Name { user, name })
+            }
+            (Command::UserProfileGet { user }, Some(profiles)) => {
+                profiles.admin(AdminJob::Get { user })
+            }
+            (
+                Command::UserProfilePut {
+                    user,
+                    base_version,
+                    settings,
+                },
+                Some(profiles),
+            ) => profiles.admin(AdminJob::Put {
+                user,
+                base_version,
+                settings,
+            }),
             (command, _) => {
                 lock(&self.gateway).client_command(self.id, command);
                 Reply::Continue
@@ -182,6 +201,7 @@ impl ClientSession {
                     id: self.id,
                     peer: self.peer.clone(),
                     subject,
+                    role,
                     unconfirmed_base: None,
                 };
                 match worker.start(role) {

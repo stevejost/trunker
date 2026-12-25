@@ -31,10 +31,10 @@ export function Backup(props: { store: ScannerStore; change: (change: (library: 
   const load = async (chosen: File) => {
     const read = importLibrary(await chosen.text(), systemName);
     if ("problem" in read) return say(read.problem);
-    setReplaced(scanner.library);
+    setReplaced(props.store.library);
     // The table may have categories the file has never seen.
     props.change(() => addCategories(read.library, scanner.talkgroups.values()));
-    say(`Imported ${chosen.name}.`);
+    say(`Imported ${chosen.name}. Save to use it.`);
   };
   const undo = (library: Library) => {
     props.change(() => library);

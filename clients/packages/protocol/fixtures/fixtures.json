@@ -343,6 +343,62 @@
       }
     },
     {
+      "file": "event_users.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 84,
+      "message": {
+        "type": "users",
+        "users": [
+          {
+            "name": "Kitchen",
+            "user": "user-2"
+          },
+          {
+            "user": "user-3"
+          }
+        ]
+      }
+    },
+    {
+      "file": "event_user_profile.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 106,
+      "message": {
+        "settings": {
+          "scan_lists": [
+            "County"
+          ],
+          "volume": 0.8
+        },
+        "type": "user_profile",
+        "user": "user-2",
+        "version": 3
+      }
+    },
+    {
+      "file": "event_user_profile_saved.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 62,
+      "message": {
+        "type": "user_profile_saved",
+        "user": "user-2",
+        "version": 4
+      }
+    },
+    {
+      "file": "event_user_failed.bin",
+      "kind": "event",
+      "kind_byte": 2,
+      "length": 64,
+      "message": {
+        "reason": "only an admin can do this",
+        "type": "user_failed"
+      }
+    },
+    {
       "file": "command_subscribe.bin",
       "kind": "command",
       "kind_byte": 4,
@@ -463,6 +519,53 @@
           "volume": 0.8
         },
         "type": "profile_put"
+      }
+    },
+    {
+      "file": "command_users_get.bin",
+      "kind": "command",
+      "kind_byte": 4,
+      "length": 25,
+      "message": {
+        "type": "users_get"
+      }
+    },
+    {
+      "file": "command_user_name.bin",
+      "kind": "command",
+      "kind_byte": 4,
+      "length": 58,
+      "message": {
+        "name": "Kitchen",
+        "type": "user_name",
+        "user": "user-2"
+      }
+    },
+    {
+      "file": "command_user_profile_get.bin",
+      "kind": "command",
+      "kind_byte": 4,
+      "length": 48,
+      "message": {
+        "type": "user_profile_get",
+        "user": "user-2"
+      }
+    },
+    {
+      "file": "command_user_profile_put.bin",
+      "kind": "command",
+      "kind_byte": 4,
+      "length": 115,
+      "message": {
+        "base_version": 3,
+        "settings": {
+          "scan_lists": [
+            "County"
+          ],
+          "volume": 0.8
+        },
+        "type": "user_profile_put",
+        "user": "user-2"
       }
     },
     {

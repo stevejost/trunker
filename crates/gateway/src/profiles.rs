@@ -1,5 +1,6 @@
-//! A signed-in client's roles and profile (#260): what it asks of the
-//! profile store, done on a thread of its own.
+//! A signed-in client's roles and profile (#260), and what an admin does
+//! with other users' profiles: what it asks of the profile store, done on
+//! a thread of its own.
 //!
 //! A store call can take [`CALL_TIMEOUT`],
 //! while the connection's thread must keep writing the client's audio. So
@@ -128,8 +129,38 @@ enum Job {
         base_version: u64,
         settings: Value,
     },
-    /// Answer a command that was over a limit.
-    Refuse,
+    Admin(AdminJob),
+    /// Answer a command that was over a limit; `admin` says which kind.
+    Refuse {
+        admin: bool,
+    },
+}
+
+/// What only an admin may ask: other users and their profiles.
+pub enum AdminJob {
+    /// List the users.
+    Users,
+    /// Name a user.
+    Name {
+        /// The user's subject.
+        user: String,
+        /// The name; empty for none.
+        name: String,
+    },
+    /// Read a user's profile.
+    Get {
+        /// The user's subject.
+        user: String,
+    },
+    /// Save a user's profile.
+    Put {
+        /// The user's subject.
+        user: String,
+        /// The version the settings were edited from.
+        base_version: u64,
+        /// The settings.
+        settings: Value,
+    },
 }
 
 /// The connection's end of a client's profile thread.
@@ -163,11 +194,17 @@ impl ProfileQueue {
         })
     }
 
+    /// Answer an admin's command about users; anyone else's is refused.
+    pub fn admin(&mut self, job: AdminJob) -> Reply {
+        self.command(Job::Admin(job))
+    }
+
     fn command(&mut self, job: Job) -> Reply {
+        let admin = matches!(job, Job::Admin(_));
         if self.jobs.len() < MAX_QUEUED_CALLS && self.commands.allow(Instant::now()) {
             self.queue(job)
         } else {
-            self.queue(Job::Refuse)
+            self.queue(Job::Refuse { admin })
         }
     }
 
@@ -191,6 +228,8 @@ pub struct ProfileWorker {
     pub peer: String,
     /// The client's user, for as long as it is connected.
     pub subject: String,
+    /// What the user may do, as of the last token.
+    pub role: Role,
     /// The lowest version a save was based on that may have been stored
     /// without an answer, so that nobody was told of it.
     pub unconfirmed_base: Option<u64>,
@@ -232,10 +271,16 @@ impl ProfileWorker {
                         return;
                     }
                 }
+                // An admin's last save counts like any other.
+                Job::Admin(job @ AdminJob::Put { .. }) if !connected => self.admin(job),
                 _ if !connected => {}
                 Job::SignIn(known_role) => self.sign_in(known_role),
                 Job::Get => self.get(),
-                Job::Refuse => self.fail("too many requests; try again later".into(), true),
+                Job::Admin(job) => self.admin(job),
+                Job::Refuse { admin: true } => self.user_failed("too many requests; try again"),
+                Job::Refuse { admin: false } => {
+                    self.fail("too many requests; try again later".into(), true);
+                }
             }
         }
     }
@@ -243,7 +288,7 @@ impl ProfileWorker {
     /// Sign the client in with its stored role, or with `known_role` if
     /// that is admin, which the configuration decides, or if the store
     /// does not answer.
-    fn sign_in(&self, known_role: Role) {
+    fn sign_in(&mut self, known_role: Role) {
         // Asked for an admin too, as this adds a new user.
         let role = match self.store().sign_in(&self.subject, ROLE_TIMEOUT) {
             Ok(stored) if known_role != Role::Admin => stored,
@@ -254,6 +299,7 @@ impl ProfileWorker {
                 known_role
             }
         };
+        self.role = role;
         lock(&self.gateway).sign_in(self.id, &self.subject, role);
     }
 
@@ -298,6 +344,89 @@ impl ProfileWorker {
                 is_settings_fault(&error)
             }
         }
+    }
+
+    /// Do an admin's job. The role is checked here, on every one: it can
+    /// change with each token.
+    fn admin(&mut self, job: AdminJob) {
+        if self.role != Role::Admin {
+            tracing::warn!(
+                peer = self.peer,
+                "refused a command that only an admin may send"
+            );
+            return self.user_failed("only an admin can do this");
+        }
+        let done = match job {
+            AdminJob::Users => self.users(),
+            AdminJob::Name { user, name } => self
+                .store()
+                .set_name(&user, name.trim())
+                .and_then(|()| self.users()),
+            AdminJob::Get { user } => self
+                .store()
+                .profile(&user)
+                .map(|profile| Event::UserProfile { user, profile }),
+            AdminJob::Put {
+                user,
+                base_version,
+                settings,
+            } => self.put_for(user, base_version, settings),
+        };
+        match done {
+            Ok(event) => self.reply(&event),
+            Err(error) => {
+                tracing::warn!(peer = self.peer, %error, "an admin's request failed");
+                match error {
+                    StoreError::BadName | StoreError::NoSuchUser => {
+                        self.user_failed(&error.to_string());
+                    }
+                    error if is_settings_fault(&error) => self.user_failed(&error.to_string()),
+                    _ => self.user_failed("the server's database did not answer; try again"),
+                }
+            }
+        }
+    }
+
+    /// Every user but the client's own.
+    fn users(&self) -> Result<Event, StoreError> {
+        let mut users = self.store().users()?;
+        users.retain(|other| other.user != self.subject);
+        Ok(Event::Users { users })
+    }
+
+    /// Save another user's profile, and tell that user's connections. They
+    /// merge it with their own edits, as a save from another device.
+    ///
+    /// After a save the store did not confirm they are not told, and learn
+    /// of it when they next save or connect.
+    fn put_for(
+        &self,
+        user: String,
+        base_version: u64,
+        settings: Value,
+    ) -> Result<Event, StoreError> {
+        match self
+            .store()
+            .put_profile(&user, base_version, settings.clone())
+        {
+            Ok(PutOutcome::Saved(version)) => {
+                tracing::info!(peer = self.peer, "an admin saved another user's profile");
+                if let Some(frame) = event_frame(&Event::Profile(Profile { version, settings })) {
+                    lock(&self.gateway).push_profile(self.id, &user, &frame);
+                }
+                Ok(Event::UserProfileSaved { user, version })
+            }
+            Ok(PutOutcome::Conflict(profile)) => Ok(Event::UserProfile { user, profile }),
+            Err(StoreError::UnknownUser) => Err(StoreError::NoSuchUser),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Answer an admin's command that failed.
+    fn user_failed(&self, reason: &str) {
+        self.reply(&Event::UserFailed {
+            reason: reason.into(),
+        });
     }
 
     /// Tell the client what is stored. If that may be a save of its own

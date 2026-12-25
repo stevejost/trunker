@@ -102,6 +102,10 @@ const events: Record<string, Event> = {
   "event_profile_saved.bin": { type: "profile_saved", version: 4 },
   "event_profile_failed.bin": { type: "profile_failed", reason: "your settings could not be saved; try again later", retry: true },
   "event_profile.bin": { type: "profile", version: 3, settings },
+  "event_users.bin": { type: "users", users: [{ user: "user-2", name: "Kitchen" }, { user: "user-3" }] },
+  "event_user_profile.bin": { type: "user_profile", user: "user-2", version: 3, settings },
+  "event_user_profile_saved.bin": { type: "user_profile_saved", user: "user-2", version: 4 },
+  "event_user_failed.bin": { type: "user_failed", reason: "only an admin can do this" },
 };
 
 const commands: Record<string, Command> = {
@@ -122,6 +126,10 @@ const commands: Record<string, Command> = {
   "command_authenticate.bin": { type: "authenticate", token: "synthetic.access.token" },
   "command_profile_get.bin": { type: "profile_get" },
   "command_profile_put.bin": { type: "profile_put", base_version: 3, settings },
+  "command_users_get.bin": { type: "users_get" },
+  "command_user_name.bin": { type: "user_name", user: "user-2", name: "Kitchen" },
+  "command_user_profile_get.bin": { type: "user_profile_get", user: "user-2" },
+  "command_user_profile_put.bin": { type: "user_profile_put", user: "user-2", base_version: 3, settings },
 };
 
 const STREAM_MS = 61_250;

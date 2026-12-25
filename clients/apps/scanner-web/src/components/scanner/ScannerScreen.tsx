@@ -37,7 +37,7 @@ export function ScannerScreen(props: { store: ScannerStore; role: Role }) {
       <EmergencyBanner store={store} say={say} />
       <AudioGate store={store} />
       <ConnectionBanner store={store} />
-      <div className="mx-auto box-border flex max-w-[1440px] flex-wrap items-start gap-5 px-6 py-5">
+      <div className="mx-auto box-border flex w-full max-w-[1440px] flex-wrap items-start gap-5 px-6 py-5">
         <SidePanels store={store} />
         <main className="flex min-w-0 flex-[999_1_560px] flex-col gap-5">
           <NowPlaying store={store} role={role} toast={toast} say={say} />

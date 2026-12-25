@@ -54,4 +54,5 @@ export type * from "./Talkgroups.ts";
 export type * from "./Target.ts";
 export type * from "./TimestampMs.ts";
 export type * from "./UnitId.ts";
+export type * from "./UserInfo.ts";
 export * from "./constants.ts";

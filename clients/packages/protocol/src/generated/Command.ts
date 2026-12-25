@@ -44,4 +44,28 @@ base_version: number,
 /**
  * The new settings.
  */
+settings: unknown, } | { "type": "users_get" } | { "type": "user_name", 
+/**
+ * The user, from `users`.
+ */
+user: string, 
+/**
+ * The name, at most 40 characters; empty for none.
+ */
+name: string, } | { "type": "user_profile_get", 
+/**
+ * The user, from `users`.
+ */
+user: string, } | { "type": "user_profile_put", 
+/**
+ * The user, from `users`.
+ */
+user: string, 
+/**
+ * The profile version these settings were edited from.
+ */
+base_version: number, 
+/**
+ * The new settings.
+ */
 settings: unknown, };

@@ -228,6 +228,10 @@ impl Subscriptions {
             Command::Authenticate { .. } => return self.unsupported("authenticate", peer),
             Command::ProfileGet => return self.unsupported("profile_get", peer),
             Command::ProfilePut { .. } => return self.unsupported("profile_put", peer),
+            Command::UsersGet => return self.unsupported("users_get", peer),
+            Command::UserName { .. } => return self.unsupported("user_name", peer),
+            Command::UserProfileGet { .. } => return self.unsupported("user_profile_get", peer),
+            Command::UserProfilePut { .. } => return self.unsupported("user_profile_put", peer),
             Command::Unknown => {
                 tracing::debug!(%peer, "ignoring a command this version does not know")
             }

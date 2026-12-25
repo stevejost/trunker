@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use serde_json::{Value, json};
 use trunker_gateway::profiles::ROLE_TIMEOUT;
 use trunker_gateway::store::{CALL_TIMEOUT, MAX_SETTINGS_BYTES};
-use trunker_wire::Profile;
+use trunker_wire::{Profile, UserInfo};
 
 use super::*;
 
@@ -38,6 +38,25 @@ fn put(base_version: u64, settings: Value) -> Command {
     Command::ProfilePut {
         base_version,
         settings,
+    }
+}
+
+fn user_get(user: &str) -> Command {
+    Command::UserProfileGet { user: user.into() }
+}
+
+fn user_put(user: &str, base_version: u64, settings: Value) -> Command {
+    Command::UserProfilePut {
+        user: user.into(),
+        base_version,
+        settings,
+    }
+}
+
+fn user_profile(user: &str, version: u64, settings: Value) -> Event {
+    Event::UserProfile {
+        user: user.into(),
+        profile: Profile { version, settings },
     }
 }
 
@@ -168,6 +187,8 @@ fn without_a_store_a_signed_in_users_profile_commands_are_unsupported() {
     for (command, name) in [
         (Command::ProfileGet, "profile_get"),
         (put(0, json!({})), "profile_put"),
+        (Command::UsersGet, "users_get"),
+        (user_get("user-2"), "user_profile_get"),
     ] {
         let expected = Event::Unsupported {
             command: name.into(),
@@ -375,6 +396,105 @@ fn two_connections_of_a_user_share_a_profile_and_another_user_does_not() {
     assert_eq!(saved, Event::ProfileSaved { version: 1 });
     assert!(phone.hears_nothing() && desk.hears_nothing());
     assert_eq!(phone.ask(&Command::ProfileGet), profile(2, merged));
+    setup.gateway.shutdown();
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: run tools/gateway_store_tests.py"]
+fn an_admin_names_users_and_edits_their_profiles() {
+    let database = Database::new();
+    let key = SigningKey::ec("k");
+    let setup = setup_with_store(&key, &database.url);
+    let _engine = setup.engine(&hello(false));
+    let (mut phone, _) = setup.signed_in(&key, "user-1");
+    let (mut admin, role) = setup.signed_in(&key, "admin-1");
+    assert_eq!(role, Role::Admin);
+    let users = |name: Option<&str>| Event::Users {
+        users: vec![UserInfo {
+            user: "user-1".into(),
+            name: name.map(Into::into),
+        }],
+    };
+    assert_eq!(admin.ask(&Command::UsersGet), users(None), "not the admin");
+    let name = Command::UserName {
+        user: "user-1".into(),
+        name: " Kitchen ".into(),
+    };
+    assert_eq!(admin.ask(&name), users(Some("Kitchen")));
+
+    phone.ask(&put(0, json!("theirs")));
+    let read = admin.ask(&user_get("user-1"));
+    assert_eq!(read, user_profile("user-1", 1, json!("theirs")));
+    let saved = admin.ask(&user_put("user-1", 1, json!("the admin's")));
+    let expected = Event::UserProfileSaved {
+        user: "user-1".into(),
+        version: 2,
+    };
+    assert_eq!(saved, expected);
+    assert_eq!(phone.event(), profile(2, json!("the admin's")), "pushed");
+    let stale = admin.ask(&user_put("user-1", 1, json!("stale")));
+    assert_eq!(stale, user_profile("user-1", 2, json!("the admin's")));
+
+    for command in [
+        user_put("nobody", 0, json!({})),
+        user_put("user-1", 2, json!("a\0b")),
+    ] {
+        assert!(matches!(admin.ask(&command), Event::UserFailed { .. }));
+    }
+    assert_eq!(admin.ask(&Command::ProfileGet), profile(0, Value::Null));
+    assert!(phone.hears_nothing());
+    setup.gateway.shutdown();
+}
+
+#[test]
+#[ignore = "needs PostgreSQL: run tools/gateway_store_tests.py"]
+fn only_an_admin_reaches_other_users() {
+    let database = Database::new();
+    let key = SigningKey::ec("k");
+    let setup = setup_with_store(&key, &database.url);
+    let _engine = setup.engine(&hello(false));
+    let (mut victim, _) = setup.signed_in(&key, "user-1");
+    victim.ask(&put(0, json!("private")));
+    setup.signed_in(&key, "user-2");
+    let commands = || {
+        [
+            Command::UsersGet,
+            Command::UserName {
+                user: "user-1".into(),
+                name: "x".into(),
+            },
+            user_get("user-1"),
+            user_get("user-2"),
+            user_put("user-1", 1, json!("changed")),
+        ]
+    };
+    let refused = Event::UserFailed {
+        reason: "only an admin can do this".into(),
+    };
+    for role in ["listener", "operator"] {
+        database.sql(&format!(
+            "UPDATE users SET role = '{role}' WHERE subject = 'user-2'"
+        ));
+        let (mut client, _) = setup.signed_in(&key, "user-2");
+        for command in commands() {
+            assert_eq!(client.ask(&command), refused, "{role}");
+        }
+    }
+    // One who loses the role loses this with their next token.
+    database.sql("UPDATE users SET role = 'admin' WHERE subject = 'user-2'");
+    let (mut client, role) = setup.signed_in(&key, "user-2");
+    assert_eq!(role, Role::Admin);
+    let read = client.ask(&user_get("user-1"));
+    assert_eq!(read, user_profile("user-1", 1, json!("private")));
+    database.sql("UPDATE users SET role = 'listener' WHERE subject = 'user-2'");
+    assert_eq!(client.sign_in(&key, "user-2"), Role::Listener);
+    assert_eq!(client.ask(&user_get("user-1")), refused);
+
+    assert!(victim.hears_nothing());
+    assert_eq!(
+        victim.ask(&Command::ProfileGet),
+        profile(1, json!("private"))
+    );
     setup.gateway.shutdown();
 }
 

@@ -150,6 +150,23 @@ export function copyList(library: Library, from: string): { library: Library; id
   return { library: { ...library, lists, nextId: library.nextId + 1 }, id };
 }
 
+/**
+ * Move talkgroups out of a scan list into a new one, placed after it: the
+ * same types and on or off as the original, which leaves them out.
+ * `covered` is everything the original covers, with its department.
+ */
+export function splitList(library: Library, from: string, talkgroups: readonly number[], covered: readonly { talkgroup: number; department: string }[], name: string): { library: Library; id: string } {
+  const copied = copyList(library, from);
+  const source = library.lists.find((list) => list.id === from);
+  if (source === undefined || talkgroups.length === 0) return { library, id: from };
+  const taken = new Set(talkgroups);
+  const used = new Set(covered.filter((row) => taken.has(row.talkgroup)).map((row) => row.department));
+  const departments = source.departments.filter((id) => used.has(id));
+  const out = covered.filter((row) => used.has(row.department) && !taken.has(row.talkgroup)).map((row) => row.talkgroup);
+  const made = updateList(copied.library, copied.id, { name, enabled: source.enabled, departments, out });
+  return { library: updateList(made, from, { out: [...new Set([...source.out, ...talkgroups])] }), id: copied.id };
+}
+
 export function updateList(library: Library, id: string, change: Partial<Omit<ScanList, "id">>): Library {
   return { ...library, lists: library.lists.map((list) => (list.id === id ? { ...list, ...change } : list)) };
 }
@@ -161,6 +178,11 @@ export function removeList(library: Library, id: string): Library {
 /** Move a scan list up (-1) or down (1) in the user's order. */
 export function reorderList(library: Library, id: string, by: -1 | 1): Library {
   return { ...library, lists: reordered(library.lists, id, by) };
+}
+
+/** Turn a scan list on or off; on, it takes over from Everything. */
+export function enableList(library: Library, id: string, enabled: boolean): Library {
+  return { ...updateList(library, id, { enabled }), everything: library.everything && !enabled };
 }
 
 // Departments
