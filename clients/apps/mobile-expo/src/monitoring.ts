@@ -15,14 +15,15 @@ const dsn = process.env["EXPO_PUBLIC_SENTRY_DSN"] ?? "";
 if (dsn !== "") {
   init({
     dsn,
-    sendDefaultPii: false, // the user is named by followUser, and by nothing else
+    // Would send the links that open the app, and so the code of a sign-in.
+    sendDefaultPii: false,
+    // The one part of it that is wanted: the address a report comes from.
+    _metadata: { sdk: { settings: { infer_ip: "auto" } } },
     integrations: (defaults) => [...defaults.filter(({ name }) => name !== "Breadcrumbs"), breadcrumbsIntegration({ console: false, dom: false })],
     tracesSampleRate: 1, // a few users
     tracePropagationTargets: [], // the sign-in provider gets no headers it does not know
     enableStallTracking: false, // a timer that never rests, for an app that plays for hours
   });
-  // The address the report comes from, before anyone signed in too.
-  setUser({ ip_address: "{{auto}}" });
 }
 
 /** Report an error that was dealt with. */
@@ -38,7 +39,7 @@ export function followUser(store: ScannerStore): void {
     const { user } = store.session.connection;
     if (user === known) return;
     known = user;
-    setUser({ ip_address: "{{auto}}", ...(user === null ? {} : { id: user }) });
+    setUser(user === null ? null : { id: user });
   };
   store.subscribe(follow);
   follow();
