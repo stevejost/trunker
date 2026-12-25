@@ -40,6 +40,8 @@ final class Playback {
     private let sound: Sound
     private let session = AVAudioSession.sharedInstance()
     private let commands = MPRemoteCommandCenter.shared()
+    /// Our handlers of the lock screen's buttons.
+    private var targets: [(MPRemoteCommand, Any)] = []
     private var now: NowPlaying?
     private var model = PlaybackModel(muted: false)
     private var report = MinuteReport()
@@ -71,17 +73,17 @@ final class Playback {
         center.addObserver(self, selector: #selector(routeChanged), name: AVAudioSession.routeChangeNotification, object: session)
         center.addObserver(self, selector: #selector(servicesReset), name: AVAudioSession.mediaServicesWereResetNotification, object: session)
         for (command, play) in [(commands.playCommand, true), (commands.pauseCommand, false)] {
-            command.addTarget { [weak self] _ in self?.control(play: play) ?? .commandFailed }
+            targets.append((command, command.addTarget { [weak self] _ in self?.control(play: play) ?? .commandFailed }))
         }
-        commands.togglePlayPauseCommand.addTarget { [weak self] _ in
+        targets.append((commands.togglePlayPauseCommand, commands.togglePlayPauseCommand.addTarget { [weak self] _ in
             guard let self, let now else { return .commandFailed }
             return control(play: now.muted)
-        }
+        }))
         enableCommands(false)
     }
 
     deinit {
-        for command in [commands.playCommand, commands.pauseCommand, commands.togglePlayPauseCommand] { command.removeTarget(nil) }
+        for (command, target) in targets { command.removeTarget(target) } // its own only: after a reload another one listens too
     }
 
     var isRunning: Bool { now != nil }
@@ -289,7 +291,7 @@ final class Playback {
         }
         let renders = sound.renders
         if renders == seen {
-            Diagnostics.shared.log("silent")
+            if !failing { Diagnostics.shared.log("silent") }
             takeSoundBack()
         }
         seen = renders
