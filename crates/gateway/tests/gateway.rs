@@ -963,7 +963,11 @@ fn one_user_has_a_few_connections_and_the_oldest_ones_stay() {
     let mut refused = setup.client();
     refused.next();
     refused.authenticate(key.token(&claims("user-1", 600)));
-    assert!(refused.next().is_none(), "closed with nothing said");
+    let answer = refused.socket.read().unwrap();
+    assert!(
+        matches!(&answer, Message::Close(Some(close)) if close.code == CloseCode::Away),
+        "closed (1001) with nothing said, not {answer:?}"
+    );
     let (mut other, _) = setup.signed_in(&key, "user-2");
     // A fresh token is not one more connection.
     devices[0].sign_in(&key, "user-1");
