@@ -82,6 +82,10 @@ without their queries. It leaves out headers, cookies, bodies, console
 lines and clicks, and there is no replay and no screenshot
 (`src/platform/monitoring.ts`).
 
+The server must let the page connect to the project: a gateway with
+`--csp-connect-src` (its README, "Security headers"). `p25 --web` lets the
+page connect to itself only, so embed a build without a DSN there.
+
 `dist/` then holds source maps (`*.map`). Upload them and do not serve
 them: `sentry sourcemap upload ORG/PROJECT dist`, then delete them.
 

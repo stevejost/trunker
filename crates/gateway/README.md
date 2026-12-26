@@ -66,6 +66,32 @@ docker build -t trunker-gateway .
 - Behind a TLS proxy, forward `/app`, `/auth` and `/wire` (a WebSocket), not
   `/engine`, and admit your own network only, until the limits land (#259).
 
+**When the app was built with a `SENTRY_DSN`, start the gateway with
+`--csp-connect-src` and the DSN's origin**
+(`--csp-connect-src=https://errors.example.com`: the part after `@`, without
+the project number), or the browser blocks every report and nothing arrives
+in Sentry. The gateway cannot tell that the option is missing; its start-up
+log prints the origins in force as `connect_src`. See "Security headers".
+
+## Security headers
+
+Every response tells the browser what the page may do, by a
+`Content-Security-Policy` made for the app as built (`src/headers.rs`):
+scripts from the gateway only, no framing by another site, and connections
+only to
+- the gateway itself;
+- the origin of `--oidc-issuer`;
+- each `--csp-connect-src`, an https origin without a path. A page built
+  with a `SENTRY_DSN` needs the DSN's origin (see "In a container"). A
+  provider whose token or revocation endpoint is on another origin than its
+  issuer needs that one, or signing in fails.
+
+The gateway logs these origins when it starts. A blocked connection shows
+in the browser's console only. `X-Frame-Options: DENY`,
+`Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff` are
+sent too. The TLS proxy adds `Strict-Transport-Security`, as the gateway
+speaks plain HTTP.
+
 ## Signing in
 
 Without the options below everyone on the LAN may listen and save
@@ -299,8 +325,11 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
 |---|---|
 | Clients | 64; more get `503` |
 | Client queue | 240 frames |
-| Connections reading their request at once | 32 |
-| Request head | 16 KiB, 5 s |
+| Connections reading their request at once | 32; more are closed |
+| Request head | 16 KiB, 5 s for the whole of it |
+| Response | 30 s for the whole of it, and 5 s without any progress |
+| Files of the app being sent at once | 128; more get `503`. Engines and clients connect regardless |
+| Metrics | one request at a time, 5 s to send it and 5 s to take the answer |
 | Message from a peer | one frame, at most 64 KiB |
 | Investigations awaiting the engine | 64 |
 | Settings in a profile | 60 KiB of JSON |

@@ -240,6 +240,11 @@ impl Verifier {
         })
     }
 
+    /// The provider's issuer, an `https` URL.
+    pub fn issuer(&self) -> &str {
+        &self.config.issuer
+    }
+
     /// What clients need to sign in, as the JSON of `GET /auth/config`.
     pub fn client_config(&self) -> String {
         let mut config = serde_json::json!({

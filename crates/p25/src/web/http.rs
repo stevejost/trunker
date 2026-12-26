@@ -37,6 +37,17 @@ const WEBSOCKET_VERSION: &str = "13";
 /// Content type of error bodies and notes.
 const PLAIN_TEXT: &str = "text/plain; charset=utf-8";
 
+/// The security headers of every response, for the app as built. The
+/// gateway sends the same (`crates/gateway/src/headers.rs`, which says why
+/// each exception is there), with the sign-in provider added; a change to
+/// one is likely due in the other. This page signs in nowhere, so it
+/// connects to its own origin alone.
+const SECURITY_HEADERS: &str = "Content-Security-Policy: default-src 'self'; \
+     script-src 'self' 'wasm-unsafe-eval' blob:; object-src 'none'; base-uri 'none'; \
+     form-action 'none'; frame-ancestors 'none'; connect-src 'self'\r\n\
+     X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\
+     X-Content-Type-Options: nosniff\r\n";
+
 /// A file of the scanner app, compiled into the binary.
 #[derive(Debug, PartialEq, Eq)]
 pub struct StaticFile {
@@ -306,7 +317,7 @@ pub fn write_redirect(stream: &mut impl Write, location: &str) -> io::Result<()>
     write!(
         stream,
         "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\
-         Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
+         {SECURITY_HEADERS}Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
     )?;
     stream.flush()
 }
@@ -332,7 +343,7 @@ fn write_response(
     write!(
         stream,
         "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-         Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+         {SECURITY_HEADERS}Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body)?;
