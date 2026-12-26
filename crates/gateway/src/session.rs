@@ -238,6 +238,11 @@ impl ClientSession {
         match (&mut sign_in.profiles, &sign_in.store) {
             (Some(profiles), _) => profiles.sign_in_again(role),
             (None, Some(store)) => {
+                // Before the store is asked, which can take a while. If
+                // there is no room, the gateway has closed the connection.
+                if !lock(&self.gateway).token_accepted(self.id, &subject) {
+                    return Reply::Continue;
+                }
                 let Some(slot) = store.slot() else {
                     tracing::warn!(peer = self.peer, "too many profile threads; not signing in");
                     return Reply::HangUp;
@@ -350,7 +355,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
-    use crossbeam_channel::{Receiver, bounded};
+    use crossbeam_channel::{Receiver, TryRecvError, bounded};
     use trunker_wire::{
         AudioFormat, CallId, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, Target, write_frame,
     };
@@ -358,7 +363,7 @@ mod tests {
     use super::*;
     use crate::auth::{AuthConfig, FetchError};
     use crate::encode;
-    use crate::state::{MAX_UNSIGNED_CLIENTS, Outlet};
+    use crate::state::{MAX_CLIENTS_PER_USER, MAX_UNSIGNED_CLIENTS, Outlet};
     use crate::store::Store;
     use crate::test_log::with_log;
     use crate::tokens::{AUDIENCE, ISSUER, SigningKey, claims};
@@ -451,6 +456,31 @@ mod tests {
         assert_eq!(gateway.client_count(), 3);
     }
 
+    #[test]
+    fn a_client_whose_role_is_being_read_has_a_place_and_nothing_else() {
+        let mut gateway = greeted_gateway();
+        let mut connect = |accepted: bool| {
+            let (outlet, queue) = outlet();
+            let id = gateway.add_client(outlet, None).unwrap();
+            assert_eq!(queue.try_iter().count(), 1, "the hello");
+            assert_eq!(gateway.token_accepted(id, "user-1"), accepted);
+            (id, queue)
+        };
+        let waiting: Vec<_> = (0..MAX_CLIENTS_PER_USER).map(|_| connect(true)).collect();
+        let (_, refused) = connect(false);
+        assert_eq!(refused.try_recv(), Err(TryRecvError::Disconnected));
+
+        let (id, queue) = &waiting[0];
+        let call_id = CallId(5);
+        gateway.client_command(*id, Command::Investigate { call_id });
+        let frame = event_frame(&Event::ProfileSaved { version: 1 }).unwrap();
+        gateway.push_profile(waiting[1].0, "user-1", &frame);
+        assert_eq!(queue.try_recv(), Err(TryRecvError::Empty));
+
+        gateway.sign_in(*id, "user-1", Role::Listener);
+        assert_eq!(queue.try_iter().count(), 1, "signed in");
+    }
+
     /// A store whose database closes every connection, and the count of
     /// those.
     fn broken_store() -> (Arc<SharedStore>, Arc<AtomicUsize>) {
@@ -473,9 +503,9 @@ mod tests {
         let (store, connections) = broken_store();
         let mut client = client();
         client.sign_in.as_mut().unwrap().store = Some(Arc::clone(&store));
-        lock(&client.gateway).remove_client(client.id);
         let reply = client.signed_in("user-1".into(), Role::Listener);
         assert_eq!(reply, Reply::Continue);
+        lock(&client.gateway).remove_client(client.id);
         let mut profiles = client.sign_in.take().unwrap().profiles.unwrap();
         profiles.get();
         for _ in 0..3 {

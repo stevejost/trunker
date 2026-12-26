@@ -247,6 +247,27 @@ fn a_silent_database_holds_up_neither_audio_nor_signing_in() {
 }
 
 #[test]
+fn a_client_whose_role_is_being_read_is_not_pushed_out_by_unsigned_ones() {
+    let key = SigningKey::ec("k");
+    let (database, url) = silent_database();
+    let setup = setup_with_store(&key, &url);
+    let mut engine = setup.engine(&hello(false));
+    let mut client = setup.client();
+    client.next();
+    client.authenticate(key.token(&claims("user-1", 600)));
+    let _lookup = database.accept().unwrap();
+
+    engine.send_event(&call_start(1, 100));
+    let _flood = unsigned_clients(&setup, 2 * MAX_UNSIGNED_CLIENTS);
+    let clients = lock(setup.gateway.state()).client_count();
+    assert_eq!(clients, MAX_UNSIGNED_CLIENTS + 1);
+    let role = Role::Listener;
+    assert_eq!(client.event(), Event::SignedIn { role }, "before any call");
+    assert_eq!(client.event(), listener_call_start(1, 100));
+    setup.gateway.shutdown();
+}
+
+#[test]
 fn a_client_that_asks_in_a_loop_is_refused_and_then_dropped_alone() {
     let key = SigningKey::ec("k");
     let (_listener, url) = silent_database();

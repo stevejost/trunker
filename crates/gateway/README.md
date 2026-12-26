@@ -302,8 +302,8 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
 
 | What | Limit |
 |---|---|
-| Signed-in clients, or all where there is no signing in | 64; more get `503` |
-| Clients yet to sign in | 16, counted apart from the 64; one more closes the oldest (1001) |
+| Signed-in clients, or all where there is no signing in | 64; more get `503`. With a database, a client counts from when its token is accepted, though it gets nothing until its role is read (up to 2 s) |
+| Clients without an accepted token | 16, counted apart from the 64; one more closes the oldest (1001) |
 | Connections of one user | 6; one more is closed (1001) and the others stay |
 | Connections of one address | none here; set it at the TLS proxy, below |
 | Client queue | 240 frames |

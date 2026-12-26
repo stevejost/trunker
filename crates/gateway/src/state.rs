@@ -37,11 +37,12 @@ use crate::metrics::Metrics;
 use crate::usage::{Meter, Totals, millis, network_bytes};
 use crate::{SharedFrame, encode, event_frame, lock};
 
-/// Most clients signed in at once (or connected, where there is no signing
-/// in); more are refused with 503.
+/// Most clients signed in at once, those whose stored role is still being
+/// read included (or connected, where there is no signing in); more are
+/// refused with 503.
 pub const MAX_CLIENTS: usize = 64;
 
-/// Most clients that have yet to sign in, counted apart from
+/// Most clients without an accepted token, counted apart from
 /// [`MAX_CLIENTS`] so that they never keep a signed-in client out. One more
 /// takes the place of the oldest: a client that means to sign in does so a
 /// round trip after it connects, so idle ones cannot hold these places.
@@ -165,11 +166,17 @@ struct Client {
     /// What the user may do; `None` until signed in, and until then the
     /// client gets nothing but the hello.
     role: Option<Role>,
-    /// Whose it is, and what is sent.
+    /// Whose it is, from [`Gateway::token_accepted`] on, and what is sent.
     meter: Meter,
 }
 
 impl Client {
+    /// Whether it has one of the [`MAX_CLIENTS`] places: it is signed in,
+    /// or its token was accepted and its role is being read.
+    fn has_place(&self) -> bool {
+        self.role.is_some() || self.meter.user.is_some()
+    }
+
     /// Queue `frame`; false if the queue is full or gone.
     fn send(&self, frame: &SharedFrame) -> bool {
         let sent = self.outlet.send(frame);
@@ -204,7 +211,7 @@ struct Engine {
 pub enum ClientRefusal {
     /// No engine has said hello yet, so there is nothing to greet with.
     NoEngine,
-    /// [`MAX_CLIENTS`] are signed in.
+    /// All [`MAX_CLIENTS`] places are taken.
     Full,
     /// The gateway is stopping.
     Closed,
@@ -347,7 +354,7 @@ impl Gateway {
             Some(ClientRefusal::Closed)
         } else if self.greeting.is_empty() {
             Some(ClientRefusal::NoEngine)
-        } else if self.signed_in().count() >= MAX_CLIENTS {
+        } else if self.with_place().count() >= MAX_CLIENTS {
             Some(ClientRefusal::Full)
         } else {
             None
@@ -357,9 +364,9 @@ impl Gateway {
     /// Register a client. With a `role`: queue its greeting and the replay
     /// of what is open, then send it every later event. With `None` it
     /// must sign in first: queue the hello alone, and nothing more until
-    /// [`Gateway::sign_in`]; it may take the place of an older one that has
-    /// not signed in ([`MAX_UNSIGNED_CLIENTS`]). Returns `None`, cutting it off, when it
-    /// cannot connect after all.
+    /// [`Gateway::sign_in`]; it may take the place of an older one without
+    /// an accepted token ([`MAX_UNSIGNED_CLIENTS`]). Returns `None`, cutting
+    /// it off, when it cannot connect after all.
     pub fn add_client(&mut self, outlet: Outlet, role: Option<Role>) -> Option<ClientId> {
         if let Some(refusal) = self.client_refusal() {
             tracing::debug!(peer = %outlet.peer, ?refusal, "client refused");
@@ -398,13 +405,13 @@ impl Gateway {
         Some(id)
     }
 
-    /// Drop the oldest client that has not signed in if there are
+    /// Drop the oldest client without an accepted token if there are
     /// [`MAX_UNSIGNED_CLIENTS`].
     fn make_room_for_unsigned(&mut self) {
         let unsigned = || {
             self.clients
                 .iter()
-                .filter(|(_, client)| client.role.is_none())
+                .filter(|(_, client)| !client.has_place())
         };
         if unsigned().count() < MAX_UNSIGNED_CLIENTS {
             return;
@@ -415,34 +422,50 @@ impl Gateway {
         }
     }
 
-    /// Whether `subject` can have one more signed-in connection.
+    /// Whether `subject` can have one more of the places.
     fn has_room_for(&self, subject: &str) -> bool {
         let of_user = self
-            .signed_in()
+            .with_place()
             .filter(|client| client.meter.user.as_deref() == Some(subject));
-        self.signed_in().count() < MAX_CLIENTS && of_user.count() < MAX_CLIENTS_PER_USER
+        self.with_place().count() < MAX_CLIENTS && of_user.count() < MAX_CLIENTS_PER_USER
     }
 
     /// Client `id`'s token for `subject` was accepted. If it is the
-    /// client's first and there is no room for it ([`MAX_CLIENTS`],
-    /// [`MAX_CLIENTS_PER_USER`]), close the connection. Otherwise tell it
-    /// so, and the first time send the rest of its greeting, the replay of what is open, and from
-    /// then on every event. All under one lock, so it misses nothing and
-    /// gets nothing twice.
-    pub fn sign_in(&mut self, id: ClientId, subject: &str, role: Role) {
-        let Some(client) = self.clients.get(&id) else {
-            return;
+    /// client's first, give it a place, so that clients without one cannot
+    /// push it out while its role is read; it still gets nothing until
+    /// [`Gateway::sign_in`]. Without room for it ([`MAX_CLIENTS`],
+    /// [`MAX_CLIENTS_PER_USER`]), close the connection. Returns whether the
+    /// client is still connected.
+    pub fn token_accepted(&mut self, id: ClientId, subject: &str) -> bool {
+        let has_room = self.has_room_for(subject);
+        let Some(client) = self.clients.get_mut(&id) else {
+            return false;
         };
-        if client.role.is_none() && !self.has_room_for(subject) {
+        if client.has_place() {
+            return true;
+        }
+        if !has_room {
             tracing::debug!(peer = %client.outlet.peer, "too many connections to sign one more in");
             self.remove_client(id);
+            return false;
+        }
+        client.meter.user = Some(subject.to_owned());
+        true
+    }
+
+    /// Sign client `id` in as `subject` with `role`, once it has its place
+    /// ([`Gateway::token_accepted`]). Tell it so, and the first time send
+    /// the rest of its greeting, the replay of what is open, and from then
+    /// on every event. All under one lock, so it misses nothing and gets
+    /// nothing twice.
+    pub fn sign_in(&mut self, id: ClientId, subject: &str, role: Role) {
+        if !self.token_accepted(id, subject) {
             return;
         }
         let Some(client) = self.clients.get_mut(&id) else {
             return;
         };
         let first = client.role.replace(role).is_none();
-        client.meter.user = Some(subject.to_owned());
         let sent = event_frame(&Event::SignedIn { role })
             .is_some_and(|signed_in| client.send(&signed_in))
             && (!first
@@ -461,6 +484,10 @@ impl Gateway {
 
     fn signed_in(&self) -> impl Iterator<Item = &Client> {
         self.clients.values().filter(|client| client.role.is_some())
+    }
+
+    fn with_place(&self) -> impl Iterator<Item = &Client> {
+        self.clients.values().filter(|client| client.has_place())
     }
 
     fn count_signed_in(&mut self) {
@@ -556,12 +583,12 @@ impl Gateway {
             .retain(|client_id, client| *client_id != id || client.send(frame));
     }
 
-    /// Queue `frame`, a profile that was saved, for the connections of its
-    /// user, `subject`, but for `saver`, which knows. One that cannot take
+    /// Queue `frame`, a profile that was saved, for the signed-in
+    /// connections of its user, `subject`, but for `saver`, which knows. One that cannot take
     /// it is dropped, and reads the profile when it reconnects.
     pub fn push_profile(&mut self, saver: ClientId, subject: &str, frame: &SharedFrame) {
         self.clients.retain(|id, client| {
-            *id == saver || client.meter.user.as_deref() != Some(subject) || client.send(frame)
+            *id == saver || client.meter.user.as_deref() != Some(subject) || client.relay(frame)
         });
     }
 

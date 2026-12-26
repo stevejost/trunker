@@ -86,7 +86,8 @@ impl Totals {
 /// Measures one client's connection, and adds itself to the totals of the
 /// ended ones when dropped, however the connection ends.
 pub struct Meter {
-    /// The provider's subject for the signed-in user; `None` until then,
+    /// The provider's subject for the user, once a token of theirs was
+    /// accepted; `None` until then,
     /// and where there is no signing in. Never logged.
     pub user: Option<String>,
     /// Whether the client was dropped for not keeping up.
