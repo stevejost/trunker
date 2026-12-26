@@ -9,6 +9,7 @@ import { AUTH_CONFIG_PATH, AuthClient, fetchAuthConfig } from "@trunker/auth";
 import type { AuthConfig, ServerAuth } from "@trunker/auth";
 import { AudioOutput } from "@trunker/scanner-web/audio/output.ts";
 import { LocalStorage } from "@trunker/scanner-web/platform/local-storage.ts";
+import { configProblem } from "@trunker/scanner-web/sign-in.ts";
 import { startApp } from "@trunker/scanner-web/start.tsx";
 import type { StartedApp } from "@trunker/scanner-web/start.tsx";
 
@@ -48,8 +49,8 @@ function chooseServer(root: HTMLElement, address: string, error: string | null):
   return new Promise((resolve) => {
     const connect = async (typed: string) => {
       const server = parseServer(typed);
-      const config = await fetchAuthConfig(new URL(AUTH_CONFIG_PATH, server).href, fetch).catch(() => {
-        throw new Error("The server does not answer");
+      const config = await fetchAuthConfig(new URL(AUTH_CONFIG_PATH, server).href, fetch).catch((error: unknown) => {
+        throw new Error(configProblem(error));
       });
       checkConfig(server, config);
       saveServer(storage, server);

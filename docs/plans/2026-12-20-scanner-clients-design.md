@@ -124,7 +124,7 @@ Responsibilities, in build order:
 7. **Later:** push notifications through APNs/FCM (#184 step 3), the call
    archive (#189), the signal page feed (#203).
 
-**Engine link and fan-out (#257, done; LAN only until #204 and #259).**
+**Engine link and fan-out (#257, done).**
 `crates/gateway` builds the `trunker-gateway` binary, with no SDR or DSP
 code. Its README has the details; the decisions:
 
@@ -155,7 +155,8 @@ code. Its README has the details; the decisions:
 - With `--app-dir` the gateway serves the built scanner-web under `/app/`,
   read at start-up; scanner-web needed no change.
 - It listens only on loopback or LAN addresses (`0.0.0.0`, `::` and
-  public addresses are refused) and says at start-up that it is LAN only.
+  public addresses are refused): its port is plain HTTP, for the engine and
+  the TLS proxy. Without sign-in it starts only with `--no-sign-in` (#326).
 
 **TLS** terminates at a reverse proxy (Caddy or similar) in front of the
 gateway, which handles certificates. The gateway itself speaks plain WS on
@@ -254,14 +255,18 @@ variant, which older peers skip, so the protocol version stays 1:
 - **Signing in to a gateway (#204, the contract):**
   - `GET /auth/config` answers `{ "issuer", "client_id", "resource" }` when
     the server needs signing in, readable from any origin; `404` means it
-    does not (an engine, or a gateway on a LAN without auth). The client
+    does not (an engine, or a gateway run with `--no-sign-in`). Any other
+    answer is an error, never "no sign-in" (#326). The client
     finds the provider's endpoints from the issuer's
     `/.well-known/openid-configuration` and sends `resource` with its
     authorization and token requests.
-  - After the upgrade a gateway that needs signing in sends the hello
-    alone. The client sends `authenticate { token }` within 10 s; the
-    gateway answers `signed_in { role }`, then the talkgroup table and the
-    replay, as it greets a client without auth.
+  - After the upgrade a gateway that needs signing in sends a hello
+    alone, with the systems' names but no investigate window (#326; the
+    names stay for clients built before it). The client sends
+    `authenticate { token }` within 10 s; the gateway answers with the full
+    hello and `signed_in { role }`, then the talkgroup table and the
+    replay, as it greets a client without auth. The full hello comes before
+    `signed_in` so that a client knows the system when it starts.
   - The client sends a fresh token on the open connection before the old
     one expires, for the same user; each is answered `signed_in`.
   - `auth_failed` or `auth_expired` comes just before the gateway closes

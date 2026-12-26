@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+import { NotAGatewayError } from "@trunker/auth";
 import type { AuthConfig } from "@trunker/auth";
 import { MemoryStorage } from "@trunker/client-core";
 import { UNSAVED_QUESTION } from "@trunker/scanner-web/sign-in.ts";
@@ -67,6 +68,8 @@ describe("the first run", () => {
     await assert.rejects(store.connect("two words"), /not a server address/);
     await assert.rejects(store.connect("http://scanner.example"), /https/);
     await assert.rejects(store.connect(SERVER), /^Error: The server does not answer$/);
+    const website = rig({ readConfig: () => Promise.reject(new NotAGatewayError()) });
+    await assert.rejects(website.store.connect(SERVER), /did not answer as a trunker gateway/);
     const none = rig({ readConfig: async () => null });
     await assert.rejects(none.store.connect(SERVER), /no sign-in/);
     const copied = rig({ readConfig: async () => configOf(new URL("https://other.example")) });

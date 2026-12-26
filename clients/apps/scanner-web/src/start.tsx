@@ -15,7 +15,7 @@ import type { SignalFeed } from "./App.tsx";
 import { LocalStorage } from "./platform/local-storage.ts";
 import { ScannerStore } from "./scanner/store.ts";
 import type { Output } from "./scanner/store.ts";
-import { SignIn, completeWhileRunning, readAuthConfig } from "./sign-in.ts";
+import { SignIn, completeWhileRunning, configProblem, readAuthConfig } from "./sign-in.ts";
 import { SignalStore } from "./signal/store.ts";
 
 /** What the app needs from where it runs. */
@@ -52,8 +52,8 @@ export async function startApp(root: HTMLElement, host: AppHost): Promise<Starte
   // Signing in (#204), when the server is a gateway that needs it.
   const config = await readAuthConfig(
     () => fetchAuthConfig(new URL(AUTH_CONFIG_PATH, server).href, host.fetch),
-    () => {
-      root.textContent = "The server does not answer. Trying again..."; // until React renders
+    (error) => {
+      root.textContent = `${configProblem(error)}. Trying again...`; // until React renders
     },
   );
   host.checkConfig?.(config);

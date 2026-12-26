@@ -5,7 +5,7 @@
 import type { AuthConfig, ServerAuth } from "@trunker/auth";
 import type { KeyValueStorage } from "@trunker/client-core";
 import type { ScannerStore } from "@trunker/scanner-web/scanner/store.ts";
-import { UNSAVED_QUESTION, readAuthConfig } from "@trunker/scanner-web/sign-in.ts";
+import { UNSAVED_QUESTION, configProblem, readAuthConfig } from "@trunker/scanner-web/sign-in.ts";
 import type { SignIn } from "@trunker/scanner-web/sign-in.ts";
 
 import type { Provider } from "./clerk-session.ts";
@@ -89,8 +89,8 @@ export class SiteStore {
   /** The user's Connect. Rejects, in words for them, when the address will not do. */
   async connect(address: string): Promise<void> {
     const server = parseServer(address);
-    const config = await this.#parts.readConfig(server).catch(() => {
-      throw new Error("The server does not answer");
+    const config = await this.#parts.readConfig(server).catch((error: unknown) => {
+      throw new Error(configProblem(error));
     });
     checkConfig(server, config);
     const site = await this.#parts.run(server, config);

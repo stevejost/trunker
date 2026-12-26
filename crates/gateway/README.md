@@ -5,12 +5,18 @@ engine connects *out* to the gateway, and web clients connect to the
 gateway. Design: `docs/plans/2026-12-20-scanner-clients-design.md`
 (Architecture; Gateway).
 
-**LAN only.** The gateway can make clients sign in (#204, below), but it
-has no TLS and no limits per user yet (#259), so an access token crosses
-the LAN in clear. It listens only on a loopback or LAN address, refuses
-`0.0.0.0`, `::` and public addresses, and says so at start-up. Do not put
-it in front of the internet, through a proxy or otherwise, until those
-land; a TLS proxy that admits the LAN only is fine.
+**Exposure.** The gateway may serve the public behind a TLS proxy, with
+sign-in required ("Signing in", below). What it bounds is under "Limits".
+
+- **Its own port is plain HTTP**, for the engine and the proxy only. A
+  client that connects to it directly sends its access token in clear, so
+  let nothing else reach it. It listens only on a loopback or LAN address
+  and refuses `0.0.0.0`, `::` and public addresses.
+- **Without sign-in it does not start**, unless `--no-sign-in` is given.
+  With that flag everyone who can reach the gateway is an admin, through a
+  proxy too, so it is for a LAN you trust and never for a public
+  deployment. A private address is no protection: in a container behind a
+  public proxy the address is always private.
 
 ## Running it on a LAN
 
@@ -22,9 +28,9 @@ umask 077; openssl rand -hex 32 > engine.key
 pnpm -C clients install --frozen-lockfile
 pnpm -C clients --filter @trunker/scanner-web build
 
-# 3. The gateway, on this machine's LAN address.
+# 3. The gateway, on this machine's LAN address, open to everyone there.
 trunker-gateway --listen 192.168.1.10:7360 --engine-credential-file engine.key \
-    --app-dir clients/apps/scanner-web/dist
+    --app-dir clients/apps/scanner-web/dist --no-sign-in
 
 # 4. The engine, on the receiver machine.
 p25 trunk --device ... --system srrcs \
@@ -64,14 +70,15 @@ docker build -t trunker-gateway .
 - Run one replica: it holds the live calls, and an engine links to one
   gateway.
 - Behind a TLS proxy, forward `/app`, `/auth` and `/wire` (a WebSocket), not
-  `/engine`, and admit your own network only, until the limits land (#259).
+  `/engine`, and give the sign-in options. Let only the proxy and the engine
+  reach the container's port.
 
 ## Signing in
 
-Without the options below everyone on the LAN may listen and save
-conversations. With them, clients sign in with an OpenID Connect provider
-(Clerk, Keycloak, Authentik, Zitadel and so on) and get nothing but the
-hello before:
+Clients sign in with an OpenID Connect provider (Clerk, Keycloak,
+Authentik, Zitadel and so on), and before that get nothing but a hello with
+the systems' names. Without the options below the gateway exits, unless
+`--no-sign-in` makes everyone who can reach it an admin:
 
 ```bash
 trunker-gateway --listen 192.168.1.10:7360 --engine-credential-file engine.key \
@@ -233,10 +240,12 @@ another is linked replaces it.
 Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
 (one wire frame per binary message), so scanner-web works unchanged.
 
-- **Signing in**, where it is needed: the hello comes alone. The client
-  sends `authenticate` with its token within 10 s and is answered
-  `signed_in` with its role, then the rest of the greeting. Other commands
-  are ignored before that. It sends a fresh token, for the same user, on
+- **Signing in**, where it is needed: a hello comes alone, with the
+  systems' names but no investigate window. (Anyone who connects can read
+  the names. Clients built before #326 lose edits without them, so they go
+  only when no such client is left.) The client sends `authenticate` with
+  its token within 10 s and is answered with the engine's full hello, `signed_in` with its role, then the rest of
+  the greeting. Other commands are ignored before that. It sends a fresh token, for the same user, on
   the open connection before the old one expires; each is answered
   `signed_in`. A refused token gets `auth_failed` and an expired one
   `auth_expired`, and the connection closes (1008). When the gateway
@@ -262,7 +271,7 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
 - **Investigate** is forwarded to the engine when its hello offers the
   buffer, and the reply goes to the asking client alone; otherwise it is
   refused at once. It saves raw IQ, so where clients sign in only an admin
-  may ask; otherwise every LAN client may, as on `p25 --web`.
+  may ask; with `--no-sign-in` every client may, as on `p25 --web`.
 - **Origins:** without signing in, a browser page must come from the
   gateway's own origin. With it, any origin may connect: the token is in
   a message, never something the browser adds by itself.
@@ -290,8 +299,8 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
   talker is not sent to it. Its events are encoded by the gateway from the
   fields it knows, never the engine's bytes. A changed role applies from the
   client's next sign-in or fresh token; calls already open gain their unit
-  IDs with the next talker or connection. Where there is no signing in,
-  everyone on the LAN is an admin, as on `p25 --web`.
+  IDs with the next talker or connection. With `--no-sign-in` everyone
+  is an admin, as on `p25 --web`.
 
 ## Limits
 
@@ -317,12 +326,19 @@ up to 5 s for each of two requests. If the provider is that slow while many
 calls are up, the client's queue can fill and it is dropped, and has to
 reconnect.
 
+Not limited yet: how many connections one user or a client that has not
+signed in may hold (#321), how fast commands come and how long a
+`subscribe` list is (#322), and the total time of a request and its
+response (#325). A limit per address belongs at the TLS proxy, which sees
+the clients' addresses (#321).
+
 ## Tests
 
 `cargo test -p trunker-gateway`: unit tests per module, and
 `tests/gateway.rs`, which runs the gateway in process against a fake
-engine and wire clients on loopback. Tokens are signed with keys the tests
-generate, for a fake provider; no network is needed.
+engine and wire clients on loopback; `tests/start.rs` runs the program.
+Tokens are signed with keys the tests generate, for a fake provider; no
+network is needed.
 
 `python3 tools/gateway_store_tests.py` runs the tests that need a database,
 marked `#[ignore]`: `src/store.rs` and `tests/gateway/profiles.rs`. It

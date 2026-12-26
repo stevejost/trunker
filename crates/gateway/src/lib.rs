@@ -17,8 +17,9 @@
 //! asked; the signal feed is refused.
 //!
 //! With an OIDC provider configured, clients sign in with an access token
-//! ([`auth`], #204) and get nothing but the hello before; their role says
-//! what they may do. Without one, everyone on the LAN may do everything.
+//! ([`auth`], #204) and get only a hello with the systems' names before;
+//! their role says what they may do. Without one (`--no-sign-in`), everyone who can reach the
+//! gateway may do everything.
 //!
 //! With a PostgreSQL database too, the gateway keeps each user's role and
 //! profile ([`store`], #260) and answers the profile commands
@@ -29,9 +30,9 @@
 //! the last day's counts (`history`): kept in memory, and written nowhere.
 //! [`metrics`] gives the totals to Prometheus.
 //!
-//! **LAN only.** There is no TLS and there are no connection limits yet
-//! (#259), so the gateway listens only on loopback or LAN addresses and
-//! says so at start-up.
+//! The gateway's own port is plain HTTP, for the engine and for a TLS proxy
+//! that serves the public. So it listens only on loopback or private
+//! addresses. Its limits are listed in README.md.
 //!
 //! Threads, not async, as in `p25`: one per connection, each writing its
 //! bounded queue and polling its socket ([`socket`]), and one per

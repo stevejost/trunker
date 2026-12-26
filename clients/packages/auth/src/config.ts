@@ -22,18 +22,27 @@ export type AuthConfig = {
   token_template?: string;
 };
 
+/** Something answered, but not a trunker server: a proxy's error page or a captive portal, say. */
+export class NotAGatewayError extends Error {
+  constructor() {
+    super("This server did not answer as a trunker gateway");
+  }
+}
+
 /**
- * The server's sign-in configuration, or null when it needs none: an
- * engine or a LAN gateway answers 404, or a page for any address, so
- * an answer that is not JSON of the right shape means no signing in.
- * Rejects when the server did not say: it cannot be reached, or it (or a
- * proxy before it) answers with another error. Ask again then.
+ * The server's sign-in configuration, or null when it needs none, which
+ * only a 404 says: an engine's answer, or a gateway's without sign-in.
+ * Rejects when the server did not say: it cannot be reached, it (or a
+ * proxy before it) answers with another error, or with something that is
+ * no configuration (`NotAGatewayError`). Ask again then.
  */
 export async function fetchAuthConfig(url: string, fetch: Fetch = globalThis.fetch): Promise<AuthConfig | null> {
   const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`the server did not say how to sign in (status ${response.status})`);
-  return parseAuthConfig(parseJson(await response.text()));
+  const config = parseAuthConfig(parseJson(await response.text()));
+  if (config === null) throw new NotAGatewayError();
+  return config;
 }
 
 function parseAuthConfig(value: unknown): AuthConfig | null {

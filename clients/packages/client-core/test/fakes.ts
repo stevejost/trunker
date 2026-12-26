@@ -111,11 +111,15 @@ export function sentCommands(socket: FakeSocket): Command[] {
 /**
  * A server behind every socket the client opens: `accept` opens the latest
  * one and says hello, then calls `onAccept` (to replay calls in progress).
+ * With `unsigned` it is a gateway that needs signing in (#326): it says that
+ * hello first, and calls `onUnsigned` while it checks the token.
  */
 export class FakeServer {
   readonly sockets: FakeSocket[] = [];
   systems: SystemInfo[];
   onAccept: () => void = () => {};
+  unsigned: SystemInfo[] | null = null;
+  onUnsigned: () => void = () => {};
 
   constructor(systems: SystemInfo[]) {
     this.systems = systems;
@@ -137,6 +141,10 @@ export class FakeServer {
   /** Open the latest socket and say hello. */
   accept(): void {
     this.socket.open();
+    if (this.unsigned !== null) {
+      this.socket.receive(helloMessage(this.unsigned));
+      this.onUnsigned();
+    }
     this.socket.receive(helloMessage(this.systems));
     this.onAccept();
   }

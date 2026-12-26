@@ -1,6 +1,7 @@
 // The app's side of signing in to a gateway (#204): what the sign-in panel
 // and the account chip do and say. No React and no DOM.
 
+import { NotAGatewayError } from "@trunker/auth";
 import type { AuthClient, AuthConfig } from "@trunker/auth";
 import { DEFAULT_BACKOFF, backoffDelay } from "@trunker/client-core";
 
@@ -9,21 +10,26 @@ import type { ScannerStore } from "./scanner/store.ts";
 /**
  * What `read` says about signing in, asked again until the server answers:
  * a page that guessed "none" while its gateway restarts would never sign
- * in. `onFailure` runs after each failure, `wait` before each new attempt.
+ * in. `onFailure` gets each failure, and `wait` runs before each new attempt.
  */
 export async function readAuthConfig(
   read: () => Promise<AuthConfig | null>,
-  onFailure: () => void,
+  onFailure: (error: unknown) => void,
   wait: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 ): Promise<AuthConfig | null> {
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await read();
-    } catch {
-      onFailure();
+    } catch (error) {
+      onFailure(error);
       await wait(backoffDelay(attempt, DEFAULT_BACKOFF, Math.random));
     }
   }
+}
+
+/** Why the server did not say how to sign in, in words for the user, to stand before a full stop. */
+export function configProblem(error: unknown): string {
+  return error instanceof NotAGatewayError ? error.message : "The server does not answer";
 }
 
 /** Asked before signing out with edits that could not be saved. */

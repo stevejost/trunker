@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+import { fetchAuthConfig } from "@trunker/auth";
 import { MemoryStorage } from "@trunker/client-core";
 
 import { PeakHold } from "../src/audio/pull.ts";
@@ -11,7 +12,7 @@ import { browserAuth, takeCallback } from "../src/platform/browser-auth.ts";
 import type { BrowserWindow } from "../src/platform/browser-auth.ts";
 import { pageRole } from "../src/role.ts";
 import { ScannerStore } from "../src/scanner/store.ts";
-import { SignIn, UNSAVED_QUESTION, completeWhileRunning, readAuthConfig } from "../src/sign-in.ts";
+import { SignIn, UNSAVED_QUESTION, completeWhileRunning, configProblem, readAuthConfig } from "../src/sign-in.ts";
 
 function fakeWindow(href: string) {
   const { origin, pathname } = new URL(href);
@@ -86,6 +87,20 @@ describe("readAuthConfig", () => {
         assert.ok(wait >= longest / 2 && wait <= longest, `wait ${index + 1}: ${wait} ms`);
       }
     }
+  });
+
+  it("says a page in place of the configuration is no gateway, and asks again rather than run without sign-in (#326)", async () => {
+    const config = { issuer: "https://id.example", client_id: "scanner", resource: "https://scanner.example" };
+    const answers = [
+      () => new Response("<!doctype html><title>Log in to the Wi-Fi</title>", { headers: { "content-type": "text/html" } }),
+      () => new Response("", { status: 502 }),
+      () => Response.json(config),
+    ];
+    const problems: string[] = [];
+    const read = () => fetchAuthConfig("https://scanner.example/auth/config", async () => answers.shift()?.() ?? assert.fail("asked too often"));
+    const found = await readAuthConfig(read, (error) => void problems.push(configProblem(error)), async () => {});
+    assert.deepEqual(problems, ["This server did not answer as a trunker gateway", "The server does not answer"]);
+    assert.deepEqual(found, config);
   });
 });
 

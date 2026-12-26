@@ -6,7 +6,8 @@
 // given (`subscription`, `subscribe`) is sent again after every `hello`.
 // `investigate` pairs a save request with its reply by call id (#252).
 // With a token source it signs in to a gateway (#204): it authenticates
-// after the hello, is open once `signed_in`, and sends a fresh token
+// after the hello, which says little of the systems then (#326), gets the
+// full hello when the token is accepted, is open once `signed_in`, and sends a fresh token
 // before the old one expires.
 // Keep it free of React and the DOM.
 
@@ -106,7 +107,7 @@ export const INVESTIGATE_UNSUPPORTED = "this server cannot save conversations";
 export type ConnectionOptions = {
   /** The `ws:` or `wss:` URL of `/wire` or `/wire/signal`. */
   url: string;
-  /** Every decoded message, `hello` first on each connection. */
+  /** Every decoded message, `hello` first on each connection; one that names no system before signing in is left out. */
   onMessage: (message: Message) => void;
   /** Each change of status. */
   onStatus?: (status: ConnectionStatus) => void;
@@ -166,6 +167,8 @@ export class WireConnection {
   /** The server serves this socket: it said hello and, with a token source, `signed_in`. */
   #greeted = false;
   #subscription: SubscriptionCommand | null;
+  /** This socket's first hello came; with a token source another follows it, once signed in. */
+  #heardHello = false;
   /** Counts openings, so that a token that comes after `stop` opens nothing. */
   #opening = 0;
   /** The access token this socket authenticates with; null without a token source. */
@@ -287,6 +290,7 @@ export class WireConnection {
     socket.binaryType = "arraybuffer";
     this.#socket = socket;
     this.#greeted = false;
+    this.#heardHello = false;
     this.#armWatchdog(CONNECT_TIMEOUT_MS, `not open after ${CONNECT_TIMEOUT_MS / 1000} s`);
     socket.onopen = () => {
       if (socket !== this.#socket) return;
@@ -326,7 +330,12 @@ export class WireConnection {
         return;
       }
       if (this.#token === null) this.#greet();
-      else this.#authenticate(this.#token);
+      else if (!this.#heardHello) {
+        this.#heardHello = true;
+        this.#authenticate(this.#token);
+        // One that names the systems is passed on: an older gateway sends no second hello.
+        if ((message.hello.systems ?? []).length === 0) return;
+      }
     } else if (message.kind === "event") {
       if (this.#token !== null && this.#answerSignIn(message.event)) return;
       this.#answerInvestigate(message.event);
