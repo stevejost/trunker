@@ -75,7 +75,7 @@ fn retry(event: &Event) -> bool {
 
 impl Setup {
     /// A client signed in as `subject`, with the role it was given.
-    fn signed_in(&self, key: &SigningKey, subject: &str) -> (Peer, Role) {
+    pub(super) fn signed_in(&self, key: &SigningKey, subject: &str) -> (Peer, Role) {
         let mut client = self.client();
         client.next();
         let role = client.sign_in(key, subject);
@@ -84,7 +84,7 @@ impl Setup {
 }
 
 impl Peer {
-    fn sign_in(&mut self, key: &SigningKey, subject: &str) -> Role {
+    pub(super) fn sign_in(&mut self, key: &SigningKey, subject: &str) -> Role {
         self.authenticate(key.token(&claims(subject, 600)));
         match self.event() {
             Event::SignedIn { role } => role,
@@ -243,6 +243,27 @@ fn a_silent_database_holds_up_neither_audio_nor_signing_in() {
         role: Role::Listener,
     };
     assert_eq!(answers[2], listener);
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn a_client_whose_role_is_being_read_is_not_pushed_out_by_unsigned_ones() {
+    let key = SigningKey::ec("k");
+    let (database, url) = silent_database();
+    let setup = setup_with_store(&key, &url);
+    let mut engine = setup.engine(&hello(false));
+    let mut client = setup.client();
+    client.next();
+    client.authenticate(key.token(&claims("user-1", 600)));
+    let _lookup = database.accept().unwrap();
+
+    engine.send_event(&call_start(1, 100));
+    let _flood = unsigned_clients(&setup, 2 * MAX_UNSIGNED_CLIENTS);
+    let clients = lock(setup.gateway.state()).client_count();
+    assert_eq!(clients, MAX_UNSIGNED_CLIENTS + 1);
+    let role = Role::Listener;
+    assert_eq!(client.event(), Event::SignedIn { role }, "before any call");
+    assert_eq!(client.event(), listener_call_start(1, 100));
     setup.gateway.shutdown();
 }
 

@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 use tokens::{AUDIENCE, FakeProvider, ISSUER, SigningKey, claims};
 use trunker_gateway::app::AppFiles;
 use trunker_gateway::auth::{AuthConfig, FetchError, LEEWAY_S, Verifier};
-use trunker_gateway::session::SIGN_IN_TIMEOUT;
+use trunker_gateway::session::{COMMAND_LIMIT, SIGN_IN_TIMEOUT};
+use trunker_gateway::state::{
+    MAX_CLIENTS, MAX_CLIENTS_PER_USER, MAX_SUBSCRIBE_TARGETS, MAX_UNSIGNED_CLIENTS,
+};
 use trunker_gateway::store::Store;
 use trunker_gateway::{GatewayConfig, RunningGateway, lock, metrics, start};
 use trunker_wire::engine_link::EngineCredential;
@@ -22,6 +25,7 @@ use trunker_wire::{
     SignalEvent, SignalRefusal, SystemInfo, TalkgroupInfo, Talkgroups, Target, write_frame,
 };
 use tungstenite::client::IntoClientRequest;
+use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{Message, WebSocket};
 
 #[path = "gateway/profiles.rs"]
@@ -267,6 +271,18 @@ impl Peer {
                     panic!("nothing arrived within {TIMEOUT:?}")
                 }
                 Err(_) => return None,
+            }
+        }
+    }
+
+    /// Read until the connection closes, and return the close code, if one
+    /// came.
+    fn close_code(&mut self) -> Option<CloseCode> {
+        loop {
+            match self.socket.read() {
+                Ok(Message::Close(close)) => return close.map(|close| close.code),
+                Ok(_) => {}
+                Err(error) => panic!("no close arrived: {error}"),
             }
         }
     }
@@ -837,6 +853,152 @@ fn a_client_that_does_not_sign_in_is_closed() {
     assert!(client.next().is_none(), "closed with no auth_failed");
     let waited = connected.elapsed();
     assert!(waited > SIGN_IN_TIMEOUT - QUIET, "{waited:?}");
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn a_subscription_to_too_many_targets_is_refused_and_changes_nothing() {
+    let setup = setup();
+    let mut engine = setup.engine(&hello(false));
+    let mut client = setup.client();
+    client.next();
+    let subscribe = |count: usize| Command::Subscribe {
+        targets: (1000..)
+            .take(count)
+            .map(|talkgroup| Target {
+                system: "demo".into(),
+                talkgroup,
+            })
+            .collect(),
+    };
+    client.send_command(&subscribe(MAX_SUBSCRIBE_TARGETS));
+    client.send_command(&subscribe(MAX_SUBSCRIBE_TARGETS + 1));
+    let refused = Event::Unsupported {
+        command: "subscribe".into(),
+    };
+    assert_eq!(client.event(), refused);
+
+    // Still the first list: its last target, and not the one after.
+    let last = 1000 + u32::try_from(MAX_SUBSCRIBE_TARGETS).unwrap() - 1;
+    engine.send_event(&call_start(1, last + 1));
+    engine.send_event(&call_start(2, last));
+    engine.send_audio(1, 0, vec![1; 20]);
+    engine.send_audio(2, 0, vec![1; 20]);
+    client.event();
+    client.event();
+    assert_eq!(client.audio().call_id, CallId(2));
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn a_connection_over_the_command_rate_is_closed_alone() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let mut engine = setup.engine(&hello(false));
+    let (mut looping, _) = setup.signed_in(&key, "user-1");
+    let (mut other, _) = setup.signed_in(&key, "user-1");
+    // With the token before them, one too many.
+    for _ in 0..COMMAND_LIMIT {
+        looping.send_command(&Command::SubscribeAll);
+    }
+    assert_eq!(looping.close_code(), Some(CloseCode::Policy));
+    engine.send_event(&call_start(1, 100));
+    assert_eq!(other.event(), listener_call_start(1, 100));
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn fresh_tokens_are_limited_without_a_store_too() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let _engine = setup.engine(&hello(false));
+    let (mut client, _) = setup.signed_in(&key, "user-1");
+    for _ in 0..10 {
+        client.authenticate(key.token(&claims("user-1", 600)));
+    }
+    assert_eq!(client.close_code(), Some(CloseCode::Again));
+    setup.gateway.shutdown();
+}
+
+/// Connections that have the hello and never sign in.
+fn unsigned_clients(setup: &Setup, count: usize) -> Vec<Peer> {
+    let connect = |_| {
+        let mut client = Peer::client(setup.address).unwrap();
+        assert_eq!(client.next().unwrap().kind, FrameKind::Hello);
+        client
+    };
+    (0..count).map(connect).collect()
+}
+
+#[test]
+fn clients_that_never_sign_in_do_not_keep_others_out() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let mut engine = setup.engine(&hello(false));
+    let (mut earlier, _) = setup.signed_in(&key, "user-1");
+    let _idle = unsigned_clients(&setup, MAX_CLIENTS);
+    let clients = lock(setup.gateway.state()).client_count();
+    assert_eq!(clients, MAX_UNSIGNED_CLIENTS + 1);
+
+    // Not `Setup::client`: this takes the place of an idle one.
+    let mut client = unsigned_clients(&setup, 1).remove(0);
+    client.sign_in(&key, "user-2");
+    engine.send_event(&call_start(1, 100));
+    engine.send_audio(1, 0, vec![1; 20]);
+    for client in [&mut earlier, &mut client] {
+        assert_eq!(client.event(), listener_call_start(1, 100));
+        assert_eq!(client.audio().sequence, 0);
+    }
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn one_user_has_a_few_connections_and_the_oldest_ones_stay() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let mut engine = setup.engine(&hello(false));
+    let mut devices: Vec<_> = (0..MAX_CLIENTS_PER_USER)
+        .map(|_| setup.signed_in(&key, "user-1").0)
+        .collect();
+    let mut refused = setup.client();
+    refused.next();
+    refused.authenticate(key.token(&claims("user-1", 600)));
+    let answer = refused.socket.read().unwrap();
+    assert!(
+        matches!(&answer, Message::Close(Some(close)) if close.code == CloseCode::Away),
+        "closed (1001) with nothing said, not {answer:?}"
+    );
+    let (mut other, _) = setup.signed_in(&key, "user-2");
+    // A fresh token is not one more connection.
+    devices[0].sign_in(&key, "user-1");
+
+    engine.send_event(&call_start(1, 100));
+    for client in devices.iter_mut().chain([&mut other]) {
+        assert_eq!(client.event(), listener_call_start(1, 100));
+    }
+
+    devices.pop();
+    setup.wait_for("the device to go", |state| {
+        state.client_count() == MAX_CLIENTS_PER_USER
+    });
+    setup.signed_in(&key, "user-1");
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn a_client_past_the_limit_of_signed_in_ones_is_told_to_come_back() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let _engine = setup.engine(&hello(false));
+    let mut late = setup.client();
+    late.next();
+    let _clients: Vec<_> = (0..MAX_CLIENTS)
+        .map(|user| setup.signed_in(&key, &format!("user-{user}")))
+        .collect();
+    let line = status_line(setup.address, &upgrade_request("/wire", ""));
+    assert_eq!(line, "HTTP/1.1 503 Service Unavailable");
+    late.authenticate(key.token(&claims("late", 600)));
+    assert!(late.next().is_none(), "closed");
     setup.gateway.shutdown();
 }
 

@@ -259,7 +259,7 @@ variant, which older peers skip, so the protocol version stays 1:
     `/.well-known/openid-configuration` and sends `resource` with its
     authorization and token requests.
   - After the upgrade a gateway that needs signing in sends the hello
-    alone. The client sends `authenticate { token }` within 10 s; the
+    alone. The client sends `authenticate { token }` within 5 s; the
     gateway answers `signed_in { role }`, then the talkgroup table and the
     replay, as it greets a client without auth.
   - The client sends a fresh token on the open connection before the old

@@ -48,12 +48,11 @@ const MAX_QUEUED_CALLS: usize = 4;
 /// Jobs of one client that may wait in all, refusals included.
 const MAX_QUEUED_JOBS: usize = 64;
 
-/// Profile commands one connection may send per [`RATE_WINDOW`], and,
-/// counted apart, fresh tokens.
+/// Profile commands one connection may send per [`RATE_WINDOW`].
 const RATE_LIMIT: u32 = 10;
 
-/// See [`RATE_LIMIT`].
-const RATE_WINDOW: Duration = Duration::from_secs(10);
+/// The window every [`RateLimit`] counts in.
+pub const RATE_WINDOW: Duration = Duration::from_secs(10);
 
 /// Most profile threads at once: one for every client, and as many again
 /// that finish the saves of clients who have gone.
@@ -93,25 +92,28 @@ impl Drop for WorkerSlot {
 }
 
 /// Counts what a connection asks for in windows of [`RATE_WINDOW`].
-struct RateLimit {
+pub struct RateLimit {
+    limit: u32,
     window_started: Instant,
     used: u32,
 }
 
 impl RateLimit {
-    fn new(now: Instant) -> Self {
+    /// Allow `limit` per window, the first of which starts `now`.
+    pub fn new(limit: u32, now: Instant) -> Self {
         Self {
+            limit,
             window_started: now,
             used: 0,
         }
     }
 
     /// Whether one more is allowed at `now`; counts it if so.
-    fn allow(&mut self, now: Instant) -> bool {
+    pub fn allow(&mut self, now: Instant) -> bool {
         if now.duration_since(self.window_started) >= RATE_WINDOW {
-            *self = Self::new(now);
+            *self = Self::new(self.limit, now);
         }
-        let allowed = self.used < RATE_LIMIT;
+        let allowed = self.used < self.limit;
         if allowed {
             self.used += 1;
         }
@@ -167,18 +169,13 @@ pub enum AdminJob {
 pub struct ProfileQueue {
     jobs: Sender<Job>,
     commands: RateLimit,
-    sign_ins: RateLimit,
 }
 
 impl ProfileQueue {
     /// Look the user's role up again after a fresh token, for which
     /// `known_role` is the role known without the store.
     pub fn sign_in_again(&mut self, known_role: Role) -> Reply {
-        if self.sign_ins.allow(Instant::now()) {
-            self.queue(Job::SignIn(known_role))
-        } else {
-            Reply::HangUp
-        }
+        self.queue(Job::SignIn(known_role))
     }
 
     /// Answer a `profile_get`.
@@ -249,11 +246,9 @@ impl ProfileWorker {
         thread::Builder::new()
             .name(format!("gateway-profile-{}", self.peer))
             .spawn(move || self.run(&queue))?;
-        let now = Instant::now();
         Ok(ProfileQueue {
             jobs,
-            commands: RateLimit::new(now),
-            sign_ins: RateLimit::new(now),
+            commands: RateLimit::new(RATE_LIMIT, Instant::now()),
         })
     }
 
@@ -499,7 +494,7 @@ mod tests {
     #[test]
     fn a_rate_limit_counts_per_window() {
         let start = Instant::now();
-        let mut limit = RateLimit::new(start);
+        let mut limit = RateLimit::new(RATE_LIMIT, start);
         for _ in 0..RATE_LIMIT {
             assert!(limit.allow(start));
         }
@@ -511,11 +506,9 @@ mod tests {
     #[test]
     fn commands_over_the_queues_bounds_are_refused_then_hung_up_on() {
         let (jobs, queue) = bounded(MAX_QUEUED_JOBS);
-        let now = Instant::now();
         let mut client = ProfileQueue {
             jobs,
-            commands: RateLimit::new(now),
-            sign_ins: RateLimit::new(now),
+            commands: RateLimit::new(RATE_LIMIT, Instant::now()),
         };
         for _ in 0..MAX_QUEUED_JOBS {
             assert_eq!(client.get(), Reply::Continue);

@@ -18,7 +18,7 @@
 //! [`Gateway::sign_in`]; the token itself is checked elsewhere, without
 //! the lock.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -37,8 +37,22 @@ use crate::metrics::Metrics;
 use crate::usage::{Meter, Totals, millis, network_bytes};
 use crate::{SharedFrame, encode, event_frame, lock};
 
-/// Most clients connected at once; more are refused with 503.
+/// Most clients signed in at once, those whose stored role is still being
+/// read included (or connected, where there is no signing in); more are
+/// refused with 503.
 pub const MAX_CLIENTS: usize = 64;
+
+/// Most clients without an accepted token, counted apart from
+/// [`MAX_CLIENTS`] so that they never keep a signed-in client out. One more
+/// takes the place of the oldest: a client that means to sign in does so a
+/// round trip after it connects, so idle ones cannot hold these places.
+pub const MAX_UNSIGNED_CLIENTS: usize = 16;
+
+/// Most connections of one user: a phone, a tablet and a browser, and as
+/// many again that lost their network and are not yet missed (30 s). One
+/// more is refused rather than replacing the oldest, whose client would
+/// reconnect and push out the next, for ever.
+pub const MAX_CLIENTS_PER_USER: usize = 6;
 
 /// Frames a client's queue holds before the client is dropped: the
 /// engine's own per-client queue, about 0.45 s of every call's audio at
@@ -47,6 +61,10 @@ pub const CLIENT_QUEUE_FRAMES: usize = 240;
 
 /// Commands queued for the engine at most; past it a command is refused.
 pub const ENGINE_QUEUE_FRAMES: usize = 16;
+
+/// Most targets in one `subscribe`; a longer list is refused, and
+/// `subscribe_all` is there for more.
+pub const MAX_SUBSCRIBE_TARGETS: usize = 512;
 
 /// Investigate requests waiting for the engine's reply at most; past it
 /// one is refused at once.
@@ -65,19 +83,41 @@ pub struct EngineId(u64);
 enum AudioFilter {
     /// Every call's (the default for new connections).
     All,
-    /// Only calls on these targets.
-    Targets(Vec<Target>),
+    /// Only calls on these talkgroups, by system.
+    Targets(HashMap<String, HashSet<u32>>),
 }
 
 impl AudioFilter {
+    /// Only calls on `targets`.
+    fn only(targets: Vec<Target>) -> Self {
+        let mut systems: HashMap<String, HashSet<u32>> = HashMap::new();
+        for target in targets {
+            systems
+                .entry(target.system)
+                .or_default()
+                .insert(target.talkgroup);
+        }
+        Self::Targets(systems)
+    }
+
+    /// Number of targets chosen; `None` for all calls.
+    fn target_count(&self) -> Option<usize> {
+        match self {
+            Self::All => None,
+            Self::Targets(systems) => Some(systems.values().map(HashSet::len).sum()),
+        }
+    }
+
     /// Whether a call on `system` with `talkgroups` (its own and its
     /// patch's members) passes.
     fn wants(&self, system: &str, talkgroups: &[u32]) -> bool {
         match self {
             Self::All => true,
-            Self::Targets(targets) => targets
-                .iter()
-                .any(|target| target.system == system && talkgroups.contains(&target.talkgroup)),
+            Self::Targets(systems) => systems.get(system).is_some_and(|wanted| {
+                talkgroups
+                    .iter()
+                    .any(|talkgroup| wanted.contains(talkgroup))
+            }),
         }
     }
 
@@ -126,11 +166,17 @@ struct Client {
     /// What the user may do; `None` until signed in, and until then the
     /// client gets nothing but the hello.
     role: Option<Role>,
-    /// Whose it is, and what is sent.
+    /// Whose it is, from [`Gateway::token_accepted`] on, and what is sent.
     meter: Meter,
 }
 
 impl Client {
+    /// Whether it has one of the [`MAX_CLIENTS`] places: it is signed in,
+    /// or its token was accepted and its role is being read.
+    fn has_place(&self) -> bool {
+        self.role.is_some() || self.meter.user.is_some()
+    }
+
     /// Queue `frame`; false if the queue is full or gone.
     fn send(&self, frame: &SharedFrame) -> bool {
         let sent = self.outlet.send(frame);
@@ -165,7 +211,7 @@ struct Engine {
 pub enum ClientRefusal {
     /// No engine has said hello yet, so there is nothing to greet with.
     NoEngine,
-    /// [`MAX_CLIENTS`] are connected.
+    /// All [`MAX_CLIENTS`] places are taken.
     Full,
     /// The gateway is stopping.
     Closed,
@@ -192,6 +238,11 @@ pub struct Gateway {
     book: Book,
     clients: BTreeMap<ClientId, Client>,
     next_client_id: u64,
+    /// Clients that ended without signing in since the last sample.
+    ended_unsigned: u32,
+    /// Connections closed unread since the last sample, as too many were
+    /// opening.
+    refused_opening: u32,
     /// Investigations sent to the engine, oldest first, with who asked.
     pending: VecDeque<(CallId, ClientId)>,
     closed: bool,
@@ -213,6 +264,8 @@ impl Default for Gateway {
             book: Book::default(),
             clients: BTreeMap::new(),
             next_client_id: 0,
+            ended_unsigned: 0,
+            refused_opening: 0,
             pending: VecDeque::new(),
             closed: false,
         }
@@ -301,7 +354,7 @@ impl Gateway {
             Some(ClientRefusal::Closed)
         } else if self.greeting.is_empty() {
             Some(ClientRefusal::NoEngine)
-        } else if self.clients.len() >= MAX_CLIENTS {
+        } else if self.with_place().count() >= MAX_CLIENTS {
             Some(ClientRefusal::Full)
         } else {
             None
@@ -311,13 +364,17 @@ impl Gateway {
     /// Register a client. With a `role`: queue its greeting and the replay
     /// of what is open, then send it every later event. With `None` it
     /// must sign in first: queue the hello alone, and nothing more until
-    /// [`Gateway::sign_in`]. Returns `None`, cutting it off, when it
-    /// cannot connect after all.
+    /// [`Gateway::sign_in`]; it may take the place of an older one without
+    /// an accepted token ([`MAX_UNSIGNED_CLIENTS`]). Returns `None`, cutting
+    /// it off, when it cannot connect after all.
     pub fn add_client(&mut self, outlet: Outlet, role: Option<Role>) -> Option<ClientId> {
         if let Some(refusal) = self.client_refusal() {
-            tracing::info!(peer = %outlet.peer, ?refusal, "client refused");
+            tracing::debug!(peer = %outlet.peer, ?refusal, "client refused");
             outlet.cut();
             return None;
+        }
+        if role.is_none() {
+            self.make_room_for_unsigned();
         }
         let client = Client {
             outlet,
@@ -336,7 +393,11 @@ impl Gateway {
         if !greeted {
             return None;
         }
-        tracing::info!(peer = %client.outlet.peer, open_calls = self.book.call_count(), "client connected");
+        if role.is_some() {
+            tracing::info!(peer = %client.outlet.peer, open_calls = self.book.call_count(), "client connected");
+        } else {
+            tracing::debug!(peer = %client.outlet.peer, "client connected, not signed in");
+        }
         let id = ClientId(self.next_client_id);
         self.next_client_id += 1;
         self.clients.insert(id, client);
@@ -344,16 +405,67 @@ impl Gateway {
         Some(id)
     }
 
-    /// Client `id`'s token for `subject` was accepted: tell it so, and the
-    /// first time send the rest of its greeting, the replay of what is open, and from
-    /// then on every event. All under one lock, so it misses nothing and
-    /// gets nothing twice.
+    /// Drop the oldest client without an accepted token if there are
+    /// [`MAX_UNSIGNED_CLIENTS`].
+    fn make_room_for_unsigned(&mut self) {
+        let unsigned = || {
+            self.clients
+                .iter()
+                .filter(|(_, client)| !client.has_place())
+        };
+        if unsigned().count() < MAX_UNSIGNED_CLIENTS {
+            return;
+        }
+        // Ids count up, so the first is the oldest.
+        if let Some(oldest) = unsigned().next().map(|(id, _)| *id) {
+            self.remove_client(oldest);
+        }
+    }
+
+    /// Whether `subject` can have one more of the places.
+    fn has_room_for(&self, subject: &str) -> bool {
+        let of_user = self
+            .with_place()
+            .filter(|client| client.meter.user.as_deref() == Some(subject));
+        self.with_place().count() < MAX_CLIENTS && of_user.count() < MAX_CLIENTS_PER_USER
+    }
+
+    /// Client `id`'s token for `subject` was accepted. If it is the
+    /// client's first, give it a place, so that clients without one cannot
+    /// push it out while its role is read; it still gets nothing until
+    /// [`Gateway::sign_in`]. Without room for it ([`MAX_CLIENTS`],
+    /// [`MAX_CLIENTS_PER_USER`]), close the connection. Returns whether the
+    /// client is still connected.
+    pub fn token_accepted(&mut self, id: ClientId, subject: &str) -> bool {
+        let has_room = self.has_room_for(subject);
+        let Some(client) = self.clients.get_mut(&id) else {
+            return false;
+        };
+        if client.has_place() {
+            return true;
+        }
+        if !has_room {
+            tracing::debug!(peer = %client.outlet.peer, "too many connections to sign one more in");
+            self.remove_client(id);
+            return false;
+        }
+        client.meter.user = Some(subject.to_owned());
+        true
+    }
+
+    /// Sign client `id` in as `subject` with `role`, once it has its place
+    /// ([`Gateway::token_accepted`]). Tell it so, and the first time send
+    /// the rest of its greeting, the replay of what is open, and from then
+    /// on every event. All under one lock, so it misses nothing and gets
+    /// nothing twice.
     pub fn sign_in(&mut self, id: ClientId, subject: &str, role: Role) {
+        if !self.token_accepted(id, subject) {
+            return;
+        }
         let Some(client) = self.clients.get_mut(&id) else {
             return;
         };
         let first = client.role.replace(role).is_none();
-        client.meter.user = Some(subject.to_owned());
         let sent = event_frame(&Event::SignedIn { role })
             .is_some_and(|signed_in| client.send(&signed_in))
             && (!first
@@ -370,9 +482,16 @@ impl Gateway {
         self.count_signed_in();
     }
 
+    fn signed_in(&self) -> impl Iterator<Item = &Client> {
+        self.clients.values().filter(|client| client.role.is_some())
+    }
+
+    fn with_place(&self) -> impl Iterator<Item = &Client> {
+        self.clients.values().filter(|client| client.has_place())
+    }
+
     fn count_signed_in(&mut self) {
-        let signed_in = self.clients.values().filter(|client| client.role.is_some());
-        self.most_connections = self.most_connections.max(signed_in.count());
+        self.most_connections = self.most_connections.max(self.signed_in().count());
     }
 
     /// What all connections came to, open ones included.
@@ -406,8 +525,24 @@ impl Gateway {
         }
     }
 
-    /// Add this moment to the history.
+    /// Count a connection that was closed unread, as too many were opening.
+    pub fn refused_opening(&mut self) {
+        self.refused_opening = self.refused_opening.saturating_add(1);
+    }
+
+    /// Add this moment to the history, and log how many clients ended
+    /// without signing in since the last, and how many connections were
+    /// closed unread: one by one they are logged only for debugging, as
+    /// anyone can make them without end.
     pub fn sample(&mut self) {
+        let clients = std::mem::take(&mut self.ended_unsigned);
+        if clients > 0 {
+            tracing::info!(clients, "connections ended without signing in");
+        }
+        let connections = std::mem::take(&mut self.refused_opening);
+        if connections > 0 {
+            tracing::warn!(connections, "too many connections opening at once; closed");
+        }
         let counts = self.metrics().counts;
         self.history.sample(counts);
     }
@@ -448,19 +583,25 @@ impl Gateway {
             .retain(|client_id, client| *client_id != id || client.send(frame));
     }
 
-    /// Queue `frame`, a profile that was saved, for the connections of its
-    /// user, `subject`, but for `saver`, which knows. One that cannot take
+    /// Queue `frame`, a profile that was saved, for the signed-in
+    /// connections of its user, `subject`, but for `saver`, which knows. One that cannot take
     /// it is dropped, and reads the profile when it reconnects.
     pub fn push_profile(&mut self, saver: ClientId, subject: &str, frame: &SharedFrame) {
         self.clients.retain(|id, client| {
-            *id == saver || client.meter.user.as_deref() != Some(subject) || client.send(frame)
+            *id == saver || client.meter.user.as_deref() != Some(subject) || client.relay(frame)
         });
     }
 
     /// Forget a client whose connection ended.
     pub fn remove_client(&mut self, id: ClientId) {
-        if let Some(client) = self.clients.remove(&id) {
+        let Some(client) = self.clients.remove(&id) else {
+            return;
+        };
+        if client.role.is_some() {
             tracing::info!(peer = %client.outlet.peer, "client disconnected");
+        } else {
+            self.ended_unsigned = self.ended_unsigned.saturating_add(1);
+            tracing::debug!(peer = %client.outlet.peer, "client gone without signing in");
         }
     }
 
@@ -473,7 +614,11 @@ impl Gateway {
             return;
         };
         match command {
-            Command::Subscribe { targets } => self.set_audio(id, AudioFilter::Targets(targets)),
+            Command::Subscribe { targets } if targets.len() > MAX_SUBSCRIBE_TARGETS => {
+                tracing::debug!(targets = targets.len(), "too many targets; refused");
+                self.unsupported(id, "subscribe");
+            }
+            Command::Subscribe { targets } => self.set_audio(id, AudioFilter::only(targets)),
             Command::SubscribeAll => self.set_audio(id, AudioFilter::All),
             Command::Investigate { call_id } => self.investigate(id, role, call_id),
             Command::SignalSubscribe { .. }
@@ -672,7 +817,7 @@ impl Gateway {
     }
 
     fn refuse_investigation(&mut self, id: ClientId, call_id: CallId, reason: &str) {
-        tracing::info!(call_id = call_id.0, reason, "investigation refused");
+        tracing::debug!(call_id = call_id.0, reason, "investigation refused");
         let reply = Event::InvestigateReply(InvestigateReply {
             call_id,
             accepted: false,
@@ -692,7 +837,9 @@ impl Gateway {
 
     fn set_audio(&mut self, id: ClientId, filter: AudioFilter) {
         if let Some(client) = self.clients.get_mut(&id) {
-            tracing::info!(peer = %client.outlet.peer, ?filter, "client changed audio subscription");
+            let targets = filter.target_count();
+            tracing::info!(peer = %client.outlet.peer, all = targets.is_none(), targets,
+                "client changed audio subscription");
             client.meter.set_audio(!filter.is_silent());
             client.audio = filter;
         }

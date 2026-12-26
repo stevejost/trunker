@@ -13,17 +13,32 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use trunker_wire::{Command, Event, Frame, FrameKind, Role};
+use thiserror::Error;
+use trunker_wire::{Command, Event, Frame, FrameKind, Role, WireError};
 use tungstenite::Message;
 
 use crate::auth::{Refusal, User, Verifier};
-use crate::profiles::{AdminJob, ProfileQueue, ProfileWorker, SharedStore};
+use crate::profiles::{AdminJob, ProfileQueue, ProfileWorker, RateLimit, SharedStore};
 use crate::socket::{Protocol, Reply};
 use crate::state::{ClientId, EngineId, Gateway, unix_millis};
 use crate::{SharedFrame, event_frame, lock};
 
-/// How long a client may take to sign in after connecting.
-pub const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client may take to sign in after connecting. Clients have
+/// their token before they connect and send it on the hello, so this is a
+/// round trip, plus time for a poor mobile network to lose the same packet
+/// twice (sent again after 1 s, then 2 s: RFC 6298 §2).
+pub const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Commands of any kind, tokens included, that one connection may send per
+/// [`RATE_WINDOW`](crate::profiles::RATE_WINDOW). The apps send a few when a
+/// person does something; this is far more, so that the profile commands'
+/// own, gentler limit comes first.
+pub const COMMAND_LIMIT: u32 = 100;
+
+/// Tokens one connection may send per
+/// [`RATE_WINDOW`](crate::profiles::RATE_WINDOW): each costs a signature
+/// check, and a look at the store if there is one.
+const TOKEN_LIMIT: u32 = 10;
 
 /// The engine's side of its link.
 pub struct EngineSession {
@@ -35,8 +50,12 @@ pub struct EngineSession {
 
 impl Protocol for EngineSession {
     fn receive(&mut self, message: Message) -> Reply {
-        let Some((frame, bytes)) = wire_frame(message, "engine") else {
-            return Reply::Close;
+        let (frame, bytes) = match wire_frame(message) {
+            Ok(received) => received,
+            Err(violation) => {
+                tracing::warn!(%violation, "the engine broke the protocol; disconnecting it");
+                return Reply::Close;
+            }
         };
         if lock(&self.gateway).engine_frame(self.id, &frame, bytes) {
             Reply::Continue
@@ -56,6 +75,22 @@ pub struct ClientSession {
     pub peer: String,
     /// How far it has signed in; `None` where there is no signing in.
     pub sign_in: Option<SignIn>,
+    /// Its commands, at most [`COMMAND_LIMIT`].
+    pub commands: RateLimit,
+}
+
+/// How a peer broke the protocol, which ends its connection.
+#[derive(Debug, Error)]
+enum Violation {
+    /// Only binary messages carry frames.
+    #[error("a text message")]
+    Text,
+    /// Not exactly one frame.
+    #[error("a malformed frame: {0}")]
+    Malformed(#[from] WireError),
+    /// A client sent what only a server may.
+    #[error("a server-only frame: {0:?}")]
+    ServerOnly(FrameKind),
 }
 
 /// Why a client's token was not taken.
@@ -70,6 +105,7 @@ enum NotAccepted {
 pub struct SignIn {
     verifier: Arc<Verifier>,
     connected: Instant,
+    tokens: RateLimit,
     /// The user of the last token accepted.
     user: Option<User>,
     /// Users' roles and profiles, if they are kept.
@@ -82,9 +118,11 @@ impl SignIn {
     /// The state of a client that connects now, to be checked by
     /// `verifier`.
     pub fn new(verifier: Arc<Verifier>, store: Option<Arc<SharedStore>>) -> Self {
+        let now = Instant::now();
         Self {
             verifier,
-            connected: Instant::now(),
+            connected: now,
+            tokens: RateLimit::new(TOKEN_LIMIT, now),
             user: None,
             store,
             profiles: None,
@@ -101,7 +139,13 @@ impl SignIn {
     /// new key between two hourly refreshes.
     fn accept(&mut self, token: &str, peer: &str) -> Result<&User, NotAccepted> {
         let user = self.verifier.verify(token).map_err(|refusal| {
-            tracing::warn!(peer, %refusal, "sign-in refused");
+            // Anyone can send refused tokens without end, except on a
+            // connection that is signed in.
+            if self.user.is_some() {
+                tracing::warn!(peer, %refusal, "sign-in refused");
+            } else {
+                tracing::debug!(peer, %refusal, "sign-in refused");
+            }
             match refusal {
                 Refusal::Unavailable => NotAccepted::Unchecked,
                 _ => NotAccepted::Refused("the sign-in was not accepted; sign in again"),
@@ -138,6 +182,9 @@ impl ClientSession {
             return Reply::Continue;
         };
         match (command, &mut sign_in.profiles) {
+            (Command::Authenticate { .. }, _) if !sign_in.tokens.allow(Instant::now()) => {
+                Reply::HangUp
+            }
             (Command::Authenticate { token }, _) => match sign_in.accept(&token, &self.peer) {
                 Ok(user) => {
                     let (subject, role) = (user.subject.clone(), user.role);
@@ -191,6 +238,11 @@ impl ClientSession {
         match (&mut sign_in.profiles, &sign_in.store) {
             (Some(profiles), _) => profiles.sign_in_again(role),
             (None, Some(store)) => {
+                // Before the store is asked, which can take a while. If
+                // there is no room, the gateway has closed the connection.
+                if !lock(&self.gateway).token_accepted(self.id, &subject) {
+                    return Reply::Continue;
+                }
                 let Some(slot) = store.slot() else {
                     tracing::warn!(peer = self.peer, "too many profile threads; not signing in");
                     return Reply::HangUp;
@@ -222,6 +274,20 @@ impl ClientSession {
         }
     }
 
+    /// Close the connection of a client that broke the protocol. Before
+    /// signing in that is logged only for debugging, as anyone can do it
+    /// without end; the gateway counts those connections.
+    fn violated(&self, violation: &Violation) -> Reply {
+        let peer = &self.peer;
+        let unsigned = |sign_in: &SignIn| sign_in.user.is_none();
+        if self.sign_in.as_ref().is_some_and(unsigned) {
+            tracing::debug!(peer, %violation, "client broke the protocol; disconnecting");
+        } else {
+            tracing::warn!(peer, %violation, "client broke the protocol; disconnecting");
+        }
+        Reply::Close
+    }
+
     /// End the connection with `event`. The client is forgotten first, so
     /// nothing more is queued for it.
     fn finish(&self, event: &Event) -> Reply {
@@ -233,14 +299,20 @@ impl ClientSession {
 impl Protocol for ClientSession {
     /// Apply a command. Heartbeats (a browser's keepalive) and frames of
     /// kinds this gateway does not know are skipped, and a command whose
-    /// JSON does not parse is ignored; a server-only kind closes the
-    /// connection.
+    /// JSON does not parse is ignored, but counts towards
+    /// [`COMMAND_LIMIT`]; going over that, or a server-only kind, closes
+    /// the connection.
     fn receive(&mut self, message: Message) -> Reply {
-        let peer = &self.peer;
-        let Some((frame, _)) = wire_frame(message, peer) else {
-            return Reply::Close;
+        let frame = match wire_frame(message) {
+            Ok((frame, _)) => frame,
+            Err(violation) => return self.violated(&violation),
         };
+        let peer = &self.peer;
         match frame.kind {
+            FrameKind::Command if !self.commands.allow(Instant::now()) => {
+                tracing::debug!(peer, "too many commands; disconnecting");
+                return Reply::Refuse("too many commands");
+            }
             FrameKind::Command => match frame.json::<Command>(FrameKind::Command) {
                 Ok(command) => return self.command(command),
                 // Not the error, which may quote a token; and only for
@@ -248,14 +320,7 @@ impl Protocol for ClientSession {
                 Err(_) => tracing::debug!(peer, "ignoring a malformed command"),
             },
             FrameKind::Heartbeat | FrameKind::Unknown(_) => {}
-            kind => {
-                tracing::warn!(
-                    peer,
-                    ?kind,
-                    "client sent a server-only frame; disconnecting"
-                );
-                return Reply::Close;
-            }
+            kind => return self.violated(&Violation::ServerOnly(kind)),
         }
         Reply::Continue
     }
@@ -264,63 +329,44 @@ impl Protocol for ClientSession {
         let Some(sign_in) = self.sign_in.as_ref().filter(|sign_in| sign_in.overdue()) else {
             return Reply::Continue;
         };
-        tracing::info!(peer = self.peer, "the client's time to sign in ran out");
         if sign_in.user.is_some() {
+            tracing::info!(peer = self.peer, "the client's token expired");
             self.finish(&Event::AuthExpired)
         } else {
+            tracing::debug!(peer = self.peer, "the client's time to sign in ran out");
             // No token was refused, so no `auth_failed`.
             Reply::HangUp
         }
     }
 }
 
-/// The one frame a binary message holds, with its bytes; `None` (logged)
-/// for anything else.
-fn wire_frame(message: Message, peer: &str) -> Option<(Frame, SharedFrame)> {
+/// The one frame a binary message holds, with its bytes.
+fn wire_frame(message: Message) -> Result<(Frame, SharedFrame), Violation> {
     let Message::Binary(bytes) = message else {
-        tracing::warn!(peer, "a text message; disconnecting");
-        return None;
+        return Err(Violation::Text);
     };
-    match Frame::from_message(&bytes) {
-        Ok(frame) => Some((frame, SharedFrame::from(&bytes[..]))),
-        Err(error) => {
-            tracing::warn!(peer, %error, "a malformed frame; disconnecting");
-            None
-        }
-    }
+    let frame = Frame::from_message(&bytes)?;
+    Ok((frame, SharedFrame::from(&bytes[..])))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
-    use crossbeam_channel::{Receiver, bounded};
-    use trunker_wire::{AudioFormat, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, write_frame};
+    use crossbeam_channel::{Receiver, TryRecvError, bounded};
+    use trunker_wire::{
+        AudioFormat, CallId, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, Target, write_frame,
+    };
 
     use super::*;
     use crate::auth::{AuthConfig, FetchError};
     use crate::encode;
-    use crate::state::Outlet;
+    use crate::state::{MAX_CLIENTS_PER_USER, MAX_UNSIGNED_CLIENTS, Outlet};
     use crate::store::Store;
+    use crate::test_log::with_log;
     use crate::tokens::{AUDIENCE, ISSUER, SigningKey, claims};
-
-    /// Collects what is logged.
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            lock(&self.0).extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
 
     /// A connection's outgoing side, and the queue it fills.
     fn outlet() -> (Outlet, Receiver<SharedFrame>) {
@@ -370,6 +416,7 @@ mod tests {
                 Arc::new(Verifier::new(config, fetch).unwrap()),
                 None,
             )),
+            commands: RateLimit::new(COMMAND_LIMIT, Instant::now()),
         }
     }
 
@@ -409,6 +456,31 @@ mod tests {
         assert_eq!(gateway.client_count(), 3);
     }
 
+    #[test]
+    fn a_client_whose_role_is_being_read_has_a_place_and_nothing_else() {
+        let mut gateway = greeted_gateway();
+        let mut connect = |accepted: bool| {
+            let (outlet, queue) = outlet();
+            let id = gateway.add_client(outlet, None).unwrap();
+            assert_eq!(queue.try_iter().count(), 1, "the hello");
+            assert_eq!(gateway.token_accepted(id, "user-1"), accepted);
+            (id, queue)
+        };
+        let waiting: Vec<_> = (0..MAX_CLIENTS_PER_USER).map(|_| connect(true)).collect();
+        let (_, refused) = connect(false);
+        assert_eq!(refused.try_recv(), Err(TryRecvError::Disconnected));
+
+        let (id, queue) = &waiting[0];
+        let call_id = CallId(5);
+        gateway.client_command(*id, Command::Investigate { call_id });
+        let frame = event_frame(&Event::ProfileSaved { version: 1 }).unwrap();
+        gateway.push_profile(waiting[1].0, "user-1", &frame);
+        assert_eq!(queue.try_recv(), Err(TryRecvError::Empty));
+
+        gateway.sign_in(*id, "user-1", Role::Listener);
+        assert_eq!(queue.try_iter().count(), 1, "signed in");
+    }
+
     /// A store whose database closes every connection, and the count of
     /// those.
     fn broken_store() -> (Arc<SharedStore>, Arc<AtomicUsize>) {
@@ -431,9 +503,9 @@ mod tests {
         let (store, connections) = broken_store();
         let mut client = client();
         client.sign_in.as_mut().unwrap().store = Some(Arc::clone(&store));
-        lock(&client.gateway).remove_client(client.id);
         let reply = client.signed_in("user-1".into(), Role::Listener);
         assert_eq!(reply, Reply::Continue);
+        lock(&client.gateway).remove_client(client.id);
         let mut profiles = client.sign_in.take().unwrap().profiles.unwrap();
         profiles.get();
         for _ in 0..3 {
@@ -475,22 +547,90 @@ mod tests {
     #[test]
     fn malformed_commands_do_not_fill_the_log() {
         let mut client = client();
-        let log = Log::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            for _ in 0..100 {
+        with_log(|log| {
+            for _ in 0..COMMAND_LIMIT {
                 let reply = client.receive(message(FrameKind::Command, b"{"));
                 assert_eq!(reply, Reply::Continue);
             }
-            assert_eq!(lock(&log.0).len(), 0);
-            // A frame that ends the connection is still logged.
-            let reply = client.receive(message(FrameKind::Hello, b"{}"));
-            assert_eq!(reply, Reply::Close);
-            assert_ne!(lock(&log.0).len(), 0);
+            assert_eq!(log.text(), "");
+        });
+    }
+
+    #[test]
+    fn breaking_the_protocol_is_logged_one_by_one_only_once_signed_in() {
+        let violations = || {
+            [
+                (Message::text("{}"), "a text message"),
+                (Message::binary(vec![0]), "a malformed frame"),
+                (message(FrameKind::Hello, b"{}"), "a server-only frame"),
+            ]
+        };
+        let mut client = client();
+        with_log(|log| {
+            for (message, _) in violations() {
+                assert_eq!(client.receive(message), Reply::Close);
+            }
+            lock(&client.gateway).remove_client(client.id);
+            assert_eq!(log.text(), "");
+            lock(&client.gateway).sample();
+            assert!(log.text().contains("clients=1"), "{}", log.text());
+        });
+
+        client.sign_in.as_mut().unwrap().user = Some(User {
+            subject: "user-1".into(),
+            role: Role::Listener,
+            expires_at: u64::MAX,
+        });
+        with_log(|log| {
+            for (message, what) in violations() {
+                assert_eq!(client.receive(message), Reply::Close);
+                assert!(log.text().contains(what), "{what}: {}", log.text());
+            }
+        });
+    }
+
+    #[test]
+    fn a_subscription_is_logged_as_a_count_and_a_refused_investigation_is_not() {
+        let mut gateway = greeted_gateway();
+        let (outlet, queue) = outlet();
+        let id = gateway.add_client(outlet, Some(Role::Listener)).unwrap();
+        with_log(|log| {
+            gateway.client_command(id, Command::Investigate { call_id: CallId(5) });
+            assert_eq!(log.text(), "");
+            assert_eq!(queue.len(), 2, "the hello and the refusal");
+            let target = |talkgroup| Target {
+                system: "demo".into(),
+                talkgroup,
+            };
+            let targets = vec![target(4101), target(4102)];
+            gateway.client_command(id, Command::Subscribe { targets });
+            let text = log.text();
+            assert!(text.contains("changed audio subscription"), "{text}");
+            assert!(
+                text.contains("targets=2") && !text.contains("4101"),
+                "{text}"
+            );
+        });
+    }
+
+    #[test]
+    fn clients_that_never_sign_in_are_logged_as_a_count() {
+        let mut client = client();
+        with_log(|log| {
+            let sign_in = client.sign_in.as_mut().unwrap();
+            sign_in.connected = Instant::now().checked_sub(SIGN_IN_TIMEOUT).unwrap();
+            assert_eq!(client.check(), Reply::HangUp);
+            let mut gateway = lock(&client.gateway);
+            gateway.remove_client(client.id);
+            for _ in 0..=MAX_UNSIGNED_CLIENTS {
+                gateway.add_client(outlet().0, None).unwrap();
+            }
+            assert_eq!(log.text(), "");
+            gateway.sample();
+            assert!(log.text().contains("clients=2"), "{}", log.text());
+            let logged = log.text();
+            gateway.sample();
+            assert_eq!(log.text(), logged, "nothing new");
         });
     }
 }

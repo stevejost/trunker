@@ -51,6 +51,8 @@ pub mod socket;
 pub mod state;
 pub mod store;
 #[cfg(test)]
+mod test_log;
+#[cfg(test)]
 #[path = "../tests/support/tokens.rs"]
 mod tokens;
 mod usage;

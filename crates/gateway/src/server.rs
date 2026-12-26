@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, bounded};
 use thiserror::Error;
@@ -20,8 +20,8 @@ use crate::auth::{Verifier, keep_keys_fresh};
 use crate::history::STEP;
 use crate::http::{self, Peer, Route, Status};
 use crate::lock;
-use crate::profiles::SharedStore;
-use crate::session::{ClientSession, EngineSession, SignIn};
+use crate::profiles::{RateLimit, SharedStore};
+use crate::session::{COMMAND_LIMIT, ClientSession, EngineSession, SignIn};
 use crate::socket::{self, PeerStream};
 use crate::state::{CLIENT_QUEUE_FRAMES, ClientRefusal, ENGINE_QUEUE_FRAMES, Gateway, Outlet};
 use crate::store::Store;
@@ -273,10 +273,11 @@ impl Drop for PendingSlot<'_> {
 fn spawn_connection(stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
     if shared.pending.fetch_add(1, Ordering::Relaxed) >= MAX_PENDING_CONNECTIONS {
         shared.pending.fetch_sub(1, Ordering::Relaxed);
-        tracing::warn!(
+        tracing::debug!(
             limit = MAX_PENDING_CONNECTIONS,
             "too many connections opening at once"
         );
+        lock(&shared.state).refused_opening();
         return Ok(());
     }
     let peer = stream.peer_addr()?;
@@ -326,7 +327,7 @@ fn handle_connection(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) -
             if who == Peer::Client
                 && let Some(refusal) = lock(&shared.state).client_refusal()
             {
-                tracing::info!(%peer, ?refusal, "client refused");
+                tracing::debug!(%peer, ?refusal, "client refused");
                 return http::write_status(&mut stream, Status::ServiceUnavailable);
             }
             http::write_upgrade(&mut stream, &accept_key)?;
@@ -415,6 +416,7 @@ fn start_client(
         id,
         peer: peer.clone(),
         sign_in,
+        commands: RateLimit::new(COMMAND_LIMIT, Instant::now()),
     };
     let spawned = thread::Builder::new()
         .name(format!("gateway-client-{peer}"))
@@ -427,4 +429,34 @@ fn start_client(
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_log::with_log;
+
+    #[test]
+    fn connections_past_the_pending_limit_are_logged_as_a_count() {
+        let shared = Arc::new(Shared {
+            state: Arc::default(),
+            credential: EngineCredential::new(&"x".repeat(64)).unwrap(),
+            app: AppFiles::default(),
+            auth: None,
+            pending: AtomicUsize::new(MAX_PENDING_CONNECTIONS),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        with_log(|log| {
+            for _ in 0..2 {
+                spawn_connection(TcpStream::connect(address).unwrap(), &shared).unwrap();
+            }
+            assert_eq!(log.text(), "");
+            lock(&shared.state).sample();
+            assert!(log.text().contains("connections=2"), "{}", log.text());
+            let logged = log.text();
+            lock(&shared.state).sample();
+            assert_eq!(log.text(), logged, "nothing new");
+        });
+    }
 }

@@ -18,8 +18,8 @@
 //! written first, then a close with 1001 Going Away), when a write fails,
 //! when the peer closes, when the protocol says the peer broke it
 //! (1002 Protocol Error, or 1009 Message Too Big), or when the protocol
-//! ends it with a last frame (1008 Policy Violation) or hangs up (1013 Try
-//! Again Later).
+//! ends it with a last frame or over a limit (1008 Policy Violation) or
+//! hangs up (1013 Try Again Later).
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -110,6 +110,8 @@ pub enum Reply {
     Continue,
     /// The peer broke the protocol: close the connection.
     Close,
+    /// The peer went over a limit: close the connection with this reason.
+    Refuse(&'static str),
     /// Write this frame, whatever is still queued, then close the
     /// connection.
     Finish(SharedFrame),
@@ -272,6 +274,10 @@ fn keep_alive(
         match protocol.check() {
             Reply::Continue => {}
             Reply::Close => return false,
+            Reply::Refuse(reason) => {
+                close(socket, CloseCode::Policy, reason);
+                return false;
+            }
             Reply::Finish(frame) => {
                 finish(socket, frame);
                 return false;
@@ -325,6 +331,10 @@ fn poll_input(socket: &mut WebSocket<PeerStream>, protocol: &mut impl Protocol) 
                     Reply::Continue => {}
                     Reply::Close => {
                         input = Input::End(CloseCode::Protocol, "protocol violation");
+                        break;
+                    }
+                    Reply::Refuse(reason) => {
+                        input = Input::End(CloseCode::Policy, reason);
                         break;
                     }
                     Reply::Finish(frame) => {
