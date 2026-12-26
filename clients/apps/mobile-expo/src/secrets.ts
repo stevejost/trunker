@@ -17,7 +17,8 @@ export type SecureItems = {
 /** The kinds of secret, by the first part of their names (AuthClient). */
 const TOKENS = "trunker.auth.v1.tokens";
 const PENDING = "trunker.auth.v1.pending";
-const PLACES: readonly string[] = [TOKENS, PENDING];
+/** The names of all that is kept here. */
+export const PLACES: readonly string[] = [TOKENS, PENDING];
 
 export class SecretStore implements AuthStorage {
   readonly #items: SecureItems;
