@@ -325,6 +325,12 @@ up to 5 s for each of two requests. If the provider is that slow while many
 calls are up, the client's queue can fill and it is dropped, and has to
 reconnect.
 
+Not limited yet: how many connections one user or a client that has not
+signed in may hold (#321), how fast commands come and how long a
+`subscribe` list is (#322), and the total time of a request and its
+response (#325). A limit per address belongs at the TLS proxy, which sees
+the clients' addresses (#321).
+
 ## Tests
 
 `cargo test -p trunker-gateway`: unit tests per module, and
