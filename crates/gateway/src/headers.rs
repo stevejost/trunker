@@ -11,8 +11,7 @@ use std::str::FromStr;
 
 use thiserror::Error;
 
-/// The policy but for what `connect-src` adds to `'self'`, which comes
-/// last.
+/// The policy but for the sources of `connect-src`, which comes last.
 ///
 /// - `'wasm-unsafe-eval'`: the Opus decoder is WebAssembly.
 /// - `blob:` in `script-src`: the AudioWorklet's module is a Blob, and
@@ -21,7 +20,7 @@ use thiserror::Error;
 ///   which the policy does not concern.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; \
      script-src 'self' 'wasm-unsafe-eval' blob:; object-src 'none'; base-uri 'none'; \
-     form-action 'none'; frame-ancestors 'none'; connect-src 'self'";
+     form-action 'none'; frame-ancestors 'none'; connect-src";
 
 /// Not a source the page may be allowed to connect to.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -72,6 +71,16 @@ impl FromStr for ConnectSource {
     }
 }
 
+/// Where a page may connect: its own origin and `extra`, as `connect-src`
+/// lists them.
+pub fn connect_src(extra: &[ConnectSource]) -> String {
+    let extra: String = extra
+        .iter()
+        .map(|ConnectSource(origin)| format!(" {origin}"))
+        .collect();
+    format!("'self'{extra}")
+}
+
 /// The header lines every response carries, each ending in CRLF.
 #[derive(Debug, Clone)]
 pub struct SecurityHeaders(String);
@@ -80,12 +89,9 @@ impl SecurityHeaders {
     /// The headers, for a page that may connect to its own origin and to
     /// `connect`.
     pub fn new(connect: &[ConnectSource]) -> Self {
-        let sources: String = connect
-            .iter()
-            .map(|ConnectSource(origin)| format!(" {origin}"))
-            .collect();
+        let sources = connect_src(connect);
         Self(format!(
-            "Content-Security-Policy: {CONTENT_SECURITY_POLICY}{sources}\r\n\
+            "Content-Security-Policy: {CONTENT_SECURITY_POLICY} {sources}\r\n\
              X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\
              X-Content-Type-Options: nosniff\r\n"
         ))

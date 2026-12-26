@@ -17,7 +17,7 @@ use tungstenite::protocol::Role as SocketRole;
 
 use crate::app::AppFiles;
 use crate::auth::{Verifier, keep_keys_fresh};
-use crate::headers::{ConnectSource, SecurityHeaders, SourceError};
+use crate::headers::{ConnectSource, SecurityHeaders, SourceError, connect_src};
 use crate::history::STEP;
 use crate::http::{
     self, Peer, REQUEST_TIMEOUT, RESPONSE_TIMEOUT, Route, SOCKET_TIMEOUT, Status, TimedStream,
@@ -179,6 +179,11 @@ pub fn start(config: GatewayConfig) -> Result<RunningGateway, StartError> {
         .name("gateway-accept".into())
         .spawn(move || accept_loop(&accept_listener, &shared))
         .map_err(listen_error)?;
+    tracing::info!(
+        connect_src = %connect_src(&connect_sources),
+        "the web app may connect only to these; one built with a SENTRY_DSN needs the DSN's \
+         origin here (--csp-connect-src), or its reports are blocked"
+    );
     Ok(RunningGateway {
         state,
         accept,
