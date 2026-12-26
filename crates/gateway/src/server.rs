@@ -118,6 +118,9 @@ struct Shared {
     pending: Arc<Slots>,
     /// Files being sent.
     responses: Arc<Slots>,
+    /// How long a peer may take to receive a whole response:
+    /// [`RESPONSE_TIMEOUT`], but for tests.
+    response_timeout: Duration,
 }
 
 /// Signing in, where it is needed.
@@ -170,6 +173,7 @@ pub fn start(config: GatewayConfig) -> Result<RunningGateway, StartError> {
         auth,
         pending: Slots::new(MAX_PENDING_CONNECTIONS),
         responses: Slots::new(MAX_FILE_RESPONSES),
+        response_timeout: RESPONSE_TIMEOUT,
     });
     let accept = thread::Builder::new()
         .name("gateway-accept".into())
@@ -349,7 +353,7 @@ fn handle_connection(
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let read = http::read_request(&mut TimedStream::new(&stream, accepted + REQUEST_TIMEOUT));
-    let mut answer = TimedStream::new(&stream, Instant::now() + RESPONSE_TIMEOUT);
+    let mut answer = TimedStream::new(&stream, Instant::now() + shared.response_timeout);
     let headers = &shared.headers;
     let request = match read {
         Ok(request) => request,
@@ -498,35 +502,49 @@ mod tests {
 
     const CREDENTIAL: &str = "test-credential-0123456789abcdef0123";
 
-    /// What a gateway that sends at most `file_responses` files at once
-    /// answers to `request`.
-    fn answer(request: &str, app: AppFiles, file_responses: usize) -> String {
-        let shared = Arc::new(Shared {
+    /// What the connections of a gateway that serves `app` share.
+    fn shared(app: AppFiles) -> Shared {
+        Shared {
             state: Arc::default(),
             credential: EngineCredential::new(CREDENTIAL).unwrap(),
             app,
             headers: SecurityHeaders::new(&[]),
             auth: None,
             pending: Slots::new(1),
-            responses: Slots::new(file_responses),
-        });
+            responses: Slots::new(1),
+            response_timeout: RESPONSE_TIMEOUT,
+        }
+    }
+
+    /// A peer that has sent `request` to a gateway.
+    fn send(request: &str, shared: Shared) -> TcpStream {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        spawn_connection(listener.accept().unwrap().0, &shared).unwrap();
+        spawn_connection(listener.accept().unwrap().0, &Arc::new(shared)).unwrap();
         peer.write_all(request.as_bytes()).unwrap();
         peer.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
+        peer
+    }
+
+    /// What a gateway that sends at most `file_responses` files at once
+    /// answers to `request`.
+    fn answer(request: &str, app: AppFiles, file_responses: usize) -> String {
+        let shared = Shared {
+            responses: Slots::new(file_responses),
+            ..shared(app)
+        };
         let mut head = [0u8; 12];
-        peer.read_exact(&mut head).unwrap();
+        send(request, shared).read_exact(&mut head).unwrap();
         String::from_utf8(head.to_vec()).unwrap()
     }
 
-    fn app(name: &str) -> AppFiles {
+    fn app(name: &str, index: &[u8]) -> AppFiles {
         let directory = std::env::temp_dir().join(format!(
             "trunker-gateway-server-{name}-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("index.html"), "<html>").unwrap();
+        std::fs::write(directory.join("index.html"), index).unwrap();
         let app = AppFiles::load(&directory).unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
         app
@@ -547,13 +565,43 @@ mod tests {
     #[test]
     fn at_the_limit_of_files_being_sent_only_files_are_refused() {
         let get = "GET /app/ HTTP/1.1\r\n\r\n";
-        assert_eq!(answer(get, app("room"), 1), "HTTP/1.1 200");
-        assert_eq!(answer(get, app("full"), 0), "HTTP/1.1 503");
+        assert_eq!(answer(get, app("room", b"<html>"), 1), "HTTP/1.1 200");
+        assert_eq!(answer(get, app("full", b"<html>"), 0), "HTTP/1.1 503");
         let engine = format!(
             "GET /engine HTTP/1.1\r\nAuthorization: Bearer {CREDENTIAL}\r\n\
              Upgrade: websocket\r\nConnection: Upgrade\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
-        assert_eq!(answer(&engine, app("engine"), 0), "HTTP/1.1 101");
+        assert_eq!(answer(&engine, app("engine", b"<html>"), 0), "HTTP/1.1 101");
+    }
+
+    #[test]
+    fn a_peer_that_reads_its_response_slowly_is_disconnected_at_the_deadline() {
+        /// Takes the peer below 20 s to read, and does not fit the sockets'
+        /// buffers.
+        const BODY_BYTES: usize = 64 * 1024 * 1024;
+        /// Enough at a time that the gateway's writes keep going through,
+        /// so that [`SOCKET_TIMEOUT`] never ends them: the system lets a
+        /// blocked writer go on only once much of its buffer has drained.
+        const READ_BYTES: usize = 64 * 1024;
+        const PAUSE: Duration = Duration::from_millis(20);
+        const DEADLINE: Duration = Duration::from_secs(1);
+        /// For a busy machine.
+        const SLACK: Duration = Duration::from_secs(3);
+        let shared = Shared {
+            response_timeout: DEADLINE,
+            ..shared(app("slow", &vec![b' '; BODY_BYTES]))
+        };
+        let started = Instant::now();
+        let mut peer = send("GET /app/ HTTP/1.1\r\n\r\n", shared);
+        let mut some = vec![0u8; READ_BYTES];
+        // A closed connection shows at once when writing to it fails;
+        // reading would first go through what the buffers still hold.
+        while matches!(peer.read(&mut some), Ok(1..)) && peer.write_all(b"x").is_ok() {
+            assert!(started.elapsed() < DEADLINE + SLACK, "still connected");
+            thread::sleep(PAUSE);
+        }
+        let took = started.elapsed();
+        assert!(took >= DEADLINE, "disconnected early, after {took:?}");
     }
 }
