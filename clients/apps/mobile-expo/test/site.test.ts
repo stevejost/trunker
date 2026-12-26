@@ -28,7 +28,7 @@ function rig(options: Options = {}) {
   } as unknown as RunningSite;
   const store = new SiteStore({
     storage,
-    prefill: "",
+    own: { server: "", issuer: "" },
     readConfig: async (server) => (done.push(`ask ${server.host}`), configOf(server)),
     run: async (server) => (done.push(`run ${server.host}`), site),
     ask: async (question) => (done.push(question), answers),
@@ -45,7 +45,7 @@ const CHANGE = "Sign out and choose another server?";
 
 describe("the first run", () => {
   it("asks for the server, starting with the build's", async () => {
-    const { store, done } = rig({ prefill: SERVER });
+    const { store, done } = rig({ own: { server: SERVER, issuer: "" } });
     await store.begin();
     assert.deepEqual(store.stage, { at: "server", address: SERVER, error: null });
     assert.deepEqual(done, []);
@@ -56,7 +56,7 @@ describe("the first run", () => {
     await first.store.begin();
     await first.store.connect(" scanner.example/app/ ");
     assert.equal(first.store.stage.at, "running");
-    const second = rig({ storage: first.storage, prefill: "https://other.example" });
+    const second = rig({ storage: first.storage, own: { server: "https://other.example", issuer: "" } });
     await second.store.begin();
     assert.equal(second.store.stage.at, "running");
     assert.deepEqual(second.done, ["ask scanner.example", "run scanner.example"]);
@@ -73,6 +73,23 @@ describe("the first run", () => {
     await assert.rejects(copied.store.connect(SERVER), /another server/);
     for (const kept of [storage, none.storage, copied.storage]) assert.equal(kept.get("trunker.mobile.v1.server"), null);
     assert.equal(store.stage.at, "server");
+  });
+
+  it("refuses another server that names the build's provider, before any sign-in", async () => {
+    const own = { server: "https://own.example", issuer: "https://id.example" };
+    for (const extra of [{}, { token_template: "trunker" }]) {
+      const parts = { own, readConfig: async (server: URL) => ({ ...configOf(server), ...extra }) };
+      const { store, storage, done } = rig(parts);
+      await assert.rejects(store.connect(SERVER), /belongs to another server/);
+      assert.equal(storage.get("trunker.mobile.v1.server"), null);
+      storage.set("trunker.mobile.v1.server", SERVER); // chosen in an earlier version
+      const later = rig({ ...parts, storage });
+      await later.store.begin();
+      assert.deepEqual(later.store.stage, { at: "server", address: SERVER, error: "This sign-in belongs to another server" });
+      assert.deepEqual([done, later.done], [[], []], "nothing was run");
+      await store.connect(own.server);
+      assert.deepEqual(done, ["run own.example"]);
+    }
   });
 
   it("goes on when the phone cannot keep the address, and says so", async () => {

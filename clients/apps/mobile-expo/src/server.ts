@@ -17,16 +17,29 @@ export function parseServer(text: string): URL {
   return new URL(url.origin);
 }
 
+/** The server a build was made for, and the provider it signs in with, by their origins; "" when it names none. */
+export type Own = { server: string; issuer: string };
+
 /**
  * Throws, in words for the user, when the app must not sign in to `server`,
  * which says `config` about it (null: it needs none).
  */
-export function checkConfig(server: URL, config: AuthConfig | null): asserts config is AuthConfig {
+export function checkConfig(server: URL, config: AuthConfig | null, own: Own): asserts config is AuthConfig {
   if (config === null) throw new Error("This server has no sign-in, and the app needs one that has");
   // As RFC 9728 §3.3: any server can answer with a copy of another's
   // configuration, and would then be sent tokens the other one accepts.
   const resource = URL.canParse(config.resource) ? new URL(config.resource).origin : null;
   if (resource !== server.origin) throw new Error("This server's sign-in is for another server");
+  // The build's provider is for the build's server only: another one that
+  // names it is after a sign-in that counts there.
+  const issuer = URL.canParse(config.issuer) ? new URL(config.issuer).origin : null;
+  if (own.server !== "" && server.origin !== own.server && issuer === own.issuer) throw new Error("This sign-in belongs to another server");
+}
+
+/** The host of the sign-in page to tell the user before it opens, as `server` chose it; null for the build's own server. */
+export function pageToTell(server: URL, config: AuthConfig, own: Own): string | null {
+  if (server.origin === own.server) return null;
+  return URL.canParse(config.issuer) ? new URL(config.issuer).host : config.issuer;
 }
 
 /** The server chosen earlier; null when there is none, or the storage does not answer. */

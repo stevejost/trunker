@@ -24,6 +24,7 @@ import { createScanner } from "./scanner.ts";
 import { PLACES, SecretStore } from "./secrets.ts";
 import { secureItems } from "./secure-items.ts";
 import { upgradeSecureItems } from "./secure-upgrade.ts";
+import { pageToTell } from "./server.ts";
 import { SiteStore } from "./site.ts";
 import type { RunningSite } from "./site.ts";
 import { PhoneStorage } from "./storage.ts";
@@ -33,7 +34,8 @@ export const build = readBuild();
 const storage = new PhoneStorage(Storage);
 const secrets = new SecretStore(secureItems);
 
-const issuer = build.kind === "app" ? build.issuer : "";
+const own = build.kind === "app" ? { server: build.server, issuer: build.issuer } : { server: "", issuer: "" };
+const { issuer } = own;
 const session = issuer === "" ? null : clerkSession(issuer);
 
 /** Settles once the secure storage is as this version keeps it: nothing may use it before. If that fails: again at the next start. */
@@ -95,6 +97,7 @@ async function run(server: URL, config: AuthConfig): Promise<RunningSite> {
     signIn,
     auth,
     native: clerk !== null,
+    page: clerk === null ? pageToTell(server, config, own) : null,
     start: async (provider) => {
       if (session !== null) session.provider = provider;
       const done = await signIn.start("#/");
@@ -115,7 +118,7 @@ function ask(question: string, yes: string): Promise<boolean> {
 
 export const siteStore = new SiteStore({
   storage,
-  prefill: build.kind === "app" ? build.server : "",
+  own,
   readConfig: (server) => fetchAuthConfig(new URL(AUTH_CONFIG_PATH, server).href),
   run,
   ask,
@@ -139,5 +142,5 @@ export function begin(): void {
   if (build.kind === "app") return void siteStore.begin();
   const store = createScanner(build.url, storage);
   store.start();
-  siteStore.show({ at: "running", site: { server: null, store, signIn: null, auth: null, native: false, start: async () => {} } });
+  siteStore.show({ at: "running", site: { server: null, store, signIn: null, auth: null, native: false, page: null, start: async () => {} } });
 }

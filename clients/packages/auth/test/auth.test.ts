@@ -9,6 +9,9 @@ import { codeChallenge, randomString } from "../src/pkce.ts";
 
 import { CONFIG, LIFETIME_S, REDIRECT_URI, callback, rig } from "./fakes.ts";
 
+/** A JWT as this package sees it: only its claims are read. */
+const jwt = (payload: string) => `e30.${Buffer.from(payload).toString("base64url")}.c2ln`;
+
 const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
 describe("PKCE", () => {
@@ -271,9 +274,48 @@ describe("tokens", () => {
   });
 });
 
-describe("subjectOf", () => {
-  const jwt = (payload: string) => `e30.${Buffer.from(payload).toString("base64url")}.c2ln`;
+describe("whom a token is for", () => {
+  const token = (aud?: unknown) => jwt(JSON.stringify({ sub: "user-1", aud }));
+  const OTHER = "https://other.example";
 
+  it("hands out a JWT for this server, among others too, and a token that does not say", async () => {
+    for (const good of [token(CONFIG.resource), token([OTHER, CONFIG.resource]), token(), "opaque"]) {
+      const { provider, signedIn } = rig();
+      provider.accessTokens.push(good);
+      assert.equal((await (await signedIn()).token())?.token, good);
+    }
+  });
+
+  it("never keeps or hands out a JWT for another server only", async () => {
+    for (const bad of [token(OTHER), token([OTHER]), token([]), token(null), token(`${CONFIG.resource}/`)]) {
+      const { provider, storage, client, page } = rig();
+      provider.accessTokens.push(bad);
+      await client().signIn("#/");
+      const back = client();
+      await assert.rejects(back.completeSignIn(provider.approve(page())), /for another server/);
+      assert.equal(await back.token(), null);
+      assert.equal(storage.values.size, 0);
+    }
+  });
+
+  it("refuses one that a refresh brings", async () => {
+    const { provider, clock, signedIn } = rig();
+    const auth = await signedIn();
+    provider.accessTokens.push(token(OTHER));
+    clock.now += LIFETIME_S * 1000;
+    await assert.rejects(auth.token(), /for another server/);
+  });
+
+  it("does not hand out one kept by an earlier version", async () => {
+    const { storage, client, signedIn } = rig();
+    await signedIn();
+    const [[key, kept] = ["", ""]] = [...storage.values];
+    storage.values.set(key, JSON.stringify({ ...JSON.parse(kept), accessToken: token(OTHER) }));
+    assert.equal(await client().token(), null);
+  });
+});
+
+describe("subjectOf", () => {
   it("reads the user of a JWT, whatever its alphabet", () => {
     assert.equal(subjectOf(jwt('{"sub":"user-1"}')), "user-1");
     assert.equal(subjectOf(jwt('{"sub":"\u00fc\u00ff\u00fe?>~"}')), "\u00fc\u00ff\u00fe?>~");
