@@ -75,7 +75,7 @@ fn retry(event: &Event) -> bool {
 
 impl Setup {
     /// A client signed in as `subject`, with the role it was given.
-    fn signed_in(&self, key: &SigningKey, subject: &str) -> (Peer, Role) {
+    pub(super) fn signed_in(&self, key: &SigningKey, subject: &str) -> (Peer, Role) {
         let mut client = self.client();
         client.next();
         let role = client.sign_in(key, subject);
@@ -84,7 +84,7 @@ impl Setup {
 }
 
 impl Peer {
-    fn sign_in(&mut self, key: &SigningKey, subject: &str) -> Role {
+    pub(super) fn sign_in(&mut self, key: &SigningKey, subject: &str) -> Role {
         self.authenticate(key.token(&claims(subject, 600)));
         match self.event() {
             Event::SignedIn { role } => role,

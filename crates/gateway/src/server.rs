@@ -326,7 +326,7 @@ fn handle_connection(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) -
             if who == Peer::Client
                 && let Some(refusal) = lock(&shared.state).client_refusal()
             {
-                tracing::info!(%peer, ?refusal, "client refused");
+                tracing::debug!(%peer, ?refusal, "client refused");
                 return http::write_status(&mut stream, Status::ServiceUnavailable);
             }
             http::write_upgrade(&mut stream, &accept_key)?;

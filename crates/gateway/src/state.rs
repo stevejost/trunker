@@ -37,8 +37,21 @@ use crate::metrics::Metrics;
 use crate::usage::{Meter, Totals, millis, network_bytes};
 use crate::{SharedFrame, encode, event_frame, lock};
 
-/// Most clients connected at once; more are refused with 503.
+/// Most clients signed in at once (or connected, where there is no signing
+/// in); more are refused with 503.
 pub const MAX_CLIENTS: usize = 64;
+
+/// Most clients that have yet to sign in, counted apart from
+/// [`MAX_CLIENTS`] so that they never keep a signed-in client out. One more
+/// takes the place of the oldest: a client that means to sign in does so a
+/// round trip after it connects, so idle ones cannot hold these places.
+pub const MAX_UNSIGNED_CLIENTS: usize = 16;
+
+/// Most connections of one user: a phone, a tablet and a browser, and as
+/// many again that lost their network and are not yet missed (30 s). One
+/// more is refused rather than replacing the oldest, whose client would
+/// reconnect and push out the next, for ever.
+pub const MAX_CLIENTS_PER_USER: usize = 6;
 
 /// Frames a client's queue holds before the client is dropped: the
 /// engine's own per-client queue, about 0.45 s of every call's audio at
@@ -165,7 +178,7 @@ struct Engine {
 pub enum ClientRefusal {
     /// No engine has said hello yet, so there is nothing to greet with.
     NoEngine,
-    /// [`MAX_CLIENTS`] are connected.
+    /// [`MAX_CLIENTS`] are signed in.
     Full,
     /// The gateway is stopping.
     Closed,
@@ -192,6 +205,8 @@ pub struct Gateway {
     book: Book,
     clients: BTreeMap<ClientId, Client>,
     next_client_id: u64,
+    /// Clients that ended without signing in since the last sample.
+    ended_unsigned: u32,
     /// Investigations sent to the engine, oldest first, with who asked.
     pending: VecDeque<(CallId, ClientId)>,
     closed: bool,
@@ -213,6 +228,7 @@ impl Default for Gateway {
             book: Book::default(),
             clients: BTreeMap::new(),
             next_client_id: 0,
+            ended_unsigned: 0,
             pending: VecDeque::new(),
             closed: false,
         }
@@ -301,7 +317,7 @@ impl Gateway {
             Some(ClientRefusal::Closed)
         } else if self.greeting.is_empty() {
             Some(ClientRefusal::NoEngine)
-        } else if self.clients.len() >= MAX_CLIENTS {
+        } else if self.signed_in().count() >= MAX_CLIENTS {
             Some(ClientRefusal::Full)
         } else {
             None
@@ -311,13 +327,17 @@ impl Gateway {
     /// Register a client. With a `role`: queue its greeting and the replay
     /// of what is open, then send it every later event. With `None` it
     /// must sign in first: queue the hello alone, and nothing more until
-    /// [`Gateway::sign_in`]. Returns `None`, cutting it off, when it
+    /// [`Gateway::sign_in`]; it may take the place of an older one that has
+    /// not signed in ([`MAX_UNSIGNED_CLIENTS`]). Returns `None`, cutting it off, when it
     /// cannot connect after all.
     pub fn add_client(&mut self, outlet: Outlet, role: Option<Role>) -> Option<ClientId> {
         if let Some(refusal) = self.client_refusal() {
-            tracing::info!(peer = %outlet.peer, ?refusal, "client refused");
+            tracing::debug!(peer = %outlet.peer, ?refusal, "client refused");
             outlet.cut();
             return None;
+        }
+        if role.is_none() {
+            self.make_room_for_unsigned();
         }
         let client = Client {
             outlet,
@@ -336,7 +356,11 @@ impl Gateway {
         if !greeted {
             return None;
         }
-        tracing::info!(peer = %client.outlet.peer, open_calls = self.book.call_count(), "client connected");
+        if role.is_some() {
+            tracing::info!(peer = %client.outlet.peer, open_calls = self.book.call_count(), "client connected");
+        } else {
+            tracing::debug!(peer = %client.outlet.peer, "client connected, not signed in");
+        }
         let id = ClientId(self.next_client_id);
         self.next_client_id += 1;
         self.clients.insert(id, client);
@@ -344,11 +368,46 @@ impl Gateway {
         Some(id)
     }
 
-    /// Client `id`'s token for `subject` was accepted: tell it so, and the
-    /// first time send the rest of its greeting, the replay of what is open, and from
+    /// Drop the oldest client that has not signed in if there are
+    /// [`MAX_UNSIGNED_CLIENTS`].
+    fn make_room_for_unsigned(&mut self) {
+        let unsigned = || {
+            self.clients
+                .iter()
+                .filter(|(_, client)| client.role.is_none())
+        };
+        if unsigned().count() < MAX_UNSIGNED_CLIENTS {
+            return;
+        }
+        // Ids count up, so the first is the oldest.
+        if let Some(oldest) = unsigned().next().map(|(id, _)| *id) {
+            self.remove_client(oldest);
+        }
+    }
+
+    /// Whether `subject` can have one more signed-in connection.
+    fn has_room_for(&self, subject: &str) -> bool {
+        let of_user = self
+            .signed_in()
+            .filter(|client| client.meter.user.as_deref() == Some(subject));
+        self.signed_in().count() < MAX_CLIENTS && of_user.count() < MAX_CLIENTS_PER_USER
+    }
+
+    /// Client `id`'s token for `subject` was accepted. If it is the
+    /// client's first and there is no room for it ([`MAX_CLIENTS`],
+    /// [`MAX_CLIENTS_PER_USER`]), close the connection. Otherwise tell it
+    /// so, and the first time send the rest of its greeting, the replay of what is open, and from
     /// then on every event. All under one lock, so it misses nothing and
     /// gets nothing twice.
     pub fn sign_in(&mut self, id: ClientId, subject: &str, role: Role) {
+        let Some(client) = self.clients.get(&id) else {
+            return;
+        };
+        if client.role.is_none() && !self.has_room_for(subject) {
+            tracing::debug!(peer = %client.outlet.peer, "too many connections to sign one more in");
+            self.remove_client(id);
+            return;
+        }
         let Some(client) = self.clients.get_mut(&id) else {
             return;
         };
@@ -370,9 +429,12 @@ impl Gateway {
         self.count_signed_in();
     }
 
+    fn signed_in(&self) -> impl Iterator<Item = &Client> {
+        self.clients.values().filter(|client| client.role.is_some())
+    }
+
     fn count_signed_in(&mut self) {
-        let signed_in = self.clients.values().filter(|client| client.role.is_some());
-        self.most_connections = self.most_connections.max(signed_in.count());
+        self.most_connections = self.most_connections.max(self.signed_in().count());
     }
 
     /// What all connections came to, open ones included.
@@ -406,8 +468,14 @@ impl Gateway {
         }
     }
 
-    /// Add this moment to the history.
+    /// Add this moment to the history, and log how many clients ended
+    /// without signing in since the last: one by one they are logged only
+    /// for debugging, as anyone can make them without end.
     pub fn sample(&mut self) {
+        let clients = std::mem::take(&mut self.ended_unsigned);
+        if clients > 0 {
+            tracing::info!(clients, "connections ended without signing in");
+        }
         let counts = self.metrics().counts;
         self.history.sample(counts);
     }
@@ -459,8 +527,14 @@ impl Gateway {
 
     /// Forget a client whose connection ended.
     pub fn remove_client(&mut self, id: ClientId) {
-        if let Some(client) = self.clients.remove(&id) {
+        let Some(client) = self.clients.remove(&id) else {
+            return;
+        };
+        if client.role.is_some() {
             tracing::info!(peer = %client.outlet.peer, "client disconnected");
+        } else {
+            self.ended_unsigned = self.ended_unsigned.saturating_add(1);
+            tracing::debug!(peer = %client.outlet.peer, "client gone without signing in");
         }
     }
 

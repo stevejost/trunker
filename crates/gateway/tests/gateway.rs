@@ -13,6 +13,7 @@ use tokens::{AUDIENCE, FakeProvider, ISSUER, SigningKey, claims};
 use trunker_gateway::app::AppFiles;
 use trunker_gateway::auth::{AuthConfig, FetchError, LEEWAY_S, Verifier};
 use trunker_gateway::session::SIGN_IN_TIMEOUT;
+use trunker_gateway::state::{MAX_CLIENTS, MAX_CLIENTS_PER_USER, MAX_UNSIGNED_CLIENTS};
 use trunker_gateway::store::Store;
 use trunker_gateway::{GatewayConfig, RunningGateway, lock, metrics, start};
 use trunker_wire::engine_link::EngineCredential;
@@ -837,6 +838,84 @@ fn a_client_that_does_not_sign_in_is_closed() {
     assert!(client.next().is_none(), "closed with no auth_failed");
     let waited = connected.elapsed();
     assert!(waited > SIGN_IN_TIMEOUT - QUIET, "{waited:?}");
+    setup.gateway.shutdown();
+}
+
+/// Connections that have the hello and never sign in.
+fn unsigned_clients(setup: &Setup, count: usize) -> Vec<Peer> {
+    let connect = |_| {
+        let mut client = Peer::client(setup.address).unwrap();
+        assert_eq!(client.next().unwrap().kind, FrameKind::Hello);
+        client
+    };
+    (0..count).map(connect).collect()
+}
+
+#[test]
+fn clients_that_never_sign_in_do_not_keep_others_out() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let mut engine = setup.engine(&hello(false));
+    let (mut earlier, _) = setup.signed_in(&key, "user-1");
+    let _idle = unsigned_clients(&setup, MAX_CLIENTS);
+    let clients = lock(setup.gateway.state()).client_count();
+    assert_eq!(clients, MAX_UNSIGNED_CLIENTS + 1);
+
+    // Not `Setup::client`: this takes the place of an idle one.
+    let mut client = unsigned_clients(&setup, 1).remove(0);
+    client.sign_in(&key, "user-2");
+    engine.send_event(&call_start(1, 100));
+    engine.send_audio(1, 0, vec![1; 20]);
+    for client in [&mut earlier, &mut client] {
+        assert_eq!(client.event(), listener_call_start(1, 100));
+        assert_eq!(client.audio().sequence, 0);
+    }
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn one_user_has_a_few_connections_and_the_oldest_ones_stay() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let mut engine = setup.engine(&hello(false));
+    let mut devices: Vec<_> = (0..MAX_CLIENTS_PER_USER)
+        .map(|_| setup.signed_in(&key, "user-1").0)
+        .collect();
+    let mut refused = setup.client();
+    refused.next();
+    refused.authenticate(key.token(&claims("user-1", 600)));
+    assert!(refused.next().is_none(), "closed with nothing said");
+    let (mut other, _) = setup.signed_in(&key, "user-2");
+    // A fresh token is not one more connection.
+    devices[0].sign_in(&key, "user-1");
+
+    engine.send_event(&call_start(1, 100));
+    for client in devices.iter_mut().chain([&mut other]) {
+        assert_eq!(client.event(), listener_call_start(1, 100));
+    }
+
+    devices.pop();
+    setup.wait_for("the device to go", |state| {
+        state.client_count() == MAX_CLIENTS_PER_USER
+    });
+    setup.signed_in(&key, "user-1");
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn a_client_past_the_limit_of_signed_in_ones_is_told_to_come_back() {
+    let key = SigningKey::ec("k");
+    let setup = setup_with_sign_in(&key);
+    let _engine = setup.engine(&hello(false));
+    let mut late = setup.client();
+    late.next();
+    let _clients: Vec<_> = (0..MAX_CLIENTS)
+        .map(|user| setup.signed_in(&key, &format!("user-{user}")))
+        .collect();
+    let line = status_line(setup.address, &upgrade_request("/wire", ""));
+    assert_eq!(line, "HTTP/1.1 503 Service Unavailable");
+    late.authenticate(key.token(&claims("late", 600)));
+    assert!(late.next().is_none(), "closed");
     setup.gateway.shutdown();
 }
 

@@ -22,8 +22,11 @@ use crate::socket::{Protocol, Reply};
 use crate::state::{ClientId, EngineId, Gateway, unix_millis};
 use crate::{SharedFrame, event_frame, lock};
 
-/// How long a client may take to sign in after connecting.
-pub const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client may take to sign in after connecting. Clients have
+/// their token before they connect and send it on the hello, so this is a
+/// round trip, plus time for a poor mobile network to lose the same packet
+/// twice (sent again after 1 s, then 2 s: RFC 6298 §2).
+pub const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The engine's side of its link.
 pub struct EngineSession {
@@ -101,7 +104,13 @@ impl SignIn {
     /// new key between two hourly refreshes.
     fn accept(&mut self, token: &str, peer: &str) -> Result<&User, NotAccepted> {
         let user = self.verifier.verify(token).map_err(|refusal| {
-            tracing::warn!(peer, %refusal, "sign-in refused");
+            // Anyone can send refused tokens without end, except on a
+            // connection that is signed in.
+            if self.user.is_some() {
+                tracing::warn!(peer, %refusal, "sign-in refused");
+            } else {
+                tracing::debug!(peer, %refusal, "sign-in refused");
+            }
             match refusal {
                 Refusal::Unavailable => NotAccepted::Unchecked,
                 _ => NotAccepted::Refused("the sign-in was not accepted; sign in again"),
@@ -264,10 +273,11 @@ impl Protocol for ClientSession {
         let Some(sign_in) = self.sign_in.as_ref().filter(|sign_in| sign_in.overdue()) else {
             return Reply::Continue;
         };
-        tracing::info!(peer = self.peer, "the client's time to sign in ran out");
         if sign_in.user.is_some() {
+            tracing::info!(peer = self.peer, "the client's token expired");
             self.finish(&Event::AuthExpired)
         } else {
+            tracing::debug!(peer = self.peer, "the client's time to sign in ran out");
             // No token was refused, so no `auth_failed`.
             Reply::HangUp
         }
@@ -303,7 +313,7 @@ mod tests {
     use super::*;
     use crate::auth::{AuthConfig, FetchError};
     use crate::encode;
-    use crate::state::Outlet;
+    use crate::state::{MAX_UNSIGNED_CLIENTS, Outlet};
     use crate::store::Store;
     use crate::tokens::{AUDIENCE, ISSUER, SigningKey, claims};
 
@@ -319,6 +329,24 @@ mod tests {
 
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    /// Run `test` with a log of what is logged at info and above.
+    fn with_log(test: impl FnOnce(&Log)) {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || test(&log));
+    }
+
+    impl Log {
+        fn text(&self) -> String {
+            String::from_utf8(lock(&self.0).clone()).unwrap()
         }
     }
 
@@ -475,22 +503,37 @@ mod tests {
     #[test]
     fn malformed_commands_do_not_fill_the_log() {
         let mut client = client();
-        let log = Log::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        with_log(|log| {
             for _ in 0..100 {
                 let reply = client.receive(message(FrameKind::Command, b"{"));
                 assert_eq!(reply, Reply::Continue);
             }
-            assert_eq!(lock(&log.0).len(), 0);
+            assert_eq!(log.text(), "");
             // A frame that ends the connection is still logged.
             let reply = client.receive(message(FrameKind::Hello, b"{}"));
             assert_eq!(reply, Reply::Close);
-            assert_ne!(lock(&log.0).len(), 0);
+            assert_ne!(log.text(), "");
+        });
+    }
+
+    #[test]
+    fn clients_that_never_sign_in_are_logged_as_a_count() {
+        let mut client = client();
+        with_log(|log| {
+            let sign_in = client.sign_in.as_mut().unwrap();
+            sign_in.connected = Instant::now().checked_sub(SIGN_IN_TIMEOUT).unwrap();
+            assert_eq!(client.check(), Reply::HangUp);
+            let mut gateway = lock(&client.gateway);
+            gateway.remove_client(client.id);
+            for _ in 0..=MAX_UNSIGNED_CLIENTS {
+                gateway.add_client(outlet().0, None).unwrap();
+            }
+            assert_eq!(log.text(), "");
+            gateway.sample();
+            assert!(log.text().contains("clients=2"), "{}", log.text());
+            let logged = log.text();
+            gateway.sample();
+            assert_eq!(log.text(), logged, "nothing new");
         });
     }
 }

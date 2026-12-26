@@ -6,7 +6,7 @@ gateway. Design: `docs/plans/2026-12-20-scanner-clients-design.md`
 (Architecture; Gateway).
 
 **LAN only.** The gateway can make clients sign in (#204, below), but it
-has no TLS and no limits per user yet (#259), so an access token crosses
+has no TLS and no limit per address yet (#259), so an access token crosses
 the LAN in clear. It listens only on a loopback or LAN address, refuses
 `0.0.0.0`, `::` and public addresses, and says so at start-up. Do not put
 it in front of the internet, through a proxy or otherwise, until those
@@ -117,8 +117,11 @@ the user's ID in the dashboard.
 with 30 s of leeway for clocks. An ID or session token is refused, as it
 is not of type `at+jwt`. Keys are fetched at start-up, every hour, and when
 a token names an unknown one, at most once a minute. If the provider is
-down the gateway keeps the keys it has. The log says why a token was
-refused; the client is told only that it was. Tokens and subjects are never
+down the gateway keeps the keys it has. The client is told only that its
+token was refused. The log says why, but for a client that was not signed in
+only with `RUST_LOG=info,trunker_gateway=debug`, as anyone can send bad
+tokens without end; otherwise it counts, once a minute, the connections that
+ended without signing in. Tokens and subjects are never
 logged.
 
 ## Roles and profiles
@@ -234,15 +237,16 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
 (one wire frame per binary message), so scanner-web works unchanged.
 
 - **Signing in**, where it is needed: the hello comes alone. The client
-  sends `authenticate` with its token within 10 s and is answered
+  sends `authenticate` with its token within 5 s and is answered
   `signed_in` with its role, then the rest of the greeting. Other commands
   are ignored before that. It sends a fresh token, for the same user, on
   the open connection before the old one expires; each is answered
   `signed_in`. A refused token gets `auth_failed` and an expired one
   `auth_expired`, and the connection closes (1008). When the gateway
   cannot check a token, because it has no keys from the provider yet, or
-  no token comes in 10 s, it closes with neither (1013) and the client
-  tries again.
+  no token comes in 5 s, it closes with neither (1013) and the client
+  tries again. When there is no room for the connection (see Limits) it is
+  closed (1001), and the client tries again, ever less often, up to 15 s.
 - **Greeting:** the engine's hello and talkgroup table, then the open
   patches, clear-the-air alerts and calls. Before any engine has said
   hello, `/wire` answers `503` and the client retries.
@@ -297,7 +301,10 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
 
 | What | Limit |
 |---|---|
-| Clients | 64; more get `503` |
+| Signed-in clients, or all where there is no signing in | 64; more get `503` |
+| Clients yet to sign in | 16, counted apart from the 64; one more closes the oldest (1001) |
+| Connections of one user | 6; one more is closed (1001) and the others stay |
+| Connections of one address | none here; set it at the TLS proxy, below |
 | Client queue | 240 frames |
 | Connections reading their request at once | 32 |
 | Request head | 16 KiB, 5 s |
@@ -307,8 +314,16 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
 | Profile commands | 10 per 10 s and connection, 4 waiting for the database; more get `profile_failed`. A client with 64 waiting, refused ones included, is closed (1013) |
 | Threads for store calls | 128: one per client, and those finishing the saves of clients who left; at the limit signing in is put off (1013) |
 | Fresh tokens, with a database | 10 per 10 s and connection; more close it (1013) |
-| Signing in | 10 s after connecting; clients doing so count towards the 64 |
+| Signing in | 5 s after connecting |
 | Silent peer | dropped after 30 s (pinged every 10 s) |
+
+**The limit per address belongs in the outermost TLS proxy**: limit there how
+often one address may open `/wire`, and how many it may hold. Only that proxy
+sees the client's address; the gateway sees the proxy's for everyone, and
+does not read `X-Forwarded-For`, which a client can write itself. Without the
+limit, one source that opens connections fast enough (16 in the time a client
+takes to answer the hello) can still keep others from signing in. Those
+already signed in are not affected.
 
 A client's connection waits while its token is checked. That is instant
 unless the provider has started signing with a key the gateway has not
