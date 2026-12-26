@@ -284,7 +284,8 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
   a client leaves, the saves it had queued are still made, up to the first
   that the database fails; the rest is dropped.
 - **Unsupported commands:** `profile_get` and `profile_put` without a
-  database, and `authenticate` where there is no signing in.
+  database, `authenticate` where there is no signing in, and a `subscribe`
+  with too many targets, which leaves the subscription as it was.
 - **Not relayed:** the signal debugger's feed (`/wire/signal` is `404`,
   and `signal_subscribe` is refused `not_enabled`), and any event type or
   frame kind newer than the gateway: it relays only what it can vet, so a
@@ -313,7 +314,9 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
 | Settings in a profile | 60 KiB of JSON |
 | Profile commands | 10 per 10 s and connection, 4 waiting for the database; more get `profile_failed`. A client with 64 waiting, refused ones included, is closed (1013) |
 | Threads for store calls | 128: one per client, and those finishing the saves of clients who left; at the limit signing in is put off (1013) |
-| Fresh tokens, with a database | 10 per 10 s and connection; more close it (1013) |
+| Commands of any kind | 100 per 10 s and connection; more close it (1008) |
+| Tokens | 10 per 10 s and connection; more close it (1013) |
+| Targets in a `subscribe` | 512; more get `unsupported` |
 | Signing in | 5 s after connecting |
 | Silent peer | dropped after 30 s (pinged every 10 s) |
 

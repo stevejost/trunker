@@ -17,7 +17,7 @@ use trunker_wire::{Command, Event, Frame, FrameKind, Role};
 use tungstenite::Message;
 
 use crate::auth::{Refusal, User, Verifier};
-use crate::profiles::{AdminJob, ProfileQueue, ProfileWorker, SharedStore};
+use crate::profiles::{AdminJob, ProfileQueue, ProfileWorker, RateLimit, SharedStore};
 use crate::socket::{Protocol, Reply};
 use crate::state::{ClientId, EngineId, Gateway, unix_millis};
 use crate::{SharedFrame, event_frame, lock};
@@ -27,6 +27,17 @@ use crate::{SharedFrame, event_frame, lock};
 /// round trip, plus time for a poor mobile network to lose the same packet
 /// twice (sent again after 1 s, then 2 s: RFC 6298 §2).
 pub const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Commands of any kind, tokens included, that one connection may send per
+/// [`RATE_WINDOW`](crate::profiles::RATE_WINDOW). The apps send a few when a
+/// person does something; this is far more, so that the profile commands'
+/// own, gentler limit comes first.
+pub const COMMAND_LIMIT: u32 = 100;
+
+/// Tokens one connection may send per
+/// [`RATE_WINDOW`](crate::profiles::RATE_WINDOW): each costs a signature
+/// check, and a look at the store if there is one.
+const TOKEN_LIMIT: u32 = 10;
 
 /// The engine's side of its link.
 pub struct EngineSession {
@@ -59,6 +70,8 @@ pub struct ClientSession {
     pub peer: String,
     /// How far it has signed in; `None` where there is no signing in.
     pub sign_in: Option<SignIn>,
+    /// Its commands, at most [`COMMAND_LIMIT`].
+    pub commands: RateLimit,
 }
 
 /// Why a client's token was not taken.
@@ -73,6 +86,7 @@ enum NotAccepted {
 pub struct SignIn {
     verifier: Arc<Verifier>,
     connected: Instant,
+    tokens: RateLimit,
     /// The user of the last token accepted.
     user: Option<User>,
     /// Users' roles and profiles, if they are kept.
@@ -85,9 +99,11 @@ impl SignIn {
     /// The state of a client that connects now, to be checked by
     /// `verifier`.
     pub fn new(verifier: Arc<Verifier>, store: Option<Arc<SharedStore>>) -> Self {
+        let now = Instant::now();
         Self {
             verifier,
-            connected: Instant::now(),
+            connected: now,
+            tokens: RateLimit::new(TOKEN_LIMIT, now),
             user: None,
             store,
             profiles: None,
@@ -147,6 +163,9 @@ impl ClientSession {
             return Reply::Continue;
         };
         match (command, &mut sign_in.profiles) {
+            (Command::Authenticate { .. }, _) if !sign_in.tokens.allow(Instant::now()) => {
+                Reply::HangUp
+            }
             (Command::Authenticate { token }, _) => match sign_in.accept(&token, &self.peer) {
                 Ok(user) => {
                     let (subject, role) = (user.subject.clone(), user.role);
@@ -242,14 +261,19 @@ impl ClientSession {
 impl Protocol for ClientSession {
     /// Apply a command. Heartbeats (a browser's keepalive) and frames of
     /// kinds this gateway does not know are skipped, and a command whose
-    /// JSON does not parse is ignored; a server-only kind closes the
-    /// connection.
+    /// JSON does not parse is ignored, but counts towards
+    /// [`COMMAND_LIMIT`]; going over that, or a server-only kind, closes
+    /// the connection.
     fn receive(&mut self, message: Message) -> Reply {
         let peer = &self.peer;
         let Some((frame, _)) = wire_frame(message, peer) else {
             return Reply::Close;
         };
         match frame.kind {
+            FrameKind::Command if !self.commands.allow(Instant::now()) => {
+                tracing::debug!(peer, "too many commands; disconnecting");
+                return Reply::Refuse("too many commands");
+            }
             FrameKind::Command => match frame.json::<Command>(FrameKind::Command) {
                 Ok(command) => return self.command(command),
                 // Not the error, which may quote a token; and only for
@@ -308,7 +332,9 @@ mod tests {
     use std::thread;
 
     use crossbeam_channel::{Receiver, bounded};
-    use trunker_wire::{AudioFormat, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, write_frame};
+    use trunker_wire::{
+        AudioFormat, CallId, Hello, PROTOCOL_NAME, PROTOCOL_VERSION, Target, write_frame,
+    };
 
     use super::*;
     use crate::auth::{AuthConfig, FetchError};
@@ -398,6 +424,7 @@ mod tests {
                 Arc::new(Verifier::new(config, fetch).unwrap()),
                 None,
             )),
+            commands: RateLimit::new(COMMAND_LIMIT, Instant::now()),
         }
     }
 
@@ -504,7 +531,7 @@ mod tests {
     fn malformed_commands_do_not_fill_the_log() {
         let mut client = client();
         with_log(|log| {
-            for _ in 0..100 {
+            for _ in 0..COMMAND_LIMIT {
                 let reply = client.receive(message(FrameKind::Command, b"{"));
                 assert_eq!(reply, Reply::Continue);
             }
@@ -513,6 +540,30 @@ mod tests {
             let reply = client.receive(message(FrameKind::Hello, b"{}"));
             assert_eq!(reply, Reply::Close);
             assert_ne!(log.text(), "");
+        });
+    }
+
+    #[test]
+    fn a_subscription_is_logged_as_a_count_and_a_refused_investigation_is_not() {
+        let mut gateway = greeted_gateway();
+        let (outlet, queue) = outlet();
+        let id = gateway.add_client(outlet, Some(Role::Listener)).unwrap();
+        with_log(|log| {
+            gateway.client_command(id, Command::Investigate { call_id: CallId(5) });
+            assert_eq!(log.text(), "");
+            assert_eq!(queue.len(), 2, "the hello and the refusal");
+            let target = |talkgroup| Target {
+                system: "demo".into(),
+                talkgroup,
+            };
+            let targets = vec![target(4101), target(4102)];
+            gateway.client_command(id, Command::Subscribe { targets });
+            let text = log.text();
+            assert!(text.contains("changed audio subscription"), "{text}");
+            assert!(
+                text.contains("targets=2") && !text.contains("4101"),
+                "{text}"
+            );
         });
     }
 

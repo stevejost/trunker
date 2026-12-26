@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, bounded};
 use thiserror::Error;
@@ -20,8 +20,8 @@ use crate::auth::{Verifier, keep_keys_fresh};
 use crate::history::STEP;
 use crate::http::{self, Peer, Route, Status};
 use crate::lock;
-use crate::profiles::SharedStore;
-use crate::session::{ClientSession, EngineSession, SignIn};
+use crate::profiles::{RateLimit, SharedStore};
+use crate::session::{COMMAND_LIMIT, ClientSession, EngineSession, SignIn};
 use crate::socket::{self, PeerStream};
 use crate::state::{CLIENT_QUEUE_FRAMES, ClientRefusal, ENGINE_QUEUE_FRAMES, Gateway, Outlet};
 use crate::store::Store;
@@ -415,6 +415,7 @@ fn start_client(
         id,
         peer: peer.clone(),
         sign_in,
+        commands: RateLimit::new(COMMAND_LIMIT, Instant::now()),
     };
     let spawned = thread::Builder::new()
         .name(format!("gateway-client-{peer}"))

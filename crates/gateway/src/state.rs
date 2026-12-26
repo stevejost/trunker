@@ -18,7 +18,7 @@
 //! [`Gateway::sign_in`]; the token itself is checked elsewhere, without
 //! the lock.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -61,6 +61,10 @@ pub const CLIENT_QUEUE_FRAMES: usize = 240;
 /// Commands queued for the engine at most; past it a command is refused.
 pub const ENGINE_QUEUE_FRAMES: usize = 16;
 
+/// Most targets in one `subscribe`; a longer list is refused, and
+/// `subscribe_all` is there for more.
+pub const MAX_SUBSCRIBE_TARGETS: usize = 512;
+
 /// Investigate requests waiting for the engine's reply at most; past it
 /// one is refused at once.
 const MAX_PENDING_INVESTIGATIONS: usize = 64;
@@ -78,19 +82,41 @@ pub struct EngineId(u64);
 enum AudioFilter {
     /// Every call's (the default for new connections).
     All,
-    /// Only calls on these targets.
-    Targets(Vec<Target>),
+    /// Only calls on these talkgroups, by system.
+    Targets(HashMap<String, HashSet<u32>>),
 }
 
 impl AudioFilter {
+    /// Only calls on `targets`.
+    fn only(targets: Vec<Target>) -> Self {
+        let mut systems: HashMap<String, HashSet<u32>> = HashMap::new();
+        for target in targets {
+            systems
+                .entry(target.system)
+                .or_default()
+                .insert(target.talkgroup);
+        }
+        Self::Targets(systems)
+    }
+
+    /// Number of targets chosen; `None` for all calls.
+    fn target_count(&self) -> Option<usize> {
+        match self {
+            Self::All => None,
+            Self::Targets(systems) => Some(systems.values().map(HashSet::len).sum()),
+        }
+    }
+
     /// Whether a call on `system` with `talkgroups` (its own and its
     /// patch's members) passes.
     fn wants(&self, system: &str, talkgroups: &[u32]) -> bool {
         match self {
             Self::All => true,
-            Self::Targets(targets) => targets
-                .iter()
-                .any(|target| target.system == system && talkgroups.contains(&target.talkgroup)),
+            Self::Targets(systems) => systems.get(system).is_some_and(|wanted| {
+                talkgroups
+                    .iter()
+                    .any(|talkgroup| wanted.contains(talkgroup))
+            }),
         }
     }
 
@@ -547,7 +573,11 @@ impl Gateway {
             return;
         };
         match command {
-            Command::Subscribe { targets } => self.set_audio(id, AudioFilter::Targets(targets)),
+            Command::Subscribe { targets } if targets.len() > MAX_SUBSCRIBE_TARGETS => {
+                tracing::debug!(targets = targets.len(), "too many targets; refused");
+                self.unsupported(id, "subscribe");
+            }
+            Command::Subscribe { targets } => self.set_audio(id, AudioFilter::only(targets)),
             Command::SubscribeAll => self.set_audio(id, AudioFilter::All),
             Command::Investigate { call_id } => self.investigate(id, role, call_id),
             Command::SignalSubscribe { .. }
@@ -746,7 +776,7 @@ impl Gateway {
     }
 
     fn refuse_investigation(&mut self, id: ClientId, call_id: CallId, reason: &str) {
-        tracing::info!(call_id = call_id.0, reason, "investigation refused");
+        tracing::debug!(call_id = call_id.0, reason, "investigation refused");
         let reply = Event::InvestigateReply(InvestigateReply {
             call_id,
             accepted: false,
@@ -766,7 +796,9 @@ impl Gateway {
 
     fn set_audio(&mut self, id: ClientId, filter: AudioFilter) {
         if let Some(client) = self.clients.get_mut(&id) {
-            tracing::info!(peer = %client.outlet.peer, ?filter, "client changed audio subscription");
+            let targets = filter.target_count();
+            tracing::info!(peer = %client.outlet.peer, all = targets.is_none(), targets,
+                "client changed audio subscription");
             client.meter.set_audio(!filter.is_silent());
             client.audio = filter;
         }
