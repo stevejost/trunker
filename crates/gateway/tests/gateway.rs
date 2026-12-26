@@ -91,6 +91,7 @@ fn setup_with_app(app: AppFiles, auth: Option<Verifier>, store: Option<Store>) -
         listen: "127.0.0.1:0".parse().unwrap(),
         credential: credential.clone(),
         app,
+        connect_sources: vec!["https://errors.example".parse().unwrap()],
         auth,
         store,
     })
@@ -715,6 +716,7 @@ fn a_public_or_every_interface_address_is_refused() {
             listen: address.parse().unwrap(),
             credential: throwaway_credential(),
             app: AppFiles::default(),
+            connect_sources: Vec::new(),
             auth: None,
             store: None,
         });
@@ -1301,5 +1303,42 @@ fn a_slow_metrics_peer_holds_up_the_next_only_until_the_deadline() {
     scrape.read_exact(&mut status).unwrap();
     assert_eq!(&status, b"HTTP/1.1 200");
     trickle.join().unwrap();
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn every_response_carries_the_security_headers() {
+    let app = app_with_a_large_file("headers");
+    let sign_in = verifier(&SigningKey::ec("k"));
+    let setup = setup_with_app(app, Some(sign_in), None);
+    let policy = format!(
+        "Content-Security-Policy: default-src 'self'; \
+         script-src 'self' 'wasm-unsafe-eval' blob:; object-src 'none'; base-uri 'none'; \
+         form-action 'none'; frame-ancestors 'none'; \
+         connect-src 'self' https://errors.example {ISSUER}"
+    );
+    for (path, status) in [
+        ("/app/", 200),
+        ("/app/large.js", 200),
+        ("/auth/config", 200),
+        ("/", 302),
+        ("/nope", 404),
+    ] {
+        let response = response(setup.address, &format!("GET {path} HTTP/1.1\r\n\r\n"));
+        let (head, _) = response.split_once("\r\n\r\n").unwrap();
+        let mut lines = head.lines();
+        let status_line = lines.next().unwrap();
+        assert!(status_line.contains(&status.to_string()), "{path}: {head}");
+        let lines: Vec<&str> = lines.collect();
+        for header in [
+            policy.as_str(),
+            "X-Frame-Options: DENY",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "Cache-Control: no-cache",
+        ] {
+            assert!(lines.contains(&header), "{path} lacks {header}: {head}");
+        }
+    }
     setup.gateway.shutdown();
 }

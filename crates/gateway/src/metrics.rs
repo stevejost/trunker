@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::headers::SecurityHeaders;
 use crate::history::Counts;
 use crate::http::{self, Status, TimedStream};
 use crate::lock;
@@ -152,20 +153,21 @@ pub fn serve(address: SocketAddr, state: Arc<Mutex<Gateway>>) -> Result<SocketAd
 fn answer(stream: &TcpStream, state: &Mutex<Gateway>) -> io::Result<()> {
     let read = http::read_request(&mut TimedStream::new(stream, Instant::now() + PEER_TIMEOUT));
     let mut answer = TimedStream::new(stream, Instant::now() + PEER_TIMEOUT);
+    let headers = SecurityHeaders::new(&[]);
     let request = match read {
         Ok(request) => request,
         Err(error) => {
             return match error.status() {
-                Some(status) => http::write_status(&mut answer, status),
+                Some(status) => http::write_status(&mut answer, &headers, status),
                 None => Ok(()),
             };
         }
     };
     if request.method != "GET" || request.path != METRICS_PATH {
-        return http::write_status(&mut answer, Status::NotFound);
+        return http::write_status(&mut answer, &headers, Status::NotFound);
     }
     let text = lock(state).metrics().text();
-    http::write_text(&mut answer, CONTENT_TYPE, &text)
+    http::write_text(&mut answer, &headers, CONTENT_TYPE, &text)
 }
 
 #[cfg(test)]

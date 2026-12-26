@@ -57,7 +57,9 @@ docker build -t trunker-gateway .
 - Errors in the page can go to a [Sentry](https://sentry.io) project of your
   own: `--build-arg SENTRY_DSN=… --build-arg SENTRY_RELEASE=…`. Without them
   the page holds no Sentry. What a report holds is in
-  `clients/apps/scanner-web/README.md`.
+  `clients/apps/scanner-web/README.md`. The page may only connect where the
+  gateway says, so also give it the DSN's origin:
+  `--csp-connect-src=https://…` (see "Security headers").
 - It must listen on the container's own address, as `0.0.0.0` is refused: in
   Kubernetes `--listen=$(POD_IP):7360`, with `POD_IP` from
   `status.podIP`; in Docker a fixed `--ip` on a network of your own.
@@ -65,6 +67,25 @@ docker build -t trunker-gateway .
   gateway.
 - Behind a TLS proxy, forward `/app`, `/auth` and `/wire` (a WebSocket), not
   `/engine`, and admit your own network only, until the limits land (#259).
+
+## Security headers
+
+Every response tells the browser what the page may do, by a
+`Content-Security-Policy` made for the app as built (`src/headers.rs`):
+scripts from the gateway only, no framing by another site, and connections
+only to
+- the gateway itself;
+- the origin of `--oidc-issuer`;
+- each `--csp-connect-src`, an https origin without a path. A page built
+  with a `SENTRY_DSN` needs the DSN's origin (the part after `@`, without
+  the project number), or its reports are blocked. A provider whose token or
+  revocation endpoint is on another origin than its issuer needs that one,
+  or signing in fails.
+
+A blocked connection shows in the browser's console, not in the gateway's
+log. `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and
+`X-Content-Type-Options: nosniff` are sent too. The TLS proxy adds
+`Strict-Transport-Security`, as the gateway speaks plain HTTP.
 
 ## Signing in
 

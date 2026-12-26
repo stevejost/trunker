@@ -41,6 +41,7 @@ pub mod app;
 pub mod auth;
 pub mod book;
 pub mod content;
+pub mod headers;
 mod history;
 pub mod http;
 pub mod metrics;

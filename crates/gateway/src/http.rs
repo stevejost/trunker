@@ -21,6 +21,7 @@ use trunker_wire::engine_link::{ENGINE_LINK_PATH, EngineCredential};
 use tungstenite::handshake::derive_accept_key;
 
 use crate::app::{APP_INDEX, AppFile, AppFiles};
+use crate::headers::SecurityHeaders;
 
 /// Longest one write to a peer may block before the peer is dropped,
 /// whatever else it is given time for.
@@ -348,14 +349,23 @@ fn same_host(origin: &str, host: Option<&str>) -> bool {
 }
 
 /// Answer `200` with a file of the app and close.
-pub fn write_file(stream: &mut impl Write, file: &AppFile) -> io::Result<()> {
-    write_response(stream, "200 OK", file.content_type, "", &file.body)
+pub fn write_file(
+    stream: &mut impl Write,
+    headers: &SecurityHeaders,
+    file: &AppFile,
+) -> io::Result<()> {
+    write_response(stream, headers, "200 OK", file.content_type, "", &file.body)
 }
 
 /// Answer `200` with how to sign in, readable from any origin, and close.
-pub fn write_auth_config(stream: &mut impl Write, config: &str) -> io::Result<()> {
+pub fn write_auth_config(
+    stream: &mut impl Write,
+    headers: &SecurityHeaders,
+    config: &str,
+) -> io::Result<()> {
     write_response(
         stream,
+        headers,
         "200 OK",
         "application/json",
         "Access-Control-Allow-Origin: *\r\n",
@@ -364,12 +374,21 @@ pub fn write_auth_config(stream: &mut impl Write, config: &str) -> io::Result<()
 }
 
 /// Answer `200` with `text` of `content_type`, and close.
-pub fn write_text(stream: &mut impl Write, content_type: &str, text: &str) -> io::Result<()> {
-    write_response(stream, "200 OK", content_type, "", text.as_bytes())
+pub fn write_text(
+    stream: &mut impl Write,
+    headers: &SecurityHeaders,
+    content_type: &str,
+    text: &str,
+) -> io::Result<()> {
+    write_response(stream, headers, "200 OK", content_type, "", text.as_bytes())
 }
 
 /// Answer with an error status, or the redirect to the app, and close.
-pub fn write_status(stream: &mut impl Write, status: Status) -> io::Result<()> {
+pub fn write_status(
+    stream: &mut impl Write,
+    headers: &SecurityHeaders,
+    status: Status,
+) -> io::Result<()> {
     let line = status.line();
     let extra = match status {
         Status::Found => format!("Location: {APP_INDEX}\r\n"),
@@ -378,6 +397,7 @@ pub fn write_status(stream: &mut impl Write, status: Status) -> io::Result<()> {
     };
     write_response(
         stream,
+        headers,
         line,
         PLAIN_TEXT,
         &extra,
@@ -395,11 +415,12 @@ pub fn write_upgrade(stream: &mut impl Write, accept_key: &str) -> io::Result<()
     stream.flush()
 }
 
-/// Write a complete response that closes the connection, with `extra`
-/// header lines. The app must never run from a stale cache, hence
-/// `no-cache`.
+/// Write a complete response that closes the connection, with the
+/// security headers and `extra` header lines. The app must never run from
+/// a stale cache, hence `no-cache`.
 fn write_response(
     stream: &mut impl Write,
+    headers: &SecurityHeaders,
     status_line: &str,
     content_type: &str,
     extra: &str,
@@ -408,8 +429,7 @@ fn write_response(
     write!(
         stream,
         "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-         {extra}Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n\
-         Connection: close\r\n\r\n",
+         {extra}{headers}Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body)?;
@@ -537,13 +557,14 @@ mod tests {
 
     #[test]
     fn statuses_close_and_say_where_to_go() {
+        let headers = SecurityHeaders::new(&[]);
         let mut found = Vec::new();
-        write_status(&mut found, Status::Found).unwrap();
+        write_status(&mut found, &headers, Status::Found).unwrap();
         let found = String::from_utf8(found).unwrap();
         assert!(found.starts_with("HTTP/1.1 302 Found\r\n"), "{found}");
         assert!(found.contains("Location: /app/\r\n"), "{found}");
         let mut unauthorized = Vec::new();
-        write_status(&mut unauthorized, Status::Unauthorized).unwrap();
+        write_status(&mut unauthorized, &headers, Status::Unauthorized).unwrap();
         let unauthorized = String::from_utf8(unauthorized).unwrap();
         assert!(unauthorized.contains("WWW-Authenticate: Bearer\r\n"));
         assert!(unauthorized.contains("Connection: close\r\n"));

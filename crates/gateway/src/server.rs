@@ -17,6 +17,7 @@ use tungstenite::protocol::Role as SocketRole;
 
 use crate::app::AppFiles;
 use crate::auth::{Verifier, keep_keys_fresh};
+use crate::headers::{ConnectSource, SecurityHeaders, SourceError};
 use crate::history::STEP;
 use crate::http::{
     self, Peer, REQUEST_TIMEOUT, RESPONSE_TIMEOUT, Route, SOCKET_TIMEOUT, Status, TimedStream,
@@ -63,6 +64,9 @@ pub enum StartError {
          gateway is LAN only"
     )]
     NotLan(SocketAddr),
+    /// The page could not be allowed to reach the sign-in provider.
+    #[error("the OIDC issuer cannot be named in a Content-Security-Policy: {0}")]
+    Issuer(#[from] SourceError),
     /// Binding or setting up the listener failed.
     #[error("cannot listen on {address}: {source}")]
     Listen {
@@ -81,6 +85,9 @@ pub struct GatewayConfig {
     pub credential: EngineCredential,
     /// The web app, served under `/app/`; empty to serve none.
     pub app: AppFiles,
+    /// Origins the app may connect to besides the gateway's and the
+    /// sign-in issuer's.
+    pub connect_sources: Vec<ConnectSource>,
     /// Checks clients' access tokens; `None` lets everyone on the LAN in.
     pub auth: Option<Verifier>,
     /// Users' roles and profiles (#260), used only with `auth`; `None`
@@ -105,6 +112,7 @@ struct Shared {
     state: Arc<Mutex<Gateway>>,
     credential: EngineCredential,
     app: AppFiles,
+    headers: SecurityHeaders,
     auth: Option<Auth>,
     /// Connections whose request is being read or answered.
     pending: Arc<Slots>,
@@ -134,6 +142,10 @@ pub(crate) fn listen(address: SocketAddr) -> Result<TcpListener, StartError> {
 /// Listen where `config` says, a LAN address, and start accepting.
 pub fn start(config: GatewayConfig) -> Result<RunningGateway, StartError> {
     let address = config.listen;
+    let mut connect_sources = config.connect_sources;
+    if let Some(verifier) = &config.auth {
+        connect_sources.push(ConnectSource::of_url(verifier.issuer())?);
+    }
     let listen_error = |source| StartError::Listen { address, source };
     let listener = listen(address)?;
     let accept_listener = listener.try_clone().map_err(listen_error)?;
@@ -154,6 +166,7 @@ pub fn start(config: GatewayConfig) -> Result<RunningGateway, StartError> {
         state: Arc::clone(&state),
         credential: config.credential,
         app: config.app,
+        headers: SecurityHeaders::new(&connect_sources),
         auth,
         pending: Slots::new(MAX_PENDING_CONNECTIONS),
         responses: Slots::new(MAX_FILE_RESPONSES),
@@ -337,32 +350,33 @@ fn handle_connection(
     stream.set_nodelay(true)?;
     let read = http::read_request(&mut TimedStream::new(&stream, accepted + REQUEST_TIMEOUT));
     let mut answer = TimedStream::new(&stream, Instant::now() + RESPONSE_TIMEOUT);
+    let headers = &shared.headers;
     let request = match read {
         Ok(request) => request,
         Err(error) => {
             tracing::debug!(%peer, %error, "unreadable request");
             return match error.status() {
-                Some(status) => http::write_status(&mut answer, status),
+                Some(status) => http::write_status(&mut answer, headers, status),
                 None => Ok(()),
             };
         }
     };
     let client_config = shared.auth.as_ref().map(|auth| auth.client_config.as_str());
     match http::route(&request, &shared.credential, &shared.app, client_config) {
-        Route::AuthConfig(config) => http::write_auth_config(&mut answer, config),
+        Route::AuthConfig(config) => http::write_auth_config(&mut answer, headers, config),
         Route::File(file) => {
             let Some(_response) = shared.responses.take() else {
                 tracing::warn!(limit = MAX_FILE_RESPONSES, "too many files being sent");
-                return http::write_status(&mut answer, Status::ServiceUnavailable);
+                return http::write_status(&mut answer, headers, Status::ServiceUnavailable);
             };
             drop(pending);
-            http::write_file(&mut answer, file)
+            http::write_file(&mut answer, headers, file)
         }
         Route::Status(status) => {
             if status == Status::Unauthorized {
                 tracing::warn!(%peer, "an engine presented no or a wrong credential; refused");
             }
-            http::write_status(&mut answer, status)
+            http::write_status(&mut answer, headers, status)
         }
         Route::Upgrade {
             peer: who,
@@ -372,7 +386,7 @@ fn handle_connection(
                 && let Some(refusal) = lock(&shared.state).client_refusal()
             {
                 tracing::info!(%peer, ?refusal, "client refused");
-                return http::write_status(&mut answer, Status::ServiceUnavailable);
+                return http::write_status(&mut answer, headers, Status::ServiceUnavailable);
             }
             http::write_upgrade(&mut answer, &accept_key)?;
             let socket = upgraded(&stream, request.rest)?;
@@ -387,7 +401,8 @@ fn handle_connection(
 /// The WebSocket over an upgraded `stream`, whose first bytes, read with
 /// the request head, are `received`. Its thread polls for input itself,
 /// so reads never time out; one write may block for [`SOCKET_TIMEOUT`],
-/// which is all that stops a peer that has stopped reading from holding the thread.
+/// which is all that stops a peer that has stopped reading from holding
+/// the thread.
 fn upgraded(stream: &TcpStream, received: Vec<u8>) -> io::Result<WebSocket<PeerStream>> {
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
@@ -490,6 +505,7 @@ mod tests {
             state: Arc::default(),
             credential: EngineCredential::new(CREDENTIAL).unwrap(),
             app,
+            headers: SecurityHeaders::new(&[]),
             auth: None,
             pending: Slots::new(1),
             responses: Slots::new(file_responses),

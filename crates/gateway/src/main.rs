@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use trunker_gateway::app::AppFiles;
 use trunker_gateway::auth::{AuthConfig, Verifier, fetch_https};
+use trunker_gateway::headers::ConnectSource;
 use trunker_gateway::store::{Store, StoreError};
 use trunker_gateway::{GatewayConfig, metrics, start};
 use trunker_wire::engine_link::{ENGINE_LINK_PATH, EngineCredential};
@@ -42,6 +43,13 @@ struct Cli {
     /// /app/. Without it the gateway serves no pages.
     #[arg(long, value_name = "DIR")]
     app_dir: Option<PathBuf>,
+
+    /// An https origin the web app may connect to, besides this gateway
+    /// and the --oidc-issuer: where a build given a SENTRY_DSN reports
+    /// errors, and the provider's token endpoint when it is not on the
+    /// issuer's origin. May be repeated.
+    #[arg(long, value_name = "ORIGIN", requires = "app_dir")]
+    csp_connect_src: Vec<ConnectSource>,
 
     /// Make clients sign in with this OpenID Connect provider: its issuer,
     /// an https URL, exactly as in its tokens.
@@ -176,6 +184,7 @@ fn main() -> Result<()> {
         listen: cli.listen,
         credential,
         app,
+        connect_sources: cli.csp_connect_src,
         auth,
         store,
     })?;

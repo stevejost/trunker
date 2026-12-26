@@ -44,10 +44,22 @@ fn the_root_answers_and_anything_else_is_not_found() {
         let app = http_get(address, "GET /app/ HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(app.starts_with("HTTP/1.1 200 OK\r\n"), "{app}");
         assert!(app.contains("Cache-Control: no-cache\r\n"), "{app}");
+        assert!(app.contains("frame-ancestors 'none'"), "{app}");
     } else {
         assert!(root.starts_with("HTTP/1.1 200 OK\r\n"), "{root}");
     }
     let missing = http_get(address, "GET /nope HTTP/1.1\r\n\r\n");
+    for response in [&root, &missing] {
+        for header in [
+            "Content-Security-Policy: default-src 'self'; ",
+            "frame-ancestors 'none'; connect-src 'self'\r\n",
+            "X-Frame-Options: DENY\r\n",
+            "Referrer-Policy: no-referrer\r\n",
+            "X-Content-Type-Options: nosniff\r\n",
+        ] {
+            assert!(response.contains(header), "{header:?}: {response}");
+        }
+    }
     assert!(
         missing.starts_with("HTTP/1.1 404 Not Found\r\n"),
         "{missing}"
