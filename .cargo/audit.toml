@@ -1,0 +1,41 @@
+# Advisories `cargo audit` may pass over, each with its reason. Anything else
+# fails the gate, the unmaintained, unsound and yanked warnings included.
+# Drop an entry when an update removes its crate.
+[output]
+deny = ["warnings"]
+quiet = false
+
+[advisories]
+ignore = [
+    # Reach p25, not the gateway. No update within semver.
+    "RUSTSEC-2026-0150", # audiopus_sys unmaintained: opus's binding; Linux links the system libopus
+    "RUSTSEC-2024-0436", # paste unmaintained: a macro ratatui 0.29 runs at compile time
+    "RUSTSEC-2026-0002", # lru 0.12 IterMut: ratatui 0.29 never iterates its layout cache mutably
+    "RUSTSEC-2026-0253", # lru 0.12 pop: needs a key whose drop panics; ratatui's are plain layout values
+
+    # Only in the lockfile for crates/p25-server (legacy, never built), through
+    # livekit; `cargo tree -i <crate> -p trunker-gateway -p p25` finds none.
+    "RUSTSEC-2026-0098", # rustls-webpki 0.101, URI name constraints
+    "RUSTSEC-2026-0099", # rustls-webpki 0.101, wildcard name constraints
+    "RUSTSEC-2026-0104", # rustls-webpki 0.101, revocation list panic
+    "RUSTSEC-2026-0382", # rustls-webpki 0.101, distrusted intermediates
+    "RUSTSEC-2026-0346", # rustls 0.21, secrets in Debug output
+    "RUSTSEC-2026-0349", # rustls 0.21, key exchange downgrade
+    "RUSTSEC-2025-0134", # rustls-pemfile 1.0 unmaintained
+    "RUSTSEC-2026-0543", # chrono unmaintained
+    "RUSTSEC-2026-0367", # zip 0.6, SUID bits on extraction
+    "RUSTSEC-2026-0368", # zip 0.6, symlinks out of the destination
+    "RUSTSEC-2026-0369", # zip 0.6, permissions through symlinks
+    "RUSTSEC-2026-0429", # zip 0.6, abort on a large symlink entry
+    "RUSTSEC-2026-0545", # zip 0.6, unauthenticated AES entries
+    "RUSTSEC-2026-0548", # zip 0.6, local header names
+    "RUSTSEC-2026-0395", # zstd-safe 5.0, StableInBuffer
+    "RUSTSEC-2026-0397", # zstd-safe 5.0, OutBuffer::around_pos
+    "RUSTSEC-2026-0399", # zstd-safe 5.0, init_using_cdict and init_using_ddict
+    "RUSTSEC-2026-0400", # zstd-safe 5.0, dictionary after a one-shot call
+    "RUSTSEC-2026-0401", # zstd-safe 5.0, train_from_buffer
+    "RUSTSEC-2026-0402", # zstd-safe 5.0, CCtx::try_clone
+    "RUSTSEC-2026-0403", # zstd-safe 5.0, legacy frame decompression
+    "RUSTSEC-2026-0404", # zstd-safe 5.0, DCtx::try_clone
+    "RUSTSEC-2026-0406", # zstd-safe 5.0, multithreaded context
+]
