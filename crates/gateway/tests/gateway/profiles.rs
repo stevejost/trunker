@@ -105,6 +105,9 @@ impl Peer {
         let mut last_heard = Instant::now();
         while events.len() < count {
             let frame = self.next().expect("connection open");
+            if frame.kind == FrameKind::Hello {
+                continue; // comes with signing in
+            }
             if frame.kind != FrameKind::Audio {
                 match frame.json(FrameKind::Event).unwrap() {
                     Event::CallStart { .. } => {}

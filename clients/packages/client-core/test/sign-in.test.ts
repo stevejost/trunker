@@ -10,7 +10,7 @@ import type { Event } from "@trunker/protocol";
 import { DEFAULT_BACKOFF, MemoryStorage, ScannerSession, TOKEN_MARGIN_MS, TOKEN_RETRY_MS } from "../src/index.ts";
 import type { AccessToken, ConnectionStatus, TokenSource } from "../src/index.ts";
 
-import { FakeServer, FakeTimers } from "./fakes.ts";
+import { FakeServer, FakeTimers, helloMessage } from "./fakes.ts";
 
 const LIFETIME_MS = 10 * 60_000;
 const SIGNED_IN: Event = { type: "signed_in", role: "operator" };
@@ -89,6 +89,31 @@ describe("a session with a token source", () => {
     assert.equal(session.connection.role, "operator");
     assert.equal(session.scanner.currentId, 1);
     assert.equal(server.socket.url, "ws://scanner.lan/wire", "no token in the address");
+  });
+
+  it("takes the system from the hello that comes with signing in, on every connection (#326)", async () => {
+    const { server, session, timers, statuses } = rig({ tokens: new FakeTokens() });
+    const accept = async (): Promise<void> => {
+      await settle();
+      server.socket.open();
+      server.socket.receive(helloMessage([]));
+    };
+    await accept();
+    assert.deepEqual(server.commands(), [authenticate("t1")]);
+    assert.equal(session.systemName, null, "the bare hello says nothing about the system");
+    server.socket.receive(helloMessage([{ name: "Synthetic" }]));
+    server.send(SIGNED_IN);
+    server.send(CALL);
+    assert.deepEqual(server.commands(), [authenticate("t1"), { type: "subscribe", targets: [] }], "authenticates once");
+    assert.equal(statuses.at(-1)?.state, "open");
+    assert.equal(session.systemName, "Synthetic");
+    assert.equal(session.scanner.currentId, 1);
+
+    server.drop();
+    timers.advance(DEFAULT_BACKOFF.initialMs);
+    await accept();
+    assert.deepEqual(server.commands(), [authenticate("t1")]);
+    assert.equal(session.systemName, "Synthetic", "the settings shown stay while it reconnects");
   });
 
   it("replaces the token on the open connection before it expires, and takes a new role", async () => {

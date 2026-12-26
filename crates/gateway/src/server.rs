@@ -47,14 +47,14 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
 pub enum StartError {
     /// The address includes every interface, public ones too.
     #[error(
-        "{0} listens on every interface; without TLS and connection limits the gateway \
-         is LAN only, so give a loopback or LAN address such as 127.0.0.1:7360 or 192.168.1.10:7360"
+        "{0} listens on every interface; the gateway's port is plain HTTP, for the engine and \
+         a TLS proxy, so give a loopback or LAN address such as 127.0.0.1:7360 or 192.168.1.10:7360"
     )]
     Unspecified(SocketAddr),
     /// The address is not on the LAN.
     #[error(
-        "{0} is not a loopback or LAN address; without TLS and connection limits the \
-         gateway is LAN only"
+        "{0} is not a loopback or LAN address; the gateway's port is plain HTTP, for the \
+         engine and a TLS proxy"
     )]
     NotLan(SocketAddr),
     /// Binding or setting up the listener failed.
@@ -75,7 +75,8 @@ pub struct GatewayConfig {
     pub credential: EngineCredential,
     /// The web app, served under `/app/`; empty to serve none.
     pub app: AppFiles,
-    /// Checks clients' access tokens; `None` lets everyone on the LAN in.
+    /// Checks clients' access tokens; `None` makes everyone who
+    /// connects an admin.
     pub auth: Option<Verifier>,
     /// Users' roles and profiles (#260), used only with `auth`; `None`
     /// keeps neither.
@@ -111,7 +112,7 @@ struct Auth {
     client_config: String,
 }
 
-/// Check that `address` is LAN only, and bind it.
+/// Check that `address` is a loopback or LAN address, and bind it.
 pub(crate) fn listen(address: SocketAddr) -> Result<TcpListener, StartError> {
     if address.ip().is_unspecified() {
         return Err(StartError::Unspecified(address));
@@ -403,7 +404,7 @@ fn start_client(
         .auth
         .as_ref()
         .map(|auth| SignIn::new(Arc::clone(&auth.verifier), auth.store.clone()));
-    // Without signing in, everyone on the LAN may do everything.
+    // Without signing in, everyone who connects may do everything.
     let role = sign_in.is_none().then_some(Role::Admin);
     // Refused if the engine's hello changed since the request, or the
     // gateway is full or stopping.

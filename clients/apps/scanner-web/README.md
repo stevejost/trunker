@@ -18,8 +18,9 @@ there is no login and the page runs as admin (`src/role.ts`).
 ## Signing in to a gateway
 
 At startup the page asks its server for `/auth/config`. `p25 --web` and a
-gateway without auth answer 404 and nothing changes. While the server
-does not answer, or fails, the page says so and keeps asking. A gateway that needs
+gateway run with `--no-sign-in` answer 404 and nothing changes. While the server
+does not answer, fails, or answers with something else, such as a proxy's
+page, the page says so and keeps asking. A gateway that needs
 signing in (#204) gives the OpenID provider: the page then shows a sign-in
 panel until the user has been to the provider and back, the header shows
 the role the gateway gave, with Sign out, and the session authenticates

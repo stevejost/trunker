@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { EXPIRY_MARGIN_MS, INSECURE_CONTEXT, fetchAuthConfig, isSignInCallback, subjectOf } from "../src/index.ts";
+import { EXPIRY_MARGIN_MS, INSECURE_CONTEXT, NotAGatewayError, fetchAuthConfig, isSignInCallback, subjectOf } from "../src/index.ts";
 import { codeChallenge, randomString } from "../src/pkce.ts";
 
 import { CONFIG, LIFETIME_S, REDIRECT_URI, callback, rig } from "./fakes.ts";
@@ -37,11 +37,16 @@ describe("fetchAuthConfig", () => {
     assert.deepEqual(await answer(() => Response.json({ ...CONFIG, later: 1 })), CONFIG);
   });
 
-  it("takes anything else as no signing in", async () => {
+  it("takes a 404 alone as no signing in", async () => {
     assert.equal(await answer(() => new Response("not found", { status: 404 })), null);
-    assert.equal(await answer(() => new Response("<!doctype html>", { headers: { "content-type": "text/html" } })), null);
-    assert.equal(await answer(() => Response.json(null)), null);
-    assert.equal(await answer(() => Response.json({ issuer: CONFIG.issuer, client_id: "" })), null);
+  });
+
+  it("does not take an answer that is no configuration for no signing in (#326)", async () => {
+    const html = () => new Response("<!doctype html>", { headers: { "content-type": "text/html" } });
+    const partial = { issuer: CONFIG.issuer, client_id: "", resource: CONFIG.resource };
+    for (const response of [html, () => new Response(""), () => Response.json(null), () => Response.json({}), () => Response.json(partial)]) {
+      await assert.rejects(answer(response), NotAGatewayError);
+    }
   });
 
   it("does not take a failure for no signing in", async () => {

@@ -1,5 +1,5 @@
 //! `trunker-gateway`: run the gateway (see the library's docs and
-//! README.md). LAN only until TLS and connection limits (#259).
+//! README.md). Its port is plain HTTP, for the engine and a TLS proxy.
 
 use std::env::VarError;
 use std::net::SocketAddr;
@@ -18,12 +18,13 @@ use trunker_wire::engine_link::{ENGINE_LINK_PATH, EngineCredential};
 /// given.
 const DATABASE_URL_ENV: &str = "TRUNKER_DATABASE_URL";
 
-/// Relay one trunker engine to web clients on the LAN.
+/// Relay one trunker engine to web and mobile clients.
 ///
 /// The engine connects out to ws://ADDR/engine with the engine credential
 /// (`p25 trunk --gateway ws://ADDR/engine`); clients connect to
-/// ws://ADDR/wire. With --oidc-issuer clients must sign in. No TLS yet:
-/// LAN only.
+/// ws://ADDR/wire. Clients must sign in with the --oidc-issuer, unless
+/// --no-sign-in is given. The port is plain HTTP: for public access put a
+/// TLS proxy in front, and let only the proxy and the engine reach it.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -44,9 +45,16 @@ struct Cli {
     app_dir: Option<PathBuf>,
 
     /// Make clients sign in with this OpenID Connect provider: its issuer,
-    /// an https URL, exactly as in its tokens.
+    /// an https URL, exactly as in its tokens. Needed unless --no-sign-in
+    /// is given.
     #[arg(long, value_name = "URL", requires_all = ["oidc_client_id", "oidc_audience"])]
     oidc_issuer: Option<String>,
+
+    /// Let everyone who can reach the gateway do everything, as an admin,
+    /// without signing in. Only for a LAN you trust, never behind a public
+    /// proxy.
+    #[arg(long, conflicts_with = "oidc_issuer")]
+    no_sign_in: bool,
 
     /// The public client (PKCE, no secret) the apps sign in as.
     #[arg(long, value_name = "ID", requires = "oidc_issuer")]
@@ -85,13 +93,22 @@ struct Cli {
 }
 
 impl Cli {
-    /// The token verifier, when a provider is configured.
+    /// The token verifier; `None` only with --no-sign-in. Neither that nor
+    /// a provider is an error, so that options lost from a public
+    /// deployment stop it instead of opening it to everyone.
     fn verifier(&mut self) -> Result<Option<Verifier>> {
         let (Some(issuer), Some(client_id), Some(audience)) = (
             self.oidc_issuer.take(),
             self.oidc_client_id.take(),
             self.oidc_audience.take(),
         ) else {
+            if !self.no_sign_in {
+                bail!(
+                    "clients have no way to sign in: give --oidc-issuer, --oidc-client-id and \
+                     --oidc-audience, or --no-sign-in to make everyone who can reach the gateway \
+                     an admin"
+                );
+            }
             return Ok(None);
         };
         let config = AuthConfig {
@@ -188,10 +205,12 @@ fn main() -> Result<()> {
         app_files,
         sign_in,
         profiles,
-        "gateway listening: plain HTTP and WebSocket without TLS, LAN only"
+        "gateway listening: plain HTTP and WebSocket, for the engine and a TLS proxy"
     );
     if !sign_in {
-        tracing::warn!("no --oidc-issuer: everyone on the LAN can listen and save conversations");
+        tracing::warn!(
+            "--no-sign-in: everyone who can reach this address is an admin; keep it on the LAN"
+        );
     }
     if let Some(address) = cli.metrics_listen {
         let address = metrics::serve(address, Arc::clone(gateway.state()))?;

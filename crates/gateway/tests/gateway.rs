@@ -271,8 +271,12 @@ impl Peer {
         }
     }
 
+    /// The next event, past the hello that comes with signing in.
     fn event(&mut self) -> Event {
-        let frame = self.next().expect("connection open");
+        let mut frame = self.next().expect("connection open");
+        if frame.kind == FrameKind::Hello {
+            frame = self.next().expect("connection open");
+        }
         frame.json(FrameKind::Event).unwrap()
     }
 
@@ -728,7 +732,7 @@ fn table() -> Event {
 }
 
 #[test]
-fn nothing_but_the_hello_comes_before_signing_in_and_then_everything_once() {
+fn nothing_but_a_bare_hello_comes_before_signing_in_and_then_everything_once() {
     let key = SigningKey::rsa("k");
     let setup = setup_with_sign_in(&key);
     let mut engine = setup.engine(&hello(true));
@@ -741,7 +745,15 @@ fn nothing_but_the_hello_comes_before_signing_in_and_then_everything_once() {
     assert_eq!(observer.event(), listener);
 
     let mut client = setup.client();
-    assert_eq!(client.next().unwrap().kind, FrameKind::Hello);
+    let unsigned = client.next().unwrap();
+    let text = String::from_utf8(unsigned.payload.clone()).unwrap();
+    assert!(!text.contains("demo"), "no system name: {text}");
+    assert!(!text.contains("window_s"), "no investigate window: {text}");
+    let expected = Hello {
+        systems: Vec::new(),
+        ..hello(true)
+    };
+    assert_eq!(unsigned.json::<Hello>(FrameKind::Hello).unwrap(), expected);
     engine.send_event(&table());
     engine.send_event(&Event::PatchStarted(patch()));
     engine.send_event(&call_start(1, 100));
@@ -760,6 +772,8 @@ fn nothing_but_the_hello_comes_before_signing_in_and_then_everything_once() {
     assert!(engine.hears_nothing());
 
     client.authenticate(key.token(&claims("user-1", 60)));
+    let signed = client.next().unwrap().json::<Hello>(FrameKind::Hello);
+    assert_eq!(signed.unwrap(), hello(true), "the full one, first");
     assert_eq!(client.event(), listener);
     assert_eq!(client.event(), table());
     assert_eq!(client.event(), Event::PatchStarted(patch()));

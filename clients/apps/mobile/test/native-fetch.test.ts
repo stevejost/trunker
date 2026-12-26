@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import type { HttpOptions } from "@capacitor/core";
-import { fetchAuthConfig } from "@trunker/auth";
+import { NotAGatewayError, fetchAuthConfig } from "@trunker/auth";
 
 import { nativeFetch } from "../src/native-fetch.ts";
 
@@ -32,6 +32,7 @@ describe("nativeFetch", () => {
   it("says a missing configuration and a failing server apart", async () => {
     assert.equal(await fetchAuthConfig("https://scanner.example/auth/config", server(404, "").fetch), null);
     await assert.rejects(fetchAuthConfig("https://scanner.example/auth/config", server(503, "").fetch), /503/);
+    await assert.rejects(fetchAuthConfig("https://scanner.example/auth/config", server(200, "<html>").fetch), NotAGatewayError);
   });
 
   it("sends a form as a string with its content type", async () => {

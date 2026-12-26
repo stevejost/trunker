@@ -14,9 +14,9 @@
 //! hello must match the one clients were greeted with, or they are closed
 //! to reconnect and be greeted anew.
 //!
-//! Where signing in is needed (#204), a client gets the hello alone until
-//! [`Gateway::sign_in`]; the token itself is checked elsewhere, without
-//! the lock.
+//! Where signing in is needed (#204), a client gets nothing until
+//! [`Gateway::sign_in`] but a hello that names no system (#326); the token
+//! itself is checked elsewhere, without the lock.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{Shutdown, TcpStream};
@@ -124,7 +124,7 @@ struct Client {
     outlet: Outlet,
     audio: AudioFilter,
     /// What the user may do; `None` until signed in, and until then the
-    /// client gets nothing but the hello.
+    /// client gets nothing but [`unsigned_hello`].
     role: Option<Role>,
     /// Whose it is, and what is sent.
     meter: Meter,
@@ -310,7 +310,7 @@ impl Gateway {
 
     /// Register a client. With a `role`: queue its greeting and the replay
     /// of what is open, then send it every later event. With `None` it
-    /// must sign in first: queue the hello alone, and nothing more until
+    /// must sign in first: queue [`unsigned_hello`], and nothing more until
     /// [`Gateway::sign_in`]. Returns `None`, cutting it off, when it
     /// cannot connect after all.
     pub fn add_client(&mut self, outlet: Outlet, role: Option<Role>) -> Option<ClientId> {
@@ -331,7 +331,11 @@ impl Gateway {
                 .iter()
                 .chain(self.book.replay(sees_unit_ids(role)))
                 .all(|frame| client.send(frame)),
-            None => self.greeting.iter().take(1).all(|hello| client.send(hello)),
+            None => self
+                .hello
+                .as_ref()
+                .and_then(unsigned_hello)
+                .is_some_and(|hello| client.send(&hello)),
         };
         if !greeted {
             return None;
@@ -344,18 +348,21 @@ impl Gateway {
         Some(id)
     }
 
-    /// Client `id`'s token for `subject` was accepted: tell it so, and the
-    /// first time send the rest of its greeting, the replay of what is open, and from
-    /// then on every event. All under one lock, so it misses nothing and
-    /// gets nothing twice.
+    /// Client `id`'s token for `subject` was accepted: tell it so. The first
+    /// time the engine's hello goes before that, as clients take the system
+    /// from it and start once signed in; the rest of the greeting and the
+    /// replay of what is open follow, and from then on every event. All
+    /// under one lock, so it misses nothing and gets nothing twice.
     pub fn sign_in(&mut self, id: ClientId, subject: &str, role: Role) {
         let Some(client) = self.clients.get_mut(&id) else {
             return;
         };
         let first = client.role.replace(role).is_none();
         client.meter.user = Some(subject.to_owned());
-        let sent = event_frame(&Event::SignedIn { role })
-            .is_some_and(|signed_in| client.send(&signed_in))
+        let mut hello = self.greeting.iter().take(usize::from(first));
+        let sent = hello.all(|hello| client.send(hello))
+            && event_frame(&Event::SignedIn { role })
+                .is_some_and(|signed_in| client.send(&signed_in))
             && (!first
                 || self
                     .greeting
@@ -557,8 +564,7 @@ impl Gateway {
             .map(|system| system.name.as_str())
             .collect();
         tracing::info!(?systems, "engine said hello");
-        // Encoded here, not the engine's bytes: it goes to clients who have
-        // not signed in.
+        // Encoded here, not the engine's bytes: listeners get it too.
         self.greeting = encode(FrameKind::Hello, &hello).into_iter().collect();
         self.hello = Some(hello);
         if let Some(engine) = self.engine.as_mut() {
@@ -727,6 +733,16 @@ impl Gateway {
     fn broadcast(&mut self, frame: &SharedFrame) {
         self.clients.retain(|_, client| client.relay(frame));
     }
+}
+
+/// `hello` for a client that has not signed in: how to talk to the gateway,
+/// without the systems it serves (#326).
+fn unsigned_hello(hello: &Hello) -> Option<SharedFrame> {
+    let unsigned = Hello {
+        systems: Vec::new(),
+        ..hello.clone()
+    };
+    encode(FrameKind::Hello, &unsigned)
 }
 
 /// Whether an engine's hello is one this gateway relays: trunker-wire of
