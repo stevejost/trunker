@@ -67,11 +67,13 @@ pnpm -C clients install --frozen-lockfile
 pnpm -C clients -r typecheck
 pnpm -C clients -r test
 pnpm -C clients -r build
+pnpm -C clients audit --prod
 cargo fmt
 cargo clippy --all-targets -- -D warnings
 cargo clippy -p trunker -p p25 --no-default-features --all-targets -- -D warnings
 cargo clippy -p trunker -p p25 --features sdrplay --all-targets -- -D warnings
 cargo test
+cargo audit
 python3 -m unittest discover -s tools
 ```
 

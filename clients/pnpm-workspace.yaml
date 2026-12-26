@@ -9,3 +9,12 @@ packages:
 allowBuilds:
   browser-tabs-lock: false
   core-js: false
+
+# Advisories `pnpm audit --prod` may pass over, each with its reason. Drop an
+# entry when an update removes its version.
+audit:
+  ignore:
+    # Both minimatch 10, from @expo/fingerprint (its latest still asks for 10):
+    # a build tool matching our own patterns, not in any app.
+    - GHSA-g3hv-75wg-m249 # a hostile pattern costs time and memory
+    - GHSA-c859-jr93-m5j4 # minimatch.escape() misses some characters
