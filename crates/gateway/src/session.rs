@@ -13,7 +13,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use trunker_wire::{Command, Event, Frame, FrameKind, Role};
+use thiserror::Error;
+use trunker_wire::{Command, Event, Frame, FrameKind, Role, WireError};
 use tungstenite::Message;
 
 use crate::auth::{Refusal, User, Verifier};
@@ -49,8 +50,12 @@ pub struct EngineSession {
 
 impl Protocol for EngineSession {
     fn receive(&mut self, message: Message) -> Reply {
-        let Some((frame, bytes)) = wire_frame(message, "engine") else {
-            return Reply::Close;
+        let (frame, bytes) = match wire_frame(message) {
+            Ok(received) => received,
+            Err(violation) => {
+                tracing::warn!(%violation, "the engine broke the protocol; disconnecting it");
+                return Reply::Close;
+            }
         };
         if lock(&self.gateway).engine_frame(self.id, &frame, bytes) {
             Reply::Continue
@@ -72,6 +77,20 @@ pub struct ClientSession {
     pub sign_in: Option<SignIn>,
     /// Its commands, at most [`COMMAND_LIMIT`].
     pub commands: RateLimit,
+}
+
+/// How a peer broke the protocol, which ends its connection.
+#[derive(Debug, Error)]
+enum Violation {
+    /// Only binary messages carry frames.
+    #[error("a text message")]
+    Text,
+    /// Not exactly one frame.
+    #[error("a malformed frame: {0}")]
+    Malformed(#[from] WireError),
+    /// A client sent what only a server may.
+    #[error("a server-only frame: {0:?}")]
+    ServerOnly(FrameKind),
 }
 
 /// Why a client's token was not taken.
@@ -250,6 +269,20 @@ impl ClientSession {
         }
     }
 
+    /// Close the connection of a client that broke the protocol. Before
+    /// signing in that is logged only for debugging, as anyone can do it
+    /// without end; the gateway counts those connections.
+    fn violated(&self, violation: &Violation) -> Reply {
+        let peer = &self.peer;
+        let unsigned = |sign_in: &SignIn| sign_in.user.is_none();
+        if self.sign_in.as_ref().is_some_and(unsigned) {
+            tracing::debug!(peer, %violation, "client broke the protocol; disconnecting");
+        } else {
+            tracing::warn!(peer, %violation, "client broke the protocol; disconnecting");
+        }
+        Reply::Close
+    }
+
     /// End the connection with `event`. The client is forgotten first, so
     /// nothing more is queued for it.
     fn finish(&self, event: &Event) -> Reply {
@@ -265,10 +298,11 @@ impl Protocol for ClientSession {
     /// [`COMMAND_LIMIT`]; going over that, or a server-only kind, closes
     /// the connection.
     fn receive(&mut self, message: Message) -> Reply {
-        let peer = &self.peer;
-        let Some((frame, _)) = wire_frame(message, peer) else {
-            return Reply::Close;
+        let frame = match wire_frame(message) {
+            Ok((frame, _)) => frame,
+            Err(violation) => return self.violated(&violation),
         };
+        let peer = &self.peer;
         match frame.kind {
             FrameKind::Command if !self.commands.allow(Instant::now()) => {
                 tracing::debug!(peer, "too many commands; disconnecting");
@@ -281,14 +315,7 @@ impl Protocol for ClientSession {
                 Err(_) => tracing::debug!(peer, "ignoring a malformed command"),
             },
             FrameKind::Heartbeat | FrameKind::Unknown(_) => {}
-            kind => {
-                tracing::warn!(
-                    peer,
-                    ?kind,
-                    "client sent a server-only frame; disconnecting"
-                );
-                return Reply::Close;
-            }
+            kind => return self.violated(&Violation::ServerOnly(kind)),
         }
         Reply::Continue
     }
@@ -308,25 +335,17 @@ impl Protocol for ClientSession {
     }
 }
 
-/// The one frame a binary message holds, with its bytes; `None` (logged)
-/// for anything else.
-fn wire_frame(message: Message, peer: &str) -> Option<(Frame, SharedFrame)> {
+/// The one frame a binary message holds, with its bytes.
+fn wire_frame(message: Message) -> Result<(Frame, SharedFrame), Violation> {
     let Message::Binary(bytes) = message else {
-        tracing::warn!(peer, "a text message; disconnecting");
-        return None;
+        return Err(Violation::Text);
     };
-    match Frame::from_message(&bytes) {
-        Ok(frame) => Some((frame, SharedFrame::from(&bytes[..]))),
-        Err(error) => {
-            tracing::warn!(peer, %error, "a malformed frame; disconnecting");
-            None
-        }
-    }
+    let frame = Frame::from_message(&bytes)?;
+    Ok((frame, SharedFrame::from(&bytes[..])))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
@@ -341,40 +360,8 @@ mod tests {
     use crate::encode;
     use crate::state::{MAX_UNSIGNED_CLIENTS, Outlet};
     use crate::store::Store;
+    use crate::test_log::with_log;
     use crate::tokens::{AUDIENCE, ISSUER, SigningKey, claims};
-
-    /// Collects what is logged.
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            lock(&self.0).extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// Run `test` with a log of what is logged at info and above.
-    fn with_log(test: impl FnOnce(&Log)) {
-        let log = Log::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || test(&log));
-    }
-
-    impl Log {
-        fn text(&self) -> String {
-            String::from_utf8(lock(&self.0).clone()).unwrap()
-        }
-    }
 
     /// A connection's outgoing side, and the queue it fills.
     fn outlet() -> (Outlet, Receiver<SharedFrame>) {
@@ -536,10 +523,39 @@ mod tests {
                 assert_eq!(reply, Reply::Continue);
             }
             assert_eq!(log.text(), "");
-            // A frame that ends the connection is still logged.
-            let reply = client.receive(message(FrameKind::Hello, b"{}"));
-            assert_eq!(reply, Reply::Close);
-            assert_ne!(log.text(), "");
+        });
+    }
+
+    #[test]
+    fn breaking_the_protocol_is_logged_one_by_one_only_once_signed_in() {
+        let violations = || {
+            [
+                (Message::text("{}"), "a text message"),
+                (Message::binary(vec![0]), "a malformed frame"),
+                (message(FrameKind::Hello, b"{}"), "a server-only frame"),
+            ]
+        };
+        let mut client = client();
+        with_log(|log| {
+            for (message, _) in violations() {
+                assert_eq!(client.receive(message), Reply::Close);
+            }
+            lock(&client.gateway).remove_client(client.id);
+            assert_eq!(log.text(), "");
+            lock(&client.gateway).sample();
+            assert!(log.text().contains("clients=1"), "{}", log.text());
+        });
+
+        client.sign_in.as_mut().unwrap().user = Some(User {
+            subject: "user-1".into(),
+            role: Role::Listener,
+            expires_at: u64::MAX,
+        });
+        with_log(|log| {
+            for (message, what) in violations() {
+                assert_eq!(client.receive(message), Reply::Close);
+                assert!(log.text().contains(what), "{what}: {}", log.text());
+            }
         });
     }
 

@@ -233,6 +233,9 @@ pub struct Gateway {
     next_client_id: u64,
     /// Clients that ended without signing in since the last sample.
     ended_unsigned: u32,
+    /// Connections closed unread since the last sample, as too many were
+    /// opening.
+    refused_opening: u32,
     /// Investigations sent to the engine, oldest first, with who asked.
     pending: VecDeque<(CallId, ClientId)>,
     closed: bool,
@@ -255,6 +258,7 @@ impl Default for Gateway {
             clients: BTreeMap::new(),
             next_client_id: 0,
             ended_unsigned: 0,
+            refused_opening: 0,
             pending: VecDeque::new(),
             closed: false,
         }
@@ -494,13 +498,23 @@ impl Gateway {
         }
     }
 
+    /// Count a connection that was closed unread, as too many were opening.
+    pub fn refused_opening(&mut self) {
+        self.refused_opening = self.refused_opening.saturating_add(1);
+    }
+
     /// Add this moment to the history, and log how many clients ended
-    /// without signing in since the last: one by one they are logged only
-    /// for debugging, as anyone can make them without end.
+    /// without signing in since the last, and how many connections were
+    /// closed unread: one by one they are logged only for debugging, as
+    /// anyone can make them without end.
     pub fn sample(&mut self) {
         let clients = std::mem::take(&mut self.ended_unsigned);
         if clients > 0 {
             tracing::info!(clients, "connections ended without signing in");
+        }
+        let connections = std::mem::take(&mut self.refused_opening);
+        if connections > 0 {
+            tracing::warn!(connections, "too many connections opening at once; closed");
         }
         let counts = self.metrics().counts;
         self.history.sample(counts);

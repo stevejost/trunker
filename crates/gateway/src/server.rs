@@ -273,10 +273,11 @@ impl Drop for PendingSlot<'_> {
 fn spawn_connection(stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
     if shared.pending.fetch_add(1, Ordering::Relaxed) >= MAX_PENDING_CONNECTIONS {
         shared.pending.fetch_sub(1, Ordering::Relaxed);
-        tracing::warn!(
+        tracing::debug!(
             limit = MAX_PENDING_CONNECTIONS,
             "too many connections opening at once"
         );
+        lock(&shared.state).refused_opening();
         return Ok(());
     }
     let peer = stream.peer_addr()?;
@@ -428,4 +429,34 @@ fn start_client(
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_log::with_log;
+
+    #[test]
+    fn connections_past_the_pending_limit_are_logged_as_a_count() {
+        let shared = Arc::new(Shared {
+            state: Arc::default(),
+            credential: EngineCredential::new(&"x".repeat(64)).unwrap(),
+            app: AppFiles::default(),
+            auth: None,
+            pending: AtomicUsize::new(MAX_PENDING_CONNECTIONS),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        with_log(|log| {
+            for _ in 0..2 {
+                spawn_connection(TcpStream::connect(address).unwrap(), &shared).unwrap();
+            }
+            assert_eq!(log.text(), "");
+            lock(&shared.state).sample();
+            assert!(log.text().contains("connections=2"), "{}", log.text());
+            let logged = log.text();
+            lock(&shared.state).sample();
+            assert_eq!(log.text(), logged, "nothing new");
+        });
+    }
 }

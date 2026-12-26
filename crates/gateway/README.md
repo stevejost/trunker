@@ -120,9 +120,9 @@ a token names an unknown one, at most once a minute. If the provider is
 down the gateway keeps the keys it has. The client is told only that its
 token was refused. The log says why, but for a client that was not signed in
 only with `RUST_LOG=info,trunker_gateway=debug`, as anyone can send bad
-tokens without end; otherwise it counts, once a minute, the connections that
-ended without signing in. Tokens and subjects are never
-logged.
+tokens without end. The same goes for a client that breaks the protocol
+before it signs in. Otherwise the log counts, once a minute, the connections
+that ended without signing in. Tokens and subjects are never logged.
 
 ## Roles and profiles
 
@@ -307,7 +307,7 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
 | Connections of one user | 6; one more is closed (1001) and the others stay |
 | Connections of one address | none here; set it at the TLS proxy, below |
 | Client queue | 240 frames |
-| Connections reading their request at once | 32 |
+| Connections reading their request at once | 32; more are closed, and counted in the log once a minute |
 | Request head | 16 KiB, 5 s |
 | Message from a peer | one frame, at most 64 KiB |
 | Investigations awaiting the engine | 64 |
