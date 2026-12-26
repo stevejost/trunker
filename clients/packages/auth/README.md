@@ -34,6 +34,10 @@ configuration whose `resource` is not on that server's origin** (as RFC
 this itself: the gateway takes any audience, and a page on `localhost` or
 behind the dev server has another origin than its `resource`.
 
+`AuthClient` does check the token it is given: a JWT whose `aud` lacks the
+configuration's `resource` is neither kept nor handed out. A token that is
+no JWT, or names no audience, passes, as only the gateway can judge it.
+
 ## Where tokens are kept
 
 On the web, in `sessionStorage` (scanner-web's `platform/browser-auth.ts`):

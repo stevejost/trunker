@@ -12,6 +12,8 @@ repository:
 
 - `EXPO_PUBLIC_SERVER`: the address the first screen starts with.
 - `EXPO_PUBLIC_CLERK_ISSUER`: the Clerk instance the app signs in with natively.
+  With `EXPO_PUBLIC_SERVER` set too, the app refuses any other server that names
+  this instance.
 - `TRUNKER_GOOGLE_CLIENT_ID`: Google's account picker, on Android.
 - `TRUNKER_ANDROID_PACKAGE`, `TRUNKER_IOS_BUNDLE`: the app's ID.
 - `TRUNKER_IOS_BUILD`: the build number; App Store Connect takes each once.

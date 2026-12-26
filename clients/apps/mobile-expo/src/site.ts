@@ -9,6 +9,7 @@ import { UNSAVED_QUESTION, readAuthConfig } from "@trunker/scanner-web/sign-in.t
 import type { SignIn } from "@trunker/scanner-web/sign-in.ts";
 
 import type { Provider } from "./clerk-session.ts";
+import type { Own } from "./server.ts";
 import { checkConfig, parseServer, saveServer, savedServer } from "./server.ts";
 
 /** How long Change server waits for the provider to revoke the sign-in, in ms: the reload after it ends the request. */
@@ -24,6 +25,8 @@ export type RunningSite = {
   auth: ServerAuth | null;
   /** Signs in with Clerk's SDK; else through the system browser. */
   native: boolean;
+  /** The host of the sign-in page the browser will show, where the user is to be told; else null. */
+  page: string | null;
   /** Sign in; `provider` counts for the native sign-in only. */
   start: (provider: Provider) => Promise<void>;
 };
@@ -37,8 +40,8 @@ export type Stage =
 
 export type SiteParts = {
   storage: KeyValueStorage;
-  /** The address the first screen starts with, or "". */
-  prefill: string;
+  /** What the build was made for; the first screen starts with its server. */
+  own: Own;
   /** What `server` says about signing in; rejects when it does not answer. */
   readConfig: (server: URL) => Promise<AuthConfig | null>;
   /** Start the scanner on `server`. */
@@ -62,7 +65,7 @@ export class SiteStore {
 
   constructor(parts: SiteParts) {
     this.#parts = parts;
-    this.stage = { at: "server", address: parts.prefill, error: null };
+    this.stage = { at: "server", address: parts.own.server, error: null };
   }
 
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -79,7 +82,7 @@ export class SiteStore {
     this.show({ at: "connecting", server, silent: false });
     try {
       const config = await readAuthConfig(() => this.#parts.readConfig(server), () => this.show({ at: "connecting", server, silent: true }), this.#parts.wait);
-      checkConfig(server, config);
+      checkConfig(server, config, this.#parts.own);
       this.show({ at: "running", site: await this.#parts.run(server, config) });
     } catch (error) {
       this.show({ at: "server", address: server.origin, error: words(error) });
@@ -92,7 +95,7 @@ export class SiteStore {
     const config = await this.#parts.readConfig(server).catch(() => {
       throw new Error("The server does not answer");
     });
-    checkConfig(server, config);
+    checkConfig(server, config, this.#parts.own);
     const site = await this.#parts.run(server, config);
     try {
       saveServer(this.#parts.storage, server);

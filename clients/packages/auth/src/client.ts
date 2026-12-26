@@ -220,8 +220,9 @@ export class AuthClient {
     return this.#keep(grant, old.refreshToken);
   }
 
-  /** Keep what was granted; the provider may leave the refresh token as it was. */
+  /** Keep what was granted, unless it is for another server; the provider may leave the refresh token as it was. */
   async #keep(grant: Grant, oldRefreshToken: string | null): Promise<Tokens> {
+    if (!mayBeFor(grant.accessToken, this.#config.resource)) throw new Error("the sign-in provider sent a token for another server");
     const tokens: Tokens = {
       accessToken: grant.accessToken,
       expiresAt: grant.lifetimeMs === null ? null : this.#now() + grant.lifetimeMs,
@@ -239,7 +240,9 @@ export class AuthClient {
   /** Read the kept tokens, once. */
   #load(): Promise<void> {
     this.#loading ??= this.#platform.storage.get(this.#tokensKey).then((text) => {
-      this.#tokens = parseTokens(text);
+      const tokens = parseTokens(text);
+      // An earlier version kept tokens unchecked: one for another server is as good as none.
+      this.#tokens = tokens !== null && mayBeFor(tokens.accessToken, this.#config.resource) ? tokens : null;
     });
     return this.#loading;
   }
@@ -262,6 +265,16 @@ export class AuthClient {
 export function subjectOf(token: string): string | null {
   const subject = unverifiedClaims(token)?.["sub"];
   return isText(subject) ? subject : null;
+}
+
+/**
+ * Whether `token` may go to the server `resource`. A JWT names whom it is
+ * for (RFC 9068 §3): one for another server would let this one act as the
+ * user there. Any other token says nothing, and passes.
+ */
+function mayBeFor(token: string, resource: string): boolean {
+  const audience = unverifiedClaims(token)?.["aud"];
+  return audience === undefined || (Array.isArray(audience) ? audience : [audience]).includes(resource);
 }
 
 /** The claims of a JWT, read without verifying it; null when it is not one. */

@@ -31,6 +31,7 @@ export function SignInScreen({ site, reason }: { site: RunningSite; reason: stri
           onPress={() => start("apple")}
         />
       )}
+      {site.page !== null && <Say kind="small">This server signs you in at {site.page}. Go on only if you trust it.</Say>}
       <Button label={site.native ? "Sign in with Google" : "Sign in"} look="strong" onPress={() => start("google")} />
       <Say kind="small">Server: {site.server?.host}</Say>
       <Button label="Change server" onPress={() => void siteStore.changeServer()} />

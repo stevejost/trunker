@@ -5,7 +5,7 @@ import { describe, it } from "node:test";
 
 import { MemoryStorage } from "@trunker/client-core";
 
-import { checkConfig, parseServer, saveServer, savedServer } from "../src/server.ts";
+import { checkConfig, pageToTell, parseServer, saveServer, savedServer } from "../src/server.ts";
 
 describe("parseServer", () => {
   it("reduces an address to its origin, and adds https", () => {
@@ -29,21 +29,44 @@ describe("parseServer", () => {
 
 describe("checkConfig", () => {
   const server = new URL("https://scanner.example");
+  const NONE = { server: "", issuer: "" };
   const config = { issuer: "https://id.example", client_id: "app", resource: "https://scanner.example/" };
 
   it("takes a sign-in for this server", () => {
-    checkConfig(server, config);
-    checkConfig(server, { ...config, resource: "https://scanner.example/wire" });
+    checkConfig(server, config, NONE);
+    checkConfig(server, { ...config, resource: "https://scanner.example/wire" }, NONE);
   });
 
   it("refuses a sign-in for another server, which would get that one's tokens", () => {
     for (const resource of ["https://other.example", "https://scanner.example:8443", "http://scanner.example", "https://scanner.example.other.example", "scanner"]) {
-      assert.throws(() => checkConfig(server, { ...config, resource }), /another server/, resource);
+      assert.throws(() => checkConfig(server, { ...config, resource }, NONE), /another server/, resource);
     }
   });
 
   it("refuses a server without sign-in", () => {
-    assert.throws(() => checkConfig(server, null), /no sign-in/);
+    assert.throws(() => checkConfig(server, null, NONE), /no sign-in/);
+  });
+
+  it("keeps the build's provider to the build's server", () => {
+    const own = { server: "https://own.example", issuer: config.issuer };
+    for (const issuer of [config.issuer, `${config.issuer}/`, "https://ID.example"]) {
+      for (const extra of [{}, { token_template: "trunker" }]) {
+        assert.throws(() => checkConfig(server, { ...config, ...extra, issuer }, own), /belongs to another server/, issuer);
+      }
+    }
+    checkConfig(server, { ...config, issuer: "https://other-id.example" }, own);
+    checkConfig(server, config, { ...own, server: server.origin });
+    checkConfig(server, config, { ...own, server: "" }); // the build has no server to keep it to
+  });
+});
+
+describe("pageToTell", () => {
+  it("names the provider's host, but for the build's own server", () => {
+    const server = new URL("https://scanner.example");
+    const config = { issuer: "https://id.example:8443/realm", client_id: "app", resource: server.origin };
+    assert.equal(pageToTell(server, config, { server: "https://own.example", issuer: "" }), "id.example:8443");
+    assert.equal(pageToTell(server, config, { server: "", issuer: "" }), "id.example:8443");
+    assert.equal(pageToTell(server, config, { server: server.origin, issuer: "" }), null);
   });
 });
 

@@ -5,7 +5,6 @@ import * as Crypto from "expo-crypto";
 import Constants from "expo-constants";
 import { reloadAppAsync } from "expo";
 import * as Linking from "expo-linking";
-import * as SecureStore from "expo-secure-store";
 import Storage from "expo-sqlite/kv-store";
 import * as WebBrowser from "expo-web-browser";
 import { Alert } from "react-native";
@@ -19,34 +18,39 @@ import { native } from "../modules/trunker-audio";
 import { browserAuth, redirectUriOf, signInAnswer } from "./browser-auth.ts";
 import { readBuild } from "./build.ts";
 import { clerkAuth } from "./clerk-auth.ts";
+import { clerkItems, forgetOldClerkCache } from "./clerk-cache.ts";
 import { clerkSession } from "./clerk.tsx";
 import { createScanner } from "./scanner.ts";
-import { SecretStore } from "./secrets.ts";
+import { PLACES, SecretStore } from "./secrets.ts";
+import { secureItems } from "./secure-items.ts";
+import { upgradeSecureItems } from "./secure-upgrade.ts";
+import { pageToTell } from "./server.ts";
 import { SiteStore } from "./site.ts";
 import type { RunningSite } from "./site.ts";
 import { PhoneStorage } from "./storage.ts";
 
 export const build = readBuild();
 
-/** Readable with the phone locked, as the sign-in is renewed then too. */
-const SECURE: SecureStore.SecureStoreOptions = { keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK };
-
 const storage = new PhoneStorage(Storage);
-const secrets = new SecretStore({
-  getItemAsync: (name) => SecureStore.getItemAsync(name, SECURE),
-  setItemAsync: (name, value) => SecureStore.setItemAsync(name, value, SECURE),
-  deleteItemAsync: (name) => SecureStore.deleteItemAsync(name, SECURE),
-});
+const secrets = new SecretStore(secureItems);
 
-const session = build.kind === "app" && build.issuer !== "" ? clerkSession(build.issuer) : null;
+const own = build.kind === "app" ? { server: build.server, issuer: build.issuer } : { server: "", issuer: "" };
+const { issuer } = own;
+const session = issuer === "" ? null : clerkSession(issuer);
+
+/** Settles once the secure storage is as this version keeps it: nothing may use it before. If that fails: again at the next start. */
+const upgraded = upgradeSecureItems(storage, secureItems, issuer === "" ? PLACES : [...PLACES, ...clerkItems(issuer)], async () => {
+  if (issuer !== "") await forgetOldClerkCache(secureItems, issuer);
+}).catch(() => {});
 
 const { scheme } = Constants.expoConfig ?? {};
 const redirectUri = redirectUriOf(typeof scheme === "string" ? scheme : "");
 
 async function run(server: URL, config: AuthConfig): Promise<RunningSite> {
+  await upgraded;
   // Before the scanner is made: whatever fails must not leave one behind.
   const launch = signInAnswer(await Linking.getInitialURL().catch(() => null), redirectUri);
-  const clerk = build.kind === "app" && session !== null ? clerkAuth(config, build.issuer, session) : null;
+  const clerk = session !== null ? clerkAuth(config, issuer, session) : null;
   const browser = new AuthClient({
     server: server.origin,
     config,
@@ -93,6 +97,7 @@ async function run(server: URL, config: AuthConfig): Promise<RunningSite> {
     signIn,
     auth,
     native: clerk !== null,
+    page: clerk === null ? pageToTell(server, config, own) : null,
     start: async (provider) => {
       if (session !== null) session.provider = provider;
       const done = await signIn.start("#/");
@@ -113,13 +118,14 @@ function ask(question: string, yes: string): Promise<boolean> {
 
 export const siteStore = new SiteStore({
   storage,
-  prefill: build.kind === "app" ? build.server : "",
+  own,
   readConfig: (server) => fetchAuthConfig(new URL(AUTH_CONFIG_PATH, server).href),
   run,
   ask,
   tell: (title, message) => Alert.alert(title, message),
   forget: async () => {
     native.stopPlayback("server changed");
+    await upgraded; // or it would write back what is deleted here
     await session?.signOut(); // the running site may not have used it
     await secrets.clear();
   },
@@ -136,5 +142,5 @@ export function begin(): void {
   if (build.kind === "app") return void siteStore.begin();
   const store = createScanner(build.url, storage);
   store.start();
-  siteStore.show({ at: "running", site: { server: null, store, signIn: null, auth: null, native: false, start: async () => {} } });
+  siteStore.show({ at: "running", site: { server: null, store, signIn: null, auth: null, native: false, page: null, start: async () => {} } });
 }

@@ -39,6 +39,8 @@ export class FakeProvider {
   offline = true;
   /** Set to answer the token endpoint with this instead. */
   answer: TokenAnswer | null = null;
+  /** The next access tokens; made up when there is none. */
+  readonly accessTokens: string[] = [];
   /** Every form posted, by path. */
   readonly posted: { path: string; form: Record<string, string> }[] = [];
   readonly fetched: string[] = [];
@@ -82,7 +84,7 @@ export class FakeProvider {
   }
 
   #grant(withRefreshToken: boolean): TokenAnswer {
-    const body = { access_token: `access-${(this.#issued += 1)}`, token_type: "Bearer", expires_in: LIFETIME_S };
+    const body = { access_token: this.accessTokens.shift() ?? `access-${(this.#issued += 1)}`, token_type: "Bearer", expires_in: LIFETIME_S };
     return { status: 200, body: withRefreshToken ? { ...body, refresh_token: this.#refreshToken } : body };
   }
 }

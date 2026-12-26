@@ -2,10 +2,11 @@
 // a project (see README.md); any other build sends nothing.
 //
 // Reports carry the user's ID and IP address and nothing a user hears or
-// types: no request bodies, headers, console lines or touches, no replay
-// and no screenshots.
+// types: no requests (whose addresses name the server the user chose, and
+// hold the sign-in's IDs), console lines or touches, no replay and no
+// screenshots.
 
-import { breadcrumbsIntegration, captureException, init, reactNavigationIntegration, setUser } from "@sentry/react-native";
+import { breadcrumbsIntegration, captureException, init, reactNativeTracingIntegration, reactNavigationIntegration, setUser } from "@sentry/react-native";
 
 import type { ScannerStore } from "@trunker/scanner-web/scanner/store.ts";
 
@@ -22,7 +23,13 @@ if (dsn !== "") {
     sendDefaultPii: false,
     // The one part of it that is wanted: the address a report comes from.
     _metadata: { sdk: { settings: { infer_ip: "auto" } } },
-    integrations: (defaults) => [...defaults.filter(({ name }) => name !== "Breadcrumbs"), breadcrumbsIntegration({ console: false, dom: false }), navigation],
+    // The first two take the place of the SDK's own by the same names.
+    integrations: [
+      breadcrumbsIntegration({ console: false, dom: false, xhr: false, fetch: false }),
+      reactNativeTracingIntegration({ traceXHR: false, traceFetch: false }),
+      navigation,
+    ],
+    enableNetworkBreadcrumbs: false, // iOS's own, which the integrations above do not reach
     tracesSampleRate: 1, // a few users
     tracePropagationTargets: [], // the sign-in provider gets no headers it does not know
     enableStallTracking: false, // a timer that never rests, for an app that plays for hours
