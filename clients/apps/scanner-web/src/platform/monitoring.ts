@@ -3,7 +3,8 @@
 //
 // Reports carry the user's ID and IP address and nothing a user hears or
 // types: no request bodies, headers, cookies, console lines or clicks
-// (whose labels hold talkgroup names), no replay and no screenshots.
+// (whose labels hold talkgroup names), no replay and no screenshots. Of the
+// addresses of requests and pages they keep all but the query.
 
 import { breadcrumbsIntegration, browserTracingIntegration, init, setUser } from "@sentry/react";
 import type { ExhaustiveDataCollection } from "@sentry/react";
@@ -34,6 +35,8 @@ export function startMonitoring(dsn: string, release: string): void {
     ...(release === "" ? {} : { release }),
     dataCollection: COLLECTED,
     integrations: (defaults) => [
+      // Console lines come from an integration of their own since version 11;
+      // breadcrumbsIntegration has no option for them (monitoring.test.ts).
       ...defaults.filter(({ name }) => name !== "Console" && name !== "Breadcrumbs"),
       breadcrumbsIntegration({ dom: false }),
       browserTracingIntegration({
