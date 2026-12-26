@@ -7,10 +7,10 @@ use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::history::Counts;
-use crate::http::{self, Status};
+use crate::http::{self, Status, TimedStream};
 use crate::lock;
 use crate::server::{StartError, listen};
 use crate::state::Gateway;
@@ -21,9 +21,9 @@ const METRICS_PATH: &str = "/metrics";
 /// The text format's version 0.0.4.
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-/// Longest a peer may take over its request, or to take the answer. Peers
-/// are served one at a time.
-const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest a peer may take over its whole request, and then to take the
+/// whole answer. Peers are served one at a time.
+const PEER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Pause after a failed accept, so that a lasting failure does not spin.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
@@ -134,7 +134,7 @@ pub fn serve(address: SocketAddr, state: Arc<Mutex<Gateway>>) -> Result<SocketAd
             for stream in listener.incoming() {
                 match stream {
                     Ok(stream) => {
-                        if let Err(error) = answer(stream, &state) {
+                        if let Err(error) = answer(&stream, &state) {
                             tracing::debug!(%error, "a metrics request failed");
                         }
                     }
@@ -149,23 +149,23 @@ pub fn serve(address: SocketAddr, state: Arc<Mutex<Gateway>>) -> Result<SocketAd
     Ok(bound)
 }
 
-fn answer(mut stream: TcpStream, state: &Mutex<Gateway>) -> io::Result<()> {
-    stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
-    stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
-    let request = match http::read_request(&mut stream) {
+fn answer(stream: &TcpStream, state: &Mutex<Gateway>) -> io::Result<()> {
+    let read = http::read_request(&mut TimedStream::new(stream, Instant::now() + PEER_TIMEOUT));
+    let mut answer = TimedStream::new(stream, Instant::now() + PEER_TIMEOUT);
+    let request = match read {
         Ok(request) => request,
         Err(error) => {
             return match error.status() {
-                Some(status) => http::write_status(&mut stream, status),
+                Some(status) => http::write_status(&mut answer, status),
                 None => Ok(()),
             };
         }
     };
     if request.method != "GET" || request.path != METRICS_PATH {
-        return http::write_status(&mut stream, Status::NotFound);
+        return http::write_status(&mut answer, Status::NotFound);
     }
     let text = lock(state).metrics().text();
-    http::write_text(&mut stream, CONTENT_TYPE, &text)
+    http::write_text(&mut answer, CONTENT_TYPE, &text)
 }
 
 #[cfg(test)]

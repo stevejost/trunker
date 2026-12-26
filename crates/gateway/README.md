@@ -299,8 +299,11 @@ Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
 |---|---|
 | Clients | 64; more get `503` |
 | Client queue | 240 frames |
-| Connections reading their request at once | 32 |
-| Request head | 16 KiB, 5 s |
+| Connections reading their request at once | 32; more are closed |
+| Request head | 16 KiB, 5 s for the whole of it |
+| Response | 30 s for the whole of it, and 5 s without any progress |
+| Files of the app being sent at once | 128; more get `503`. Engines and clients connect regardless |
+| Metrics | one request at a time, 5 s to send it and 5 s to take the answer |
 | Message from a peer | one frame, at most 64 KiB |
 | Investigations awaiting the engine | 64 |
 | Settings in a profile | 60 KiB of JSON |

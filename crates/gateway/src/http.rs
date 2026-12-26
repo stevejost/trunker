@@ -13,12 +13,25 @@
 //! connection, except an upgrade.
 
 use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use trunker_wire::engine_link::{ENGINE_LINK_PATH, EngineCredential};
 use tungstenite::handshake::derive_accept_key;
 
 use crate::app::{APP_INDEX, AppFile, AppFiles};
+
+/// Longest one write to a peer may block before the peer is dropped,
+/// whatever else it is given time for.
+pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a peer may take to send its whole request head.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a peer may take to receive a whole response: the largest file
+/// of the app, about 450 KB, at some 120 kbit/s.
+pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Largest request head accepted, in bytes.
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
@@ -163,6 +176,50 @@ pub enum Route<'a> {
     },
     /// An error status, or the redirect to the app.
     Status(Status),
+}
+
+/// A socket whose reads and writes all end by one deadline. A socket's own
+/// timeouts bound each call, so a peer that moves a byte at a time could
+/// hold a thread for hours.
+pub struct TimedStream<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl<'a> TimedStream<'a> {
+    /// `stream` until `deadline`. The socket keeps whatever timeouts the
+    /// last read and write left it with.
+    pub fn new(stream: &'a TcpStream, deadline: Instant) -> Self {
+        Self { stream, deadline }
+    }
+
+    /// How long the next call may block: until the deadline, and at most
+    /// [`SOCKET_TIMEOUT`].
+    fn time_left(&self) -> io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(left.min(SOCKET_TIMEOUT))
+    }
+}
+
+impl Read for TimedStream<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.time_left()?))?;
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for TimedStream<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.time_left()?))?;
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 /// Read one request head from `stream`.
@@ -361,6 +418,9 @@ fn write_response(
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+    use std::thread;
+
     use super::*;
 
     /// The RFC 6455 §1.3 example key and its accept value.
@@ -487,6 +547,61 @@ mod tests {
         let unauthorized = String::from_utf8(unauthorized).unwrap();
         assert!(unauthorized.contains("WWW-Authenticate: Bearer\r\n"));
         assert!(unauthorized.contains("Connection: close\r\n"));
+    }
+
+    /// Both ends of a loopback connection.
+    fn connection() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (near, listener.accept().unwrap().0)
+    }
+
+    /// The deadline the slow peers below are given, much longer than the
+    /// pause between their bytes.
+    const SHORT_DEADLINE: Duration = Duration::from_millis(300);
+    const PAUSE: Duration = Duration::from_millis(20);
+
+    fn assert_timed_out(error: &io::Error, started: Instant) {
+        let kinds = [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock];
+        assert!(kinds.contains(&error.kind()), "{error}");
+        let took = started.elapsed();
+        assert!(took >= SHORT_DEADLINE && took < SOCKET_TIMEOUT, "{took:?}");
+    }
+
+    #[test]
+    fn a_head_sent_byte_by_byte_ends_at_the_deadline() {
+        let (mut peer, stream) = connection();
+        let sender = thread::spawn(move || {
+            while peer.write_all(b"G").is_ok() {
+                thread::sleep(PAUSE);
+            }
+        });
+        let started = Instant::now();
+        let mut timed = TimedStream::new(&stream, started + SHORT_DEADLINE);
+        let Err(RequestError::Io(error)) = read_request(&mut timed) else {
+            panic!("the head was read");
+        };
+        assert_timed_out(&error, started);
+        drop(stream);
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn a_response_taken_a_little_at_a_time_ends_at_the_deadline() {
+        /// More than loopback's socket buffers take.
+        const BODY_BYTES: usize = 64 * 1024 * 1024;
+        let (mut peer, stream) = connection();
+        // Not joined: it would read what the buffers hold for minutes.
+        thread::spawn(move || {
+            let mut little = [0u8; 64];
+            while matches!(peer.read(&mut little), Ok(1..)) {
+                thread::sleep(PAUSE);
+            }
+        });
+        let started = Instant::now();
+        let mut timed = TimedStream::new(&stream, started + SHORT_DEADLINE);
+        let error = timed.write_all(&vec![0; BODY_BYTES]).unwrap_err();
+        assert_timed_out(&error, started);
     }
 
     #[test]

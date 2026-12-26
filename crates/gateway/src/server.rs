@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, bounded};
 use thiserror::Error;
@@ -18,7 +18,9 @@ use tungstenite::protocol::Role as SocketRole;
 use crate::app::AppFiles;
 use crate::auth::{Verifier, keep_keys_fresh};
 use crate::history::STEP;
-use crate::http::{self, Peer, Route, Status};
+use crate::http::{
+    self, Peer, REQUEST_TIMEOUT, RESPONSE_TIMEOUT, Route, SOCKET_TIMEOUT, Status, TimedStream,
+};
 use crate::lock;
 use crate::profiles::SharedStore;
 use crate::session::{ClientSession, EngineSession, SignIn};
@@ -26,13 +28,17 @@ use crate::socket::{self, PeerStream};
 use crate::state::{CLIENT_QUEUE_FRAMES, ClientRefusal, ENGINE_QUEUE_FRAMES, Gateway, Outlet};
 use crate::store::Store;
 
-/// How long a connection may take to send its request head, and the
-/// longest any socket write may block before the peer is dropped.
-const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Most connections reading their request at once; more are closed. Each
-/// costs a thread for up to [`SOCKET_TIMEOUT`].
+/// Most connections reading their request, or taking a short answer, at
+/// once; more are closed. Each costs a thread, for up to
+/// [`REQUEST_TIMEOUT`] while it reads.
 const MAX_PENDING_CONNECTIONS: usize = 32;
+
+/// Most files of the app being sent at once; more get `503`. Each costs a
+/// thread for up to [`RESPONSE_TIMEOUT`]. With
+/// [`MAX_PENDING_CONNECTIONS`] it bounds the threads of connections that
+/// are not WebSockets; it is apart from it so that slow downloads never
+/// keep an engine or a client from connecting.
+const MAX_FILE_RESPONSES: usize = 128;
 
 /// Pause after a failed `accept`, so a persistent failure such as running
 /// out of file descriptors does not spin the accept thread.
@@ -100,7 +106,10 @@ struct Shared {
     credential: EngineCredential,
     app: AppFiles,
     auth: Option<Auth>,
-    pending: AtomicUsize,
+    /// Connections whose request is being read or answered.
+    pending: Arc<Slots>,
+    /// Files being sent.
+    responses: Arc<Slots>,
 }
 
 /// Signing in, where it is needed.
@@ -146,7 +155,8 @@ pub fn start(config: GatewayConfig) -> Result<RunningGateway, StartError> {
         credential: config.credential,
         app: config.app,
         auth,
-        pending: AtomicUsize::new(0),
+        pending: Slots::new(MAX_PENDING_CONNECTIONS),
+        responses: Slots::new(MAX_FILE_RESPONSES),
     });
     let accept = thread::Builder::new()
         .name("gateway-accept".into())
@@ -259,32 +269,55 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
     tracing::debug!("accept loop stopped");
 }
 
-/// Releases a pending-connection slot when the request has been read.
-struct PendingSlot<'a>(&'a AtomicUsize);
+/// A limit on how many connections do something at once.
+struct Slots {
+    used: AtomicUsize,
+    limit: usize,
+}
 
-impl Drop for PendingSlot<'_> {
+impl Slots {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicUsize::new(0),
+            limit,
+        })
+    }
+
+    /// Take a slot until the returned value is dropped; `None` when all
+    /// are taken.
+    fn take(self: &Arc<Self>) -> Option<Slot> {
+        // Holds a slot from the start, so it is given back either way.
+        let slot = Slot(Arc::clone(self));
+        (self.used.fetch_add(1, Ordering::Relaxed) < self.limit).then_some(slot)
+    }
+}
+
+/// One of the [`Slots`], released when dropped.
+struct Slot(Arc<Slots>);
+
+impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.used.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 /// Answer a new connection on its own thread, so a slow peer never holds
 /// up the accept thread. Beyond [`MAX_PENDING_CONNECTIONS`] it is closed.
 fn spawn_connection(stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
-    if shared.pending.fetch_add(1, Ordering::Relaxed) >= MAX_PENDING_CONNECTIONS {
-        shared.pending.fetch_sub(1, Ordering::Relaxed);
+    let accepted = Instant::now();
+    let Some(slot) = shared.pending.take() else {
         tracing::warn!(
             limit = MAX_PENDING_CONNECTIONS,
             "too many connections opening at once"
         );
         return Ok(());
-    }
+    };
     let peer = stream.peer_addr()?;
     let shared = Arc::clone(shared);
     thread::Builder::new()
         .name(format!("gateway-conn-{peer}"))
         .spawn(move || {
-            if let Err(error) = handle_connection(stream, peer, &shared) {
+            if let Err(error) = handle_connection(stream, peer, &shared, slot, accepted) {
                 tracing::debug!(%peer, %error, "connection failed");
             }
         })?;
@@ -292,32 +325,44 @@ fn spawn_connection(stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
 }
 
 /// Read one request and answer it; an upgrade becomes an engine or a
-/// client connection.
-fn handle_connection(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) -> io::Result<()> {
+/// client connection. `pending` is held until the answer is written or,
+/// for a file, until that has a slot of its own.
+fn handle_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    shared: &Shared,
+    pending: Slot,
+    accepted: Instant,
+) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(SOCKET_TIMEOUT))?;
-    stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
-    let slot = PendingSlot(&shared.pending);
-    let request = match http::read_request(&mut stream) {
+    let read = http::read_request(&mut TimedStream::new(&stream, accepted + REQUEST_TIMEOUT));
+    let mut answer = TimedStream::new(&stream, Instant::now() + RESPONSE_TIMEOUT);
+    let request = match read {
         Ok(request) => request,
         Err(error) => {
             tracing::debug!(%peer, %error, "unreadable request");
             return match error.status() {
-                Some(status) => http::write_status(&mut stream, status),
+                Some(status) => http::write_status(&mut answer, status),
                 None => Ok(()),
             };
         }
     };
-    drop(slot);
     let client_config = shared.auth.as_ref().map(|auth| auth.client_config.as_str());
     match http::route(&request, &shared.credential, &shared.app, client_config) {
-        Route::AuthConfig(config) => http::write_auth_config(&mut stream, config),
-        Route::File(file) => http::write_file(&mut stream, file),
+        Route::AuthConfig(config) => http::write_auth_config(&mut answer, config),
+        Route::File(file) => {
+            let Some(_response) = shared.responses.take() else {
+                tracing::warn!(limit = MAX_FILE_RESPONSES, "too many files being sent");
+                return http::write_status(&mut answer, Status::ServiceUnavailable);
+            };
+            drop(pending);
+            http::write_file(&mut answer, file)
+        }
         Route::Status(status) => {
             if status == Status::Unauthorized {
                 tracing::warn!(%peer, "an engine presented no or a wrong credential; refused");
             }
-            http::write_status(&mut stream, status)
+            http::write_status(&mut answer, status)
         }
         Route::Upgrade {
             peer: who,
@@ -327,9 +372,9 @@ fn handle_connection(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) -
                 && let Some(refusal) = lock(&shared.state).client_refusal()
             {
                 tracing::info!(%peer, ?refusal, "client refused");
-                return http::write_status(&mut stream, Status::ServiceUnavailable);
+                return http::write_status(&mut answer, Status::ServiceUnavailable);
             }
-            http::write_upgrade(&mut stream, &accept_key)?;
+            http::write_upgrade(&mut answer, &accept_key)?;
             let socket = upgraded(&stream, request.rest)?;
             match who {
                 Peer::Engine => start_engine(stream, socket, peer, &shared.state),
@@ -341,10 +386,11 @@ fn handle_connection(mut stream: TcpStream, peer: SocketAddr, shared: &Shared) -
 
 /// The WebSocket over an upgraded `stream`, whose first bytes, read with
 /// the request head, are `received`. Its thread polls for input itself,
-/// so reads never time out; writes keep [`SOCKET_TIMEOUT`], which is all
-/// that stops a peer that has stopped reading from holding the thread.
+/// so reads never time out; one write may block for [`SOCKET_TIMEOUT`],
+/// which is all that stops a peer that has stopped reading from holding the thread.
 fn upgraded(stream: &TcpStream, received: Vec<u8>) -> io::Result<WebSocket<PeerStream>> {
     stream.set_read_timeout(None)?;
+    stream.set_write_timeout(Some(SOCKET_TIMEOUT))?;
     Ok(WebSocket::from_partially_read(
         PeerStream::new(stream.try_clone()?),
         received,
@@ -427,4 +473,71 @@ fn start_client(
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use super::*;
+
+    const CREDENTIAL: &str = "test-credential-0123456789abcdef0123";
+
+    /// What a gateway that sends at most `file_responses` files at once
+    /// answers to `request`.
+    fn answer(request: &str, app: AppFiles, file_responses: usize) -> String {
+        let shared = Arc::new(Shared {
+            state: Arc::default(),
+            credential: EngineCredential::new(CREDENTIAL).unwrap(),
+            app,
+            auth: None,
+            pending: Slots::new(1),
+            responses: Slots::new(file_responses),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        spawn_connection(listener.accept().unwrap().0, &shared).unwrap();
+        peer.write_all(request.as_bytes()).unwrap();
+        peer.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
+        let mut head = [0u8; 12];
+        peer.read_exact(&mut head).unwrap();
+        String::from_utf8(head.to_vec()).unwrap()
+    }
+
+    fn app(name: &str) -> AppFiles {
+        let directory = std::env::temp_dir().join(format!(
+            "trunker-gateway-server-{name}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("index.html"), "<html>").unwrap();
+        let app = AppFiles::load(&directory).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        app
+    }
+
+    #[test]
+    fn slots_are_limited_and_given_back() {
+        let slots = Slots::new(2);
+        let first = slots.take().unwrap();
+        let _second = slots.take().unwrap();
+        assert!(slots.take().is_none());
+        assert!(slots.take().is_none());
+        drop(first);
+        let _third = slots.take().unwrap();
+        assert!(slots.take().is_none());
+    }
+
+    #[test]
+    fn at_the_limit_of_files_being_sent_only_files_are_refused() {
+        let get = "GET /app/ HTTP/1.1\r\n\r\n";
+        assert_eq!(answer(get, app("room"), 1), "HTTP/1.1 200");
+        assert_eq!(answer(get, app("full"), 0), "HTTP/1.1 503");
+        let engine = format!(
+            "GET /engine HTTP/1.1\r\nAuthorization: Bearer {CREDENTIAL}\r\n\
+             Upgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        assert_eq!(answer(&engine, app("engine"), 0), "HTTP/1.1 101");
+    }
 }

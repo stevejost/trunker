@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tokens::{AUDIENCE, FakeProvider, ISSUER, SigningKey, claims};
 use trunker_gateway::app::AppFiles;
 use trunker_gateway::auth::{AuthConfig, FetchError, LEEWAY_S, Verifier};
+use trunker_gateway::http::{REQUEST_TIMEOUT, RESPONSE_TIMEOUT};
 use trunker_gateway::session::SIGN_IN_TIMEOUT;
 use trunker_gateway::store::Store;
 use trunker_gateway::{GatewayConfig, RunningGateway, lock, metrics, start};
@@ -81,11 +82,15 @@ fn verifier(key: &SigningKey) -> Verifier {
 }
 
 fn setup_with(auth: Option<Verifier>, store: Option<Store>) -> Setup {
+    setup_with_app(AppFiles::default(), auth, store)
+}
+
+fn setup_with_app(app: AppFiles, auth: Option<Verifier>, store: Option<Store>) -> Setup {
     let credential = throwaway_credential();
     let gateway = start(GatewayConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         credential: credential.clone(),
-        app: AppFiles::default(),
+        app,
         auth,
         store,
     })
@@ -1203,5 +1208,98 @@ fn metrics_have_a_port_of_their_own() {
     assert!(get(setup.address, "/metrics").starts_with("HTTP/1.1 404"));
     let everywhere = "0.0.0.0:0".parse().unwrap();
     assert!(metrics::serve(everywhere, Arc::clone(setup.gateway.state())).is_err());
+    setup.gateway.shutdown();
+}
+
+/// A file of the app much larger than loopback's socket buffers take.
+const LARGE_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// An app of an index and one large file, `/app/large.js`.
+fn app_with_a_large_file(name: &str) -> AppFiles {
+    let directory =
+        std::env::temp_dir().join(format!("trunker-gateway-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("index.html"), "<html>").unwrap();
+    std::fs::write(directory.join("large.js"), vec![b' '; LARGE_FILE_BYTES]).unwrap();
+    let app = AppFiles::load(&directory).unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+    app
+}
+
+/// Slack for a busy machine, on top of a deadline.
+const SLACK: Duration = Duration::from_secs(3);
+
+#[test]
+fn heads_sent_a_byte_a_second_hold_every_place_only_until_the_deadline() {
+    /// The gateway's `MAX_PENDING_CONNECTIONS`.
+    const PLACES: usize = 32;
+    let setup = setup();
+    let started = Instant::now();
+    let mut slow: Vec<TcpStream> = (0..PLACES)
+        .map(|_| TcpStream::connect(setup.address).unwrap())
+        .collect();
+    let get = "GET /nope HTTP/1.1\r\n\r\n";
+    let mut head = b"GET / HTTP/1.1\r\nX: slow".iter().cycle();
+    assert!(!slow.iter_mut().any(|peer| peer.write_all(b"G").is_err()));
+    assert_eq!(status_line(setup.address, get), "", "every place is taken");
+    while started.elapsed() < REQUEST_TIMEOUT {
+        thread::sleep(Duration::from_secs(1));
+        let byte = [*head.next().unwrap()];
+        for peer in &mut slow {
+            // Fails once the gateway has closed it.
+            let _ = peer.write_all(&byte);
+        }
+    }
+    for peer in &mut slow {
+        peer.set_read_timeout(Some(SLACK)).unwrap();
+        // The end, or a reset for the bytes it did not read; not a timeout.
+        match peer.read(&mut [0u8; 1]) {
+            Ok(read) => assert_eq!(read, 0),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+        }
+    }
+    assert!(started.elapsed() < REQUEST_TIMEOUT + SLACK);
+    let answer = status_line(setup.address, get);
+    assert_eq!(answer, "HTTP/1.1 404 Not Found");
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn a_peer_that_never_reads_its_response_is_disconnected() {
+    let app = app_with_a_large_file("never-reads");
+    let setup = setup_with_app(app, None, None);
+    let mut peer = TcpStream::connect(setup.address).unwrap();
+    let started = Instant::now();
+    peer.write_all(b"GET /app/large.js HTTP/1.1\r\n\r\n")
+        .unwrap();
+    // Without reading, a closed connection shows when writing to it fails.
+    while peer.write_all(b"x").is_ok() {
+        assert!(started.elapsed() < RESPONSE_TIMEOUT, "still connected");
+        thread::sleep(Duration::from_millis(100));
+    }
+    setup.gateway.shutdown();
+}
+
+#[test]
+fn a_slow_metrics_peer_holds_up_the_next_only_until_the_deadline() {
+    let setup = setup();
+    let state = Arc::clone(setup.gateway.state());
+    let address = metrics::serve("127.0.0.1:0".parse().unwrap(), state).unwrap();
+    let mut slow = TcpStream::connect(address).unwrap();
+    let trickle = thread::spawn(move || {
+        while slow.write_all(b"G").is_ok() {
+            thread::sleep(Duration::from_millis(500));
+        }
+    });
+    thread::sleep(QUIET);
+    let mut scrape = TcpStream::connect(address).unwrap();
+    scrape
+        .set_read_timeout(Some(REQUEST_TIMEOUT + SLACK))
+        .unwrap();
+    scrape.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").unwrap();
+    let mut status = [0u8; 12];
+    scrape.read_exact(&mut status).unwrap();
+    assert_eq!(&status, b"HTTP/1.1 200");
+    trickle.join().unwrap();
     setup.gateway.shutdown();
 }
