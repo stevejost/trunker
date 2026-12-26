@@ -116,6 +116,18 @@ describe("a session with a token source", () => {
     assert.equal(session.systemName, "Synthetic", "the settings shown stay while it reconnects");
   });
 
+  it("authenticates once when the first hello names the system too, and takes the rest from the full one (#326)", async () => {
+    const { server, session } = rig({ tokens: new FakeTokens() });
+    server.unsigned = [{ name: "Synthetic" }];
+    server.systems = [{ name: "Synthetic", investigate: { window_s: 120 } }];
+    server.onUnsigned = () => assert.equal(session.scanner.investigate.enabled, false);
+    await settle();
+    server.accept();
+    server.send(SIGNED_IN);
+    assert.deepEqual(server.commands(), [authenticate("t1"), { type: "subscribe", targets: [] }]);
+    assert.equal(session.scanner.investigate.windowSeconds, 120);
+  });
+
   it("replaces the token on the open connection before it expires, and takes a new role", async () => {
     const tokens = new FakeTokens();
     const { server, session, pass, statuses, changes } = rig({ tokens });

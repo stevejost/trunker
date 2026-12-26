@@ -6,8 +6,8 @@
 // given (`subscription`, `subscribe`) is sent again after every `hello`.
 // `investigate` pairs a save request with its reply by call id (#252).
 // With a token source it signs in to a gateway (#204): it authenticates
-// after the hello, which names no system then (#326), gets the full hello
-// when the token is accepted, is open once `signed_in`, and sends a fresh token
+// after the hello, which says little of the systems then (#326), gets the
+// full hello when the token is accepted, is open once `signed_in`, and sends a fresh token
 // before the old one expires.
 // Keep it free of React and the DOM.
 
@@ -333,7 +333,7 @@ export class WireConnection {
       else if (!this.#heardHello) {
         this.#heardHello = true;
         this.#authenticate(this.#token);
-        // An older gateway says everything at once, and sends no second hello.
+        // One that names the systems is passed on: an older gateway sends no second hello.
         if ((message.hello.systems ?? []).length === 0) return;
       }
     } else if (message.kind === "event") {

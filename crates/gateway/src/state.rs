@@ -15,8 +15,8 @@
 //! to reconnect and be greeted anew.
 //!
 //! Where signing in is needed (#204), a client gets nothing until
-//! [`Gateway::sign_in`] but a hello that names no system (#326); the token
-//! itself is checked elsewhere, without the lock.
+//! [`Gateway::sign_in`] but a hello that only names the systems (#326); the
+//! token itself is checked elsewhere, without the lock.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{Shutdown, TcpStream};
@@ -735,13 +735,16 @@ impl Gateway {
     }
 }
 
-/// `hello` for a client that has not signed in: how to talk to the gateway,
-/// without the systems it serves (#326).
+/// `hello` for a client that has not signed in: the systems' names and
+/// nothing else of them (#326). Clients built before #326 follow the system
+/// this hello names, and without a name they lose what the user edits while
+/// the token is checked (`old-client.test.ts` in client-core). Once none is
+/// left, `systems` can be empty: later clients wait for the full hello then.
 fn unsigned_hello(hello: &Hello) -> Option<SharedFrame> {
-    let unsigned = Hello {
-        systems: Vec::new(),
-        ..hello.clone()
-    };
+    let mut unsigned = hello.clone();
+    for system in &mut unsigned.systems {
+        system.investigate = None;
+    }
     encode(FrameKind::Hello, &unsigned)
 }
 

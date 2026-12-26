@@ -17,8 +17,8 @@
 //! asked; the signal feed is refused.
 //!
 //! With an OIDC provider configured, clients sign in with an access token
-//! ([`auth`], #204) and get only a hello without the systems before; their
-//! role says what they may do. Without one (`--no-sign-in`), everyone who can reach the
+//! ([`auth`], #204) and get only a hello with the systems' names before;
+//! their role says what they may do. Without one (`--no-sign-in`), everyone who can reach the
 //! gateway may do everything.
 //!
 //! With a PostgreSQL database too, the gateway keeps each user's role and

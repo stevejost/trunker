@@ -76,8 +76,8 @@ docker build -t trunker-gateway .
 ## Signing in
 
 Clients sign in with an OpenID Connect provider (Clerk, Keycloak,
-Authentik, Zitadel and so on), and before that get nothing but a hello that
-names no system. Without the options below the gateway exits, unless
+Authentik, Zitadel and so on), and before that get nothing but a hello with
+the systems' names. Without the options below the gateway exits, unless
 `--no-sign-in` makes everyone who can reach it an admin:
 
 ```bash
@@ -240,10 +240,11 @@ another is linked replaces it.
 Clients connect to `/wire` with the same framing as `p25 --web`'s `/wire`
 (one wire frame per binary message), so scanner-web works unchanged.
 
-- **Signing in**, where it is needed: a hello comes alone, without
-  `systems`, so it tells no system name and no investigate window. The
-  client sends `authenticate` with its token within 10 s and is answered
-  with the engine's full hello, `signed_in` with its role, then the rest of
+- **Signing in**, where it is needed: a hello comes alone, with the
+  systems' names but no investigate window. (Anyone who connects can read
+  the names. Clients built before #326 lose edits without them, so they go
+  only when no such client is left.) The client sends `authenticate` with
+  its token within 10 s and is answered with the engine's full hello, `signed_in` with its role, then the rest of
   the greeting. Other commands are ignored before that. It sends a fresh token, for the same user, on
   the open connection before the old one expires; each is answered
   `signed_in`. A refused token gets `auth_failed` and an expired one

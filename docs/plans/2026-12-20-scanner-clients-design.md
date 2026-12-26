@@ -261,7 +261,8 @@ variant, which older peers skip, so the protocol version stays 1:
     `/.well-known/openid-configuration` and sends `resource` with its
     authorization and token requests.
   - After the upgrade a gateway that needs signing in sends a hello
-    alone, without `systems` (#326). The client sends
+    alone, with the systems' names but no investigate window (#326; the
+    names stay for clients built before it). The client sends
     `authenticate { token }` within 10 s; the gateway answers with the full
     hello and `signed_in { role }`, then the talkgroup table and the
     replay, as it greets a client without auth. The full hello comes before
